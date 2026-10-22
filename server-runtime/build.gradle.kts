@@ -3,6 +3,5 @@ plugins {
 }
 
 dependencies {
-    api(project(":server-api"))
-    implementation(project(":game-headless"))
+    api(project(":game-contract"))
 }

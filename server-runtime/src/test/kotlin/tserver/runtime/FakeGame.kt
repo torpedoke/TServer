@@ -1,0 +1,94 @@
+package tserver.runtime
+
+import tserver.game.EnginePhase
+import tserver.game.EngineReport
+import tserver.game.GamePorts
+import tserver.game.HostLifecycle
+import tserver.game.LobbyAssignment
+import tserver.game.LockstepCommand
+import tserver.game.LockstepSubmitter
+import tserver.game.MatchGeneration
+import tserver.game.MatchObservation
+import tserver.game.MatchSnapshot
+import tserver.game.OperationResult
+import tserver.game.PlayerId
+import tserver.game.RejectReason
+import tserver.game.RoomControl
+import tserver.game.SessionId
+import tserver.game.Submission
+
+internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, RoomControl {
+    var phase: EnginePhase = EnginePhase.ABSENT
+    var generation: MatchGeneration = MatchGeneration(1)
+    var rejectOpen: Boolean = false
+    var startCalls: Int = 0
+    var submitCalls: Int = 0
+    val submitted: MutableList<LockstepCommand> = mutableListOf()
+    val chats: MutableList<String> = mutableListOf()
+
+    fun ports(): GamePorts = GamePorts(this, this, this, this)
+
+    override fun report(): EngineReport = EngineReport(
+        phase = phase,
+        sessionId = SessionId("fake"),
+        generation = generation,
+        tick = if (phase == EnginePhase.IN_MATCH) 4L else null,
+    )
+
+    override fun load(): OperationResult = OperationResult.Accepted
+
+    override fun openLobby(): OperationResult {
+        if (phase == EnginePhase.DESTROYED) {
+            return OperationResult.Rejected(RejectReason.DESTROYED)
+        }
+        if (rejectOpen || phase != EnginePhase.ABSENT) {
+            return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        }
+        phase = EnginePhase.LOBBY
+        return OperationResult.Accepted
+    }
+
+    override fun startMatch(): OperationResult {
+        startCalls += 1
+        if (phase != EnginePhase.LOBBY) {
+            return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        }
+        phase = EnginePhase.IN_MATCH
+        return OperationResult.Accepted
+    }
+
+    override fun returnToLobby(): OperationResult {
+        if (phase != EnginePhase.IN_MATCH) {
+            return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        }
+        generation = MatchGeneration(generation.value + 1)
+        phase = EnginePhase.LOBBY
+        return OperationResult.Accepted
+    }
+
+    override fun destroy(): OperationResult {
+        phase = EnginePhase.DESTROYED
+        return OperationResult.Accepted
+    }
+
+    override fun snapshot(): MatchSnapshot {
+        val report = report()
+        return MatchSnapshot(report.sessionId, report.generation, report.tick, emptyList())
+    }
+
+    override fun submit(command: LockstepCommand): Submission {
+        submitCalls += 1
+        submitted += command
+        return Submission.Queued(command.generation, targetTick = 12)
+    }
+
+    override fun sendChat(text: String): OperationResult {
+        chats += text
+        return OperationResult.Accepted
+    }
+
+    override fun disconnect(player: PlayerId, generation: MatchGeneration): OperationResult =
+        OperationResult.Accepted
+
+    override fun assignLobbyTeam(assignment: LobbyAssignment): OperationResult = OperationResult.Accepted
+}
