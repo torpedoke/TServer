@@ -9,6 +9,7 @@ import tserver.game.OperationResult.Accepted
 import tserver.game.OperationResult.Rejected
 import tserver.game.PlayerId
 import tserver.game.PlayerView
+import tserver.game.RoomActor
 
 
 import tserver.headless.official115.Official115Adapter
@@ -103,11 +104,14 @@ private fun runSessionLoop(session: GameSession) {
             println("房间控制者：${snapshot.controller?.value ?: "无"}")
             lastController = snapshot.controller
         }
-        processed.startRequests.forEach {
-            println("玩家 ${it.request.actor.value} 请求开局：${it.result.toChinese()}")
+        processed.startRequests.forEach { outcome ->
+            println("玩家 ${outcome.request.actor.value} 请求开局：${outcome.result.toChinese()}")
+            reportRejection(session, outcome.request.actor, "开局请求", outcome.result)
         }
-        processed.lobbyActions.forEach {
-            println("房间操作 ${it.request.action}：${it.result.toChinese()}")
+        processed.lobbyActions.forEach { outcome ->
+            println("房间操作 ${outcome.request.action}：${outcome.result.toChinese()}")
+            val actor = (outcome.request.actor as? RoomActor.Player)?.id
+            if (actor != null) reportRejection(session, actor, "房间操作", outcome.result)
         }
         val phase = session.phase()
         if (phase != lastPhase) {
@@ -234,6 +238,17 @@ private class RoomRosterWatch {
         if (player.spectator == true) append(" 旁观")
         if (!player.connected) append(" 离线")
     }
+}
+
+/**
+ * 被拒绝的操作回一句系统消息。此前玩家只看到"没反应"，无法区分"没收到"和"被拒绝"。
+ * 当前是广播版（`RoomControl.sendChat` 只提供广播），单播待命令系统接入。
+ */
+private fun reportRejection(session: GameSession, actor: PlayerId, what: String, result: OperationResult) {
+    if (result !is Rejected) return
+    val name = session.snapshot().players.firstOrNull { it.id == actor }?.name ?: actor.value
+    val sent = session.sendChat("SERVER: $name 的$what 被拒绝：${result.reason.toChinese()}")
+    if (sent is Rejected) println("回执发送失败：${sent.toChinese()}")
 }
 
 private fun teamText(team: LobbyTeam?): String = when (team) {
