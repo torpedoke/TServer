@@ -6,10 +6,38 @@ data class LobbyAssignment(
     val team: Int,
 )
 
+/** null 表示撤销控制权；代次用于阻止旧请求作用到新对局。 */
+data class RoomControllerAssignment(val player: PlayerId?, val generation: MatchGeneration)
+
+data class ControllerStartRequest(val actor: PlayerId, val generation: MatchGeneration)
+
 interface RoomControl {
+    /** 仅限战役室。执行前在游戏线程再次校验身份、代次、目标及原版规则。
+     * 复用官方执行器；Accepted 不是全客户端已应用的证明。不支持时不得伪装成功。
+     */
+    fun applyLobbyAction(request: LobbyRequest): OperationResult =
+        OperationResult.Rejected(RejectReason.UNSUPPORTED)
+
+    /**
+     * Drain start requests received by the official network callback.
+     * Implementations must be non-blocking; callers execute the returned requests
+     * on the room/game orchestration thread.
+     */
+    fun drainStartRequests(): List<ControllerStartRequest> = emptyList()
+
+    /** 在游戏线程校验目标仍在线且是远程真人，再设置协议权限并更新房间名单。
+     * Accepted 后 observation 才能报告该授权；不得只修改显示用的 HOST 标记。
+     */
+    fun assignController(assignment: RoomControllerAssignment): OperationResult
+
+    /** 执行前在游戏线程再次校验代次、战役室状态、连接及当前控制权，防止快照之后失效。 */
+    fun startMatchAsController(request: ControllerStartRequest): OperationResult
+
+    /** 服务端主动发送官方系统消息广播；不是冒用某个玩家身份发言。欢迎内容由插件决定。 */
     fun sendChat(text: String): OperationResult
 
     fun disconnect(player: PlayerId, generation: MatchGeneration): OperationResult
 
+    /** 兼容已有调用；新功能使用 applyLobbyAction，具体适配时应汇入同一执行路径。 */
     fun assignLobbyTeam(assignment: LobbyAssignment): OperationResult
 }

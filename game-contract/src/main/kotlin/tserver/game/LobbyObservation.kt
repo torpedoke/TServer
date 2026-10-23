@@ -1,0 +1,24 @@
+package tserver.game
+
+/** 仅在完整采样成功时提供；不填充虚假的默认规则。 */
+data class LobbySettings(
+    val map: LobbyMapSelection,
+    val aiDifficulty: AiDifficulty,
+    val startingUnits: StartingUnitsId,
+    val fog: FogMode,
+    val startingCredits: StartingCredits,
+    val incomeMultiplier: Float,
+    val noNukes: Boolean,
+    val sharedControl: Boolean,
+)
+
+data class LobbyMapOption(val selection: LobbyMapSelection, val title: String)
+
+data class StartingUnitsOption(val id: StartingUnitsId, val title: String)
+
+/** 由官方目录采样得到，只读且不持有引擎对象；不能将不存在的选项补成可选。 */
+data class LobbyCatalog(
+    val generation: MatchGeneration,
+    val maps: List<LobbyMapOption>,
+    val startingUnits: List<StartingUnitsOption>,
+)

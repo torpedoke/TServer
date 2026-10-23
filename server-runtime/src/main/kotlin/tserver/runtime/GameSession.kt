@@ -10,17 +10,133 @@ import tserver.game.OperationResult
 import tserver.game.PlayerId
 import tserver.game.RejectReason
 import tserver.game.Submission
+import tserver.game.MatchGeneration
+import tserver.game.RoomControllerAssignment
+import tserver.game.ControllerStartRequest
+import tserver.game.LobbyAction
+import tserver.game.LobbyCatalog
+import tserver.game.LobbyPosition
+import tserver.game.LobbyRequest
+import tserver.game.LobbySettingsPatch
+import tserver.game.LobbyTeam
+import tserver.game.RoomActor
+import tserver.game.StartingCredits
+
+data class RoomRequestOutcome(val request: ControllerStartRequest, val result: OperationResult)
+
+data class RoomProcessingResult(
+    val controllerUpdate: OperationResult?,
+    val startRequests: List<RoomRequestOutcome>,
+)
 
 // 游戏会话, 参数的ports是无头适配器Adapter的能力接口, 不是端口这里.
 // 管理战役室和房间生命周期
-class GameSession(private val ports: GamePorts) {
+class GameSession(
+    private val ports: GamePorts,
+    private val hostPolicy: RoomHostPolicy = FirstPlayerHostPolicy,
+) {
     fun phase(): EnginePhase = report().phase
 
     fun report(): EngineReport = ports.lifecycle.report()
 
     fun snapshot(): MatchSnapshot = ports.observation.snapshot()
 
+    fun lobbyCatalog(): LobbyCatalog? = ports.observation.lobbyCatalog()
+
     fun load(): OperationResult = ports.lifecycle.load()
+
+    /** 服务端 API 入口，不替代原版默认命令链。来源身份由入口认证层建立。 */
+    fun applyLobbyAction(request: LobbyRequest): OperationResult {
+        val report = report()
+        if (report.phase != EnginePhase.LOBBY) return OperationResult.Rejected(phaseReason(report.phase))
+        if (request.generation != report.generation) return OperationResult.Rejected(RejectReason.STALE_GENERATION)
+        val snapshot = snapshot()
+        if (snapshot.sessionId != report.sessionId || snapshot.generation != request.generation) {
+            return OperationResult.Rejected(RejectReason.STALE_GENERATION)
+        }
+        val actor = request.actor
+        if (actor is RoomActor.Player) {
+            if (snapshot.players.none {
+                    it.id == actor.id && it.generation == request.generation && it.connected && it.remoteHuman
+                }) return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+            val changesOwnAssignment = when (val action = request.action) {
+                is LobbyAction.MovePlayer -> action.player == actor.id
+                is LobbyAction.SetTeam -> action.player == actor.id
+                else -> false
+            }
+            if (snapshot.controller != actor.id && !changesOwnAssignment) {
+                return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+            }
+        }
+        if (!validLobbyArguments(request.action)) return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+        val target = when (val action = request.action) {
+            is LobbyAction.RemovePlayer -> action.player
+            is LobbyAction.MovePlayer -> action.player
+            is LobbyAction.SetTeam -> action.player
+            else -> null
+        }
+        if (target != null && snapshot.players.none { it.id == target && it.generation == request.generation }) {
+            return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+        }
+        // 锁定规则、目录成员资格、槽位容量和官方参数映射在适配器执行时再次检查。
+        return ports.room.applyLobbyAction(request)
+    }
+
+    private fun validLobbyArguments(action: LobbyAction): Boolean = when (action) {
+        is LobbyAction.UpdateSettings -> with(action.patch) {
+            val selectedMap = map
+            val units = startingUnits
+            val credits = startingCredits
+            val income = incomeMultiplier
+            this != LobbySettingsPatch() &&
+                (selectedMap == null || selectedMap.id.value.isNotBlank()) &&
+                (units == null || units.value.isNotBlank()) &&
+                (credits !is StartingCredits.Amount || credits.credits >= 0) &&
+                (income == null || income.isFinite() && income > 0f)
+        }
+        is LobbyAction.MovePlayer -> when (val position = action.position) {
+            is LobbyPosition.Slot -> position.index >= 0
+            LobbyPosition.Spectator -> true
+        }
+        is LobbyAction.SetTeam -> when (val team = action.team) {
+            is LobbyTeam.Fixed -> team.index >= 0
+            LobbyTeam.Auto -> true
+        }
+        LobbyAction.AddAi, is LobbyAction.RemovePlayer -> true
+    }
+
+    /** 由唯一会话循环驱动；网络回调只入队，不能同步调用本方法。 */
+    fun processPendingRoomRequests(): RoomProcessingResult {
+        val update = if (phase() == EnginePhase.LOBBY) refreshRoomController() else null
+        val outcomes = ports.room.drainStartRequests().map { request ->
+            RoomRequestOutcome(request, requestStartMatch(request.actor, request.generation))
+        }
+        return RoomProcessingResult(update, outcomes)
+    }
+
+    /** 由会话编排器在战役室名册变化后串行调用；不缓存另一套授权事实。 */
+    fun refreshRoomController(): OperationResult {
+        if (phase() != EnginePhase.LOBBY) return rejectedForPhase()
+        val snapshot = snapshot()
+        val selected = hostPolicy.select(snapshot)
+        if (selected == snapshot.controller) return OperationResult.Accepted
+        return ports.room.assignController(RoomControllerAssignment(selected, snapshot.generation))
+    }
+
+    /** 仅供已认证连接产生的开局请求；调用者不能从聊天参数自行声明 actor。 */
+    fun requestStartMatch(actor: PlayerId, generation: MatchGeneration): OperationResult {
+        if (phase() != EnginePhase.LOBBY) return rejectedForPhase()
+        val snapshot = snapshot()
+        if (generation != snapshot.generation) {
+            return OperationResult.Rejected(RejectReason.STALE_GENERATION)
+        }
+        if (snapshot.controller != actor || snapshot.players.none {
+                it.id == actor && it.generation == generation && it.connected && it.remoteHuman
+            }) {
+            return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+        }
+        return ports.room.startMatchAsController(ControllerStartRequest(actor, generation))
+    }
 
     fun openLobby(): OperationResult {
         if (report().phase == EnginePhase.DESTROYED) {

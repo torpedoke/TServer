@@ -14,6 +14,8 @@ import tserver.game.OperationResult
 import tserver.game.PlayerId
 import tserver.game.RejectReason
 import tserver.game.RoomControl
+import tserver.game.RoomControllerAssignment
+import tserver.game.ControllerStartRequest
 import tserver.game.SessionId
 import tserver.game.Submission
 import java.nio.file.Files
@@ -21,6 +23,8 @@ import java.nio.file.Path
 import java.io.IOException
 import java.util.logging.Level
 import java.util.logging.Logger
+import java.util.IdentityHashMap
+import java.util.concurrent.ArrayBlockingQueue
 
 /** 官方 PC 1.15 适配器.
  *
@@ -38,8 +42,8 @@ class Official115Adapter internal constructor(
     HostLifecycle, MatchObservation,
     // 锁步提交器      // 房间控制
     LockstepSubmitter, RoomControl {
-    constructor(gameDir: Path? = null) : this(gameDir, { loader, checked ->
-        Official115EngineRuntime(loader, checked, requireNotNull(gameDir).toAbsolutePath().normalize())
+    constructor(gameDir: Path? = null, publicInfoQueryEnabled: Boolean = false) : this(gameDir, { loader, checked ->
+        Official115EngineRuntime(loader, checked, requireNotNull(gameDir).toAbsolutePath().normalize(), publicInfoQueryEnabled)
     })
 
     @Volatile
@@ -59,6 +63,15 @@ class Official115Adapter internal constructor(
     private var engine: Official115Engine? = null
     @Volatile
     private var ready = false
+    private val startRequests = ArrayBlockingQueue<ControllerStartRequest>(32)
+    private val identities = IdentityHashMap<Any, PlayerIdentity>()
+    private var nextJoinSequence = 0L
+    private var controllerConnection: Any? = null
+    private var controller: PlayerId? = null
+    private var generation = MatchGeneration(0)
+    private var pendingStart = false
+
+    private data class PlayerIdentity(val id: PlayerId, val joinSequence: Long, val generation: MatchGeneration)
 
     fun ports(): GamePorts = GamePorts(this, this, this, this)
 
@@ -66,13 +79,14 @@ class Official115Adapter internal constructor(
     override fun report(): EngineReport = EngineReport(
         phase = when {
             destroyed -> EnginePhase.DESTROYED
+            engine?.inMatch == true -> EnginePhase.IN_MATCH
             engine?.lobbyOpen == true -> EnginePhase.LOBBY
             ready -> EnginePhase.READY
             else -> EnginePhase.ABSENT
         },
         sessionId = SESSION,
-        generation = MatchGeneration(0),
-        tick = null,
+        generation = generation,
+        tick = engine?.tick,
     )
 
     /**
@@ -106,6 +120,20 @@ class Official115Adapter internal constructor(
             val runtime = createEngine(loader, checked)
             engine = runtime
             worker.call { runtime.start() }
+            runtime.installCallbacks(object : Official115CallbackSink {
+                override fun controller(connection: Any?): Boolean = connection != null && connection === controllerConnection
+                override fun chat(connection: Any?, first: String?, second: String?): Boolean {
+                    // Official ac.a(c,String,String) receives the chat text in its
+                    // first String argument. Ordinary chat must continue to vanilla.
+                    if (first?.trim()?.equals("-qc start", true) != true) return true
+                    val identity = synchronized(identities) { identities[connection] }
+                    if (identity != null) startRequests.offer(ControllerStartRequest(identity.id, identity.generation))
+                    // Consume both authorized and stale/unknown start commands so no
+                    // second hook can execute the same request.
+                    return false
+                }
+                override fun startSucceeded() { pendingStart = true }
+            })
             engineDir = dir
             ready = true
             OperationResult.Accepted
@@ -188,17 +216,67 @@ class Official115Adapter internal constructor(
     /** 引擎未加载，玩家列表为空。 */
     override fun snapshot(): MatchSnapshot {
         val report = report()
+        val records = engine?.connections().orEmpty()
+        synchronized(identities) {
+            records.forEach { record ->
+                if (record.connected && record.remoteHuman) {
+                    identities.getOrPut(record.connection) {
+                        nextJoinSequence += 1
+                        PlayerIdentity(PlayerId("official-115-$nextJoinSequence"), nextJoinSequence, generation)
+                    }
+                }
+            }
+        }
+        val players = synchronized(identities) {
+            records.mapNotNull { record ->
+                val identity = identities[record.connection] ?: return@mapNotNull null
+                tserver.game.PlayerView(identity.id, identity.generation, record.slot, record.connected,
+                    record.remoteHuman, identity.joinSequence)
+            }
+        }
         return MatchSnapshot(
             sessionId = report.sessionId,
             generation = report.generation,
             tick = report.tick,
-            players = emptyList(),
+            players = players,
+            controller = controller,
         )
     }
 
     override fun submit(command: LockstepCommand): Submission = Submission.Rejected(reason())
 
     override fun sendChat(text: String): OperationResult = unavailable()
+
+    @Synchronized
+    override fun assignController(assignment: RoomControllerAssignment): OperationResult {
+        if (destroyed) return OperationResult.Rejected(RejectReason.DESTROYED)
+        if (report().phase != EnginePhase.LOBBY || assignment.generation != generation) {
+            return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        }
+        val connection = assignment.player?.let { id -> synchronized(identities) { identities.entries.firstOrNull { it.value.id == id }?.key } }
+        if (assignment.player != null && connection == null) return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+        controller = assignment.player
+        controllerConnection = connection
+        engine?.assignController(connection)
+        return OperationResult.Accepted
+    }
+
+    override fun drainStartRequests(): List<ControllerStartRequest> {
+        val drained = ArrayList<ControllerStartRequest>(startRequests.size)
+        startRequests.drainTo(drained)
+        return drained
+    }
+
+    @Synchronized
+    override fun startMatchAsController(request: ControllerStartRequest): OperationResult {
+        if (destroyed) return OperationResult.Rejected(RejectReason.DESTROYED)
+        if (report().phase != EnginePhase.LOBBY || request.generation != generation || request.actor != controller) {
+            return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+        }
+        if (engine?.startMatch() != true) return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        pendingStart = true
+        return OperationResult.Accepted
+    }
 
     override fun disconnect(player: PlayerId, generation: MatchGeneration): OperationResult = unavailable()
 
