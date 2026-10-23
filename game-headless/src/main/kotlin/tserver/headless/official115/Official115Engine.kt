@@ -227,6 +227,7 @@ internal class Official115EngineRuntime(
                 val slot = if (player == null) -1 else slotField.getInt(player)
                 val ai = player != null && aiPlayerClass.isInstance(player)
                 val remoteHuman = connected && player != null && !ai
+                probeConnection(connection)
                 if (player != null) probePlayerName(connection, player, slot)
                 result += Official115Connection(
                     connection = connection,
@@ -488,6 +489,25 @@ internal class Official115EngineRuntime(
             queue.remove(task)
             throw error
         }
+    }
+
+    /**
+     * 临时采样：连接对象上的 p / c / E / M 四个字段。
+     * 用来判定 p 是不是 connected（Unify 说是 allowLargeIncomingPackets），
+     * 以及 c 与 E 哪个是 connectionId（Unify 说 c=connectionId、E=clientVersion）。
+     * 只在值变化时打印，断开连接后会再打一次。
+     */
+    private val connectionProbe = java.util.IdentityHashMap<Any, String>()
+
+    private fun probeConnection(connection: Any) {
+        if (!sampling) return
+        val fields = listOf("c", "E", "M", "p")
+        val values = fields.map { name ->
+            "$name=" + runCatching { connectionType.getField(name).get(connection) }.getOrNull()
+        }
+        val signature = values.joinToString(" ")
+        val previous = synchronized(connectionProbe) { connectionProbe.put(connection, signature) }
+        if (previous != signature) println("[采样/连接] $signature")
     }
 
     /** 临时采样：确认显示名的来源。每个玩家对象只打印一次，确认后连同调用一起删除。 */
