@@ -6,3 +6,4 @@ build/
 out/
 dist/
 .testlab/
+/%SystemDrive%/ProgramData/Microsoft/Windows/Caches/*.db
