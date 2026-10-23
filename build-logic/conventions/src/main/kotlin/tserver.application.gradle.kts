@@ -11,7 +11,12 @@ application {
 // 打包时显式给出的官方 1.15 运行目录（内含 game-lib.jar、assets/、libs/）。
 // 没有该属性时 build 和 test 照常；packageDistribution 会失败并说明原因。
 val engineDirProperty = providers.gradleProperty("engineDir")
-val engineDir = engineDirProperty.map { layout.projectDirectory.dir(it) }
+// 本工作区默认查找仓库旁的 _engine_src；其他环境用 -PengineDir 或 TSERVER_GAME_DIR 覆盖。
+val workspaceEngineDir = rootProject.layout.projectDirectory.dir("../_engine_src/official115").asFile.absolutePath
+val engineDir = engineDirProperty
+    .orElse(providers.environmentVariable("TSERVER_GAME_DIR"))
+    .orElse(workspaceEngineDir)
+    .map { layout.projectDirectory.dir(it) }
 
 distributions {
     main {
@@ -48,6 +53,12 @@ tasks.register("packageDistribution") {
     group = "distribution"
     description = "Package the server distribution."
     dependsOn(tasks.named("distZip"))
+}
+
+tasks.register("dev") {
+    group = "distribution"
+    description = "Build the runnable development directory using the configured engine directory."
+    dependsOn(tasks.named("devDistribution"))
 }
 
 // 和发行包使用同一份布局，直接生成可运行目录，不压缩。
