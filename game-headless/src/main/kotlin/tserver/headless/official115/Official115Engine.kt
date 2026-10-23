@@ -18,18 +18,36 @@ internal interface Official115Engine : AutoCloseable {
     fun assignController(connection: Any?): Boolean = false
     fun startMatch(): Boolean = false
     fun startMatchAsController(connection: Any?): Boolean = false
+
+    /** 官方 {@code j(String)} 系统聊天广播；只在已开房的服务端生效。 */
+    fun sendChat(text: String): Boolean = false
+
     fun connections(): List<Official115Connection> = emptyList()
     val lobbyOpen: Boolean get() = false
     val inMatch: Boolean get() = false
     val tick: Long? get() = null
 }
 
+/**
+ * 一次游戏线程内的名册采样。字段名依据旧 Server 的绑定常量与 Unify 映射交叉核对：
+ * 名字 {@code Player.v}、队伍 {@code Player.r}、ping {@code Player.W} 三源一致；
+ * 旁观 {@code Player.w} 目前只有旧 Server 单源，待联机实测。
+ * AI 由官方 Player 子类判定，不读 {@code Player.n}。
+ */
 internal data class Official115Connection(
     val connection: Any,
     val player: Any?,
     val slot: Int,
     val connected: Boolean,
     val remoteHuman: Boolean,
+    /** 官方 {@code Player.v}；未采样时为 null，不能补成空串。 */
+    val name: String? = null,
+    /** 官方 {@code Player.r} 的原始值；负值含义（自动队伍／特殊编号）尚未实测。 */
+    val teamIndex: Int? = null,
+    /** 官方 {@code Player.W}；AI 与内部宿主没有可实现测量的连接。 */
+    val pingMillis: Int? = null,
+    val ai: Boolean = false,
+    val spectator: Boolean = false,
 )
 
 internal class Official115EngineRuntime(
@@ -69,6 +87,14 @@ internal class Official115EngineRuntime(
     }
     private val connectionType = Class.forName("com.corrodinggames.rts.gameFramework.j.c", false, loader)
     private val playerType = Class.forName("com.corrodinggames.rts.game.n", false, loader)
+    // 名册采样字段：旧 Server 绑定常量 PLAYER_NAME_FIELD/PLAYER_LOBBY_TEAM/PLAYER_PING 与 Unify named 一致。
+    private val playerNameField = playerType.getField("v")
+    private val playerTeamField = playerType.getField("r")
+    private val playerPingField = playerType.getField("W")
+    // 单源（旧 Server PLAYER_SPECTATOR），联机实测确认前只做采样，不用它推断真人。
+    private val playerSpectatorField = playerType.getField("w")
+    private val systemChatMethod = networkType.getMethod("j", String::class.java)
+    private val serverFlagField = networkType.getField("C")
     private val connectionsField = networkType.getDeclaredField("aM").apply { check(trySetAccessible()) }
     private val playerField = connectionType.getField("z")
     private val connectedField = connectionType.getField("p")
@@ -166,8 +192,21 @@ internal class Official115EngineRuntime(
                 val player = playerField.get(connection)
                 val connected = connectedField.getBoolean(connection)
                 val slot = if (player == null) -1 else slotField.getInt(player)
-                val remoteHuman = connected && player != null && !aiPlayerClass.isInstance(player)
-                result += Official115Connection(connection, player, slot, connected, remoteHuman)
+                val ai = player != null && aiPlayerClass.isInstance(player)
+                val remoteHuman = connected && player != null && !ai
+                if (player != null) probePlayerName(connection, player, slot)
+                result += Official115Connection(
+                    connection = connection,
+                    player = player,
+                    slot = slot,
+                    connected = connected,
+                    remoteHuman = remoteHuman,
+                    name = player?.let { playerNameField.get(it) as? String },
+                    teamIndex = player?.let { (playerTeamField.get(it) as? Number)?.toInt() },
+                    pingMillis = player?.let { (playerPingField.get(it) as? Number)?.toInt() },
+                    ai = ai,
+                    spectator = player?.let { playerSpectatorField.getBoolean(it) } ?: false,
+                )
             }
             result
         }
@@ -205,6 +244,16 @@ internal class Official115EngineRuntime(
                 return@onGameThread false
             }
             startMatch()
+        }
+    }
+
+    /** 官方系统聊天广播必须在游戏线程执行，且引擎当前必须是服务端。 */
+    override fun sendChat(text: String): Boolean = withLoader {
+        onGameThread {
+            val net = requireNotNull(network)
+            if (!serverFlagField.getBoolean(net)) return@onGameThread false
+            systemChatMethod.invoke(net, text)
+            true
         }
     }
 
@@ -273,6 +322,26 @@ internal class Official115EngineRuntime(
             queue.remove(task)
             throw error
         }
+    }
+
+    /** 临时采样：确认显示名的来源。每个玩家对象只打印一次，确认后连同调用一起删除。 */
+    private val sampling = System.getenv("TSERVER_SAMPLE") == "1"
+    private val probedPlayers = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Any, Boolean>())
+
+    private fun probePlayerName(connection: Any, player: Any, slot: Int) {
+        if (!sampling) return
+        if (!probedPlayers.add(player)) return
+        fun field(owner: Class<*>, name: String): Any? =
+            runCatching { owner.getField(name).get(player) }.getOrNull()
+        fun call(name: String): Any? = runCatching { playerType.getMethod(name).invoke(player) }.getOrNull()
+        val connectionText = listOf("m", "n", "o").joinToString(" ") { name ->
+            "$name=[${runCatching { connectionType.getField(name).get(connection) }.getOrNull()}]"
+        }
+        println(
+            "[采样/名字] slot=$slot v=[${field(playerType, "v")}] O=[${field(playerType, "O")}] " +
+                "P=[${field(playerType, "P")}] l=[${field(playerType, "l")}] " +
+                "h()=[${call("h")}] N()=[${call("N")}] $connectionText",
+        )
     }
 
     private fun isOnline(connection: Any): Boolean =

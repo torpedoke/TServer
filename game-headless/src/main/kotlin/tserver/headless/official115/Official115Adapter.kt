@@ -5,6 +5,8 @@ import tserver.game.EngineReport
 import tserver.game.GamePorts
 import tserver.game.HostLifecycle
 import tserver.game.LobbyAssignment
+import tserver.game.LobbyTeam
+import tserver.game.PlayerView
 import tserver.game.LockstepCommand
 import tserver.game.LockstepSubmitter
 import tserver.game.MatchGeneration
@@ -123,13 +125,18 @@ class Official115Adapter internal constructor(
             runtime.installCallbacks(object : Official115CallbackSink {
                 override fun controller(connection: Any?): Boolean = connection != null && connection === controllerConnection
                 override fun chat(connection: Any?, first: String?, second: String?): Boolean {
-                    // Official ac.a(c,String,String) receives the chat text in its
-                    // first String argument. Ordinary chat must continue to vanilla.
-                    if (first?.trim()?.equals("-qc start", true) != true) return true
+                    // 官方 ad 的调用点：ac.a(connection, player.v, message)；第一个字符串是玩家名。
+                    // 临时采样，确认原文后删除。
+                    if (SAMPLING) println("[采样/聊天] name=[$first] text=[$second]")
+                    if (Official115CommandText.name(second) != "start") return true
+                    // 无参命令：带后缀的 "-start foo" 不当作开局，但仍消费掉，避免官方再处理。
+                    if (Official115CommandText.argument(second).isNotEmpty()) {
+                        LOG.info("开局命令参数无效，已忽略：[$second]")
+                        return false
+                    }
                     val identity = synchronized(identities) { identities[connection] }
                     if (identity != null) startRequests.offer(ControllerStartRequest(identity.id, identity.generation))
-                    // Consume both authorized and stale/unknown start commands so no
-                    // second hook can execute the same request.
+                    // 授权、过期代次与未知连接都消费，避免第二个钩子重复执行同一请求。
                     return false
                 }
                 override fun startSucceeded() { pendingStart = true }
@@ -213,11 +220,16 @@ class Official115Adapter internal constructor(
         engineDir = null
     }
 
-    /** 引擎未加载，玩家列表为空。 */
+    /** 引擎未加载，玩家列表为空。名册字段只在游戏线程采样后映射，不在这里再反射。 */
     override fun snapshot(): MatchSnapshot {
         val report = report()
-        val records = engine?.connections().orEmpty()
+        // 未就绪或已销毁时不向引擎要连接：那会走游戏线程队列并超时。
+        val records = if (ready && !destroyed) engine?.connections().orEmpty() else emptyList()
         synchronized(identities) {
+            // 引擎不再持有的连接对象直接退役，避免身份表随长时间运行无限增长。
+            val live = java.util.Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+            records.forEach { record -> live.add(record.connection) }
+            identities.keys.removeAll { it !in live }
             records.forEach { record ->
                 if (record.connected && record.remoteHuman) {
                     identities.getOrPut(record.connection) {
@@ -230,8 +242,20 @@ class Official115Adapter internal constructor(
         val players = synchronized(identities) {
             records.mapNotNull { record ->
                 val identity = identities[record.connection] ?: return@mapNotNull null
-                tserver.game.PlayerView(identity.id, identity.generation, record.slot, record.connected,
-                    record.remoteHuman, identity.joinSequence)
+                PlayerView(
+                    id = identity.id,
+                    generation = identity.generation,
+                    slot = record.slot,
+                    connected = record.connected,
+                    remoteHuman = record.remoteHuman,
+                    joinSequence = identity.joinSequence,
+                    name = record.name,
+                    // 负值含义（自动队伍／A、B 特殊编号）尚未实测，先按「负值即自动」映射并在联机时核对。
+                    team = record.teamIndex?.let { if (it < 0) LobbyTeam.Auto else LobbyTeam.Fixed(it) },
+                    pingMillis = record.pingMillis,
+                    ai = record.ai,
+                    spectator = record.spectator,
+                )
             }
         }
         return MatchSnapshot(
@@ -245,7 +269,17 @@ class Official115Adapter internal constructor(
 
     override fun submit(command: LockstepCommand): Submission = Submission.Rejected(reason())
 
-    override fun sendChat(text: String): OperationResult = unavailable()
+    /** 系统聊天广播；未开房、已销毁或引擎不是服务端时明确拒绝，不假装成功。 */
+    override fun sendChat(text: String): OperationResult {
+        if (destroyed) return OperationResult.Rejected(RejectReason.DESTROYED)
+        if (text.isBlank()) return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+        val phase = report().phase
+        if (phase != EnginePhase.LOBBY && phase != EnginePhase.IN_MATCH) {
+            return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        }
+        return if (engine?.sendChat(text) == true) OperationResult.Accepted
+        else OperationResult.Rejected(RejectReason.INVALID_STATE)
+    }
 
     @Synchronized
     override fun assignController(assignment: RoomControllerAssignment): OperationResult {
@@ -288,6 +322,9 @@ class Official115Adapter internal constructor(
 
     private companion object {
         val LOG: Logger = Logger.getLogger(Official115Adapter::class.java.name)
+
+        /** 诊断采样开关；默认关闭，不进入正常运行输出。 */
+        val SAMPLING: Boolean = System.getenv("TSERVER_SAMPLE") == "1"
         val SESSION = SessionId("official-115")
     }
 }

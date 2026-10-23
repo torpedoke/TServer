@@ -1,11 +1,14 @@
 package tserver.headless.official115
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import tserver.game.EnginePhase
+import tserver.game.LobbyTeam
 import tserver.game.LockstepCommand
+import tserver.game.PlayerId
 import tserver.game.MatchGeneration
 import tserver.game.OperationResult
 import tserver.game.RejectReason
@@ -232,5 +235,83 @@ class Official115AdapterTest {
             Submission.Rejected(RejectReason.DESTROYED),
             adapter.submit(LockstepCommand(MatchGeneration(0), "spawn", emptyMap(), null)),
         )
+    }
+    @Test
+    fun `snapshot maps sampled roster fields and retires disconnected identities`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        var records: List<Official115Connection> = emptyList()
+        val adapter = Official115Adapter(dir) { _, _ ->
+            object : Official115Engine {
+                private var hosting = false
+                override val lobbyOpen: Boolean get() = hosting
+                override fun start() { }
+                override fun openLobby(): Boolean {
+                    hosting = true
+                    return true
+                }
+                override fun connections(): List<Official115Connection> = records
+                override fun close() { hosting = false }
+            }
+        }
+        assertEquals(OperationResult.Accepted, adapter.load())
+        assertEquals(OperationResult.Accepted, adapter.openLobby())
+
+        val first = Any()
+        val second = Any()
+        records = listOf(
+            Official115Connection(first, null, 1, true, true, name = "Alice", teamIndex = 1, pingMillis = 42),
+            Official115Connection(second, null, 0, true, true, name = "Bob", teamIndex = -1, pingMillis = null),
+        )
+        val snapshot = adapter.snapshot()
+        assertEquals(2, snapshot.players.size)
+        val alice = snapshot.players.single { it.slot == 1 }
+        assertEquals("Alice", alice.name)
+        assertEquals(LobbyTeam.Fixed(1), alice.team)
+        assertEquals(42, alice.pingMillis)
+        assertEquals(1L, alice.joinSequence)
+        val bob = snapshot.players.single { it.slot == 0 }
+        // 负队伍值是「自动」的待实测假设；这里固定住当前映射，联机后再改。
+        assertEquals(LobbyTeam.Auto, bob.team)
+        assertNull(bob.pingMillis)
+
+        // 断开即退役身份；重连是一个新身份，序号继续递增而不是复用。
+        records = emptyList()
+        assertTrue(adapter.snapshot().players.isEmpty())
+        records = listOf(Official115Connection(first, null, 1, true, true, name = "Alice"))
+        val reconnected = adapter.snapshot().players.single()
+        assertEquals(PlayerId("official-115-3"), reconnected.id)
+        assertEquals(3L, reconnected.joinSequence)
+        assertEquals(OperationResult.Accepted, adapter.destroy())
+    }
+
+    @Test
+    fun `chat only reaches the engine while the lobby is open`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        val sent = mutableListOf<String>()
+        val adapter = Official115Adapter(dir) { _, _ ->
+            object : Official115Engine {
+                private var hosting = false
+                override val lobbyOpen: Boolean get() = hosting
+                override fun start() { }
+                override fun openLobby(): Boolean {
+                    hosting = true
+                    return true
+                }
+                override fun sendChat(text: String): Boolean {
+                    sent += text
+                    return true
+                }
+                override fun close() { hosting = false }
+            }
+        }
+        assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), adapter.sendChat("SERVER: 早"))
+        assertEquals(OperationResult.Accepted, adapter.load())
+        assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), adapter.sendChat("SERVER: 早"))
+        assertEquals(OperationResult.Accepted, adapter.openLobby())
+        assertEquals(OperationResult.Accepted, adapter.sendChat("SERVER: 欢迎"))
+        assertEquals(listOf("SERVER: 欢迎"), sent)
+        assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT), adapter.sendChat("   "))
+        assertEquals(OperationResult.Accepted, adapter.destroy())
+        assertEquals(OperationResult.Rejected(RejectReason.DESTROYED), adapter.sendChat("SERVER: 晚"))
     }
 }
