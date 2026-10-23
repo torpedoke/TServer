@@ -27,6 +27,7 @@ internal interface Official115Engine : AutoCloseable {
 
     /** 按稳定键名批量写房间规则，写后回读确认；成功后回播 SERVER_INFO + TEAM_LIST。 */
     fun applyRoomRules(rules: Map<String, String>): Boolean = false
+    fun selectMap(entry: Official115MapEntry, connection: Any?): Boolean = false
 
     fun connections(): List<Official115Connection> = emptyList()
     val lobbyOpen: Boolean get() = false
@@ -61,6 +62,7 @@ internal class Official115EngineRuntime(
     private val bindings: Official115Bindings,
     private val gameDir: Path,
     private val publicInfoQueryEnabled: Boolean = false,
+    private val customMapsDir: Path? = null,
 ) : Official115Engine {
     private var engine: Any? = null
     private var gameThread: Thread? = null
@@ -312,13 +314,21 @@ internal class Official115EngineRuntime(
             // Official skirmish start serializes az; the UI filename alone in ay.b is insufficient.
             val room = networkType.getField("ay").get(net)
             val mapType = Class.forName("com.corrodinggames.rts.gameFramework.j.ai", false, loader)
-            if (room.javaClass.getField("a").get(room) != mapType.getField("a").get(null)) {
-                System.err.println("当前启动切片只支持遭遇战地图")
+            val kind = room.javaClass.getField("a").get(room)
+            val skirmish = kind == mapType.getField("a").get(null)
+            val custom = kind == mapType.getField("b").get(null)
+            if (!skirmish && !custom) {
+                System.err.println("当前开局不支持存档地图")
                 return@onGameThread false
             }
             val filename = room.javaClass.getField("b").get(room) as? String
             if (filename.isNullOrBlank()) return@onGameThread false
-            networkMapPathField.set(net, if (filename.startsWith("maps/skirmish/")) filename else "maps/skirmish/$filename")
+            val selected = if (skirmish) {
+                val path = if (filename.startsWith("maps/skirmish/")) filename else "maps/skirmish/$filename"
+                Official115MapEntry(tserver.game.LobbyMapType.SKIRMISH, path, filename, 0)
+            } else Official115MapEntry(tserver.game.LobbyMapType.CUSTOM, filename, filename, 0)
+            val source = mapSource(selected) ?: return@onGameThread false
+            networkMapPathField.set(net, if (skirmish) selected.enginePath else source.toString().replace('\\', '/'))
             startPending = true
             try {
                 val accepted = networkType.getMethod("ae").invoke(net) == true
@@ -376,6 +386,60 @@ internal class Official115EngineRuntime(
             broadcastTeamList.invoke(net)
             true
         }
+    }
+
+    /** 选图只改战役室状态；自定义地图发送及实际加载仍由官方开局流程完成。 */
+    override fun selectMap(entry: Official115MapEntry, connection: Any?): Boolean = withLoader {
+        onGameThread {
+            if (!lobbyOpen || startPending || simulationLoaded || connection == null ||
+                connection !== assignedController || !isOnline(connection) ||
+                entry.type == tserver.game.LobbyMapType.SAVED_GAME) return@onGameThread false
+            val net = requireNotNull(network)
+            if (!serverFlagField.getBoolean(net)) return@onGameThread false
+            val source = mapSource(entry) ?: return@onGameThread false
+            val room = roomField.get(net) ?: return@onGameThread false
+            val typeField = room.javaClass.getField("a")
+            val pathField = room.javaClass.getField("b")
+            val typeName = if (entry.type == tserver.game.LobbyMapType.SKIRMISH) "a" else "b"
+            val mapType = Class.forName("com.corrodinggames.rts.gameFramework.j.ai", false, loader).getField(typeName).get(null)
+            val roomPath = Official115MapCatalog.roomPath(entry)
+            val networkPath = if (entry.type == tserver.game.LobbyMapType.CUSTOM) source.toString().replace('\\', '/')
+                else Official115MapCatalog.networkPath(entry)
+            val previous = listOf(typeField.get(room), pathField.get(room), networkMapPathField.get(net))
+            try {
+                typeField.set(room, mapType)
+                pathField.set(room, roomPath)
+                networkMapPathField.set(net, networkPath)
+                check(typeField.get(room) == mapType && pathField.get(room) == roomPath &&
+                    networkMapPathField.get(net) == networkPath) { "地图字段回读不一致" }
+            } catch (error: Exception) {
+                typeField.set(room, previous[0])
+                pathField.set(room, previous[1])
+                networkMapPathField.set(net, previous[2])
+                throw error
+            }
+            broadcastServerInfo.invoke(net)
+            broadcastTeamList.invoke(net)
+            true
+        }
+    }
+
+    /** 路径必须来自指定目录；选图和开局均复查，拒绝目录外链接及已删除文件。 */
+    private fun mapSource(entry: Official115MapEntry): Path? {
+        val root = when (entry.type) {
+            tserver.game.LobbyMapType.SKIRMISH -> gameDir.resolve("assets/maps/skirmish")
+            tserver.game.LobbyMapType.CUSTOM -> customMapsDir ?: return null
+            tserver.game.LobbyMapType.SAVED_GAME -> return null
+        }
+        val name = if (entry.type == tserver.game.LobbyMapType.SKIRMISH)
+            entry.enginePath.removePrefix("maps/skirmish/") else entry.enginePath
+        return runCatching {
+            val relative = Path.of(name)
+            if (relative.isAbsolute || relative.any { it.toString() == ".." }) return null
+            val base = root.toRealPath()
+            val source = base.resolve(relative).toRealPath()
+            source.takeIf { it.startsWith(base) && Files.isRegularFile(it) && it.toString().endsWith(".tmx", true) }
+        }.getOrNull()
     }
 
     private fun writeRoomRule(room: Any?, net: Any, key: String, value: String): Boolean {

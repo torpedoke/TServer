@@ -56,6 +56,11 @@ tasks.register<Sync>("devDistribution") {
     description = "Build a runnable development directory at dist/dev/tserver."
     with(distributions.named("main").get().contents)
     into(rootProject.layout.projectDirectory.dir("dist/dev/tserver"))
+    preserve { include("maps/**", "mods/**", "plugins/**") }
+}
+
+tasks.named<Sync>("installDist") {
+    preserve { include("maps/**", "mods/**", "plugins/**") }
 }
 
 // 打发行包必须有官方运行目录，否则直接失败，不打出一个缺引擎的发行包假装成功。

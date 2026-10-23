@@ -40,12 +40,16 @@ internal object Official115MapCatalog {
 
     /** 扫描官方 skirmish 地图与隔离 home 下的自定义地图；不解析 tmx 内容。 */
     fun scan(gameDir: Path?, homeDir: Path?): List<Official115MapEntry> {
+        return scanDirectories(gameDir, homeDir?.resolve("maps"))
+    }
+
+    fun scanDirectories(gameDir: Path?, customMapsDir: Path?): List<Official115MapEntry> {
         val entries = ArrayList<Official115MapEntry>()
         gameDir?.let { root ->
             entries += scanRoot(root.resolve("assets/maps/skirmish"), LobbyMapType.SKIRMISH, "maps/skirmish/")
         }
-        homeDir?.let { root ->
-            entries += scanRoot(root.resolve("maps"), LobbyMapType.CUSTOM, "")
+        customMapsDir?.let { root ->
+            entries += scanRoot(root, LobbyMapType.CUSTOM, "")
         }
         return entries.sortedWith(compareBy({ it.type.ordinal }, { it.title.lowercase(Locale.ROOT) }))
     }
@@ -81,11 +85,7 @@ internal object Official115MapCatalog {
         val partial = ArrayList<Official115MapEntry>()
         for (entry in entries) {
             when {
-                matches(needle, entry) -> if (entry.title.equals(needle, ignoreCase = true)) {
-                    return Official115MapResolution.Found(entry)
-                } else {
-                    exact += entry
-                }
+                matches(needle, entry) -> exact += entry
 
                 entry.title.contains(needle, ignoreCase = true) -> partial += entry
             }
@@ -94,6 +94,23 @@ internal object Official115MapCatalog {
         return when {
             candidates.isEmpty() -> Official115MapResolution.Missing
             candidates.size == 1 -> Official115MapResolution.Found(candidates.single())
+            else -> Official115MapResolution.Ambiguous(candidates)
+        }
+    }
+
+    /** 原版选图提交完整标题；不使用包含匹配，重名必须拒绝。 */
+    fun resolveSelection(entries: List<Official115MapEntry>, raw: String): Official115MapResolution {
+        val text = raw.trim()
+        val query = if (text.length >= 2 && text.first() == text.last() &&
+            (text.first() == '\'' || text.first() == '"')) text.substring(1, text.length - 1).trim() else text
+        if (query.isBlank()) return Official115MapResolution.Missing
+        val candidates = entries.filter { entry ->
+            query.equals(entry.enginePath, true) ||
+                stripAuthorSuffix(proxyTitle(query)).equals(stripAuthorSuffix(proxyTitle(entry.title)), true)
+        }
+        return when (candidates.size) {
+            0 -> Official115MapResolution.Missing
+            1 -> Official115MapResolution.Found(candidates.single())
             else -> Official115MapResolution.Ambiguous(candidates)
         }
     }

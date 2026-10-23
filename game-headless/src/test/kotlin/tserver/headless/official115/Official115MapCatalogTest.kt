@@ -9,6 +9,15 @@ import java.nio.file.Files
 import java.nio.file.Path
 
 class Official115MapCatalogTest {
+    @Test
+    fun `UI selection accepts quoted full titles but rejects partial and duplicate titles`() {
+        assertTrue(Official115MapCatalog.resolveSelection(entries, "'Crossing Large (10p)'") is Official115MapResolution.Found)
+        assertEquals(Official115MapResolution.Missing, Official115MapCatalog.resolveSelection(entries, "Crossing"))
+        val duplicate = entries.first().copy(enginePath = "maps/skirmish/sub/crossing.tmx")
+        assertTrue(Official115MapCatalog.resolveSelection(entries + duplicate, "Crossing Large (10p)") is Official115MapResolution.Ambiguous)
+        assertTrue(Official115MapCatalog.resolve(entries + duplicate, entries.first().title) is Official115MapResolution.Ambiguous)
+    }
+
     private val entries = listOf(
         Official115MapEntry(LobbyMapType.SKIRMISH, "maps/skirmish/[z;p10]Crossing Large (10p).tmx", "[z;p10]Crossing Large (10p)", 10),
         Official115MapEntry(LobbyMapType.SKIRMISH, "maps/skirmish/[z;p2]Fire Bridge (2p) [by uber].tmx", "[z;p2]Fire Bridge (2p) [by uber]", 2),

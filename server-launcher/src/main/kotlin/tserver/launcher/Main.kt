@@ -36,7 +36,9 @@ private fun runServer(): Int {
             return 1
         }
     }
-    val adapter = Official115Adapter(EngineDirectory.resolve(), publicInfoQueryEnabled)
+    val serverDir = ServerDirectory.resolve()
+    serverDir?.let { ServerDirectory.prepare(it) }
+    val adapter = Official115Adapter(EngineDirectory.resolve(), publicInfoQueryEnabled, serverDir?.resolve("maps"))
     // 将适配器的能力接口交给游戏会话, 创建会话对象.
     val session = GameSession(adapter.ports())
     val shutdown = Thread({

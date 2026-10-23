@@ -421,15 +421,22 @@ class Official115AdapterTest {
         assertEquals(OperationResult.Accepted, adapter.destroy())
     }
     @Test
-    fun `room rule commands reach the engine and map stays unsupported`(@TempDir dir: Path) {
+    fun `room rules and catalog map reach the engine while unknown maps are rejected`(@TempDir dir: Path) {
         prepareDirectory(dir)
+        Files.createDirectories(dir.resolve("assets/maps/skirmish"))
+        Files.writeString(dir.resolve("assets/maps/skirmish/x.tmx"), "")
+        val mapsDir = Files.createDirectories(dir.resolve("user-maps"))
+        Files.writeString(mapsDir.resolve("Custom Trial.tmx"), "")
         val human = Any()
         val applied = mutableListOf<Map<String, String>>()
-        val adapter = Official115Adapter(dir) { _, _ ->
+        val selected = mutableListOf<Official115MapEntry>()
+        lateinit var callbacks: Official115CallbackSink
+        val adapter = Official115Adapter(dir, customMapsDir = mapsDir) { _, _ ->
             object : Official115Engine {
                 private var hosting = false
                 override val lobbyOpen: Boolean get() = hosting
                 override fun start() { }
+                override fun installCallbacks(sink: Official115CallbackSink) { callbacks = sink }
                 override fun openLobby(): Boolean {
                     hosting = true
                     return true
@@ -438,6 +445,11 @@ class Official115AdapterTest {
                     listOf(Official115Connection(human, null, 0, true, true, name = "Alice"))
                 override fun applyRoomRules(rules: Map<String, String>): Boolean {
                     applied += rules
+                    return true
+                }
+                override fun selectMap(entry: Official115MapEntry, connection: Any?): Boolean {
+                    assertTrue(connection === human)
+                    selected += entry
                     return true
                 }
                 override fun close() { hosting = false }
@@ -460,16 +472,32 @@ class Official115AdapterTest {
         )
         assertEquals(mapOf("no_nukes" to "true"), applied.single())
 
-        // 地图在这一刀明确拒绝，不进引擎。
+        // 只有目录中已存在的地图才能进入引擎。
         val withMap = LobbySettingsPatch(
             map = LobbyMapSelection(LobbyMapType.SKIRMISH, LobbyMapId("maps/skirmish/x.tmx")),
         )
         assertEquals(
-            OperationResult.Rejected(RejectReason.UNSUPPORTED),
+            OperationResult.Accepted,
             adapter.applyLobbyAction(
                 LobbyRequest(RoomActor.Player(controller), adapter.report().generation, LobbyAction.UpdateSettings(withMap)),
             ),
         )
+        assertEquals("maps/skirmish/x.tmx", selected.single().enginePath)
+        val unknown = withMap.copy(map = LobbyMapSelection(LobbyMapType.SKIRMISH, LobbyMapId("maps/skirmish/missing.tmx")))
+        assertEquals(
+            OperationResult.Rejected(RejectReason.INVALID_ARGUMENT),
+            adapter.applyLobbyAction(LobbyRequest(RoomActor.Player(controller), adapter.report().generation, LobbyAction.UpdateSettings(unknown))),
+        )
+        assertEquals(1, selected.size)
+        assertEquals(false, callbacks.chat(human, "Alice", "-qc -map 'Custom Trial'"))
+        val request = adapter.drainLobbyRequests().single()
+        assertEquals(LobbyMapType.CUSTOM, (request.action as LobbyAction.UpdateSettings).patch.map!!.type)
+        assertEquals(OperationResult.Accepted, adapter.applyLobbyAction(request))
+        assertEquals("Custom Trial.tmx", selected.last().enginePath)
+        val saved = LobbySettingsPatch(map = LobbyMapSelection(LobbyMapType.SAVED_GAME, LobbyMapId("save")))
+        assertEquals(OperationResult.Rejected(RejectReason.UNSUPPORTED), adapter.applyLobbyAction(
+            LobbyRequest(RoomActor.Player(controller), adapter.report().generation, LobbyAction.UpdateSettings(saved)),
+        ))
         assertEquals(1, applied.size)
         assertEquals(OperationResult.Accepted, adapter.destroy())
     }

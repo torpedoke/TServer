@@ -41,14 +41,15 @@ import java.util.concurrent.ArrayBlockingQueue
  * `assets/` 依赖它自己的进程工作目录，与这里定位安装目录是两件事.*/
 class Official115Adapter internal constructor(
     private val gameDir: Path?,
+    private val customMapsDir: Path? = null,
     private val createEngine: (Official115ClassLoader, Official115Bindings) -> Official115Engine,
 ) :
     //主机生命周期    // 观察匹配
     HostLifecycle, MatchObservation,
     // 锁步提交器      // 房间控制
     LockstepSubmitter, RoomControl {
-    constructor(gameDir: Path? = null, publicInfoQueryEnabled: Boolean = false) : this(gameDir, { loader, checked ->
-        Official115EngineRuntime(loader, checked, requireNotNull(gameDir).toAbsolutePath().normalize(), publicInfoQueryEnabled)
+    constructor(gameDir: Path? = null, publicInfoQueryEnabled: Boolean = false, customMapsDir: Path? = null) : this(gameDir, customMapsDir, { loader, checked ->
+        Official115EngineRuntime(loader, checked, requireNotNull(gameDir).toAbsolutePath().normalize(), publicInfoQueryEnabled, customMapsDir)
     })
 
     @Volatile
@@ -70,6 +71,8 @@ class Official115Adapter internal constructor(
     private var ready = false
     private val startRequests = ArrayBlockingQueue<ControllerStartRequest>(32)
     private val lobbyRequests = ArrayBlockingQueue<LobbyRequest>(32)
+    @Volatile
+    private var mapEntries: List<Official115MapEntry> = emptyList()
     private val identities = IdentityHashMap<Any, PlayerIdentity>()
     private var nextJoinSequence = 0L
     private var controllerConnection: Any? = null
@@ -126,6 +129,7 @@ class Official115Adapter internal constructor(
             val runtime = createEngine(loader, checked)
             engine = runtime
             worker.call { runtime.start() }
+            mapEntries = Official115MapCatalog.scanDirectories(dir, customMapsDir)
             runtime.installCallbacks(object : Official115CallbackSink {
                 override fun controller(connection: Any?): Boolean = connection != null && connection === controllerConnection
                 override fun chat(connection: Any?, first: String?, second: String?): Boolean {
@@ -163,8 +167,17 @@ class Official115Adapter internal constructor(
                             return false
                         }
                         Official115LobbySettings.isMapCommand(command) -> {
-                            // 地图要做标题→三处路径的翻译，需要先接目录；这一刀明确拒绝，不静默丢弃。
-                            LOG.info("地图命令尚未接入，已忽略：[$second]")
+                            val selected = Official115MapCatalog.resolveSelection(mapEntries, argument)
+                            if (selected !is Official115MapResolution.Found) {
+                                LOG.info("选图失败：地图不存在或名称有歧义：[$argument]")
+                                return false
+                            }
+                            offerLobby(connection) { identity ->
+                                lobbyRequests.offer(LobbyRequest(
+                                    RoomActor.Player(identity.id), identity.generation,
+                                    LobbyAction.UpdateSettings(tserver.game.LobbySettingsPatch(map = selected.entry.selection())),
+                                ))
+                            }
                             return false
                         }
                         command in Official115LobbySettings.RULE_COMMANDS -> {
@@ -388,8 +401,17 @@ class Official115Adapter internal constructor(
                 else OperationResult.Rejected(RejectReason.INVALID_STATE)
 
             is LobbyAction.UpdateSettings -> {
-                // 地图需要目录翻译，规则表里没有它；带了地图选择就明确拒绝。
-                if (action.patch.map != null) return OperationResult.Rejected(RejectReason.UNSUPPORTED)
+                val selection = action.patch.map
+                if (selection != null) {
+                    if (selection.type == tserver.game.LobbyMapType.SAVED_GAME ||
+                        action.patch.copy(map = null) != tserver.game.LobbySettingsPatch()) {
+                        return OperationResult.Rejected(RejectReason.UNSUPPORTED)
+                    }
+                    val entry = mapEntries.singleOrNull { it.selection() == selection }
+                        ?: return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+                    return if (engine?.selectMap(entry, controllerConnection) == true) OperationResult.Accepted
+                        else OperationResult.Rejected(RejectReason.INVALID_STATE)
+                }
                 val rules = Official115LobbySettings.rules(action.patch)
                 if (rules.isEmpty()) return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
                 if (engine?.applyRoomRules(rules) == true) OperationResult.Accepted

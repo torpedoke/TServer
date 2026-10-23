@@ -17,7 +17,7 @@ import tserver.game.StartingUnitsId
  * 资金是**金额→档位**（不是直接写金额），禁核是**取反**（客户端发的是“允许核弹”）。
  */
 internal object Official115LobbySettings {
-    /** 支持的房间规则命令名（小写）。地图暂不在此列，见 [mapCommand]。 */
+    /** 支持的房间规则命令名（小写）。地图由目录单独解析，见 [isMapCommand]。 */
     val RULE_COMMANDS: Set<String> = setOf(
         "credits", "income", "fog", "ai", "startingunits", "nukes", "sharedcontrol",
         "revealedmap", "teamlock", "roomlock", "spectators", "unitcap", "unit_cap",
@@ -88,7 +88,7 @@ internal object Official115LobbySettings {
     /**
      * 契约补丁 → 官方房间规则键值（键名沿用旧 Server 的稳定 snake_case）。
      * 一次补丁里的字段会作为**一批**写入，只回播一次。地图不在此层，
-     * 需要目录把标题翻译成三处路径，见 [mapCommand]。
+     * 需要目录翻译为地图选择，再交给引擎更新地图类型与两处路径。
      */
     fun rules(patch: LobbySettingsPatch): Map<String, String> {
         val rules = LinkedHashMap<String, String>()
@@ -122,6 +122,6 @@ internal object Official115LobbySettings {
         AiDifficulty.IMPOSSIBLE -> 3
     }
 
-    /** 地图命令目前只识别、不执行：翻译需要地图目录，单独一刀接。 */
+    /** 地图命令交由适配器查询目录并生成有类型的地图补丁。 */
     fun isMapCommand(command: String): Boolean = command.equals(MAP_COMMAND, ignoreCase = true)
 }

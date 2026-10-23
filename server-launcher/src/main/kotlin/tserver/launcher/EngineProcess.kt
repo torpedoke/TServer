@@ -17,6 +17,10 @@ internal object EngineProcess {
         val gameDir = EngineDirectory.resolve()?.toAbsolutePath()?.normalize() ?: return null
         if (!Files.isDirectory(gameDir.resolve("assets")) || !Files.isDirectory(gameDir.resolve("libs")) ||
             !Files.isRegularFile(gameDir.resolve("game-lib.jar"))) return null
+        val serverDir = requireNotNull(ServerDirectory.resolve()) {
+            "无法定位服务端数据目录；从源码启动时请设置 TSERVER_HOME。"
+        }
+        ServerDirectory.prepare(serverDir)
         // 当前是引擎启动阶段，home 暂存偏好及运行文件；不读取玩家安装目录的偏好或 Mod。
         val home = Files.createTempDirectory("tserver-official115-").toAbsolutePath().normalize()
         var process: Process? = null
@@ -40,6 +44,7 @@ internal object EngineProcess {
                 "tserver.launcher.MainKt").directory(home.toFile()).inheritIO()
             builder.environment()[WORKER] = "1"
             builder.environment()[EngineDirectory.ENV_OVERRIDE] = gameDir.toString()
+            builder.environment()[ServerDirectory.ENV_OVERRIDE] = serverDir.toString()
             process = builder.start()
             val child = process
             shutdown = Thread({
