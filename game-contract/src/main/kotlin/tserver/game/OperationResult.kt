@@ -1,10 +1,15 @@
 package tserver.game
 
+/** 拒绝原因 枚举 */
 enum class RejectReason {
     UNSUPPORTED,
     INVALID_STATE,
     STALE_GENERATION,
     DESTROYED,
+    INVALID_CONFIGURATION,
+    LOAD_FAILED,
+    RELEASE_FAILED,
+    OPEN_FAILED,
 }
 
 sealed interface OperationResult {

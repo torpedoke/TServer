@@ -24,5 +24,5 @@ include(
     "game-headless",
     "server-api",
     "server-runtime",
-    "server-bootstrap",
+    "server-launcher",
 )

@@ -14,5 +14,9 @@ data class MatchSnapshot(
 )
 
 interface MatchObservation {
+    /**
+     * 返回一次不可变采样。玩家标识只在 [MatchSnapshot.generation] 内有效。
+     * 快照不得持有活的引擎对象。
+     */
     fun snapshot(): MatchSnapshot
 }

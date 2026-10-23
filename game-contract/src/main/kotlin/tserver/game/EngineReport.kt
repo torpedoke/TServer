@@ -2,6 +2,7 @@ package tserver.game
 
 enum class EnginePhase {
     ABSENT,
+    READY,
     LOBBY,
     IN_MATCH,
     DESTROYED,
