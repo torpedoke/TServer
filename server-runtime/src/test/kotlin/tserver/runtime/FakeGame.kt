@@ -16,6 +16,9 @@ import tserver.game.RejectReason
 import tserver.game.RoomControl
 import tserver.game.SessionId
 import tserver.game.Submission
+import tserver.game.PlayerView
+import tserver.game.RoomControllerAssignment
+import tserver.game.ControllerStartRequest
 
 internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, RoomControl {
     var phase: EnginePhase = EnginePhase.ABSENT
@@ -23,6 +26,10 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
     var rejectOpen: Boolean = false
     var startCalls: Int = 0
     var submitCalls: Int = 0
+    var players: List<PlayerView> = emptyList()
+    var controller: PlayerId? = null
+    var rejectController: Boolean = false
+    val pendingStartRequests: MutableList<ControllerStartRequest> = mutableListOf()
     val submitted: MutableList<LockstepCommand> = mutableListOf()
     val chats: MutableList<String> = mutableListOf()
 
@@ -73,7 +80,7 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
 
     override fun snapshot(): MatchSnapshot {
         val report = report()
-        return MatchSnapshot(report.sessionId, report.generation, report.tick, emptyList())
+        return MatchSnapshot(report.sessionId, report.generation, report.tick, players, controller)
     }
 
     override fun submit(command: LockstepCommand): Submission {
@@ -85,6 +92,25 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
     override fun sendChat(text: String): OperationResult {
         chats += text
         return OperationResult.Accepted
+    }
+
+    override fun assignController(assignment: RoomControllerAssignment): OperationResult {
+        if (rejectController) return OperationResult.Rejected(RejectReason.UNSUPPORTED)
+        if (assignment.generation != generation) return OperationResult.Rejected(RejectReason.STALE_GENERATION)
+        controller = assignment.player
+        return OperationResult.Accepted
+    }
+
+    override fun startMatchAsController(request: ControllerStartRequest): OperationResult {
+        if (request.generation != generation) return OperationResult.Rejected(RejectReason.STALE_GENERATION)
+        if (controller != request.actor || players.none { it.id == request.actor && it.connected && it.remoteHuman }) {
+            return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+        }
+        return startMatch()
+    }
+
+    override fun drainStartRequests(): List<ControllerStartRequest> = pendingStartRequests.toList().also {
+        pendingStartRequests.clear()
     }
 
     override fun disconnect(player: PlayerId, generation: MatchGeneration): OperationResult =

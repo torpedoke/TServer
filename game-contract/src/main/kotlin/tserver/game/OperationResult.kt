@@ -10,6 +10,8 @@ enum class RejectReason {
     LOAD_FAILED,
     RELEASE_FAILED,
     OPEN_FAILED,
+    NOT_AUTHORIZED,
+    INVALID_ARGUMENT,
 }
 
 sealed interface OperationResult {

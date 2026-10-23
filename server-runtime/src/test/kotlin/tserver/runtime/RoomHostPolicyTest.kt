@@ -1,0 +1,76 @@
+package tserver.runtime
+
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Test
+import tserver.game.EnginePhase
+import tserver.game.MatchGeneration
+import tserver.game.OperationResult
+import tserver.game.PlayerId
+import tserver.game.PlayerView
+import tserver.game.RejectReason
+import tserver.game.ControllerStartRequest
+
+class RoomHostPolicyTest {
+    private fun player(id: String, order: Long, slot: Int = 0, human: Boolean = true, connected: Boolean = true) =
+        PlayerView(PlayerId(id), MatchGeneration(1), slot, connected, human, order)
+
+    @Test
+    fun `session loop grants control then consumes requests exactly once`() {
+        val fake = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            players = listOf(player("first", 1), player("second", 2))
+            pendingStartRequests += ControllerStartRequest(PlayerId("second"), generation)
+            pendingStartRequests += ControllerStartRequest(PlayerId("first"), generation)
+        }
+        val session = GameSession(fake.ports())
+        val results = session.processPendingRoomRequests()
+        assertEquals(listOf(OperationResult.Rejected(RejectReason.NOT_AUTHORIZED), OperationResult.Accepted), results.startRequests.map { it.result })
+        assertEquals(EnginePhase.IN_MATCH, session.phase())
+        session.processPendingRoomRequests()
+        assertEquals(1, fake.startCalls)
+    }
+
+    @Test
+    fun `joining order decides control independently of slots and roster order`() {
+        val fake = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            players = listOf(player("second", 2, slot = 0), player("first", 1, slot = 8), player("internal", 0, human = false))
+        }
+        val session = GameSession(fake.ports())
+        assertEquals(OperationResult.Accepted, session.refreshRoomController())
+        assertEquals(PlayerId("first"), fake.controller)
+        fake.players = fake.players.map { if (it.id == PlayerId("first")) it.copy(connected = false) else it }
+        session.refreshRoomController()
+        assertEquals(PlayerId("second"), fake.controller)
+        fake.players = emptyList()
+        session.refreshRoomController()
+        assertEquals(null, fake.controller)
+    }
+
+    @Test
+    fun `rejected authority grant does not permit client start`() {
+        val fake = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            players = listOf(player("first", 1))
+            rejectController = true
+        }
+        val session = GameSession(fake.ports())
+        assertEquals(OperationResult.Rejected(RejectReason.UNSUPPORTED), session.refreshRoomController())
+        assertEquals(OperationResult.Rejected(RejectReason.NOT_AUTHORIZED), session.requestStartMatch(PlayerId("first"), fake.generation))
+        assertEquals(0, fake.startCalls)
+    }
+
+    @Test
+    fun `only current online controller and current generation may request start`() {
+        val fake = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            players = listOf(player("first", 1), player("second", 2))
+        }
+        val session = GameSession(fake.ports())
+        session.refreshRoomController()
+        assertEquals(OperationResult.Rejected(RejectReason.STALE_GENERATION), session.requestStartMatch(PlayerId("first"), MatchGeneration(0)))
+        assertEquals(OperationResult.Rejected(RejectReason.NOT_AUTHORIZED), session.requestStartMatch(PlayerId("second"), fake.generation))
+        assertEquals(OperationResult.Accepted, session.requestStartMatch(PlayerId("first"), fake.generation))
+        assertEquals(1, fake.startCalls)
+    }
+}

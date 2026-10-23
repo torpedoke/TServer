@@ -14,13 +14,29 @@ import java.net.ServerSocket
 internal interface Official115Engine : AutoCloseable {
     fun start()
     fun openLobby(): Boolean = false
+    fun installCallbacks(sink: Official115CallbackSink) {}
+    fun assignController(connection: Any?): Boolean = false
+    fun startMatch(): Boolean = false
+    fun startMatchAsController(connection: Any?): Boolean = false
+    fun connections(): List<Official115Connection> = emptyList()
     val lobbyOpen: Boolean get() = false
+    val inMatch: Boolean get() = false
+    val tick: Long? get() = null
 }
+
+internal data class Official115Connection(
+    val connection: Any,
+    val player: Any?,
+    val slot: Int,
+    val connected: Boolean,
+    val remoteHuman: Boolean,
+)
 
 internal class Official115EngineRuntime(
     private val loader: Official115ClassLoader,
     private val bindings: Official115Bindings,
     private val gameDir: Path,
+    private val publicInfoQueryEnabled: Boolean = false,
 ) : Official115Engine {
     private var engine: Any? = null
     private var gameThread: Thread? = null
@@ -32,6 +48,11 @@ internal class Official115EngineRuntime(
     private val hostMethod = networkType.getMethod("b", Boolean::class.javaPrimitiveType)
     private val disconnectMethod = networkType.getMethod("b", String::class.java)
     private val networkActive = networkType.getField("B")
+    private val hostPlayer = Official115HostPlayer(loader, networkType)
+    // PC 1.15：r 控制开房后的 self_info 查询；q 是另一个公开列表注册开关。
+    private val publicInfoQuery = networkType.getField("r").apply {
+        require(type == Boolean::class.javaPrimitiveType && Modifier.isStatic(modifiers) && !Modifier.isFinal(modifiers))
+    }
     private val acceptorField = networkType.getDeclaredField("aE").apply { check(trySetAccessible()) }
     private val socketField = Class.forName("com.corrodinggames.rts.gameFramework.j.ao", false, loader)
         .getDeclaredField("d").apply { check(trySetAccessible()) }
@@ -42,6 +63,32 @@ internal class Official115EngineRuntime(
     private val startMethod = bindings.engineClass.getMethod("J")
     private val stopMethod = bindings.engineClass.getMethod("K")
     private val solvers = Official115PathSolvers.inspect(loader, bindings.engineClass)
+    private val callbacksType = Class.forName("com.corrodinggames.rts.gameFramework.j.ac", false, loader)
+    private val callbacksField = networkType.getField("d").apply {
+        require(type == callbacksType && !Modifier.isStatic(modifiers))
+    }
+    private val connectionType = Class.forName("com.corrodinggames.rts.gameFramework.j.c", false, loader)
+    private val playerType = Class.forName("com.corrodinggames.rts.game.n", false, loader)
+    private val connectionsField = networkType.getDeclaredField("aM").apply { check(trySetAccessible()) }
+    private val playerField = connectionType.getField("z")
+    private val connectedField = connectionType.getField("p")
+    private val slotField = playerType.getField("k")
+    private var callbackObject: Any? = null
+    @Volatile private var simulationLoaded = false
+    @Volatile private var assignedController: Any? = null
+    private var startPending = false
+    private val aiPlayerClass = Class.forName("com.corrodinggames.rts.game.a.a", false, loader)
+    private val mapField = bindings.engineClass.getField("bL")
+    private val tickField = bindings.engineClass.getField("bx")
+    private val currentMapPathField = bindings.engineClass.getField("dl")
+    private val customMapField = bindings.engineClass.getField("dm")
+    private val reloadMapField = bindings.engineClass.getField("bH")
+    private val stoppedField = bindings.engineClass.getField("aq")
+    private val networkReadyField = networkType.getField("bd")
+    private val networkMapPathField = networkType.getField("az")
+    private val startFailedMethod = networkType.getMethod("af")
+    private val broadcastTeamList = networkType.getMethod("Q")
+    private val broadcastServerInfo = networkType.getMethod("L")
 
     override fun start() = withLoader {
         check(engine == null) { "官方引擎不能重复创建" }
@@ -69,22 +116,132 @@ internal class Official115EngineRuntime(
         check(network != null) { "官方网络对象尚未就绪" }
     }
 
+    override fun installCallbacks(sink: Official115CallbackSink) = withLoader {
+        val net = requireNotNull(network)
+        val installedSink = object : Official115CallbackSink {
+            override fun controller(connection: Any?): Boolean =
+                connection != null && connection === assignedController && isOnline(connection) && sink.controller(connection)
+            override fun chat(connection: Any?, first: String?, second: String?): Boolean = sink.chat(connection, first, second)
+            override fun startSucceeded() {
+                val load = Runnable {
+                    try {
+                        if (!loadSimulationOnGameThread()) error("官方地图未成功加载")
+                        sink.startSucceeded()
+                    } catch (error: Throwable) {
+                        simulationLoaded = false
+                        System.err.println("官方地图与模拟加载失败：${error.message}")
+                        error.printStackTrace()
+                        startFailedMethod.invoke(requireNotNull(network))
+                    } finally {
+                        startPending = false
+                    }
+                }
+                // A network callback must not wait for the game thread while holding network locks.
+                if (Thread.currentThread() === gameThread) load.run()
+                else gameQueue().add(load)
+            }
+        }
+        callbackObject = Official115NetworkCallbacks.create(loader, callbacksType, installedSink)
+        onGameThread { callbacksField.set(net, callbackObject) }
+    }
+
+    override fun assignController(connection: Any?): Boolean = withLoader {
+        onGameThread {
+            val net = requireNotNull(network)
+            if (connection != null && !isOnline(connection)) return@onGameThread false
+            assignedController = connection
+            broadcastTeamList.invoke(net)
+            broadcastServerInfo.invoke(net)
+            true
+        }
+    }
+
+    override fun connections(): List<Official115Connection> = withLoader {
+        onGameThread {
+            val net = requireNotNull(network)
+            val result = ArrayList<Official115Connection>()
+            val raw = connectionsField.get(net)
+            if (raw is Iterable<*>) for (connection in raw) {
+                if (connection == null || !connectionType.isInstance(connection)) continue
+                val player = playerField.get(connection)
+                val connected = connectedField.getBoolean(connection)
+                val slot = if (player == null) -1 else slotField.getInt(player)
+                val remoteHuman = connected && player != null && !aiPlayerClass.isInstance(player)
+                result += Official115Connection(connection, player, slot, connected, remoteHuman)
+            }
+            result
+        }
+    }
+
+    override fun startMatch(): Boolean = withLoader {
+        onGameThread {
+            val net = requireNotNull(network)
+            if (!lobbyOpen || startPending || networkType.getMethod("n").invoke(net) == true) return@onGameThread false
+            // Official skirmish start serializes az; the UI filename alone in ay.b is insufficient.
+            val room = networkType.getField("ay").get(net)
+            val mapType = Class.forName("com.corrodinggames.rts.gameFramework.j.ai", false, loader)
+            if (room.javaClass.getField("a").get(room) != mapType.getField("a").get(null)) {
+                System.err.println("当前启动切片只支持遭遇战地图")
+                return@onGameThread false
+            }
+            val filename = room.javaClass.getField("b").get(room) as? String
+            if (filename.isNullOrBlank()) return@onGameThread false
+            networkMapPathField.set(net, if (filename.startsWith("maps/skirmish/")) filename else "maps/skirmish/$filename")
+            startPending = true
+            try {
+                val accepted = networkType.getMethod("ae").invoke(net) == true
+                if (!accepted) startPending = false
+                accepted
+            } catch (error: Throwable) {
+                startPending = false
+                throw error
+            }
+        }
+    }
+
+    override fun startMatchAsController(connection: Any?): Boolean = withLoader {
+        onGameThread {
+            if (connection == null || connection !== assignedController || !isOnline(connection) || simulationLoaded) {
+                return@onGameThread false
+            }
+            startMatch()
+        }
+    }
+
     override val lobbyOpen: Boolean
         get() = listener?.let { socket ->
             network?.let { networkActive.getBoolean(it) } == true &&
                 socket.isBound && !socket.isClosed && gameThread?.isAlive == true
         } == true
 
+    override val inMatch: Boolean
+        get() {
+            if (!simulationLoaded) return false
+            val net = network ?: return false
+            if (networkType.getMethod("n").invoke(net) != true) return false
+            val map = mapField.get(engine) ?: return false
+            val cursor = map.javaClass.getField("W")
+            require(cursor.type == Boolean::class.javaPrimitiveType)
+            return cursor.getBoolean(map)
+        }
+
+    override val tick: Long?
+        get() = if (inMatch) (tickField.get(engine) as Number).toLong() else null
+
     override fun openLobby(): Boolean = withLoader {
         if (lobbyOpen) return@withLoader true
         onGameThread {
             val net = requireNotNull(network)
+            // TODO(HTTP兼容): 接入官方列表/HTTPS 时补齐 Android HTTP 空桩，再验证开启路径。
+            publicInfoQuery.setBoolean(null, publicInfoQueryEnabled)
             hostingAttempted = true
             if (hostMethod.invoke(net, false) != true) {
                 disconnectMethod.invoke(net, "TServer hosting failed")
                 hostingAttempted = false
                 return@onGameThread false
             }
+            hostPlayer.detachDefaultHost(net)
+            println("内部房主已移出普通玩家槽位。")
             val acceptor = acceptorField.get(net) ?: error("官方 TCP 接收器未创建")
             listener = socketField.get(acceptor) as? ServerSocket ?: error("官方 TCP socket 未创建")
             check(lobbyOpen) { "官方开房返回成功但 TCP 监听未就绪" }
@@ -92,16 +249,20 @@ internal class Official115EngineRuntime(
         }
     }
 
+    @Suppress("UNCHECKED_CAST")
+    private fun gameQueue(): ConcurrentLinkedQueue<Runnable> {
+        val queue = bindings.gameLogicClass.getField("k").get(requireNotNull(engine))
+        check(queue is ConcurrentLinkedQueue<*>) { "官方游戏线程队列不可用" }
+        return queue as ConcurrentLinkedQueue<Runnable>
+    }
+
     private fun <T> onGameThread(action: () -> T): T {
         val thread = requireNotNull(gameThread)
         check(thread.isAlive) { "官方游戏线程已退出" }
         if (Thread.currentThread() === thread) return action()
-        val instance = requireNotNull(engine)
-        val queue = bindings.gameLogicClass.getField("k").get(instance)
-        check(queue is ConcurrentLinkedQueue<*>) { "官方游戏线程队列不可用" }
+        val queue = gameQueue()
         val task = FutureTask<T> { withLoader(action) }
-        @Suppress("UNCHECKED_CAST")
-        (queue as ConcurrentLinkedQueue<Runnable>).add(task)
+        queue.add(task)
         return try {
             task.get(10, TimeUnit.SECONDS)
         } catch (error: ExecutionException) {
@@ -112,6 +273,32 @@ internal class Official115EngineRuntime(
             queue.remove(task)
             throw error
         }
+    }
+
+    private fun isOnline(connection: Any): Boolean =
+        connectionType.isInstance(connection) && connectedField.getBoolean(connection) &&
+            playerField.get(connection)?.let { !aiPlayerClass.isInstance(it) } == true
+
+    /** Official ac.b() success callback: perform the dedicated map/simulation load on the
+     * official game thread, then publish the same readiness fields as the stock path. */
+    private fun loadSimulationOnGameThread(): Boolean = onGameThread {
+        val instance = requireNotNull(engine)
+        val net = requireNotNull(network)
+        customMapField.set(instance, null)
+        currentMapPathField.set(instance, networkMapPathField.get(net))
+        val modeType = Class.forName("com.corrodinggames.rts.gameFramework.s", false, loader)
+        val multiplayer = modeType.getField("b").get(null)
+        bindings.engineClass.getMethod("a", Boolean::class.javaPrimitiveType, modeType)
+            .invoke(instance, true, multiplayer)
+        val map = mapField.get(instance) ?: return@onGameThread false
+        val cursor = map.javaClass.getField("W")
+        require(cursor.type == Boolean::class.javaPrimitiveType)
+        if (!cursor.getBoolean(map)) return@onGameThread false
+        reloadMapField.setBoolean(instance, false)
+        stoppedField.setBoolean(instance, false)
+        networkReadyField.setBoolean(net, true)
+        simulationLoaded = true
+        true
     }
 
     override fun close() = withLoader {
@@ -140,6 +327,7 @@ internal class Official115EngineRuntime(
             }
         }
         engine = null
+        simulationLoaded = false
         gameThread = null
         network = null
     }
