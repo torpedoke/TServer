@@ -83,6 +83,30 @@ private fun runServer(): Int {
 
 /** 当前由主线程串行编排，官方网络与游戏线程只通过适配器交互。 */
 private fun runSessionLoop(session: GameSession) {
+    val commands = tserver.runtime.command.SessionCommands(session)
+    val currentScope = java.util.concurrent.atomic.AtomicReference<tserver.runtime.command.CommandScope?>()
+    fun updateScope() {
+        val report = session.report()
+        currentScope.set(tserver.runtime.command.CommandScope(report.sessionId, report.generation))
+    }
+    updateScope()
+    val console = ConsoleCommandInput(System.`in`.reader(Charsets.UTF_8), { currentScope.get() })
+    console.start()
+    println("控制台可输入 help 或 status（无需前缀）。")
+    try {
+        runSessionLoop(session, commands, console, ::updateScope)
+    } finally {
+        console.close()
+        commands.close()
+    }
+}
+
+private fun runSessionLoop(
+    session: GameSession,
+    commands: tserver.runtime.command.SessionCommands,
+    console: ConsoleCommandInput,
+    updateScope: () -> Unit,
+) {
     val idle = CountDownLatch(1)
     var lastController: PlayerId? = null
     var lastPhase = session.phase()
@@ -90,6 +114,15 @@ private fun runSessionLoop(session: GameSession) {
     val roster = RoomRosterWatch()
     while (session.phase() != EnginePhase.DESTROYED) {
         val processed = session.processPendingRoomRequests()
+        updateScope()
+        repeat(8) {
+            val line = console.poll() ?: return@repeat
+            commands.dispatcher.submit(line.text, tserver.runtime.command.CommandInvocation(
+                tserver.runtime.command.CommandSource.Console, line.scope,
+                tserver.runtime.command.CommandReply { println("[命令] ${it.text}") },
+            ))
+        }
+        commands.dispatcher.drain()
         val failure = processed.controllerUpdate?.takeIf { it is Rejected }
         if (failure != null && failure != lastControllerFailure) {
             println("房间控制权更新：${failure.toChinese()}")
@@ -186,7 +219,6 @@ private class RoomRosterWatch {
     fun observe(snapshot: MatchSnapshot, onJoined: (PlayerView) -> Unit) {
         if (snapshot.generation != generation) {
             generation = snapshot.generation
-            previous = emptyMap()
             println("名册代次：${snapshot.generation.value}")
         }
         val current = snapshot.players.associateBy { it.id }
