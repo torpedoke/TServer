@@ -4,11 +4,15 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import tserver.game.EnginePhase
+import tserver.game.LobbyAction
 import tserver.game.LobbyAssignment
+import tserver.game.LobbyRequest
+import tserver.game.RoomActor
 import tserver.game.LockstepCommand
 import tserver.game.MatchGeneration
 import tserver.game.OperationResult
 import tserver.game.PlayerId
+import tserver.game.PlayerView
 import tserver.game.RejectReason
 import tserver.game.Submission
 
@@ -99,6 +103,59 @@ class GameSessionTest {
         assertEquals(OperationResult.Rejected(RejectReason.DESTROYED), session.sendChat("again"))
         assertEquals(listOf("hello"), fake.chats)
     }
+
+    @Test
+    fun `only the current controller may change the room in the lobby`() {
+        val fake = FakeGame()
+        val session = GameSession(fake.ports())
+        val controller = PlayerId("p1")
+        val other = PlayerId("p2")
+        fake.players = listOf(
+            player(controller, slot = 0, joinSequence = 1),
+            player(other, slot = 1, joinSequence = 2),
+        )
+        session.openLobby()
+        assertEquals(OperationResult.Accepted, session.processPendingRoomRequests().controllerUpdate)
+        val generation = session.report().generation
+
+        // 非控制者被拒，且不落到引擎。
+        assertEquals(
+            OperationResult.Rejected(RejectReason.NOT_AUTHORIZED),
+            session.applyLobbyAction(request(other, generation)),
+        )
+        // 过期代次被拒。
+        assertEquals(
+            OperationResult.Rejected(RejectReason.STALE_GENERATION),
+            session.applyLobbyAction(request(controller, MatchGeneration(0))),
+        )
+        assertTrue(fake.lobbyActions.isEmpty())
+
+        // 控制者通过，交给引擎执行。
+        assertEquals(OperationResult.Accepted, session.applyLobbyAction(request(controller, generation)))
+        assertEquals(listOf(controller), fake.lobbyActions.map { (it.actor as RoomActor.Player).id })
+
+        // 进入对局后房间操作被拒。
+        session.startMatch()
+        assertEquals(
+            OperationResult.Rejected(RejectReason.INVALID_STATE),
+            session.applyLobbyAction(request(controller, session.report().generation)),
+        )
+    }
+
+    private fun request(actor: PlayerId, generation: MatchGeneration) = LobbyRequest(
+        actor = RoomActor.Player(actor),
+        generation = generation,
+        action = LobbyAction.AddAi,
+    )
+
+    private fun player(id: PlayerId, slot: Int, joinSequence: Long) = PlayerView(
+        id = id,
+        generation = MatchGeneration(1),
+        slot = slot,
+        connected = true,
+        remoteHuman = true,
+        joinSequence = joinSequence,
+    )
 
     private fun command(generation: MatchGeneration) = LockstepCommand(
         generation = generation,

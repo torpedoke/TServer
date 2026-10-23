@@ -18,18 +18,44 @@ internal interface Official115Engine : AutoCloseable {
     fun assignController(connection: Any?): Boolean = false
     fun startMatch(): Boolean = false
     fun startMatchAsController(connection: Any?): Boolean = false
+
+    /** 官方 {@code j(String)} 系统聊天广播；只在已开房的服务端生效。 */
+    fun sendChat(text: String): Boolean = false
+    fun sendPrivateChat(connection: Any, text: String): Boolean = false
+
+    /** 官方 {@code NetworkEngine.ap()}；成功与否由槽位差集判定，不看是否抛异常。 */
+    fun addAi(): Boolean = false
+
+    /** 按稳定键名批量写房间规则，写后回读确认；成功后回播 SERVER_INFO + TEAM_LIST。 */
+    fun applyRoomRules(rules: Map<String, String>): Boolean = false
+    fun selectMap(entry: Official115MapEntry, connection: Any?): Boolean = false
+
     fun connections(): List<Official115Connection> = emptyList()
     val lobbyOpen: Boolean get() = false
     val inMatch: Boolean get() = false
     val tick: Long? get() = null
 }
 
+/**
+ * 一次游戏线程内的名册采样。字段名依据旧 Server 的绑定常量与 Unify 映射交叉核对：
+ * 名字 {@code Player.v}、队伍 {@code Player.r}、ping {@code Player.W} 三源一致；
+ * 旁观 {@code Player.w} 目前只有旧 Server 单源，待联机实测。
+ * AI 由官方 Player 子类判定，不读 {@code Player.n}。
+ */
 internal data class Official115Connection(
     val connection: Any,
     val player: Any?,
     val slot: Int,
     val connected: Boolean,
     val remoteHuman: Boolean,
+    /** 官方 {@code Player.v}；未采样时为 null，不能补成空串。 */
+    val name: String? = null,
+    /** 官方 {@code Player.r} 的原始值；负值含义（自动队伍／特殊编号）尚未实测。 */
+    val teamIndex: Int? = null,
+    /** 官方 {@code Player.W}；AI 与内部宿主没有可实现测量的连接。 */
+    val pingMillis: Int? = null,
+    val ai: Boolean = false,
+    val spectator: Boolean = false,
 )
 
 internal class Official115EngineRuntime(
@@ -37,6 +63,7 @@ internal class Official115EngineRuntime(
     private val bindings: Official115Bindings,
     private val gameDir: Path,
     private val publicInfoQueryEnabled: Boolean = false,
+    private val customMapsDir: Path? = null,
 ) : Official115Engine {
     private var engine: Any? = null
     private var gameThread: Thread? = null
@@ -69,6 +96,44 @@ internal class Official115EngineRuntime(
     }
     private val connectionType = Class.forName("com.corrodinggames.rts.gameFramework.j.c", false, loader)
     private val playerType = Class.forName("com.corrodinggames.rts.game.n", false, loader)
+    // 名册采样字段：旧 Server 绑定常量 PLAYER_NAME_FIELD/PLAYER_LOBBY_TEAM/PLAYER_PING 与 Unify named 一致。
+    private val playerNameField = playerType.getField("v")
+    private val playerTeamField = playerType.getField("r")
+    private val playerPingField = playerType.getField("W")
+    // 单源（旧 Server PLAYER_SPECTATOR），联机实测确认前只做采样，不用它推断真人。
+    private val playerSpectatorField = playerType.getField("w")
+    // 加 AI：官方 ap() 无参；槽位表（Player.c 数量、Player.k(int) 取玩家）用于结果确认。
+    private val addAiMethod = networkType.getMethod("ap")
+    private val playerAtMethod = playerType.getMethod("k", Int::class.javaPrimitiveType)
+    private val playerSlotCountField = playerType.getField("c")
+    private val systemChatMethod = networkType.getMethod("j", String::class.java)
+    // 官方五参方法的最后一个连接参数指定单播目标；绝不传 null。
+    private val privateChatMethod = networkType.getMethod("a", connectionType, playerType,
+        String::class.java, String::class.java, connectionType)
+    private val serverFlagField = networkType.getField("C")
+    // 房间规则采样：room 对象经 NetworkEngine.ay 取得；加入中开关与单位上限在 NetworkEngine 上。
+    private val roomField = networkType.getField("ay")
+    private val allowJoinInProgressField = networkType.getField("s")
+    private val unitCapField = networkType.getField("ax")
+    private val lastRuleSignature = java.util.concurrent.atomic.AtomicReference("")
+    // 房间规则键名 → 官方字段。room 上的规则由 NetworkEngine.ay 指向；两项直接挂在 NetworkEngine。
+    private val roomRuleFields = mapOf(
+        "starting_credits" to "c",
+        "fog" to "d",
+        "revealed_map" to "e",
+        "ai_difficulty" to "f",
+        "starting_units" to "g",
+        "income_multiplier" to "h",
+        "no_nukes" to "i",
+        "displayed_cost_as_resource_cost" to "k",
+        "shared_control" to "l",
+        "team_lock" to "m",
+        "fixed_ally_teams" to "n",
+        "allow_spectators" to "o",
+        "room_lock" to "p",
+        "random_seed" to "q",
+    )
+    private val networkRuleFields = mapOf("allow_join_in_progress" to "s", "unit_cap" to "ax")
     private val connectionsField = networkType.getDeclaredField("aM").apply { check(trySetAccessible()) }
     private val playerField = connectionType.getField("z")
     private val connectedField = connectionType.getField("p")
@@ -166,10 +231,83 @@ internal class Official115EngineRuntime(
                 val player = playerField.get(connection)
                 val connected = connectedField.getBoolean(connection)
                 val slot = if (player == null) -1 else slotField.getInt(player)
-                val remoteHuman = connected && player != null && !aiPlayerClass.isInstance(player)
-                result += Official115Connection(connection, player, slot, connected, remoteHuman)
+                val ai = player != null && aiPlayerClass.isInstance(player)
+                val remoteHuman = connected && player != null && !ai
+                probeConnection(connection)
+                if (player != null) probePlayerName(connection, player, slot)
+                result += Official115Connection(
+                    connection = connection,
+                    player = player,
+                    slot = slot,
+                    connected = connected,
+                    remoteHuman = remoteHuman,
+                    name = player?.let { playerNameField.get(it) as? String },
+                    teamIndex = player?.let { (playerTeamField.get(it) as? Number)?.toInt() },
+                    pingMillis = player?.let { (playerPingField.get(it) as? Number)?.toInt() },
+                    ai = ai,
+                    spectator = player?.let { playerSpectatorField.getBoolean(it) } ?: false,
+                )
             }
+            appendAiSlots(result)
+            sampleRoomRules(net)
             result
+        }
+    }
+
+    /**
+     * 临时采样：把官方房间规则对象的原始值打出来，用来确认客户端改 Game Options 时
+     * 服务端这份状态到底有没有变化。只在变化时输出，确认后删除。
+     */
+    private fun sampleRoomRules(net: Any) {
+        if (!sampling) return
+        val room = runCatching { roomField.get(net) }.getOrNull() ?: return
+        val names = listOf("a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q")
+        val values = names.mapNotNull { name ->
+            readMember(room, name)?.let { "$name=$it" }
+        } + listOf(
+            "allowJoinInProgress=" + runCatching { allowJoinInProgressField.getBoolean(net) }.getOrNull(),
+            "unitCap=" + runCatching { unitCapField.getInt(net) }.getOrNull(),
+        )
+        val signature = values.joinToString(" ")
+        if (lastRuleSignature.getAndSet(signature) != signature) println("[规则采样] $signature")
+    }
+
+    private fun readMember(target: Any, name: String): Any? = runCatching {
+        target.javaClass.getField(name).get(target)
+}.recoverCatching {
+    var type: Class<*>? = target.javaClass
+    while (type != null) {
+        val declared = type.declaredFields.firstOrNull { it.name == name }
+        if (declared != null) {
+            declared.isAccessible = true
+            return@recoverCatching declared.get(target)
+        }
+        type = type.superclass
+    }
+    null
+}.getOrNull()
+
+    /** AI 没有连接对象，身份用玩家对象本身；槽位表是唯一可靠来源。 */
+    private fun appendAiSlots(target: MutableList<Official115Connection>) {
+        val known = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Any, Boolean>())
+        target.forEach { record -> record.player?.let { known.add(it) } }
+        val slots = playerSlotCountField.getInt(null)
+        for (slot in 0 until slots) {
+            val player = runCatching { playerAtMethod.invoke(null, slot) }.getOrNull() ?: continue
+            if (player in known) continue
+            if (!aiPlayerClass.isInstance(player)) continue
+            target += Official115Connection(
+                connection = player,
+                player = player,
+                slot = slot,
+                connected = true,
+                remoteHuman = false,
+                name = runCatching { playerNameField.get(player) as? String }.getOrNull(),
+                teamIndex = runCatching { (playerTeamField.get(player) as? Number)?.toInt() }.getOrNull(),
+                pingMillis = -1,
+                ai = true,
+                spectator = false,
+            )
         }
     }
 
@@ -180,13 +318,21 @@ internal class Official115EngineRuntime(
             // Official skirmish start serializes az; the UI filename alone in ay.b is insufficient.
             val room = networkType.getField("ay").get(net)
             val mapType = Class.forName("com.corrodinggames.rts.gameFramework.j.ai", false, loader)
-            if (room.javaClass.getField("a").get(room) != mapType.getField("a").get(null)) {
-                System.err.println("当前启动切片只支持遭遇战地图")
+            val kind = room.javaClass.getField("a").get(room)
+            val skirmish = kind == mapType.getField("a").get(null)
+            val custom = kind == mapType.getField("b").get(null)
+            if (!skirmish && !custom) {
+                System.err.println("当前开局不支持存档地图")
                 return@onGameThread false
             }
             val filename = room.javaClass.getField("b").get(room) as? String
             if (filename.isNullOrBlank()) return@onGameThread false
-            networkMapPathField.set(net, if (filename.startsWith("maps/skirmish/")) filename else "maps/skirmish/$filename")
+            val selected = if (skirmish) {
+                val path = if (filename.startsWith("maps/skirmish/")) filename else "maps/skirmish/$filename"
+                Official115MapEntry(tserver.game.LobbyMapType.SKIRMISH, path, filename, 0)
+            } else Official115MapEntry(tserver.game.LobbyMapType.CUSTOM, filename, filename, 0)
+            val source = mapSource(selected) ?: return@onGameThread false
+            networkMapPathField.set(net, if (skirmish) selected.enginePath else source.toString().replace('\\', '/'))
             startPending = true
             try {
                 val accepted = networkType.getMethod("ae").invoke(net) == true
@@ -206,6 +352,154 @@ internal class Official115EngineRuntime(
             }
             startMatch()
         }
+    }
+
+    /** 官方系统聊天广播必须在游戏线程执行，且引擎当前必须是服务端。 */
+    override fun sendChat(text: String): Boolean = withLoader {
+        onGameThread {
+            val net = requireNotNull(network)
+            if (!serverFlagField.getBoolean(net)) return@onGameThread false
+            systemChatMethod.invoke(net, text)
+            true
+        }
+    }
+
+    override fun sendPrivateChat(connection: Any, text: String): Boolean = withLoader {
+        onGameThread {
+            val net = network ?: return@onGameThread false
+            if (!serverFlagField.getBoolean(net) || !isOnline(connection)) return@onGameThread false
+            privateChatMethod.invoke(net, null, null, "SERVER", text, connection)
+            true
+        }
+    }
+
+    /** 加一个 AI：只在已开房、未在开局中、且引擎是服务端时执行；结果用槽位差集确认。 */
+    override fun addAi(): Boolean = withLoader {
+        onGameThread {
+            if (!lobbyOpen || startPending) return@onGameThread false
+            val net = requireNotNull(network)
+            if (!serverFlagField.getBoolean(net)) return@onGameThread false
+            val before = aiSlots()
+            addAiMethod.invoke(net)
+            aiSlots().size > before.size
+        }
+    }
+
+    /** 批量写房间规则：逐项写 + 回读确认，全部成功后按 SERVER_INFO → TEAM_LIST 回播一次。 */
+    override fun applyRoomRules(rules: Map<String, String>): Boolean = withLoader {
+        onGameThread {
+            if (rules.isEmpty() || !lobbyOpen || startPending) return@onGameThread false
+            val net = requireNotNull(network)
+            if (!serverFlagField.getBoolean(net)) return@onGameThread false
+            val room = runCatching { roomField.get(net) }.getOrNull()
+            val applied = rules.all { (key, value) -> writeRoomRule(room, net, key, value) }
+            if (!applied) return@onGameThread false
+            // 先 SERVER_INFO 再 TEAM_LIST：客户端的地图预览与规则面板都靠这两个包刷新。
+            broadcastServerInfo.invoke(net)
+            broadcastTeamList.invoke(net)
+            true
+        }
+    }
+
+    /** 选图只改战役室状态；自定义地图发送及实际加载仍由官方开局流程完成。 */
+    override fun selectMap(entry: Official115MapEntry, connection: Any?): Boolean = withLoader {
+        onGameThread {
+            // null 仅供适配器验证过的 RoomActor.Server；玩家请求必须携带有效房主连接。
+            if (!lobbyOpen || startPending || simulationLoaded ||
+                (connection != null && (connection !== assignedController || !isOnline(connection))) ||
+                entry.type == tserver.game.LobbyMapType.SAVED_GAME) return@onGameThread false
+            val net = requireNotNull(network)
+            if (!serverFlagField.getBoolean(net)) return@onGameThread false
+            val source = mapSource(entry) ?: return@onGameThread false
+            val room = roomField.get(net) ?: return@onGameThread false
+            val typeField = room.javaClass.getField("a")
+            val pathField = room.javaClass.getField("b")
+            val typeName = if (entry.type == tserver.game.LobbyMapType.SKIRMISH) "a" else "b"
+            val mapType = Class.forName("com.corrodinggames.rts.gameFramework.j.ai", false, loader).getField(typeName).get(null)
+            val roomPath = Official115MapCatalog.roomPath(entry)
+            val networkPath = if (entry.type == tserver.game.LobbyMapType.CUSTOM) source.toString().replace('\\', '/')
+                else Official115MapCatalog.networkPath(entry)
+            val previous = listOf(typeField.get(room), pathField.get(room), networkMapPathField.get(net))
+            try {
+                typeField.set(room, mapType)
+                pathField.set(room, roomPath)
+                networkMapPathField.set(net, networkPath)
+                check(typeField.get(room) == mapType && pathField.get(room) == roomPath &&
+                    networkMapPathField.get(net) == networkPath) { "地图字段回读不一致" }
+            } catch (error: Exception) {
+                typeField.set(room, previous[0])
+                pathField.set(room, previous[1])
+                networkMapPathField.set(net, previous[2])
+                throw error
+            }
+            broadcastServerInfo.invoke(net)
+            broadcastTeamList.invoke(net)
+            true
+        }
+    }
+
+    /** 路径必须来自指定目录；选图和开局均复查，拒绝目录外链接及已删除文件。 */
+    private fun mapSource(entry: Official115MapEntry): Path? {
+        val root = when (entry.type) {
+            tserver.game.LobbyMapType.SKIRMISH -> gameDir.resolve("assets/maps/skirmish")
+            tserver.game.LobbyMapType.CUSTOM -> customMapsDir ?: return null
+            tserver.game.LobbyMapType.SAVED_GAME -> return null
+        }
+        val name = if (entry.type == tserver.game.LobbyMapType.SKIRMISH)
+            entry.enginePath.removePrefix("maps/skirmish/") else entry.enginePath
+        return runCatching {
+            val relative = Path.of(name)
+            if (relative.isAbsolute || relative.any { it.toString() == ".." }) return null
+            val base = root.toRealPath()
+            val source = base.resolve(relative).toRealPath()
+            source.takeIf { it.startsWith(base) && Files.isRegularFile(it) && it.toString().endsWith(".tmx", true) }
+        }.getOrNull()
+    }
+
+    private fun writeRoomRule(room: Any?, net: Any, key: String, value: String): Boolean {
+        val roomFieldName = roomRuleFields[key]
+        val netFieldName = networkRuleFields[key]
+        val target: Any
+        val fieldName: String
+        when {
+            roomFieldName != null && room != null -> { target = room; fieldName = roomFieldName }
+            netFieldName != null -> { target = net; fieldName = netFieldName }
+            else -> return false
+        }
+        // 写后回读：不接受"设置没报错"这种自证。
+        return try {
+            val field = target.javaClass.getField(fieldName)
+            when (field.type) {
+                Boolean::class.javaPrimitiveType -> {
+                    val parsed = value.toBooleanStrictOrNull() ?: return false
+                    field.setBoolean(target, parsed)
+                    field.getBoolean(target) == parsed
+                }
+                Int::class.javaPrimitiveType -> {
+                    val parsed = value.toIntOrNull() ?: return false
+                    field.setInt(target, parsed)
+                    field.getInt(target) == parsed
+                }
+                Float::class.javaPrimitiveType -> {
+                    val parsed = value.toFloatOrNull() ?: return false
+                    field.setFloat(target, parsed)
+                    field.getFloat(target) == parsed
+                }
+                else -> false
+            }
+        } catch (error: Exception) {
+            false
+        }
+    }
+
+    private fun aiSlots(): Set<Int> {
+        val slots = playerSlotCountField.getInt(null)
+        val result = LinkedHashSet<Int>()
+        for (slot in 0 until slots) {
+            val player = runCatching { playerAtMethod.invoke(null, slot) }.getOrNull() ?: continue
+            if (aiPlayerClass.isInstance(player)) result += slot
+        }
+        return result
     }
 
     override val lobbyOpen: Boolean
@@ -273,6 +567,45 @@ internal class Official115EngineRuntime(
             queue.remove(task)
             throw error
         }
+    }
+
+    /**
+     * 临时采样：连接对象上的 p / c / E / M 四个字段。
+     * 用来判定 p 是不是 connected（Unify 说是 allowLargeIncomingPackets），
+     * 以及 c 与 E 哪个是 connectionId（Unify 说 c=connectionId、E=clientVersion）。
+     * 只在值变化时打印，断开连接后会再打一次。
+     */
+    private val connectionProbe = java.util.IdentityHashMap<Any, String>()
+
+    private fun probeConnection(connection: Any) {
+        if (!sampling) return
+        val fields = listOf("c", "E", "M", "p")
+        val values = fields.map { name ->
+            "$name=" + runCatching { connectionType.getField(name).get(connection) }.getOrNull()
+        }
+        val signature = values.joinToString(" ")
+        val previous = synchronized(connectionProbe) { connectionProbe.put(connection, signature) }
+        if (previous != signature) println("[采样/连接] $signature")
+    }
+
+    /** 临时采样：确认显示名的来源。每个玩家对象只打印一次，确认后连同调用一起删除。 */
+    private val sampling = System.getenv("TSERVER_SAMPLE") == "1"
+    private val probedPlayers = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Any, Boolean>())
+
+    private fun probePlayerName(connection: Any, player: Any, slot: Int) {
+        if (!sampling) return
+        if (!probedPlayers.add(player)) return
+        fun field(owner: Class<*>, name: String): Any? =
+            runCatching { owner.getField(name).get(player) }.getOrNull()
+        fun call(name: String): Any? = runCatching { playerType.getMethod(name).invoke(player) }.getOrNull()
+        val connectionText = listOf("m", "n", "o").joinToString(" ") { name ->
+            "$name=[${runCatching { connectionType.getField(name).get(connection) }.getOrNull()}]"
+        }
+        println(
+            "[采样/名字] slot=$slot v=[${field(playerType, "v")}] O=[${field(playerType, "O")}] " +
+                "P=[${field(playerType, "P")}] l=[${field(playerType, "l")}] " +
+                "h()=[${call("h")}] N()=[${call("N")}] $connectionText",
+        )
     }
 
     private fun isOnline(connection: Any): Boolean =

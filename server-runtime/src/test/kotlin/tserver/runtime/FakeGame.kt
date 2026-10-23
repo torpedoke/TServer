@@ -5,6 +5,7 @@ import tserver.game.EngineReport
 import tserver.game.GamePorts
 import tserver.game.HostLifecycle
 import tserver.game.LobbyAssignment
+import tserver.game.LobbyRequest
 import tserver.game.LockstepCommand
 import tserver.game.LockstepSubmitter
 import tserver.game.MatchGeneration
@@ -28,10 +29,22 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
     var submitCalls: Int = 0
     var players: List<PlayerView> = emptyList()
     var controller: PlayerId? = null
+    var catalog: tserver.game.LobbyCatalog? = null
+    override fun lobbyCatalog(): tserver.game.LobbyCatalog? = catalog
     var rejectController: Boolean = false
     val pendingStartRequests: MutableList<ControllerStartRequest> = mutableListOf()
+    val pendingLobbyRequests: MutableList<LobbyRequest> = mutableListOf()
+    val lobbyActions: MutableList<LobbyRequest> = mutableListOf()
     val submitted: MutableList<LockstepCommand> = mutableListOf()
     val chats: MutableList<String> = mutableListOf()
+    val privateChats: MutableList<Pair<PlayerId, String>> = mutableListOf()
+    override fun sendPrivateChat(player: PlayerId, generation: MatchGeneration, text: String): OperationResult {
+        if (generation != this.generation || players.none { it.id == player && it.connected }) {
+            return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+        }
+        privateChats += player to text
+        return OperationResult.Accepted
+    }
 
     fun ports(): GamePorts = GamePorts(this, this, this, this)
 
@@ -111,6 +124,14 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
 
     override fun drainStartRequests(): List<ControllerStartRequest> = pendingStartRequests.toList().also {
         pendingStartRequests.clear()
+    }
+
+    override fun drainLobbyRequests(): List<LobbyRequest> =
+        pendingLobbyRequests.toList().also { pendingLobbyRequests.clear() }
+
+    override fun applyLobbyAction(request: LobbyRequest): OperationResult {
+        lobbyActions += request
+        return OperationResult.Accepted
     }
 
     override fun disconnect(player: PlayerId, generation: MatchGeneration): OperationResult =

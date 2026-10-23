@@ -12,11 +12,25 @@ data class RoomControllerAssignment(val player: PlayerId?, val generation: Match
 data class ControllerStartRequest(val actor: PlayerId, val generation: MatchGeneration)
 
 interface RoomControl {
+    /** 非阻塞取走有界文字输入队列；具体命令解析在 runtime。 */
+    fun drainTextCommands(): List<PlayerTextCommand> = emptyList()
+
+    /** 只发给指定玩家连接；目标离线或代次过期时拒绝，禁止退回广播。 */
+    fun sendPrivateChat(player: PlayerId, generation: MatchGeneration, text: String): OperationResult =
+        OperationResult.Rejected(RejectReason.UNSUPPORTED)
+
     /** 仅限战役室。执行前在游戏线程再次校验身份、代次、目标及原版规则。
      * 复用官方执行器；Accepted 不是全客户端已应用的证明。不支持时不得伪装成功。
      */
     fun applyLobbyAction(request: LobbyRequest): OperationResult =
         OperationResult.Rejected(RejectReason.UNSUPPORTED)
+
+    /**
+     * 取走官方网络回调收到的房主房间操作（当前只有加 AI）。
+     * 与开局请求同构：回调只入队，由房间编排线程消费并在游戏线程二次校验。
+     */
+    fun drainLobbyRequests(): List<LobbyRequest> = emptyList()
+
 
     /**
      * Drain start requests received by the official network callback.

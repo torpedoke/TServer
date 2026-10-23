@@ -4,7 +4,12 @@ import tserver.game.EnginePhase
 import tserver.game.EngineReport
 import tserver.game.GamePorts
 import tserver.game.HostLifecycle
+import tserver.game.LobbyAction
 import tserver.game.LobbyAssignment
+import tserver.game.LobbyRequest
+import tserver.game.LobbyTeam
+import tserver.game.RoomActor
+import tserver.game.PlayerView
 import tserver.game.LockstepCommand
 import tserver.game.LockstepSubmitter
 import tserver.game.MatchGeneration
@@ -36,14 +41,17 @@ import java.util.concurrent.ArrayBlockingQueue
  * `assets/` 依赖它自己的进程工作目录，与这里定位安装目录是两件事.*/
 class Official115Adapter internal constructor(
     private val gameDir: Path?,
+    private val customMapsDir: Path? = null,
+    commandPrefixes: List<String> = listOf(".", "/"),
     private val createEngine: (Official115ClassLoader, Official115Bindings) -> Official115Engine,
 ) :
     //主机生命周期    // 观察匹配
     HostLifecycle, MatchObservation,
     // 锁步提交器      // 房间控制
     LockstepSubmitter, RoomControl {
-    constructor(gameDir: Path? = null, publicInfoQueryEnabled: Boolean = false) : this(gameDir, { loader, checked ->
-        Official115EngineRuntime(loader, checked, requireNotNull(gameDir).toAbsolutePath().normalize(), publicInfoQueryEnabled)
+    constructor(gameDir: Path? = null, publicInfoQueryEnabled: Boolean = false, customMapsDir: Path? = null,
+        commandPrefixes: List<String> = listOf(".", "/")) : this(gameDir, customMapsDir, commandPrefixes, { loader, checked ->
+        Official115EngineRuntime(loader, checked, requireNotNull(gameDir).toAbsolutePath().normalize(), publicInfoQueryEnabled, customMapsDir)
     })
 
     @Volatile
@@ -64,6 +72,16 @@ class Official115Adapter internal constructor(
     @Volatile
     private var ready = false
     private val startRequests = ArrayBlockingQueue<ControllerStartRequest>(32)
+    private val lobbyRequests = ArrayBlockingQueue<LobbyRequest>(32)
+    private val textCommands = ArrayBlockingQueue<tserver.game.PlayerTextCommand>(64)
+    private val chatPrefixes = commandPrefixes.distinct().sortedByDescending { it.length }.also { prefixes ->
+        require(prefixes.all { prefix -> prefix.isNotBlank() && prefix.length <= 8 &&
+            prefix.first() !in "-[" && prefix.none { it.isWhitespace() || it.isISOControl() } }) {
+            "聊天命令前缀无效，- 与 [ 保留给原版兼容入口"
+        }
+    }
+    @Volatile
+    private var mapEntries: List<Official115MapEntry> = emptyList()
     private val identities = IdentityHashMap<Any, PlayerIdentity>()
     private var nextJoinSequence = 0L
     private var controllerConnection: Any? = null
@@ -120,17 +138,94 @@ class Official115Adapter internal constructor(
             val runtime = createEngine(loader, checked)
             engine = runtime
             worker.call { runtime.start() }
+            mapEntries = Official115MapCatalog.scanDirectories(dir, customMapsDir)
             runtime.installCallbacks(object : Official115CallbackSink {
                 override fun controller(connection: Any?): Boolean = connection != null && connection === controllerConnection
                 override fun chat(connection: Any?, first: String?, second: String?): Boolean {
-                    // Official ac.a(c,String,String) receives the chat text in its
-                    // first String argument. Ordinary chat must continue to vanilla.
-                    if (first?.trim()?.equals("-qc start", true) != true) return true
-                    val identity = synchronized(identities) { identities[connection] }
-                    if (identity != null) startRequests.offer(ControllerStartRequest(identity.id, identity.generation))
-                    // Consume both authorized and stale/unknown start commands so no
-                    // second hook can execute the same request.
-                    return false
+                    // 官方 ad 的调用点：ac.a(connection, player.v, message)；第一个字符串是玩家名。
+                    if (SAMPLING) println("[采样/聊天] name=[$first] text=[$second]")
+                    val prefix = second?.let { text -> chatPrefixes.firstOrNull { text.startsWith(it) } }
+                    if (prefix != null) {
+                        // 这里只入队，不能从网络回调等待游戏线程；身份不从昵称或文本推断。
+                        val text = second.substring(prefix.length).trim()
+                        if (text.length <= 1024) synchronized(textCommands) {
+                            offerLobby(connection) { identity ->
+                                if (textCommands.count { it.player == identity.id } < 8) {
+                                    textCommands.offer(tserver.game.PlayerTextCommand(identity.id, SESSION, identity.generation, text))
+                                }
+                            }
+                        }
+                        return false
+                    }
+                    val command = Official115CommandText.name(second)
+                    if (command.isEmpty()) return true
+                    val argument = Official115CommandText.argument(second)
+                    when {
+                        command == "start" -> {
+                            if (argument.isNotEmpty()) {
+                                LOG.info("开局命令不接受参数，已忽略：[$second]")
+                                return false
+                            }
+                            offerLobby(connection) { identity ->
+                                startRequests.offer(ControllerStartRequest(identity.id, identity.generation))
+                            }
+                            // 授权、过期代次与未知连接都消费，避免第二个钩子重复执行同一请求。
+                            return false
+                        }
+                        command == "addai" -> {
+                            if (argument.isNotEmpty()) {
+                                LOG.info("加 AI 命令不接受参数，已忽略：[$second]")
+                                return false
+                            }
+                            offerLobby(connection) { identity ->
+                                lobbyRequests.offer(
+                                    LobbyRequest(
+                                        actor = RoomActor.Player(identity.id),
+                                        generation = identity.generation,
+                                        action = LobbyAction.AddAi,
+                                    ),
+                                )
+                            }
+                            return false
+                        }
+                        Official115LobbySettings.isMapCommand(command) -> {
+                            if (Official115CommandText.isMapBrowserProbe(argument)) {
+                                // 代理房主切换 Type 也会清空地图名；该值不包含目标类型。
+                                LOG.info("未选择有效地图；自定义地图需通过服务端选图入口选择。")
+                                return false
+                            }
+                            val selected = Official115MapCatalog.resolveSelection(mapEntries, argument)
+                            if (selected !is Official115MapResolution.Found) {
+                                LOG.info("选图失败：地图不存在或名称有歧义：[$argument]")
+                                return false
+                            }
+                            offerLobby(connection) { identity ->
+                                lobbyRequests.offer(LobbyRequest(
+                                    RoomActor.Player(identity.id), identity.generation,
+                                    LobbyAction.UpdateSettings(tserver.game.LobbySettingsPatch(map = selected.entry.selection())),
+                                ))
+                            }
+                            return false
+                        }
+                        command in Official115LobbySettings.RULE_COMMANDS -> {
+                            val patch = Official115LobbySettings.patch(command, argument)
+                            if (patch == null) {
+                                LOG.info("房间规则参数无效，已忽略：[$second]")
+                                return false
+                            }
+                            offerLobby(connection) { identity ->
+                                lobbyRequests.offer(
+                                    LobbyRequest(
+                                        actor = RoomActor.Player(identity.id),
+                                        generation = identity.generation,
+                                        action = LobbyAction.UpdateSettings(patch),
+                                    ),
+                                )
+                            }
+                            return false
+                        }
+                        else -> return true
+                    }
                 }
                 override fun startSucceeded() { pendingStart = true }
             })
@@ -202,6 +297,9 @@ class Official115Adapter internal constructor(
 
     private fun releaseResources() {
         ready = false
+        startRequests.clear()
+        lobbyRequests.clear()
+        textCommands.clear()
         engine?.let { runtime -> requireNotNull(initialization).call { runtime.close() } }
         engine = null
         // 官方线程与初始化线程都退出后，才能关闭类加载器。
@@ -213,13 +311,18 @@ class Official115Adapter internal constructor(
         engineDir = null
     }
 
-    /** 引擎未加载，玩家列表为空。 */
+    /** 引擎未加载，玩家列表为空。名册字段只在游戏线程采样后映射，不在这里再反射。 */
     override fun snapshot(): MatchSnapshot {
         val report = report()
-        val records = engine?.connections().orEmpty()
+        // 未就绪或已销毁时不向引擎要连接：那会走游戏线程队列并超时。
+        val records = if (ready && !destroyed) engine?.connections().orEmpty() else emptyList()
         synchronized(identities) {
+            // 引擎不再持有的连接对象直接退役，避免身份表随长时间运行无限增长。
+            val live = java.util.Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+            records.forEach { record -> live.add(record.connection) }
+            identities.keys.removeAll { it !in live }
             records.forEach { record ->
-                if (record.connected && record.remoteHuman) {
+                if (record.connected && (record.remoteHuman || record.ai)) {
                     identities.getOrPut(record.connection) {
                         nextJoinSequence += 1
                         PlayerIdentity(PlayerId("official-115-$nextJoinSequence"), nextJoinSequence, generation)
@@ -230,8 +333,20 @@ class Official115Adapter internal constructor(
         val players = synchronized(identities) {
             records.mapNotNull { record ->
                 val identity = identities[record.connection] ?: return@mapNotNull null
-                tserver.game.PlayerView(identity.id, identity.generation, record.slot, record.connected,
-                    record.remoteHuman, identity.joinSequence)
+                PlayerView(
+                    id = identity.id,
+                    generation = identity.generation,
+                    slot = record.slot,
+                    connected = record.connected,
+                    remoteHuman = record.remoteHuman,
+                    joinSequence = identity.joinSequence,
+                    name = record.name,
+                    // 负值含义（自动队伍／A、B 特殊编号）尚未实测，先按「负值即自动」映射并在联机时核对。
+                    team = record.teamIndex?.let { if (it < 0) LobbyTeam.Auto else LobbyTeam.Fixed(it) },
+                    pingMillis = record.pingMillis,
+                    ai = record.ai,
+                    spectator = record.spectator,
+                )
             }
         }
         return MatchSnapshot(
@@ -239,13 +354,39 @@ class Official115Adapter internal constructor(
             generation = report.generation,
             tick = report.tick,
             players = players,
-            controller = controller,
+            controller = controller?.takeIf { id -> players.any { it.id == id && it.connected && it.remoteHuman } },
         )
     }
 
     override fun submit(command: LockstepCommand): Submission = Submission.Rejected(reason())
 
-    override fun sendChat(text: String): OperationResult = unavailable()
+    override fun drainTextCommands(): List<tserver.game.PlayerTextCommand> =
+        ArrayList<tserver.game.PlayerTextCommand>().also { textCommands.drainTo(it) }
+
+    override fun sendPrivateChat(player: PlayerId, generation: MatchGeneration, text: String): OperationResult {
+        if (destroyed) return OperationResult.Rejected(RejectReason.DESTROYED)
+        if (generation != this.generation) return OperationResult.Rejected(RejectReason.STALE_GENERATION)
+        if (text.isBlank() || text.length > 240 || text.any { it.isISOControl() }) {
+            return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+        }
+        val connection = synchronized(identities) {
+            identities.entries.firstOrNull { it.value.id == player && it.value.generation == generation }?.key
+        } ?: return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+        return if (engine?.sendPrivateChat(connection, text) == true) OperationResult.Accepted
+            else OperationResult.Rejected(RejectReason.INVALID_STATE)
+    }
+
+    /** 系统聊天广播；未开房、已销毁或引擎不是服务端时明确拒绝，不假装成功。 */
+    override fun sendChat(text: String): OperationResult {
+        if (destroyed) return OperationResult.Rejected(RejectReason.DESTROYED)
+        if (text.isBlank()) return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+        val phase = report().phase
+        if (phase != EnginePhase.LOBBY && phase != EnginePhase.IN_MATCH) {
+            return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        }
+        return if (engine?.sendChat(text) == true) OperationResult.Accepted
+        else OperationResult.Rejected(RejectReason.INVALID_STATE)
+    }
 
     @Synchronized
     override fun assignController(assignment: RoomControllerAssignment): OperationResult {
@@ -274,6 +415,11 @@ class Official115Adapter internal constructor(
             return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
         }
         if (engine?.startMatch() != true) return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        // 新对局即新代次：旧代次的玩家身份与未完成请求立即失效，不重放到新对局。
+        generation = MatchGeneration(generation.value + 1)
+        synchronized(identities) {
+            identities.replaceAll { _, identity -> identity.copy(generation = generation) }
+        }
         pendingStart = true
         return OperationResult.Accepted
     }
@@ -282,12 +428,68 @@ class Official115Adapter internal constructor(
 
     override fun assignLobbyTeam(assignment: LobbyAssignment): OperationResult = unavailable()
 
+    /** 房主房间操作：先查阶段、代次与身份，再交给引擎；引擎失败不得伪装成功。 */
+    @Synchronized
+    override fun applyLobbyAction(request: LobbyRequest): OperationResult {
+        if (destroyed) return OperationResult.Rejected(RejectReason.DESTROYED)
+        if (report().phase != EnginePhase.LOBBY) return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        if (request.generation != generation) return OperationResult.Rejected(RejectReason.STALE_GENERATION)
+        val actor = request.actor
+        if (actor is RoomActor.Player && (actor.id != controller || snapshot().players.none {
+                it.id == actor.id && it.connected && it.remoteHuman
+            })) {
+            return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+        }
+        val action = request.action
+        return when (action) {
+            LobbyAction.AddAi ->
+                if (engine?.addAi() == true) OperationResult.Accepted
+                else OperationResult.Rejected(RejectReason.INVALID_STATE)
+
+            is LobbyAction.UpdateSettings -> {
+                val selection = action.patch.map
+                if (selection != null) {
+                    if (selection.type == tserver.game.LobbyMapType.SAVED_GAME ||
+                        action.patch.copy(map = null) != tserver.game.LobbySettingsPatch()) {
+                        return OperationResult.Rejected(RejectReason.UNSUPPORTED)
+                    }
+                    val entry = mapEntries.singleOrNull { it.selection() == selection }
+                        ?: return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+                    val connection = if (actor == RoomActor.Server) null else controllerConnection
+                    return if (engine?.selectMap(entry, connection) == true) OperationResult.Accepted
+                        else OperationResult.Rejected(RejectReason.INVALID_STATE)
+                }
+                val rules = Official115LobbySettings.rules(action.patch)
+                if (rules.isEmpty()) return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+                if (engine?.applyRoomRules(rules) == true) OperationResult.Accepted
+                else OperationResult.Rejected(RejectReason.INVALID_STATE)
+            }
+
+            else -> OperationResult.Rejected(RejectReason.UNSUPPORTED)
+        }
+    }
+
+    /** 回调只入队：身份、代次与权限校验留给房间编排线程与游戏线程。 */
+    private inline fun offerLobby(connection: Any?, enqueue: (PlayerIdentity) -> Unit) {
+        val identity = synchronized(identities) { identities[connection] } ?: return
+        enqueue(identity)
+    }
+
+    override fun drainLobbyRequests(): List<LobbyRequest> {
+        val drained = ArrayList<LobbyRequest>(lobbyRequests.size)
+        lobbyRequests.drainTo(drained)
+        return drained
+    }
+
     private fun unavailable(): OperationResult = OperationResult.Rejected(reason())
 
     private fun reason(): RejectReason = if (destroyed) RejectReason.DESTROYED else RejectReason.UNSUPPORTED
 
     private companion object {
         val LOG: Logger = Logger.getLogger(Official115Adapter::class.java.name)
+
+        /** 诊断采样开关；默认关闭，不进入正常运行输出。 */
+        val SAMPLING: Boolean = System.getenv("TSERVER_SAMPLE") == "1"
         val SESSION = SessionId("official-115")
     }
 }

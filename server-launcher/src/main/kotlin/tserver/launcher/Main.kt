@@ -1,8 +1,15 @@
 package tserver.launcher
 
+import tserver.game.EnginePhase
+import tserver.game.LobbyTeam
+import tserver.game.MatchGeneration
+import tserver.game.MatchSnapshot
 import tserver.game.OperationResult
-import tserver.game.OperationResult.Rejected
 import tserver.game.OperationResult.Accepted
+import tserver.game.OperationResult.Rejected
+import tserver.game.PlayerId
+import tserver.game.PlayerView
+import tserver.game.RoomActor
 
 
 import tserver.headless.official115.Official115Adapter
@@ -13,6 +20,7 @@ import java.util.concurrent.TimeUnit
 import java.net.NetworkInterface
 
 fun main() {
+    installLogMirror()
     // 先让引擎进程使用独立的真实工作目录，避免官方相对路径落入项目或玩家安装目录。
     EngineProcess.startIfConfigured()?.let { exitProcess(it) }
     exitProcess(runServer())
@@ -28,7 +36,11 @@ private fun runServer(): Int {
             return 1
         }
     }
-    val adapter = Official115Adapter(EngineDirectory.resolve(), publicInfoQueryEnabled)
+    val serverDir = ServerDirectory.resolve()
+    serverDir?.let { ServerDirectory.prepare(it) }
+    val commandPrefixes = System.getenv("TSERVER_COMMAND_PREFIXES")?.split(',')?.map { it.trim() }
+        ?: listOf(".", "/")
+    val adapter = Official115Adapter(EngineDirectory.resolve(), publicInfoQueryEnabled, serverDir?.resolve("maps"), commandPrefixes)
     // 将适配器的能力接口交给游戏会话, 创建会话对象.
     val session = GameSession(adapter.ports())
     val shutdown = Thread({
@@ -73,24 +85,71 @@ private fun runServer(): Int {
 
 /** 当前由主线程串行编排，官方网络与游戏线程只通过适配器交互。 */
 private fun runSessionLoop(session: GameSession) {
+    val commands = tserver.runtime.command.SessionCommands(session)
+    val currentScope = java.util.concurrent.atomic.AtomicReference<tserver.runtime.command.CommandScope?>()
+    fun updateScope() {
+        val report = session.report()
+        currentScope.set(tserver.runtime.command.CommandScope(report.sessionId, report.generation))
+    }
+    updateScope()
+    val console = ConsoleCommandInput(System.`in`.reader(Charsets.UTF_8), { currentScope.get() })
+    console.start()
+    println("控制台可输入 help 或 status（无需前缀）。")
+    try {
+        runSessionLoop(session, commands, console, ::updateScope)
+    } finally {
+        console.close()
+        commands.close()
+    }
+}
+
+private fun runSessionLoop(
+    session: GameSession,
+    commands: tserver.runtime.command.SessionCommands,
+    console: ConsoleCommandInput,
+    updateScope: () -> Unit,
+) {
     val idle = CountDownLatch(1)
-    var lastController: tserver.game.PlayerId? = null
+    var lastController: PlayerId? = null
     var lastPhase = session.phase()
     var lastControllerFailure: OperationResult? = null
-    while (session.phase() != tserver.game.EnginePhase.DESTROYED) {
+    val roster = RoomRosterWatch()
+    while (session.phase() != EnginePhase.DESTROYED) {
         val processed = session.processPendingRoomRequests()
+        updateScope()
+        session.drainTextCommands().forEach(commands::submitPlayer)
+        repeat(8) {
+            val line = console.poll() ?: return@repeat
+            commands.dispatcher.submit(line.text, tserver.runtime.command.CommandInvocation(
+                tserver.runtime.command.CommandSource.Console, line.scope,
+                tserver.runtime.command.CommandReply { println("[命令] ${it.text}") },
+            ))
+        }
+        commands.dispatcher.drain()
         val failure = processed.controllerUpdate?.takeIf { it is Rejected }
         if (failure != null && failure != lastControllerFailure) {
             println("房间控制权更新：${failure.toChinese()}")
         }
         lastControllerFailure = failure
         val snapshot = session.snapshot()
+        // 名册视图与欢迎语当前由组装点驱动；配置化之后移交 runtime／插件。
+        roster.observe(snapshot) { player ->
+            val name = player.name ?: player.id.value
+            val sent = session.sendChat("SERVER: 欢迎 ${name} 进入战役室；房主可用 -qc start 开局。")
+            if (sent is Rejected) println("欢迎消息发送失败：${sent.toChinese()}")
+        }
         if (snapshot.controller != lastController) {
-            println("房间控制者：${snapshot.controller ?: "无"}")
+            println("房间控制者：${snapshot.controller?.value ?: "无"}")
             lastController = snapshot.controller
         }
-        processed.startRequests.forEach {
-            println("玩家 ${it.request.actor} 请求开局：${it.result.toChinese()}")
+        processed.startRequests.forEach { outcome ->
+            println("玩家 ${outcome.request.actor.value} 请求开局：${outcome.result.toChinese()}")
+            reportRejection(session, outcome.request.actor, "开局请求", outcome.result)
+        }
+        processed.lobbyActions.forEach { outcome ->
+            println("房间操作 ${outcome.request.action}：${outcome.result.toChinese()}")
+            val actor = (outcome.request.actor as? RoomActor.Player)?.id
+            if (actor != null) reportRejection(session, actor, "房间操作", outcome.result)
         }
         val phase = session.phase()
         if (phase != lastPhase) {
@@ -146,4 +205,147 @@ private fun printConnectionMethods() {
     else println("  公网：$publicIp:$port（需确认 TCP/UDP $port 已转发）")
     println("  本机测试：127.0.0.1:$port")
     println("  其他：同一局域网可使用任一内网地址；跨网络可使用已配置公网地址或组网工具分配的地址")
+}
+
+/** 名册心跳；ping 每次采样都会变，因此它不参与「是否变化」的判定。 */
+private const val ROSTER_HEARTBEAT_NANOS = 5_000_000_000L
+
+/**
+ * 战役室名册的命令行视图。只在成员进出、字段变化或心跳到期时输出，
+ * 不随每个 100ms 采样刷屏。命令行输出是当前唯一的运维界面。
+ */
+private class RoomRosterWatch {
+    private var generation: MatchGeneration? = null
+    private var previous: Map<PlayerId, String> = emptyMap()
+    private var lastPrintAt = 0L
+
+    fun observe(snapshot: MatchSnapshot, onJoined: (PlayerView) -> Unit) {
+        if (snapshot.generation != generation) {
+            generation = snapshot.generation
+            println("名册代次：${snapshot.generation.value}")
+        }
+        val current = snapshot.players.associateBy { it.id }
+        val stable = current.mapValues { (_, player) -> stableKey(player) }
+        val joined = current.keys - previous.keys
+        val left = previous.keys - current.keys
+        val changed = stable.any { (id, key) -> previous[id] != key }
+        if (joined.isNotEmpty() || left.isNotEmpty() || changed) {
+            joined.forEach { id ->
+                val player = current.getValue(id)
+                println("玩家加入：${describe(player)}")
+                onJoined(player)
+            }
+            left.forEach { println("玩家离开：${it.value}") }
+            previous = stable
+            printRoster(snapshot)
+            lastPrintAt = System.nanoTime()
+            return
+        }
+        val now = System.nanoTime()
+        if (current.isNotEmpty() && now - lastPrintAt > ROSTER_HEARTBEAT_NANOS) {
+            printRoster(snapshot)
+            lastPrintAt = now
+        }
+    }
+
+    private fun stableKey(player: PlayerView): String = listOf(
+        player.name, player.slot, player.team, player.ai, player.spectator,
+        player.connected, player.remoteHuman,
+    ).joinToString("|")
+
+    private fun printRoster(snapshot: MatchSnapshot) {
+        val controller = snapshot.controller
+        println(
+            "[名册] ${snapshot.players.size} 人  代次=${snapshot.generation.value}  " +
+                "tick=${snapshot.tick ?: "-"}  控制者=${controller?.value ?: "无"}",
+        )
+        snapshot.players.forEach { player ->
+            val mark = if (player.id == controller) "*" else " "
+            println("  $mark ${describe(player)}")
+        }
+    }
+
+    private fun describe(player: PlayerView): String = buildString {
+        append(player.id.value)
+        append(" 槽位=").append(player.slot)
+        append(" 名字=").append(player.name ?: "未采样")
+        append(" 队伍=").append(teamText(player.team))
+        append(" ping=").append(player.pingMillis?.takeIf { it >= 0 }?.let { "${it}ms" } ?: "-")
+        append(if (player.ai == true) " AI" else " 真人")
+        if (player.spectator == true) append(" 旁观")
+        if (!player.connected) append(" 离线")
+    }
+}
+
+/**
+ * 被拒绝的操作回一句系统消息。此前玩家只看到"没反应"，无法区分"没收到"和"被拒绝"。
+ * 当前是广播版（`RoomControl.sendChat` 只提供广播），单播待命令系统接入。
+ */
+private fun reportRejection(session: GameSession, actor: PlayerId, what: String, result: OperationResult) {
+    if (result !is Rejected) return
+    val name = session.snapshot().players.firstOrNull { it.id == actor }?.name ?: actor.value
+    val sent = session.sendChat("SERVER: $name 的$what 被拒绝：${result.reason.toChinese()}")
+    if (sent is Rejected) println("回执发送失败：${sent.toChinese()}")
+}
+
+private fun teamText(team: LobbyTeam?): String = when (team) {
+    null -> "未采样"
+    LobbyTeam.Auto -> "自动"
+    is LobbyTeam.Fixed -> "固定(${team.index})"
+}
+
+/**
+ * 可选的运行日志镜像：由 TSERVER_LOG_FILE 指定路径时，把标准输出同时追加写入该文件，
+ * UTF-8 无 BOM。不设置该变量时行为完全不变，控制台仍是唯一输出。
+ */
+private fun installLogMirror() {
+    val path = System.getenv("TSERVER_LOG_FILE")?.takeIf { it.isNotBlank() } ?: return
+    val file = java.nio.file.Path.of(path).toAbsolutePath()
+    file.parent?.let { java.nio.file.Files.createDirectories(it) }
+    val console = System.out
+    val mirror = java.io.FileOutputStream(file.toFile(), true)
+    val tee = object : java.io.OutputStream() {
+        override fun write(b: Int) {
+            console.write(b)
+            mirror.write(b)
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            console.write(b, off, len)
+            mirror.write(b, off, len)
+        }
+
+        override fun flush() {
+            console.flush()
+            mirror.flush()
+        }
+
+        override fun close() {
+            flush()
+        }
+    }
+    System.setOut(java.io.PrintStream(tee, true, java.nio.charset.StandardCharsets.UTF_8))
+    // 官方引擎与我们自己的 java.util.logging 都写 System.err，同样要镜像，否则日志缺半截。
+    val consoleErr = System.err
+    val errTee = object : java.io.OutputStream() {
+        override fun write(b: Int) {
+            consoleErr.write(b)
+            mirror.write(b)
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            consoleErr.write(b, off, len)
+            mirror.write(b, off, len)
+        }
+
+        override fun flush() {
+            consoleErr.flush()
+            mirror.flush()
+        }
+
+        override fun close() {
+            flush()
+        }
+    }
+    System.setErr(java.io.PrintStream(errTee, true, java.nio.charset.StandardCharsets.UTF_8))
 }

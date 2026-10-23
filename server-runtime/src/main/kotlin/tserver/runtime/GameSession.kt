@@ -11,6 +11,7 @@ import tserver.game.PlayerId
 import tserver.game.RejectReason
 import tserver.game.Submission
 import tserver.game.MatchGeneration
+import tserver.game.RoomActor
 import tserver.game.RoomControllerAssignment
 import tserver.game.ControllerStartRequest
 import tserver.game.LobbyAction
@@ -19,14 +20,16 @@ import tserver.game.LobbyPosition
 import tserver.game.LobbyRequest
 import tserver.game.LobbySettingsPatch
 import tserver.game.LobbyTeam
-import tserver.game.RoomActor
 import tserver.game.StartingCredits
 
 data class RoomRequestOutcome(val request: ControllerStartRequest, val result: OperationResult)
 
+data class LobbyRequestOutcome(val request: LobbyRequest, val result: OperationResult)
+
 data class RoomProcessingResult(
     val controllerUpdate: OperationResult?,
     val startRequests: List<RoomRequestOutcome>,
+    val lobbyActions: List<LobbyRequestOutcome> = emptyList(),
 )
 
 // 游戏会话, 参数的ports是无头适配器Adapter的能力接口, 不是端口这里.
@@ -42,6 +45,13 @@ class GameSession(
     fun snapshot(): MatchSnapshot = ports.observation.snapshot()
 
     fun lobbyCatalog(): LobbyCatalog? = ports.observation.lobbyCatalog()
+
+    fun drainTextCommands(): List<tserver.game.PlayerTextCommand> = ports.room.drainTextCommands()
+
+    fun sendPrivateChat(player: PlayerId, generation: MatchGeneration, text: String): OperationResult {
+        if (report().generation != generation) return OperationResult.Rejected(RejectReason.STALE_GENERATION)
+        return ports.room.sendPrivateChat(player, generation, text)
+    }
 
     fun load(): OperationResult = ports.lifecycle.load()
 
@@ -91,7 +101,7 @@ class GameSession(
             this != LobbySettingsPatch() &&
                 (selectedMap == null || selectedMap.id.value.isNotBlank()) &&
                 (units == null || units.value.isNotBlank()) &&
-                (credits !is StartingCredits.Amount || credits.credits >= 0) &&
+                (credits !is StartingCredits.Preset || credits.index in 0..8) &&
                 (income == null || income.isFinite() && income > 0f)
         }
         is LobbyAction.MovePlayer -> when (val position = action.position) {
@@ -111,7 +121,10 @@ class GameSession(
         val outcomes = ports.room.drainStartRequests().map { request ->
             RoomRequestOutcome(request, requestStartMatch(request.actor, request.generation))
         }
-        return RoomProcessingResult(update, outcomes)
+        val lobbyOutcomes = ports.room.drainLobbyRequests().map { request ->
+            LobbyRequestOutcome(request, applyLobbyAction(request))
+        }
+        return RoomProcessingResult(update, outcomes, lobbyOutcomes)
     }
 
     /** 由会话编排器在战役室名册变化后串行调用；不缓存另一套授权事实。 */
@@ -137,6 +150,7 @@ class GameSession(
         }
         return ports.room.startMatchAsController(ControllerStartRequest(actor, generation))
     }
+
 
     fun openLobby(): OperationResult {
         if (report().phase == EnginePhase.DESTROYED) {
