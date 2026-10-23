@@ -19,6 +19,13 @@ interface RoomControl {
         OperationResult.Rejected(RejectReason.UNSUPPORTED)
 
     /**
+     * 取走官方网络回调收到的房主房间操作（当前只有加 AI）。
+     * 与开局请求同构：回调只入队，由房间编排线程消费并在游戏线程二次校验。
+     */
+    fun drainLobbyRequests(): List<LobbyRequest> = emptyList()
+
+
+    /**
      * Drain start requests received by the official network callback.
      * Implementations must be non-blocking; callers execute the returned requests
      * on the room/game orchestration thread.

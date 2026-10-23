@@ -5,7 +5,12 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import tserver.game.ControllerStartRequest
 import tserver.game.EnginePhase
+import tserver.game.LobbyAction
+import tserver.game.LobbyRequest
+import tserver.game.RoomActor
+import tserver.game.RoomControllerAssignment
 import tserver.game.LobbyTeam
 import tserver.game.LockstepCommand
 import tserver.game.PlayerId
@@ -313,5 +318,102 @@ class Official115AdapterTest {
         assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT), adapter.sendChat("   "))
         assertEquals(OperationResult.Accepted, adapter.destroy())
         assertEquals(OperationResult.Rejected(RejectReason.DESTROYED), adapter.sendChat("SERVER: 晚"))
+    }
+    @Test
+    fun `controller can add an ai and it shows up in the roster`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        val human = Any()
+        var records: List<Official115Connection> = listOf(
+            Official115Connection(human, null, 0, true, true, name = "Alice", teamIndex = 0, pingMillis = 12),
+        )
+        val adapter = Official115Adapter(dir) { _, _ ->
+            object : Official115Engine {
+                private var hosting = false
+                override val lobbyOpen: Boolean get() = hosting
+                override fun start() { }
+                override fun openLobby(): Boolean {
+                    hosting = true
+                    return true
+                }
+                override fun connections(): List<Official115Connection> = records
+                override fun addAi(): Boolean {
+                    records = records + Official115Connection(
+                        Any(), null, 1, true, false, name = "AI - Hard", teamIndex = 1, pingMillis = -1, ai = true,
+                    )
+                    return true
+                }
+                override fun close() { hosting = false }
+            }
+        }
+        assertEquals(OperationResult.Accepted, adapter.load())
+        assertEquals(OperationResult.Accepted, adapter.openLobby())
+        val controller = adapter.snapshot().players.single().id
+        assertEquals(
+            OperationResult.Accepted,
+            adapter.assignController(RoomControllerAssignment(controller, adapter.report().generation)),
+        )
+        assertEquals(1, adapter.snapshot().players.size)
+
+        val request = LobbyRequest(RoomActor.Player(controller), adapter.report().generation, LobbyAction.AddAi)
+        assertEquals(OperationResult.Accepted, adapter.applyLobbyAction(request))
+        val after = adapter.snapshot()
+        assertEquals(2, after.players.size)
+        val ai = after.players.single { it.ai == true }
+        assertEquals(1, ai.slot)
+        assertEquals("AI - Hard", ai.name)
+        assertEquals(true, ai.connected)
+        assertEquals(LobbyTeam.Fixed(1), ai.team)
+
+        assertEquals(
+            OperationResult.Rejected(RejectReason.NOT_AUTHORIZED),
+            adapter.applyLobbyAction(LobbyRequest(RoomActor.Player(PlayerId("someone-else")), adapter.report().generation, LobbyAction.AddAi)),
+        )
+        assertEquals(
+            OperationResult.Rejected(RejectReason.STALE_GENERATION),
+            adapter.applyLobbyAction(LobbyRequest(RoomActor.Player(controller), MatchGeneration(9), LobbyAction.AddAi)),
+        )
+        assertEquals(OperationResult.Accepted, adapter.destroy())
+    }
+    @Test
+    fun `entering a match advances the generation and retires older requests`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        val human = Any()
+        val adapter = Official115Adapter(dir) { _, _ ->
+            object : Official115Engine {
+                private var hosting = false
+                override val lobbyOpen: Boolean get() = hosting
+                override fun start() { }
+                override fun openLobby(): Boolean {
+                    hosting = true
+                    return true
+                }
+                override fun connections(): List<Official115Connection> =
+                    listOf(Official115Connection(human, null, 0, true, true, name = "Alice"))
+                override fun startMatch(): Boolean = true
+                override fun close() { hosting = false }
+            }
+        }
+        assertEquals(OperationResult.Accepted, adapter.load())
+        assertEquals(OperationResult.Accepted, adapter.openLobby())
+        val controller = adapter.snapshot().players.single().id
+        assertEquals(
+            OperationResult.Accepted,
+            adapter.assignController(RoomControllerAssignment(controller, adapter.report().generation)),
+        )
+        assertEquals(MatchGeneration(0), adapter.report().generation)
+
+        assertEquals(
+            OperationResult.Accepted,
+            adapter.startMatchAsController(ControllerStartRequest(controller, MatchGeneration(0))),
+        )
+        assertEquals(MatchGeneration(1), adapter.report().generation)
+        assertEquals(1L, adapter.snapshot().players.single().generation.value)
+
+        // 旧代次的房间操作在开局后失效。
+        assertEquals(
+            OperationResult.Rejected(RejectReason.STALE_GENERATION),
+            adapter.applyLobbyAction(LobbyRequest(RoomActor.Player(controller), MatchGeneration(0), LobbyAction.AddAi)),
+        )
+        assertEquals(OperationResult.Accepted, adapter.destroy())
     }
 }

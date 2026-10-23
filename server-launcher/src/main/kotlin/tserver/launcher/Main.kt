@@ -106,6 +106,9 @@ private fun runSessionLoop(session: GameSession) {
         processed.startRequests.forEach {
             println("玩家 ${it.request.actor.value} 请求开局：${it.result.toChinese()}")
         }
+        processed.lobbyActions.forEach {
+            println("房间操作 ${it.request.action}：${it.result.toChinese()}")
+        }
         val phase = session.phase()
         if (phase != lastPhase) {
             println("服务器阶段：${phase.toChinese()}")

@@ -5,6 +5,7 @@ import tserver.game.EngineReport
 import tserver.game.GamePorts
 import tserver.game.HostLifecycle
 import tserver.game.LobbyAssignment
+import tserver.game.LobbyRequest
 import tserver.game.LockstepCommand
 import tserver.game.LockstepSubmitter
 import tserver.game.MatchGeneration
@@ -30,6 +31,8 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
     var controller: PlayerId? = null
     var rejectController: Boolean = false
     val pendingStartRequests: MutableList<ControllerStartRequest> = mutableListOf()
+    val pendingLobbyRequests: MutableList<LobbyRequest> = mutableListOf()
+    val lobbyActions: MutableList<LobbyRequest> = mutableListOf()
     val submitted: MutableList<LockstepCommand> = mutableListOf()
     val chats: MutableList<String> = mutableListOf()
 
@@ -111,6 +114,14 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
 
     override fun drainStartRequests(): List<ControllerStartRequest> = pendingStartRequests.toList().also {
         pendingStartRequests.clear()
+    }
+
+    override fun drainLobbyRequests(): List<LobbyRequest> =
+        pendingLobbyRequests.toList().also { pendingLobbyRequests.clear() }
+
+    override fun applyLobbyAction(request: LobbyRequest): OperationResult {
+        lobbyActions += request
+        return OperationResult.Accepted
     }
 
     override fun disconnect(player: PlayerId, generation: MatchGeneration): OperationResult =

@@ -22,6 +22,9 @@ internal interface Official115Engine : AutoCloseable {
     /** 官方 {@code j(String)} 系统聊天广播；只在已开房的服务端生效。 */
     fun sendChat(text: String): Boolean = false
 
+    /** 官方 {@code NetworkEngine.ap()}；成功与否由槽位差集判定，不看是否抛异常。 */
+    fun addAi(): Boolean = false
+
     fun connections(): List<Official115Connection> = emptyList()
     val lobbyOpen: Boolean get() = false
     val inMatch: Boolean get() = false
@@ -93,6 +96,10 @@ internal class Official115EngineRuntime(
     private val playerPingField = playerType.getField("W")
     // 单源（旧 Server PLAYER_SPECTATOR），联机实测确认前只做采样，不用它推断真人。
     private val playerSpectatorField = playerType.getField("w")
+    // 加 AI：官方 ap() 无参；槽位表（Player.c 数量、Player.k(int) 取玩家）用于结果确认。
+    private val addAiMethod = networkType.getMethod("ap")
+    private val playerAtMethod = playerType.getMethod("k", Int::class.javaPrimitiveType)
+    private val playerSlotCountField = playerType.getField("c")
     private val systemChatMethod = networkType.getMethod("j", String::class.java)
     private val serverFlagField = networkType.getField("C")
     private val connectionsField = networkType.getDeclaredField("aM").apply { check(trySetAccessible()) }
@@ -208,7 +215,32 @@ internal class Official115EngineRuntime(
                     spectator = player?.let { playerSpectatorField.getBoolean(it) } ?: false,
                 )
             }
+            appendAiSlots(result)
             result
+        }
+    }
+
+    /** AI 没有连接对象，身份用玩家对象本身；槽位表是唯一可靠来源。 */
+    private fun appendAiSlots(target: MutableList<Official115Connection>) {
+        val known = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Any, Boolean>())
+        target.forEach { record -> record.player?.let { known.add(it) } }
+        val slots = playerSlotCountField.getInt(null)
+        for (slot in 0 until slots) {
+            val player = runCatching { playerAtMethod.invoke(null, slot) }.getOrNull() ?: continue
+            if (player in known) continue
+            if (!aiPlayerClass.isInstance(player)) continue
+            target += Official115Connection(
+                connection = player,
+                player = player,
+                slot = slot,
+                connected = true,
+                remoteHuman = false,
+                name = runCatching { playerNameField.get(player) as? String }.getOrNull(),
+                teamIndex = runCatching { (playerTeamField.get(player) as? Number)?.toInt() }.getOrNull(),
+                pingMillis = -1,
+                ai = true,
+                spectator = false,
+            )
         }
     }
 
@@ -255,6 +287,28 @@ internal class Official115EngineRuntime(
             systemChatMethod.invoke(net, text)
             true
         }
+    }
+
+    /** 加一个 AI：只在已开房、未在开局中、且引擎是服务端时执行；结果用槽位差集确认。 */
+    override fun addAi(): Boolean = withLoader {
+        onGameThread {
+            if (!lobbyOpen || startPending) return@onGameThread false
+            val net = requireNotNull(network)
+            if (!serverFlagField.getBoolean(net)) return@onGameThread false
+            val before = aiSlots()
+            addAiMethod.invoke(net)
+            aiSlots().size > before.size
+        }
+    }
+
+    private fun aiSlots(): Set<Int> {
+        val slots = playerSlotCountField.getInt(null)
+        val result = LinkedHashSet<Int>()
+        for (slot in 0 until slots) {
+            val player = runCatching { playerAtMethod.invoke(null, slot) }.getOrNull() ?: continue
+            if (aiPlayerClass.isInstance(player)) result += slot
+        }
+        return result
     }
 
     override val lobbyOpen: Boolean
