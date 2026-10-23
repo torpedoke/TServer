@@ -167,6 +167,11 @@ class Official115Adapter internal constructor(
                             return false
                         }
                         Official115LobbySettings.isMapCommand(command) -> {
+                            if (Official115CommandText.isMapBrowserProbe(argument)) {
+                                // 代理房主切换 Type 也会清空地图名；该值不包含目标类型。
+                                LOG.info("未选择有效地图；自定义地图需通过服务端选图入口选择。")
+                                return false
+                            }
                             val selected = Official115MapCatalog.resolveSelection(mapEntries, argument)
                             if (selected !is Official115MapResolution.Found) {
                                 LOG.info("选图失败：地图不存在或名称有歧义：[$argument]")
@@ -326,7 +331,7 @@ class Official115Adapter internal constructor(
             generation = report.generation,
             tick = report.tick,
             players = players,
-            controller = controller,
+            controller = controller?.takeIf { id -> players.any { it.id == id && it.connected && it.remoteHuman } },
         )
     }
 
@@ -391,7 +396,9 @@ class Official115Adapter internal constructor(
         if (report().phase != EnginePhase.LOBBY) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         if (request.generation != generation) return OperationResult.Rejected(RejectReason.STALE_GENERATION)
         val actor = request.actor
-        if (actor !is RoomActor.Player || actor.id != controller) {
+        if (actor is RoomActor.Player && (actor.id != controller || snapshot().players.none {
+                it.id == actor.id && it.connected && it.remoteHuman
+            })) {
             return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
         }
         val action = request.action
@@ -409,7 +416,8 @@ class Official115Adapter internal constructor(
                     }
                     val entry = mapEntries.singleOrNull { it.selection() == selection }
                         ?: return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
-                    return if (engine?.selectMap(entry, controllerConnection) == true) OperationResult.Accepted
+                    val connection = if (actor == RoomActor.Server) null else controllerConnection
+                    return if (engine?.selectMap(entry, connection) == true) OperationResult.Accepted
                         else OperationResult.Rejected(RejectReason.INVALID_STATE)
                 }
                 val rules = Official115LobbySettings.rules(action.patch)

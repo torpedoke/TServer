@@ -391,8 +391,9 @@ internal class Official115EngineRuntime(
     /** 选图只改战役室状态；自定义地图发送及实际加载仍由官方开局流程完成。 */
     override fun selectMap(entry: Official115MapEntry, connection: Any?): Boolean = withLoader {
         onGameThread {
-            if (!lobbyOpen || startPending || simulationLoaded || connection == null ||
-                connection !== assignedController || !isOnline(connection) ||
+            // null 仅供适配器验证过的 RoomActor.Server；玩家请求必须携带有效房主连接。
+            if (!lobbyOpen || startPending || simulationLoaded ||
+                (connection != null && (connection !== assignedController || !isOnline(connection))) ||
                 entry.type == tserver.game.LobbyMapType.SAVED_GAME) return@onGameThread false
             val net = requireNotNull(network)
             if (!serverFlagField.getBoolean(net)) return@onGameThread false

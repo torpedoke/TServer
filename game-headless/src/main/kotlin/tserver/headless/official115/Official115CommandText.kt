@@ -30,4 +30,16 @@ internal object Official115CommandText {
         val space = normalized.indexOf(' ')
         return if (space < 0) "" else normalized.substring(space + 1).trim()
     }
+
+    /**
+     * 原版代理房主切换地图类型时会清空地图名，发送 null 占位。
+     * 占位不携带目标类型，不能推断为自定义地图，也不能作为真实地图选择。
+     */
+    fun isMapBrowserProbe(argument: String): Boolean {
+        val value = argument.trim()
+        if (value.isEmpty()) return true
+        val unwrapped = value.removePrefix("[").removeSuffix("]").trim()
+            .removeSurrounding("'", "'").removeSurrounding("\"", "\"").trim()
+        return unwrapped.equals("null", ignoreCase = true)
+    }
 }

@@ -36,4 +36,12 @@ class Official115CommandTextTest {
         assertEquals("start", Official115CommandText.name("-qc -start 2"))
         assertEquals("2", Official115CommandText.argument("-qc -start 2"))
     }
+
+    @Test
+    fun `vanilla map browser null placeholder is not a map selection`() {
+        for (raw in listOf("", "null", "['null']", "[ null ]", "[\"null\"]")) {
+            assertEquals(true, Official115CommandText.isMapBrowserProbe(raw), "raw=[$raw]")
+        }
+        assertEquals(false, Official115CommandText.isMapBrowserProbe("Custom Trial"))
+    }
 }

@@ -24,4 +24,43 @@ class SessionCommandsTest {
         assertEquals(CommandStatus.STALE, responses.last().status)
         commands.close()
     }
+
+    @Test
+    fun `server map selection uses catalog and room permission without guessing names`() {
+        val host = PlayerId("host")
+        val guest = PlayerId("guest")
+        val game = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            controller = host
+            players = listOf(host, guest).mapIndexed { slot, id ->
+                PlayerView(id, generation, slot, true, true, slot.toLong())
+            }
+            catalog = LobbyCatalog(generation, listOf(
+                LobbyMapOption(LobbyMapSelection(LobbyMapType.CUSTOM, LobbyMapId("a/Trial.tmx")), "Trial"),
+                LobbyMapOption(LobbyMapSelection(LobbyMapType.CUSTOM, LobbyMapId("b/Trial.tmx")), "Trial"),
+            ), emptyList())
+        }
+        val commands = SessionCommands(GameSession(game.ports()))
+        val replies = mutableListOf<CommandMessage>()
+        val console = CommandInvocation(CommandSource.Console, CommandScope(game.report().sessionId, game.generation),
+            CommandReply { replies += it })
+        fun execute(text: String, invocation: CommandInvocation = console): CommandMessage {
+            commands.dispatcher.submit(text, invocation)
+            commands.dispatcher.drain()
+            return replies.last()
+        }
+        assertEquals(CommandStatus.DENIED, execute("map list custom", console.copy(source = CommandSource.Player(guest))).status)
+        assertTrue(execute("map list custom").text.contains("a/Trial.tmx"))
+        assertEquals(CommandStatus.INVALID_ARGUMENT, execute("map set custom Trial").status)
+        assertEquals(CommandStatus.INVALID_ARGUMENT, execute("map set custom ../secret.tmx").status)
+        assertTrue(game.lobbyActions.isEmpty())
+        assertEquals(CommandStatus.SUCCESS, execute("map set custom a/Trial.tmx").status)
+        assertEquals(RoomActor.Server, game.lobbyActions.single().actor)
+        assertEquals(CommandStatus.SUCCESS, execute("map set custom b/Trial.tmx", console.copy(source = CommandSource.Player(host))).status)
+        assertEquals(RoomActor.Player(host), game.lobbyActions.last().actor)
+        game.phase = EnginePhase.IN_MATCH
+        assertEquals(CommandStatus.FAILED, execute("map set custom a/Trial.tmx").status)
+        assertEquals(2, game.lobbyActions.size)
+        commands.close()
+    }
 }

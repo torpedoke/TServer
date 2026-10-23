@@ -29,6 +29,8 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
     var submitCalls: Int = 0
     var players: List<PlayerView> = emptyList()
     var controller: PlayerId? = null
+    var catalog: tserver.game.LobbyCatalog? = null
+    override fun lobbyCatalog(): tserver.game.LobbyCatalog? = catalog
     var rejectController: Boolean = false
     val pendingStartRequests: MutableList<ControllerStartRequest> = mutableListOf()
     val pendingLobbyRequests: MutableList<LobbyRequest> = mutableListOf()

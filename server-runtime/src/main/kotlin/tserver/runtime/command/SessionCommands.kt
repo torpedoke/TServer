@@ -71,6 +71,7 @@ class SessionCommands(private val session: GameSession) : AutoCloseable {
                         "代次：${report.generation.value}；tick：${report.tick ?: "-"}")
             }
         })
+        registerMapCommands(registry, session)
     }
 
     override fun close() {

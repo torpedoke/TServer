@@ -448,7 +448,7 @@ class Official115AdapterTest {
                     return true
                 }
                 override fun selectMap(entry: Official115MapEntry, connection: Any?): Boolean {
-                    assertTrue(connection === human)
+                    assertTrue(connection == null || connection === human)
                     selected += entry
                     return true
                 }
@@ -494,6 +494,13 @@ class Official115AdapterTest {
         assertEquals(LobbyMapType.CUSTOM, (request.action as LobbyAction.UpdateSettings).patch.map!!.type)
         assertEquals(OperationResult.Accepted, adapter.applyLobbyAction(request))
         assertEquals("Custom Trial.tmx", selected.last().enginePath)
+        // 打开原版地图浏览器先发 null 占位，不应被当成地图名，也不应生成房间操作。
+        assertEquals(false, callbacks.chat(human, "Alice", "-qc -map ['null']"))
+        assertEquals(emptyList<LobbyRequest>(), adapter.drainLobbyRequests())
+        assertEquals(OperationResult.Accepted, adapter.applyLobbyAction(
+            LobbyRequest(RoomActor.Server, adapter.report().generation, LobbyAction.UpdateSettings(withMap)),
+        ))
+        assertEquals("maps/skirmish/x.tmx", selected.last().enginePath)
         val saved = LobbySettingsPatch(map = LobbyMapSelection(LobbyMapType.SAVED_GAME, LobbyMapId("save")))
         assertEquals(OperationResult.Rejected(RejectReason.UNSUPPORTED), adapter.applyLobbyAction(
             LobbyRequest(RoomActor.Player(controller), adapter.report().generation, LobbyAction.UpdateSettings(saved)),
