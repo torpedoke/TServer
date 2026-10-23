@@ -494,7 +494,7 @@ class Official115AdapterTest {
         assertEquals(LobbyMapType.CUSTOM, (request.action as LobbyAction.UpdateSettings).patch.map!!.type)
         assertEquals(OperationResult.Accepted, adapter.applyLobbyAction(request))
         assertEquals("Custom Trial.tmx", selected.last().enginePath)
-        // 打开原版地图浏览器先发 null 占位，不应被当成地图名，也不应生成房间操作。
+        // 代理房主切换类型可能发送 null，不应被当成地图名，也不生成房间操作。
         assertEquals(false, callbacks.chat(human, "Alice", "-qc -map ['null']"))
         assertEquals(emptyList<LobbyRequest>(), adapter.drainLobbyRequests())
         assertEquals(OperationResult.Accepted, adapter.applyLobbyAction(
@@ -507,5 +507,53 @@ class Official115AdapterTest {
         ))
         assertEquals(1, applied.size)
         assertEquals(OperationResult.Accepted, adapter.destroy())
+    }
+
+    @Test
+    fun `custom text uses trusted connection identities bounded queue and private replies`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        val human = Any()
+        var connected = true
+        lateinit var callbacks: Official115CallbackSink
+        val sent = mutableListOf<Pair<Any, String>>()
+        val adapter = Official115Adapter(dir, commandPrefixes = listOf(".", "..", "/")) { _, _ ->
+            object : Official115Engine {
+                private var hosting = false
+                override val lobbyOpen get() = hosting
+                override fun start() { }
+                override fun openLobby(): Boolean { hosting = true; return true }
+                override fun installCallbacks(sink: Official115CallbackSink) { callbacks = sink }
+                override fun connections() = listOf(Official115Connection(human, null, 0, connected, true))
+                override fun sendPrivateChat(connection: Any, text: String): Boolean {
+                    if (!connected || connection !== human) return false
+                    sent += connection to text
+                    return true
+                }
+                override fun sendChat(text: String): Boolean = error("不能广播命令回执")
+                override fun close() { hosting = false }
+            }
+        }
+        assertEquals(OperationResult.Accepted, adapter.load())
+        assertEquals(OperationResult.Accepted, adapter.openLobby())
+        val player = adapter.snapshot().players.single().id
+        assertTrue(callbacks.chat(human, "ignored", "start"))
+        assertTrue(adapter.drainStartRequests().isEmpty())
+        assertEquals(false, callbacks.chat(Any(), "spoofed", ".help"))
+        assertTrue(adapter.drainTextCommands().isEmpty())
+        assertEquals(false, callbacks.chat(human, "spoofed", "..help"))
+        val input = adapter.drainTextCommands().single()
+        assertEquals(player, input.player)
+        assertEquals("help", input.text)
+        repeat(20) { callbacks.chat(human, "ignored", "/status") }
+        assertEquals(8, adapter.drainTextCommands().size)
+        assertEquals(OperationResult.Accepted, adapter.sendPrivateChat(player, input.generation, "only you"))
+        assertEquals(listOf(human to "only you"), sent)
+        assertEquals(OperationResult.Rejected(RejectReason.STALE_GENERATION),
+            adapter.sendPrivateChat(player, MatchGeneration(99), "stale"))
+        connected = false
+        assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE),
+            adapter.sendPrivateChat(player, input.generation, "offline"))
+        assertEquals(1, sent.size)
+        adapter.destroy()
     }
 }

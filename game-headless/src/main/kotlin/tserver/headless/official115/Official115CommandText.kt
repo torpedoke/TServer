@@ -10,18 +10,22 @@ package tserver.headless.official115
 internal object Official115CommandText {
     private const val LOG_PREFIX = "[COMMAND]"
 
-    /** 去掉日志标记、`-qc` 与所有前导 `-`/`.`/`_`，得到不带前缀的命令文本。 */
+    /** 只接受原版 '-' 或日志兼容标记；自定义前缀由独立文字入口消费。 */
     fun normalize(raw: String?): String {
         var value = raw?.trim() ?: return ""
         if (value.regionMatches(0, LOG_PREFIX, 0, LOG_PREFIX.length, ignoreCase = true)) {
             value = value.substring(LOG_PREFIX.length).trim()
+        } else if (!value.startsWith("-")) {
+            return ""
         }
-        if (value.startsWith("-qc", ignoreCase = true)) value = value.substring(3).trim()
+        if (value.equals("-qc", true) || (value.startsWith("-qc", true) && value.getOrNull(3)?.isWhitespace() == true)) {
+            value = value.substring(3).trim()
+        }
         while (value.isNotEmpty() && value[0] in "-._") value = value.substring(1).trim()
         return value
     }
 
-    /** 命令名（小写）。空文本返回空串，调用方据此判定"不是命令"。 */
+    /** 命令名（小写）。普通聊天、空文本返回空串。 */
     fun name(raw: String?): String = normalize(raw).substringBefore(' ').lowercase()
 
     /** 命令参数（未做解析）；无参命令用它判定是否带了多余后缀。 */

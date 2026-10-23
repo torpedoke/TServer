@@ -38,7 +38,9 @@ private fun runServer(): Int {
     }
     val serverDir = ServerDirectory.resolve()
     serverDir?.let { ServerDirectory.prepare(it) }
-    val adapter = Official115Adapter(EngineDirectory.resolve(), publicInfoQueryEnabled, serverDir?.resolve("maps"))
+    val commandPrefixes = System.getenv("TSERVER_COMMAND_PREFIXES")?.split(',')?.map { it.trim() }
+        ?: listOf(".", "/")
+    val adapter = Official115Adapter(EngineDirectory.resolve(), publicInfoQueryEnabled, serverDir?.resolve("maps"), commandPrefixes)
     // 将适配器的能力接口交给游戏会话, 创建会话对象.
     val session = GameSession(adapter.ports())
     val shutdown = Thread({
@@ -115,6 +117,7 @@ private fun runSessionLoop(
     while (session.phase() != EnginePhase.DESTROYED) {
         val processed = session.processPendingRoomRequests()
         updateScope()
+        session.drainTextCommands().forEach(commands::submitPlayer)
         repeat(8) {
             val line = console.poll() ?: return@repeat
             commands.dispatcher.submit(line.text, tserver.runtime.command.CommandInvocation(

@@ -42,13 +42,15 @@ import java.util.concurrent.ArrayBlockingQueue
 class Official115Adapter internal constructor(
     private val gameDir: Path?,
     private val customMapsDir: Path? = null,
+    commandPrefixes: List<String> = listOf(".", "/"),
     private val createEngine: (Official115ClassLoader, Official115Bindings) -> Official115Engine,
 ) :
     //主机生命周期    // 观察匹配
     HostLifecycle, MatchObservation,
     // 锁步提交器      // 房间控制
     LockstepSubmitter, RoomControl {
-    constructor(gameDir: Path? = null, publicInfoQueryEnabled: Boolean = false, customMapsDir: Path? = null) : this(gameDir, customMapsDir, { loader, checked ->
+    constructor(gameDir: Path? = null, publicInfoQueryEnabled: Boolean = false, customMapsDir: Path? = null,
+        commandPrefixes: List<String> = listOf(".", "/")) : this(gameDir, customMapsDir, commandPrefixes, { loader, checked ->
         Official115EngineRuntime(loader, checked, requireNotNull(gameDir).toAbsolutePath().normalize(), publicInfoQueryEnabled, customMapsDir)
     })
 
@@ -71,6 +73,13 @@ class Official115Adapter internal constructor(
     private var ready = false
     private val startRequests = ArrayBlockingQueue<ControllerStartRequest>(32)
     private val lobbyRequests = ArrayBlockingQueue<LobbyRequest>(32)
+    private val textCommands = ArrayBlockingQueue<tserver.game.PlayerTextCommand>(64)
+    private val chatPrefixes = commandPrefixes.distinct().sortedByDescending { it.length }.also { prefixes ->
+        require(prefixes.all { prefix -> prefix.isNotBlank() && prefix.length <= 8 &&
+            prefix.first() !in "-[" && prefix.none { it.isWhitespace() || it.isISOControl() } }) {
+            "聊天命令前缀无效，- 与 [ 保留给原版兼容入口"
+        }
+    }
     @Volatile
     private var mapEntries: List<Official115MapEntry> = emptyList()
     private val identities = IdentityHashMap<Any, PlayerIdentity>()
@@ -135,6 +144,19 @@ class Official115Adapter internal constructor(
                 override fun chat(connection: Any?, first: String?, second: String?): Boolean {
                     // 官方 ad 的调用点：ac.a(connection, player.v, message)；第一个字符串是玩家名。
                     if (SAMPLING) println("[采样/聊天] name=[$first] text=[$second]")
+                    val prefix = second?.let { text -> chatPrefixes.firstOrNull { text.startsWith(it) } }
+                    if (prefix != null) {
+                        // 这里只入队，不能从网络回调等待游戏线程；身份不从昵称或文本推断。
+                        val text = second.substring(prefix.length).trim()
+                        if (text.length <= 1024) synchronized(textCommands) {
+                            offerLobby(connection) { identity ->
+                                if (textCommands.count { it.player == identity.id } < 8) {
+                                    textCommands.offer(tserver.game.PlayerTextCommand(identity.id, SESSION, identity.generation, text))
+                                }
+                            }
+                        }
+                        return false
+                    }
                     val command = Official115CommandText.name(second)
                     if (command.isEmpty()) return true
                     val argument = Official115CommandText.argument(second)
@@ -277,6 +299,7 @@ class Official115Adapter internal constructor(
         ready = false
         startRequests.clear()
         lobbyRequests.clear()
+        textCommands.clear()
         engine?.let { runtime -> requireNotNull(initialization).call { runtime.close() } }
         engine = null
         // 官方线程与初始化线程都退出后，才能关闭类加载器。
@@ -336,6 +359,22 @@ class Official115Adapter internal constructor(
     }
 
     override fun submit(command: LockstepCommand): Submission = Submission.Rejected(reason())
+
+    override fun drainTextCommands(): List<tserver.game.PlayerTextCommand> =
+        ArrayList<tserver.game.PlayerTextCommand>().also { textCommands.drainTo(it) }
+
+    override fun sendPrivateChat(player: PlayerId, generation: MatchGeneration, text: String): OperationResult {
+        if (destroyed) return OperationResult.Rejected(RejectReason.DESTROYED)
+        if (generation != this.generation) return OperationResult.Rejected(RejectReason.STALE_GENERATION)
+        if (text.isBlank() || text.length > 240 || text.any { it.isISOControl() }) {
+            return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+        }
+        val connection = synchronized(identities) {
+            identities.entries.firstOrNull { it.value.id == player && it.value.generation == generation }?.key
+        } ?: return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+        return if (engine?.sendPrivateChat(connection, text) == true) OperationResult.Accepted
+            else OperationResult.Rejected(RejectReason.INVALID_STATE)
+    }
 
     /** 系统聊天广播；未开房、已销毁或引擎不是服务端时明确拒绝，不假装成功。 */
     override fun sendChat(text: String): OperationResult {

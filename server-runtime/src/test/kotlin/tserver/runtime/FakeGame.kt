@@ -37,6 +37,14 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
     val lobbyActions: MutableList<LobbyRequest> = mutableListOf()
     val submitted: MutableList<LockstepCommand> = mutableListOf()
     val chats: MutableList<String> = mutableListOf()
+    val privateChats: MutableList<Pair<PlayerId, String>> = mutableListOf()
+    override fun sendPrivateChat(player: PlayerId, generation: MatchGeneration, text: String): OperationResult {
+        if (generation != this.generation || players.none { it.id == player && it.connected }) {
+            return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+        }
+        privateChats += player to text
+        return OperationResult.Accepted
+    }
 
     fun ports(): GamePorts = GamePorts(this, this, this, this)
 

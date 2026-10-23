@@ -21,6 +21,7 @@ internal interface Official115Engine : AutoCloseable {
 
     /** 官方 {@code j(String)} 系统聊天广播；只在已开房的服务端生效。 */
     fun sendChat(text: String): Boolean = false
+    fun sendPrivateChat(connection: Any, text: String): Boolean = false
 
     /** 官方 {@code NetworkEngine.ap()}；成功与否由槽位差集判定，不看是否抛异常。 */
     fun addAi(): Boolean = false
@@ -106,6 +107,9 @@ internal class Official115EngineRuntime(
     private val playerAtMethod = playerType.getMethod("k", Int::class.javaPrimitiveType)
     private val playerSlotCountField = playerType.getField("c")
     private val systemChatMethod = networkType.getMethod("j", String::class.java)
+    // 官方五参方法的最后一个连接参数指定单播目标；绝不传 null。
+    private val privateChatMethod = networkType.getMethod("a", connectionType, playerType,
+        String::class.java, String::class.java, connectionType)
     private val serverFlagField = networkType.getField("C")
     // 房间规则采样：room 对象经 NetworkEngine.ay 取得；加入中开关与单位上限在 NetworkEngine 上。
     private val roomField = networkType.getField("ay")
@@ -356,6 +360,15 @@ internal class Official115EngineRuntime(
             val net = requireNotNull(network)
             if (!serverFlagField.getBoolean(net)) return@onGameThread false
             systemChatMethod.invoke(net, text)
+            true
+        }
+    }
+
+    override fun sendPrivateChat(connection: Any, text: String): Boolean = withLoader {
+        onGameThread {
+            val net = network ?: return@onGameThread false
+            if (!serverFlagField.getBoolean(net) || !isOnline(connection)) return@onGameThread false
+            privateChatMethod.invoke(net, null, null, "SERVER", text, connection)
             true
         }
     }

@@ -63,4 +63,28 @@ class SessionCommandsTest {
         assertEquals(2, game.lobbyActions.size)
         commands.close()
     }
+
+    @Test
+    fun `player command replies are directed and never broadcast or sent to next generation`() {
+        val id = PlayerId("player")
+        val game = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            players = listOf(PlayerView(id, generation, 0, true, true, 0))
+        }
+        val commands = SessionCommands(GameSession(game.ports()))
+        val input = PlayerTextCommand(id, game.report().sessionId, game.generation, "help")
+        commands.submitPlayer(input)
+        commands.dispatcher.drain()
+        assertTrue(game.privateChats.isNotEmpty())
+        assertTrue(game.privateChats.all { it.first == id && it.second.length <= 240 })
+        assertTrue(game.privateChats.none { it.second.startsWith("map set") })
+        assertTrue(game.chats.isEmpty())
+        val count = game.privateChats.size
+        game.generation = MatchGeneration(2)
+        commands.submitPlayer(input)
+        commands.dispatcher.drain()
+        assertEquals(count, game.privateChats.size)
+        assertTrue(game.chats.isEmpty())
+        commands.close()
+    }
 }

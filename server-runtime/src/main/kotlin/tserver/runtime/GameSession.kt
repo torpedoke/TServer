@@ -46,6 +46,13 @@ class GameSession(
 
     fun lobbyCatalog(): LobbyCatalog? = ports.observation.lobbyCatalog()
 
+    fun drainTextCommands(): List<tserver.game.PlayerTextCommand> = ports.room.drainTextCommands()
+
+    fun sendPrivateChat(player: PlayerId, generation: MatchGeneration, text: String): OperationResult {
+        if (report().generation != generation) return OperationResult.Rejected(RejectReason.STALE_GENERATION)
+        return ports.room.sendPrivateChat(player, generation, text)
+    }
+
     fun load(): OperationResult = ports.lifecycle.load()
 
     /** 服务端 API 入口，不替代原版默认命令链。来源身份由入口认证层建立。 */

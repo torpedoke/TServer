@@ -31,6 +31,22 @@ class SessionCommands(private val session: GameSession) : AutoCloseable {
     }
     val dispatcher = CommandDispatcher(registry, permissions, guard, CommandRateLimit())
 
+    fun submitPlayer(input: tserver.game.PlayerTextCommand): CommandMessage = dispatcher.submit(input.text,
+        CommandInvocation(CommandSource.Player(input.player), CommandScope(input.sessionId, input.generation),
+            CommandReply { message ->
+                // 限制回执总量并按官方聊天长度分段。目标失效即停止，不转广播。
+                val lines = message.text.lineSequence().take(8).flatMap { line ->
+                    line.codePoints().toArray().toList().chunked(180).asSequence().map {
+                        String(it.toIntArray(), 0, it.size)
+                    }
+                }.take(12)
+                for (line in lines) {
+                    if (line.isNotBlank() && session.sendPrivateChat(input.player, input.generation, line)
+                            is tserver.game.OperationResult.Rejected) break
+                }
+            },
+        ))
+
     init {
         registry.register("tserver", command("help") {
             text = "命令帮助"
