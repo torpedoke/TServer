@@ -132,28 +132,60 @@ class Official115Adapter internal constructor(
                     // 官方 ad 的调用点：ac.a(connection, player.v, message)；第一个字符串是玩家名。
                     if (SAMPLING) println("[采样/聊天] name=[$first] text=[$second]")
                     val command = Official115CommandText.name(second)
-                    if (command != "start" && command != "addai") return true
-                    // 这两条都是无参命令：带后缀的写法不执行，但仍消费掉，避免官方再处理。
-                    if (Official115CommandText.argument(second).isNotEmpty()) {
-                        LOG.info("命令参数无效，已忽略：[$second]")
-                        return false
-                    }
-                    val identity = synchronized(identities) { identities[connection] }
-                    if (identity != null) {
-                        if (command == "start") {
-                            startRequests.offer(ControllerStartRequest(identity.id, identity.generation))
-                        } else {
-                            lobbyRequests.offer(
-                                LobbyRequest(
-                                    actor = RoomActor.Player(identity.id),
-                                    generation = identity.generation,
-                                    action = LobbyAction.AddAi,
-                                ),
-                            )
+                    if (command.isEmpty()) return true
+                    val argument = Official115CommandText.argument(second)
+                    when {
+                        command == "start" -> {
+                            if (argument.isNotEmpty()) {
+                                LOG.info("开局命令不接受参数，已忽略：[$second]")
+                                return false
+                            }
+                            offerLobby(connection) { identity ->
+                                startRequests.offer(ControllerStartRequest(identity.id, identity.generation))
+                            }
+                            // 授权、过期代次与未知连接都消费，避免第二个钩子重复执行同一请求。
+                            return false
                         }
+                        command == "addai" -> {
+                            if (argument.isNotEmpty()) {
+                                LOG.info("加 AI 命令不接受参数，已忽略：[$second]")
+                                return false
+                            }
+                            offerLobby(connection) { identity ->
+                                lobbyRequests.offer(
+                                    LobbyRequest(
+                                        actor = RoomActor.Player(identity.id),
+                                        generation = identity.generation,
+                                        action = LobbyAction.AddAi,
+                                    ),
+                                )
+                            }
+                            return false
+                        }
+                        Official115LobbySettings.isMapCommand(command) -> {
+                            // 地图要做标题→三处路径的翻译，需要先接目录；这一刀明确拒绝，不静默丢弃。
+                            LOG.info("地图命令尚未接入，已忽略：[$second]")
+                            return false
+                        }
+                        command in Official115LobbySettings.RULE_COMMANDS -> {
+                            val patch = Official115LobbySettings.patch(command, argument)
+                            if (patch == null) {
+                                LOG.info("房间规则参数无效，已忽略：[$second]")
+                                return false
+                            }
+                            offerLobby(connection) { identity ->
+                                lobbyRequests.offer(
+                                    LobbyRequest(
+                                        actor = RoomActor.Player(identity.id),
+                                        generation = identity.generation,
+                                        action = LobbyAction.UpdateSettings(patch),
+                                    ),
+                                )
+                            }
+                            return false
+                        }
+                        else -> return true
                     }
-                    // 授权、过期代次与未知连接都消费，避免第二个钩子重复执行同一请求。
-                    return false
                 }
                 override fun startSucceeded() { pendingStart = true }
             })
@@ -349,13 +381,29 @@ class Official115Adapter internal constructor(
         if (actor !is RoomActor.Player || actor.id != controller) {
             return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
         }
-        return when (request.action) {
+        val action = request.action
+        return when (action) {
             LobbyAction.AddAi ->
                 if (engine?.addAi() == true) OperationResult.Accepted
                 else OperationResult.Rejected(RejectReason.INVALID_STATE)
 
+            is LobbyAction.UpdateSettings -> {
+                // 地图需要目录翻译，规则表里没有它；带了地图选择就明确拒绝。
+                if (action.patch.map != null) return OperationResult.Rejected(RejectReason.UNSUPPORTED)
+                val rules = Official115LobbySettings.rules(action.patch)
+                if (rules.isEmpty()) return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+                if (engine?.applyRoomRules(rules) == true) OperationResult.Accepted
+                else OperationResult.Rejected(RejectReason.INVALID_STATE)
+            }
+
             else -> OperationResult.Rejected(RejectReason.UNSUPPORTED)
         }
+    }
+
+    /** 回调只入队：身份、代次与权限校验留给房间编排线程与游戏线程。 */
+    private inline fun offerLobby(connection: Any?, enqueue: (PlayerIdentity) -> Unit) {
+        val identity = synchronized(identities) { identities[connection] } ?: return
+        enqueue(identity)
     }
 
     override fun drainLobbyRequests(): List<LobbyRequest> {

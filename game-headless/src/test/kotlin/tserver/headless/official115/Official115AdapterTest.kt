@@ -8,6 +8,10 @@ import org.junit.jupiter.api.io.TempDir
 import tserver.game.ControllerStartRequest
 import tserver.game.EnginePhase
 import tserver.game.LobbyAction
+import tserver.game.LobbyMapId
+import tserver.game.LobbyMapSelection
+import tserver.game.LobbyMapType
+import tserver.game.LobbySettingsPatch
 import tserver.game.LobbyRequest
 import tserver.game.RoomActor
 import tserver.game.RoomControllerAssignment
@@ -414,6 +418,59 @@ class Official115AdapterTest {
             OperationResult.Rejected(RejectReason.STALE_GENERATION),
             adapter.applyLobbyAction(LobbyRequest(RoomActor.Player(controller), MatchGeneration(0), LobbyAction.AddAi)),
         )
+        assertEquals(OperationResult.Accepted, adapter.destroy())
+    }
+    @Test
+    fun `room rule commands reach the engine and map stays unsupported`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        val human = Any()
+        val applied = mutableListOf<Map<String, String>>()
+        val adapter = Official115Adapter(dir) { _, _ ->
+            object : Official115Engine {
+                private var hosting = false
+                override val lobbyOpen: Boolean get() = hosting
+                override fun start() { }
+                override fun openLobby(): Boolean {
+                    hosting = true
+                    return true
+                }
+                override fun connections(): List<Official115Connection> =
+                    listOf(Official115Connection(human, null, 0, true, true, name = "Alice"))
+                override fun applyRoomRules(rules: Map<String, String>): Boolean {
+                    applied += rules
+                    return true
+                }
+                override fun close() { hosting = false }
+            }
+        }
+        assertEquals(OperationResult.Accepted, adapter.load())
+        assertEquals(OperationResult.Accepted, adapter.openLobby())
+        val controller = adapter.snapshot().players.single().id
+        assertEquals(
+            OperationResult.Accepted,
+            adapter.assignController(RoomControllerAssignment(controller, adapter.report().generation)),
+        )
+
+        val noNukes = Official115LobbySettings.patch("nukes", "false")!!
+        assertEquals(
+            OperationResult.Accepted,
+            adapter.applyLobbyAction(
+                LobbyRequest(RoomActor.Player(controller), adapter.report().generation, LobbyAction.UpdateSettings(noNukes)),
+            ),
+        )
+        assertEquals(mapOf("no_nukes" to "true"), applied.single())
+
+        // 地图在这一刀明确拒绝，不进引擎。
+        val withMap = LobbySettingsPatch(
+            map = LobbyMapSelection(LobbyMapType.SKIRMISH, LobbyMapId("maps/skirmish/x.tmx")),
+        )
+        assertEquals(
+            OperationResult.Rejected(RejectReason.UNSUPPORTED),
+            adapter.applyLobbyAction(
+                LobbyRequest(RoomActor.Player(controller), adapter.report().generation, LobbyAction.UpdateSettings(withMap)),
+            ),
+        )
+        assertEquals(1, applied.size)
         assertEquals(OperationResult.Accepted, adapter.destroy())
     }
 }

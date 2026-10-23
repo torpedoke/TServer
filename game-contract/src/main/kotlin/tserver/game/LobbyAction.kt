@@ -16,9 +16,13 @@ enum class AiDifficulty { VERY_EASY, EASY, NORMAL, HARD, VERY_HARD, IMPOSSIBLE }
 enum class FogMode { NONE, BASIC, LINE_OF_SIGHT }
 
 sealed interface StartingCredits {
+    /** 引擎默认档位；具体金额由客户端按档位显示，不由服务端换算。 */
     data object Default : StartingCredits
-    /** 实际金额；0 是零资金，不是原版的默认档位编号。 */
-    data class Amount(val credits: Int) : StartingCredits
+    /**
+     * 官方 0..8 预设档位索引。**不是现金金额**：官方规则字段存的就是档位，
+     * 客户端发来的金额（如 200000）由适配器按档位表翻译，未知金额直接拒绝。
+     */
+    data class Preset(val index: Int) : StartingCredits
 }
 
 sealed interface LobbyTeam {

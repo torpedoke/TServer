@@ -273,4 +273,27 @@ private fun installLogMirror() {
         }
     }
     System.setOut(java.io.PrintStream(tee, true, java.nio.charset.StandardCharsets.UTF_8))
+    // 官方引擎与我们自己的 java.util.logging 都写 System.err，同样要镜像，否则日志缺半截。
+    val consoleErr = System.err
+    val errTee = object : java.io.OutputStream() {
+        override fun write(b: Int) {
+            consoleErr.write(b)
+            mirror.write(b)
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            consoleErr.write(b, off, len)
+            mirror.write(b, off, len)
+        }
+
+        override fun flush() {
+            consoleErr.flush()
+            mirror.flush()
+        }
+
+        override fun close() {
+            flush()
+        }
+    }
+    System.setErr(java.io.PrintStream(errTee, true, java.nio.charset.StandardCharsets.UTF_8))
 }

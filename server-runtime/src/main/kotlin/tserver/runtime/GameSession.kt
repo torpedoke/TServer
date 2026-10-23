@@ -94,7 +94,7 @@ class GameSession(
             this != LobbySettingsPatch() &&
                 (selectedMap == null || selectedMap.id.value.isNotBlank()) &&
                 (units == null || units.value.isNotBlank()) &&
-                (credits !is StartingCredits.Amount || credits.credits >= 0) &&
+                (credits !is StartingCredits.Preset || credits.index in 0..8) &&
                 (income == null || income.isFinite() && income > 0f)
         }
         is LobbyAction.MovePlayer -> when (val position = action.position) {

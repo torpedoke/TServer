@@ -25,6 +25,9 @@ internal interface Official115Engine : AutoCloseable {
     /** 官方 {@code NetworkEngine.ap()}；成功与否由槽位差集判定，不看是否抛异常。 */
     fun addAi(): Boolean = false
 
+    /** 按稳定键名批量写房间规则，写后回读确认；成功后回播 SERVER_INFO + TEAM_LIST。 */
+    fun applyRoomRules(rules: Map<String, String>): Boolean = false
+
     fun connections(): List<Official115Connection> = emptyList()
     val lobbyOpen: Boolean get() = false
     val inMatch: Boolean get() = false
@@ -102,6 +105,29 @@ internal class Official115EngineRuntime(
     private val playerSlotCountField = playerType.getField("c")
     private val systemChatMethod = networkType.getMethod("j", String::class.java)
     private val serverFlagField = networkType.getField("C")
+    // 房间规则采样：room 对象经 NetworkEngine.ay 取得；加入中开关与单位上限在 NetworkEngine 上。
+    private val roomField = networkType.getField("ay")
+    private val allowJoinInProgressField = networkType.getField("s")
+    private val unitCapField = networkType.getField("ax")
+    private val lastRuleSignature = java.util.concurrent.atomic.AtomicReference("")
+    // 房间规则键名 → 官方字段。room 上的规则由 NetworkEngine.ay 指向；两项直接挂在 NetworkEngine。
+    private val roomRuleFields = mapOf(
+        "starting_credits" to "c",
+        "fog" to "d",
+        "revealed_map" to "e",
+        "ai_difficulty" to "f",
+        "starting_units" to "g",
+        "income_multiplier" to "h",
+        "no_nukes" to "i",
+        "displayed_cost_as_resource_cost" to "k",
+        "shared_control" to "l",
+        "team_lock" to "m",
+        "fixed_ally_teams" to "n",
+        "allow_spectators" to "o",
+        "room_lock" to "p",
+        "random_seed" to "q",
+    )
+    private val networkRuleFields = mapOf("allow_join_in_progress" to "s", "unit_cap" to "ax")
     private val connectionsField = networkType.getDeclaredField("aM").apply { check(trySetAccessible()) }
     private val playerField = connectionType.getField("z")
     private val connectedField = connectionType.getField("p")
@@ -216,9 +242,43 @@ internal class Official115EngineRuntime(
                 )
             }
             appendAiSlots(result)
+            sampleRoomRules(net)
             result
         }
     }
+
+    /**
+     * 临时采样：把官方房间规则对象的原始值打出来，用来确认客户端改 Game Options 时
+     * 服务端这份状态到底有没有变化。只在变化时输出，确认后删除。
+     */
+    private fun sampleRoomRules(net: Any) {
+        if (!sampling) return
+        val room = runCatching { roomField.get(net) }.getOrNull() ?: return
+        val names = listOf("a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q")
+        val values = names.mapNotNull { name ->
+            readMember(room, name)?.let { "$name=$it" }
+        } + listOf(
+            "allowJoinInProgress=" + runCatching { allowJoinInProgressField.getBoolean(net) }.getOrNull(),
+            "unitCap=" + runCatching { unitCapField.getInt(net) }.getOrNull(),
+        )
+        val signature = values.joinToString(" ")
+        if (lastRuleSignature.getAndSet(signature) != signature) println("[规则采样] $signature")
+    }
+
+    private fun readMember(target: Any, name: String): Any? = runCatching {
+        target.javaClass.getField(name).get(target)
+}.recoverCatching {
+    var type: Class<*>? = target.javaClass
+    while (type != null) {
+        val declared = type.declaredFields.firstOrNull { it.name == name }
+        if (declared != null) {
+            declared.isAccessible = true
+            return@recoverCatching declared.get(target)
+        }
+        type = type.superclass
+    }
+    null
+}.getOrNull()
 
     /** AI 没有连接对象，身份用玩家对象本身；槽位表是唯一可靠来源。 */
     private fun appendAiSlots(target: MutableList<Official115Connection>) {
@@ -298,6 +358,58 @@ internal class Official115EngineRuntime(
             val before = aiSlots()
             addAiMethod.invoke(net)
             aiSlots().size > before.size
+        }
+    }
+
+    /** 批量写房间规则：逐项写 + 回读确认，全部成功后按 SERVER_INFO → TEAM_LIST 回播一次。 */
+    override fun applyRoomRules(rules: Map<String, String>): Boolean = withLoader {
+        onGameThread {
+            if (rules.isEmpty() || !lobbyOpen || startPending) return@onGameThread false
+            val net = requireNotNull(network)
+            if (!serverFlagField.getBoolean(net)) return@onGameThread false
+            val room = runCatching { roomField.get(net) }.getOrNull()
+            val applied = rules.all { (key, value) -> writeRoomRule(room, net, key, value) }
+            if (!applied) return@onGameThread false
+            // 先 SERVER_INFO 再 TEAM_LIST：客户端的地图预览与规则面板都靠这两个包刷新。
+            broadcastServerInfo.invoke(net)
+            broadcastTeamList.invoke(net)
+            true
+        }
+    }
+
+    private fun writeRoomRule(room: Any?, net: Any, key: String, value: String): Boolean {
+        val roomFieldName = roomRuleFields[key]
+        val netFieldName = networkRuleFields[key]
+        val target: Any
+        val fieldName: String
+        when {
+            roomFieldName != null && room != null -> { target = room; fieldName = roomFieldName }
+            netFieldName != null -> { target = net; fieldName = netFieldName }
+            else -> return false
+        }
+        // 写后回读：不接受"设置没报错"这种自证。
+        return try {
+            val field = target.javaClass.getField(fieldName)
+            when (field.type) {
+                Boolean::class.javaPrimitiveType -> {
+                    val parsed = value.toBooleanStrictOrNull() ?: return false
+                    field.setBoolean(target, parsed)
+                    field.getBoolean(target) == parsed
+                }
+                Int::class.javaPrimitiveType -> {
+                    val parsed = value.toIntOrNull() ?: return false
+                    field.setInt(target, parsed)
+                    field.getInt(target) == parsed
+                }
+                Float::class.javaPrimitiveType -> {
+                    val parsed = value.toFloatOrNull() ?: return false
+                    field.setFloat(target, parsed)
+                    field.getFloat(target) == parsed
+                }
+                else -> false
+            }
+        } catch (error: Exception) {
+            false
         }
     }
 
