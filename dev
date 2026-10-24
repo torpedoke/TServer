@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+GRADLEW="$ROOT_DIR/gradlew"
+RUNNER="$ROOT_DIR/scripts/tserver-dev.ps1"
+
+usage() {
+  cat <<'EOF'
+用法：
+  ./dev build   停止开发服，构建并更新 dist/dev/tserver（可追加 Gradle 参数）
+  ./dev run     停止旧实例后启动 dist/dev/tserver
+  ./dev dev     停止开发服，构建后启动
+EOF
+}
+
+build_dev() {
+  cd "$ROOT_DIR"
+  control_dev -StopOnly
+  bash "$GRADLEW" --console=plain devDistribution "${@:2}"
+}
+
+control_dev() {
+  cd "$ROOT_DIR"
+  if command -v pwsh.exe >/dev/null 2>&1; then
+    pwsh.exe -NoProfile -ExecutionPolicy Bypass -File "$RUNNER" "$@"
+  else
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$RUNNER" "$@"
+  fi
+}
+
+case "${1:-}" in
+  build)
+    build_dev "$@"
+    ;;
+  run)
+    control_dev
+    ;;
+  dev)
+    build_dev "$@"
+    control_dev -StartOnly
+    ;;
+  -h|--help)
+    usage
+    ;;
+  "")
+    usage
+    exit 0
+    ;;
+  *)
+    echo "未知命令：$1" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
