@@ -90,8 +90,18 @@ class GameSession(
             is LobbyAction.SetTeam -> action.player
             else -> null
         }
-        if (target != null && snapshot.players.none { it.id == target && it.generation == request.generation }) {
+        if (target != null && snapshot.players.none {
+                it.id == target && it.generation == request.generation && it.connected
+            }) {
             return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+        }
+        val expectedSlot = when (val action = request.action) {
+            is LobbyAction.MovePlayer -> action.expectedSlot
+            is LobbyAction.SetTeam -> action.expectedSlot
+            else -> null
+        }
+        if (expectedSlot != null && snapshot.players.none { it.id == target && it.slot == expectedSlot }) {
+            return OperationResult.Rejected(RejectReason.INVALID_STATE)
         }
         // 锁定规则、目录成员资格、槽位容量和官方参数映射在适配器执行时再次检查。
         return ports.room.applyLobbyAction(request)
@@ -109,15 +119,18 @@ class GameSession(
                 (credits !is StartingCredits.Preset || credits.index in 0..8) &&
                 (income == null || income.isFinite() && income > 0f)
         }
-        is LobbyAction.MovePlayer -> when (val position = action.position) {
+        is LobbyAction.MovePlayer -> (action.expectedSlot?.let { it >= 0 } ?: true) &&
+            (action.team?.let(::validLobbyTeam) ?: true) && when (val position = action.position) {
             is LobbyPosition.Slot -> position.index >= 0
             LobbyPosition.Spectator -> true
         }
-        is LobbyAction.SetTeam -> when (val team = action.team) {
-            is LobbyTeam.Fixed -> team.index >= 0
-            LobbyTeam.Auto -> true
-        }
+        is LobbyAction.SetTeam -> (action.expectedSlot?.let { it >= 0 } ?: true) && validLobbyTeam(action.team)
         LobbyAction.AddAi, is LobbyAction.RemovePlayer -> true
+    }
+
+    private fun validLobbyTeam(team: LobbyTeam): Boolean = when (team) {
+        is LobbyTeam.Fixed -> team.index in 0..99
+        LobbyTeam.Auto -> true
     }
 
     /** 由唯一会话循环驱动；网络回调只入队，不能同步调用本方法。 */

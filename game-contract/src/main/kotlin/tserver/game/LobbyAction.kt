@@ -54,8 +54,10 @@ sealed interface LobbyAction {
     data object AddAi : LobbyAction
     /** 目标是当前名册中的玩家或 AI；真人断开和 AI 清理交给官方执行器。 */
     data class RemovePlayer(val player: PlayerId) : LobbyAction
-    data class MovePlayer(val player: PlayerId, val position: LobbyPosition) : LobbyAction
-    data class SetTeam(val player: PlayerId, val team: LobbyTeam) : LobbyAction
+    /** team=null 保留现有队伍；expectedSlot 是可选的旧位置前置条件，防止排队期间目标已换位。 */
+    data class MovePlayer(val player: PlayerId, val position: LobbyPosition,
+        val team: LobbyTeam? = null, val expectedSlot: Int? = null) : LobbyAction
+    data class SetTeam(val player: PlayerId, val team: LobbyTeam, val expectedSlot: Int? = null) : LobbyAction
 }
 
 /** 内部可信上下文，不是允许 HTTP、插件或聊天文本自行认领的角色字段。 */

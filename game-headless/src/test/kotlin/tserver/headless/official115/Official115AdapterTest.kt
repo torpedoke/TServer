@@ -34,6 +34,79 @@ import java.util.jar.JarEntry
 
 class Official115AdapterTest {
     @Test
+    fun `member management captures targets checks controller and rejects moved or reconnected targets`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        val host = Any()
+        val guest = Any()
+        var records = listOf(
+            Official115Connection(host, Any(), 0, true, true),
+            Official115Connection(guest, Any(), 1, true, true),
+        )
+        lateinit var callback: Official115CallbackSink
+        val applied = mutableListOf<Official115Connection>()
+        val actors = mutableListOf<Any?>()
+        val adapter = Official115Adapter(dir) { _, _ ->
+            object : Official115Engine {
+                private var hosting = false
+                override val lobbyOpen get() = hosting
+                override fun start() {}
+                override fun openLobby(): Boolean { hosting = true; return true }
+                override fun installCallbacks(sink: Official115CallbackSink) { callback = sink }
+                override fun connections() = records
+                override fun assignController(connection: Any?) = true
+                override fun updateMember(target: Official115Connection, actor: Any?, position: tserver.game.LobbyPosition?,
+                    team: LobbyTeam?): OperationResult {
+                    applied += target
+                    actors += actor
+                    return OperationResult.Accepted
+                }
+                override fun close() { hosting = false }
+            }
+        }
+        try {
+            assertEquals(OperationResult.Accepted, adapter.load())
+            assertEquals(OperationResult.Accepted, adapter.openLobby())
+            val roster = adapter.snapshot()
+            val hostId = roster.players.single { it.slot == 0 }.id
+            val guestId = roster.players.single { it.slot == 1 }.id
+            assertEquals(OperationResult.Accepted, adapter.assignController(RoomControllerAssignment(hostId, roster.generation)))
+            assertEquals(false, callback.chat(host, "ignored", "-qc -move 2 4 -1"))
+            val move = adapter.drainLobbyRequests().single()
+            assertEquals(LobbyAction.MovePlayer(guestId, tserver.game.LobbyPosition.Slot(3), LobbyTeam.Auto, 1), move.action)
+            assertEquals(OperationResult.Accepted, adapter.applyLobbyAction(move))
+            assertTrue(applied.single().connection === guest)
+            assertTrue(actors.single() === host)
+
+            // 未实现的 self 路径继续原版处理；管理路径不能借参数改别人。
+            assertTrue(callback.chat(guest, "ignored", "-qc -self_move 3 -1"))
+            assertTrue(adapter.drainLobbyRequests().isEmpty())
+            assertEquals(false, callback.chat(guest, "ignored", "-qc -team 1 4"))
+            assertEquals(OperationResult.Rejected(RejectReason.NOT_AUTHORIZED),
+                adapter.applyLobbyAction(adapter.drainLobbyRequests().single()))
+            assertEquals(false, callback.chat(host, "ignored", "-qc -team 2 4"))
+            val queuedTeam = adapter.drainLobbyRequests().single()
+            records = records.map { if (it.connection === guest) it.copy(slot = 2) else it }
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), adapter.applyLobbyAction(queuedTeam))
+            assertEquals(1, applied.size)
+
+            // 原连接消失，新连接接管旧位置：旧请求不能改到新人。
+            records = records.map { if (it.connection === guest) it.copy(slot = 1) else it }
+            adapter.snapshot()
+            callback.chat(host, "ignored", "-qc -team 2 3")
+            val oldTarget = adapter.drainLobbyRequests().single()
+            records = records.filterNot { it.connection === guest } + Official115Connection(Any(), Any(), 1, true, true)
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT), adapter.applyLobbyAction(oldTarget))
+            assertEquals(1, applied.size)
+            assertEquals(false, callback.chat(host, "ignored", "-qc -move 1 nope -1"))
+            assertTrue(adapter.drainLobbyRequests().isEmpty())
+            assertEquals(OperationResult.Rejected(RejectReason.STALE_GENERATION),
+                adapter.applyLobbyAction(move.copy(generation = MatchGeneration(99))))
+        } finally {
+            adapter.destroy()
+        }
+    }
+
+    @Test
     fun `loaded catalog exposes scanned maps with current generation and retires on destroy`(@TempDir dir: Path) {
         prepareDirectory(dir)
         val officialMaps = Files.createDirectories(dir.resolve("assets/maps/skirmish"))

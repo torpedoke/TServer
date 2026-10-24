@@ -100,7 +100,7 @@ class Official115Adapter internal constructor(
     private var generation = MatchGeneration(0)
     private var pendingStart = false
 
-    private data class PlayerIdentity(val id: PlayerId, val joinSequence: Long, val generation: MatchGeneration)
+    private data class PlayerIdentity(val id: PlayerId, val joinSequence: Long, val generation: MatchGeneration, val slot: Int)
 
     fun ports(): GamePorts = GamePorts(this, this, this, this)
 
@@ -181,6 +181,27 @@ class Official115Adapter internal constructor(
                                 startRequests.offer(ControllerStartRequest(identity.id, identity.generation))
                             }
                             // 授权、过期代次与未知连接都消费，避免第二个钩子重复执行同一请求。
+                            return false
+                        }
+                        command == "move" || command == "team" -> {
+                            val parsed = Official115MemberCommands.parse(command, argument)
+                            if (parsed == null) {
+                                LOG.info("成员操作参数无效，已忽略：[$second]")
+                                return false
+                            }
+                            // 不在网络回调等待游戏线程。使用最近名册绑定真实身份，执行时复查旧槽位。
+                            synchronized(identities) {
+                                val actor = identities[connection] ?: return false
+                                val target = identities.values.singleOrNull { it.slot == parsed.sourceSlot }
+                                if (target == null) {
+                                    LOG.info("成员操作目标不存在或名册尚未更新")
+                                    return false
+                                }
+                                val action = parsed.position?.let {
+                                    LobbyAction.MovePlayer(target.id, it, parsed.team, parsed.sourceSlot)
+                                } ?: LobbyAction.SetTeam(target.id, requireNotNull(parsed.team), parsed.sourceSlot)
+                                lobbyRequests.offer(LobbyRequest(RoomActor.Player(actor.id), actor.generation, action))
+                            }
                             return false
                         }
                         command == "addai" -> {
@@ -345,8 +366,9 @@ class Official115Adapter internal constructor(
                 if (record.connected && (record.remoteHuman || record.ai)) {
                     identities.getOrPut(record.connection) {
                         nextJoinSequence += 1
-                        PlayerIdentity(PlayerId("official-115-$nextJoinSequence"), nextJoinSequence, generation)
+                        PlayerIdentity(PlayerId("official-115-$nextJoinSequence"), nextJoinSequence, generation, record.slot)
                     }
+                    identities[record.connection] = identities.getValue(record.connection).copy(slot = record.slot)
                 }
             }
         }
@@ -361,8 +383,8 @@ class Official115Adapter internal constructor(
                     remoteHuman = record.remoteHuman,
                     joinSequence = identity.joinSequence,
                     name = record.name,
-                    // 负值含义（自动队伍／A、B 特殊编号）尚未实测，先按「负值即自动」映射并在联机时核对。
-                    team = record.teamIndex?.let { if (it < 0) LobbyTeam.Auto else LobbyTeam.Fixed(it) },
+                    // -3 是观战，不是一支“自动队伍”；观战身份由独立字段表达。
+                    team = record.teamIndex?.let { if (it == -3) null else if (it < 0) LobbyTeam.Auto else LobbyTeam.Fixed(it) },
                     pingMillis = record.pingMillis,
                     ai = record.ai,
                     spectator = record.spectator,
@@ -388,11 +410,12 @@ class Official115Adapter internal constructor(
             val live = java.util.Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
             records.filter { it.connected && (it.remoteHuman || it.ai) }.forEach { live.add(it.connection) }
             identities.keys.removeAll { it !in live }
-            records.filter { it.connected && it.remoteHuman }.forEach { record ->
+            records.filter { it.connected && (it.remoteHuman || it.ai) }.forEach { record ->
                 identities.getOrPut(record.connection) {
                     nextJoinSequence += 1
-                    PlayerIdentity(PlayerId("official-115-$nextJoinSequence"), nextJoinSequence, generation)
+                    PlayerIdentity(PlayerId("official-115-$nextJoinSequence"), nextJoinSequence, generation, record.slot)
                 }
+                identities[record.connection] = identities.getValue(record.connection).copy(slot = record.slot)
             }
             val recipients = records.asSequence()
                 .filter { it.connected && it.remoteHuman }
@@ -509,13 +532,45 @@ class Official115Adapter internal constructor(
         if (report().phase != EnginePhase.LOBBY) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         if (request.generation != generation) return OperationResult.Rejected(RejectReason.STALE_GENERATION)
         val actor = request.actor
-        if (actor is RoomActor.Player && (actor.id != controller || snapshot().players.none {
+        val action = request.action
+        val targetId = when (action) {
+            is LobbyAction.MovePlayer -> action.player
+            is LobbyAction.SetTeam -> action.player
+            else -> null
+        }
+        val roster = snapshot()
+        if (actor is RoomActor.Player && (roster.players.none {
                 it.id == actor.id && it.connected && it.remoteHuman
-            })) {
+            } || actor.id != controller && actor.id != targetId)) {
             return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
         }
-        val action = request.action
         return when (action) {
+            is LobbyAction.MovePlayer, is LobbyAction.SetTeam -> {
+                val expectedSlot = when (action) {
+                    is LobbyAction.MovePlayer -> action.expectedSlot
+                    is LobbyAction.SetTeam -> action.expectedSlot
+                }
+                val targetView = roster.players.singleOrNull { it.id == targetId && it.connected }
+                    ?: return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+                if (expectedSlot != null && expectedSlot != targetView.slot) {
+                    return OperationResult.Rejected(RejectReason.INVALID_STATE)
+                }
+                val connections = synchronized(identities) {
+                    val target = identities.entries.singleOrNull { it.value.id == targetId }?.key
+                    val source = if (actor is RoomActor.Player)
+                        identities.entries.singleOrNull { it.value.id == actor.id }?.key else null
+                    target to source
+                }
+                if (actor is RoomActor.Player && connections.second == null) return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+                val record = engine?.connections()?.singleOrNull {
+                    it.connection === connections.first && it.connected && it.slot == targetView.slot
+                } ?: return OperationResult.Rejected(RejectReason.INVALID_STATE)
+                return if (action is LobbyAction.MovePlayer) {
+                    engine!!.updateMember(record, connections.second, action.position, action.team)
+                } else {
+                    engine!!.updateMember(record, connections.second, null, (action as LobbyAction.SetTeam).team)
+                }
+            }
             LobbyAction.AddAi ->
                 if (engine?.addAi() == true) OperationResult.Accepted
                 else OperationResult.Rejected(RejectReason.INVALID_STATE)

@@ -31,6 +31,9 @@ internal interface Official115Engine : AutoCloseable {
     /** 按稳定键名批量写房间规则，写后回读确认；成功后回播 SERVER_INFO + TEAM_LIST。 */
     fun applyRoomRules(rules: Map<String, String>): Boolean = false
     fun selectMap(entry: Official115MapEntry, connection: Any?): Boolean = false
+    fun updateMember(target: Official115Connection, actor: Any?, position: tserver.game.LobbyPosition?,
+        team: tserver.game.LobbyTeam?): tserver.game.OperationResult =
+        tserver.game.OperationResult.Rejected(tserver.game.RejectReason.UNSUPPORTED)
 
     fun connections(): List<Official115Connection> = emptyList()
     val lobbyOpen: Boolean get() = false
@@ -41,7 +44,7 @@ internal interface Official115Engine : AutoCloseable {
 /**
  * 一次游戏线程内的名册采样。字段名依据旧 Server 的绑定常量与 Unify 映射交叉核对：
  * 名字 {@code Player.v}、队伍 {@code Player.r}、ping {@code Player.W} 三源一致；
- * 旁观 {@code Player.w} 目前只有旧 Server 单源，待联机实测。
+ * 旁观复用官方 {@code Player.b()} 判断，不能用 {@code Player.w} 推断。
  * AI 由官方 Player 子类判定，不读 {@code Player.n}。
  */
 internal data class Official115Connection(
@@ -52,7 +55,7 @@ internal data class Official115Connection(
     val remoteHuman: Boolean,
     /** 官方 {@code Player.v}；未采样时为 null，不能补成空串。 */
     val name: String? = null,
-    /** 官方 {@code Player.r} 的原始值；负值含义（自动队伍／特殊编号）尚未实测。 */
+    /** 官方 {@code Player.r} 原始值，-3 为观战。 */
     val teamIndex: Int? = null,
     /** 官方 {@code Player.W}；AI 与内部宿主没有可实现测量的连接。 */
     val pingMillis: Int? = null,
@@ -102,8 +105,9 @@ internal class Official115EngineRuntime(
     private val playerNameField = playerType.getField("v")
     private val playerTeamField = playerType.getField("r")
     private val playerPingField = playerType.getField("W")
-    // 单源（旧 Server PLAYER_SPECTATOR），联机实测确认前只做采样，不用它推断真人。
-    private val playerSpectatorField = playerType.getField("w")
+    // 官方 b() 判断队伍 -3 为观战；w 是另一状态，不能把它当成观战标记。
+    private val playerSpectatorMethod = playerType.getMethod("b")
+    private val lobbyMembers = Official115LobbyMembers(networkType, playerType, connectionType)
     // 加 AI：官方 ap() 无参；槽位表（Player.c 数量、Player.k(int) 取玩家）用于结果确认。
     private val addAiMethod = networkType.getMethod("ap")
     private val playerAtMethod = playerType.getMethod("k", Int::class.javaPrimitiveType)
@@ -254,7 +258,7 @@ internal class Official115EngineRuntime(
                     teamIndex = player?.let { (playerTeamField.get(it) as? Number)?.toInt() },
                     pingMillis = player?.let { (playerPingField.get(it) as? Number)?.toInt() },
                     ai = ai,
-                    spectator = player?.let { playerSpectatorField.getBoolean(it) } ?: false,
+                    spectator = player?.let { playerSpectatorMethod.invoke(it) == true } ?: false,
                 )
             }
             appendAiSlots(result)
@@ -315,7 +319,7 @@ internal class Official115EngineRuntime(
                 teamIndex = runCatching { (playerTeamField.get(player) as? Number)?.toInt() }.getOrNull(),
                 pingMillis = -1,
                 ai = true,
-                spectator = false,
+                spectator = playerSpectatorMethod.invoke(player) == true,
             )
         }
     }
@@ -424,6 +428,16 @@ internal class Official115EngineRuntime(
             broadcastServerInfo.invoke(net)
             broadcastTeamList.invoke(net)
             true
+        }
+    }
+
+    override fun updateMember(target: Official115Connection, actor: Any?, position: tserver.game.LobbyPosition?,
+        team: tserver.game.LobbyTeam?): tserver.game.OperationResult = withLoader {
+        onGameThread {
+            if (!lobbyOpen || startPending || simulationLoaded) {
+                return@onGameThread tserver.game.OperationResult.Rejected(tserver.game.RejectReason.INVALID_STATE)
+            }
+            lobbyMembers.apply(requireNotNull(network), target, actor, assignedController, position, team)
         }
     }
 
