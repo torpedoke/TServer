@@ -38,6 +38,15 @@ class GameSession(
     private val ports: GamePorts,
     private val hostPolicy: RoomHostPolicy = FirstPlayerHostPolicy,
 ) {
+    private val lifecycle = SessionLifecycle(ports.lifecycle)
+
+    fun lifecycleStatus(): SessionEndOperation? = lifecycle.status()
+
+    /** 由宿主会话循环调用；不会自行推断胜负或触发结束策略。 */
+    fun pollLifecycle(): SessionEndOperation? = lifecycle.poll()
+
+    fun requestEnd(request: SessionEndRequest): OperationResult = lifecycle.request(request)
+
     fun phase(): EnginePhase = report().phase
 
     fun report(): EngineReport = ports.lifecycle.report()
@@ -58,10 +67,13 @@ class GameSession(
         return ports.room.sendPrivateChat(player, generation, text)
     }
 
-    fun load(): OperationResult = ports.lifecycle.load()
+    fun load(): OperationResult = if (lifecycle.blocksMutations()) {
+        OperationResult.Rejected(RejectReason.INVALID_STATE)
+    } else ports.lifecycle.load()
 
     /** 服务端 API 入口，不替代原版默认命令链。来源身份由入口认证层建立。 */
     fun applyLobbyAction(request: LobbyRequest): OperationResult {
+        if (lifecycle.blocksMutations()) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         val report = report()
         if (report.phase != EnginePhase.LOBBY) return OperationResult.Rejected(phaseReason(report.phase))
         if (request.generation != report.generation) return OperationResult.Rejected(RejectReason.STALE_GENERATION)
@@ -135,6 +147,7 @@ class GameSession(
 
     /** 由唯一会话循环驱动；网络回调只入队，不能同步调用本方法。 */
     fun processPendingRoomRequests(): RoomProcessingResult {
+        pollLifecycle()
         val update = if (phase() == EnginePhase.LOBBY) refreshRoomController() else null
         val outcomes = ports.room.drainStartRequests().map { request ->
             RoomRequestOutcome(request, requestStartMatch(request.actor, request.generation))
@@ -147,6 +160,7 @@ class GameSession(
 
     /** 由会话编排器在战役室名册变化后串行调用；不缓存另一套授权事实。 */
     fun refreshRoomController(): OperationResult {
+        if (lifecycle.blocksMutations()) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         if (phase() != EnginePhase.LOBBY) return rejectedForPhase()
         val snapshot = snapshot()
         val selected = hostPolicy.select(snapshot)
@@ -156,6 +170,7 @@ class GameSession(
 
     /** 仅供已认证连接产生的开局请求；调用者不能从聊天参数自行声明 actor。 */
     fun requestStartMatch(actor: PlayerId, generation: MatchGeneration): OperationResult {
+        if (lifecycle.blocksMutations()) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         if (phase() != EnginePhase.LOBBY) return rejectedForPhase()
         val snapshot = snapshot()
         if (generation != snapshot.generation) {
@@ -171,6 +186,7 @@ class GameSession(
 
 
     fun openLobby(): OperationResult {
+        if (lifecycle.blocksMutations()) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         if (report().phase == EnginePhase.DESTROYED) {
             return OperationResult.Rejected(RejectReason.DESTROYED)
         }
@@ -179,6 +195,7 @@ class GameSession(
 
     // 从战役室开始对局
     fun startMatch(): OperationResult {
+        if (lifecycle.blocksMutations()) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         // 启动检查, 现在是否在战役室, 允许开局吗?
         if (report().phase != EnginePhase.LOBBY) {
             // 不在战役室就拒绝
@@ -190,15 +207,19 @@ class GameSession(
 
     // 返回大厅
     fun returnToLobby(): OperationResult {
-        if (report().phase != EnginePhase.IN_MATCH) {
-            return rejectedForPhase()
-        }
-        return ports.lifecycle.returnToLobby()
+        val report = report()
+        return requestEnd(SessionEndRequest(report.sessionId, report.generation,
+            SessionEndTarget.RETURN_TO_LOBBY, SessionEndReason.ADMINISTRATIVE))
     }
 
-    fun destroy(): OperationResult = ports.lifecycle.destroy()
+    fun destroy(): OperationResult {
+        val report = report()
+        return requestEnd(SessionEndRequest(report.sessionId, report.generation,
+            SessionEndTarget.CLOSE, SessionEndReason.ADMINISTRATIVE))
+    }
 
     fun submit(command: LockstepCommand): Submission {
+        if (lifecycle.blocksMutations()) return Submission.Rejected(RejectReason.INVALID_STATE)
         val report = report()
         if (report.phase != EnginePhase.IN_MATCH) {
             return Submission.Rejected(phaseReason(report.phase))
@@ -225,6 +246,7 @@ class GameSession(
     }
 
     fun assignLobbyTeam(assignment: LobbyAssignment): OperationResult {
+        if (lifecycle.blocksMutations()) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         val report = report()
         if (report.phase != EnginePhase.LOBBY) {
             return rejectedForPhase()
