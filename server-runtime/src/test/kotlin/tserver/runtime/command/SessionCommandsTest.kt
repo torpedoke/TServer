@@ -53,7 +53,8 @@ class SessionCommandsTest {
             commands.dispatcher.drain()
             return replies.last()
         }
-        assertEquals(CommandStatus.DENIED, execute("map list custom", console.copy(source = CommandSource.Player(guest))).status)
+        assertEquals(CommandStatus.SUCCESS, execute("map list custom", console.copy(source = CommandSource.Player(guest))).status)
+        assertEquals(CommandStatus.DENIED, execute("map set custom a/Trial.tmx", console.copy(source = CommandSource.Player(guest))).status)
         assertTrue(execute("map list custom").text.contains("a/Trial.tmx"))
         assertEquals(CommandStatus.INVALID_ARGUMENT, execute("map set custom Trial").status)
         assertEquals(CommandStatus.INVALID_ARGUMENT, execute("map set custom ../secret.tmx").status)
@@ -65,6 +66,36 @@ class SessionCommandsTest {
         game.phase = EnginePhase.IN_MATCH
         assertEquals(CommandStatus.FAILED, execute("map set custom a/Trial.tmx").status)
         assertEquals(2, game.lobbyActions.size)
+        commands.close()
+    }
+
+    @Test
+    fun `map listing requires a live human and remains visible without map editing permission`() {
+        val guest = PlayerId("guest")
+        val game = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            players = listOf(PlayerView(guest, generation, 0, true, true, 1))
+            catalog = LobbyCatalog(generation, emptyList(), emptyList())
+        }
+        val commands = SessionCommands(GameSession(game.ports()))
+        val replies = mutableListOf<CommandMessage>()
+        val invocation = CommandInvocation(CommandSource.Player(guest),
+            CommandScope(game.report().sessionId, game.generation), CommandReply { replies += it })
+        fun execute(text: String): CommandMessage {
+            commands.dispatcher.submit(text, invocation)
+            commands.dispatcher.drain()
+            return replies.last()
+        }
+        assertEquals(CommandStatus.SUCCESS, execute("help").status)
+        assertTrue(replies.last().text.contains("map list"))
+        assertFalse(replies.last().text.contains("map set"))
+        assertEquals(CommandStatus.SUCCESS, execute("map list").status)
+        assertTrue(replies.last().text.contains("此类型没有地图"))
+        game.players = game.players.map { it.copy(connected = false) }
+        assertEquals(CommandStatus.DENIED, execute("map list").status)
+        game.players = game.players.map { it.copy(connected = true, remoteHuman = false) }
+        assertEquals(CommandStatus.DENIED, execute("map list").status)
+        assertTrue(game.lobbyActions.isEmpty())
         commands.close()
     }
 

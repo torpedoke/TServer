@@ -29,8 +29,8 @@ class SessionCommands private constructor(
                 val snapshot = session.snapshot()
                 val online = snapshot.players.any { it.id == source.id && it.remoteHuman && it.connected }
                 online && when (permission) {
-                    "tserver.command.help", "tserver.room.view" -> true
-                    "tserver.room.map.list", "tserver.room.map.set" -> snapshot.controller == source.id
+                    "tserver.command.help", "tserver.room.view", "tserver.room.map.list" -> true
+                    "tserver.room.map.set" -> snapshot.controller == source.id
                     else -> false
                 }
             }

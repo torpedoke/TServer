@@ -34,6 +34,54 @@ import java.util.jar.JarEntry
 
 class Official115AdapterTest {
     @Test
+    fun `loaded catalog exposes scanned maps with current generation and retires on destroy`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        val officialMaps = Files.createDirectories(dir.resolve("assets/maps/skirmish"))
+        Files.writeString(officialMaps.resolve("[p2]Island.tmx"), "")
+        val customMaps = Files.createDirectories(dir.resolve("user-maps/sub"))
+        Files.writeString(customMaps.resolve("Trial.tmx"), "")
+        val human = Any()
+        val adapter = Official115Adapter(dir, customMapsDir = customMaps.parent) { _, _ ->
+            object : Official115Engine {
+                private var hosting = false
+                override val lobbyOpen get() = hosting
+                override fun start() {}
+                override fun openLobby(): Boolean { hosting = true; return true }
+                override fun connections() = listOf(Official115Connection(human, null, 0, true, true))
+                override fun assignController(connection: Any?): Boolean = true
+                override fun startMatch(): Boolean = true
+                override fun close() { hosting = false }
+            }
+        }
+        try {
+            assertNull(adapter.ports().observation.lobbyCatalog())
+            assertEquals(OperationResult.Accepted, adapter.load())
+            val catalog = requireNotNull(adapter.ports().observation.lobbyCatalog())
+            assertEquals(MatchGeneration(0), catalog.generation)
+            assertEquals(setOf(
+                LobbyMapSelection(LobbyMapType.SKIRMISH, LobbyMapId("maps/skirmish/[p2]Island.tmx")),
+                LobbyMapSelection(LobbyMapType.CUSTOM, LobbyMapId("sub/Trial.tmx")),
+            ), catalog.maps.map { it.selection }.toSet())
+            assertEquals("Trial", catalog.maps.single { it.selection.type == LobbyMapType.CUSTOM }.title)
+            // 目录在加载时冻结；新增文件不在查询时偷偷重扫。
+            Files.writeString(customMaps.resolve("Later.tmx"), "")
+            assertEquals(catalog, adapter.lobbyCatalog())
+            assertEquals(OperationResult.Accepted, adapter.openLobby())
+            val controller = adapter.snapshot().players.single().id
+            assertEquals(OperationResult.Accepted,
+                adapter.assignController(RoomControllerAssignment(controller, MatchGeneration(0))))
+            assertEquals(OperationResult.Accepted,
+                adapter.startMatchAsController(ControllerStartRequest(controller, MatchGeneration(0))))
+            assertEquals(MatchGeneration(1), adapter.lobbyCatalog()!!.generation)
+            assertEquals(MatchGeneration(0), catalog.generation)
+            assertEquals(OperationResult.Accepted, adapter.destroy())
+            assertNull(adapter.lobbyCatalog())
+        } finally {
+            adapter.destroy()
+        }
+    }
+
+    @Test
     fun `targeted messages map palette validate identity and survive match generation only`(@TempDir dir: Path) {
         prepareDirectory(dir)
         val original = Any()

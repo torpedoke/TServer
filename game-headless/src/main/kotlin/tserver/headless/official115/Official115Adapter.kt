@@ -8,6 +8,8 @@ import tserver.game.ChatSendFailure
 import tserver.game.ChatSendResult
 import tserver.game.GamePorts
 import tserver.game.HostLifecycle
+import tserver.game.LobbyCatalog
+import tserver.game.LobbyMapOption
 import tserver.game.LobbyAction
 import tserver.game.LobbyAssignment
 import tserver.game.LobbyRequest
@@ -318,6 +320,15 @@ class Official115Adapter internal constructor(
         gameLoader = null
         bindings = null
         engineDir = null
+        mapEntries = emptyList()
+    }
+
+    /** 复用 load 时的目录采样；不扫描磁盘，不暴露官方条目或活的引擎对象。 */
+    @Synchronized
+    override fun lobbyCatalog(): LobbyCatalog? {
+        if (!ready || destroyed) return null
+        val maps = mapEntries.map { LobbyMapOption(it.selection(), it.title) }
+        return LobbyCatalog(generation, java.util.Collections.unmodifiableList(maps), emptyList())
     }
 
     /** 引擎未加载，玩家列表为空。名册字段只在游戏线程采样后映射，不在这里再反射。 */
