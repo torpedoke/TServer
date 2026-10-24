@@ -6,6 +6,10 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import tserver.game.ControllerStartRequest
+import tserver.game.ChatColor
+import tserver.game.ChatFrame
+import tserver.game.ChatSendFailure
+import tserver.game.ChatSendResult
 import tserver.game.EnginePhase
 import tserver.game.LobbyAction
 import tserver.game.LobbyMapId
@@ -19,6 +23,7 @@ import tserver.game.LobbyTeam
 import tserver.game.LockstepCommand
 import tserver.game.PlayerId
 import tserver.game.MatchGeneration
+import tserver.game.MessageAppearance
 import tserver.game.OperationResult
 import tserver.game.RejectReason
 import tserver.game.Submission
@@ -28,6 +33,104 @@ import java.util.jar.JarOutputStream
 import java.util.jar.JarEntry
 
 class Official115AdapterTest {
+    @Test
+    fun `targeted messages map palette validate identity and survive match generation only`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        val original = Any()
+        val reconnected = Any()
+        var records = listOf(Official115Connection(original, null, 0, true, true))
+        var disconnectDuringSend = false
+        var failDuringSend = false
+        val sent = mutableListOf<Triple<Any, String?, Int>>()
+        fun newAdapter() = Official115Adapter(dir) { _, _ ->
+            object : Official115Engine {
+                private var hosting = false
+                private var matching = false
+                override val lobbyOpen get() = hosting && !matching
+                override val inMatch get() = matching
+                override fun start() {}
+                override fun openLobby(): Boolean { hosting = true; return true }
+                override fun connections() = records
+                override fun assignController(connection: Any?): Boolean = true
+                override fun startMatch(): Boolean { matching = true; return true }
+                override fun sendTargetedChat(connection: Any, text: String, sender: String?, colorIndex: Int): Boolean {
+                    if (failDuringSend) {
+                        failDuringSend = false
+                        throw IllegalStateException("private engine error")
+                    }
+                    if (disconnectDuringSend) {
+                        disconnectDuringSend = false
+                        records = listOf(Official115Connection(connection, null, 0, false, false))
+                    }
+                    if (records.none { it.connection === connection && it.connected && it.remoteHuman }) return false
+                    sent += Triple(connection, sender, colorIndex)
+                    return true
+                }
+                override fun sendChat(text: String): Boolean = error("targeted message must never broadcast")
+                override fun close() { hosting = false }
+            }
+        }
+
+        val adapter = newAdapter()
+        assertEquals(OperationResult.Accepted, adapter.load())
+        assertEquals(OperationResult.Accepted, adapter.openLobby())
+        val firstSnapshot = adapter.messageSnapshot()!!
+        val originalRef = firstSnapshot.recipients.single()
+        assertEquals(ChatSendResult.Submitted, adapter.sendMessage(originalRef, ChatFrame("plain", MessageAppearance.Plain)))
+        assertEquals(Triple(original, null, -1), sent.last())
+        failDuringSend = true
+        assertEquals(ChatSendResult.Rejected(ChatSendFailure.ENGINE_FAILURE),
+            adapter.sendMessage(originalRef, ChatFrame("failure must not be reported as disconnect")))
+
+        val expected = listOf(
+            ChatColor.DEFAULT to -1, ChatColor.GREEN to 0, ChatColor.RED to 1, ChatColor.BLUE to 2,
+            ChatColor.YELLOW to 3, ChatColor.CYAN to 4, ChatColor.WHITE to 5, ChatColor.BLACK to 6,
+            ChatColor.PINK to 7, ChatColor.ORANGE to 8, ChatColor.PURPLE to 9, ChatColor.GRAY to 10,
+        )
+        expected.forEach { (color, index) ->
+            assertEquals(ChatSendResult.Submitted, adapter.sendMessage(
+                originalRef, ChatFrame("label", MessageAppearance.ServerLabel(color)),
+            ))
+            assertEquals(Triple(original, "SERVER", index), sent.last())
+        }
+        assertEquals(ChatSendResult.Rejected(ChatSendFailure.INVALID_CONTENT),
+            adapter.sendMessage(originalRef, ChatFrame("x".repeat(181))))
+        assertEquals(ChatSendResult.Rejected(ChatSendFailure.INVALID_CONTENT),
+            adapter.sendMessage(originalRef, ChatFrame("bad\uD800")))
+        assertEquals(ChatSendResult.Rejected(ChatSendFailure.INVALID_CONTENT),
+            adapter.sendMessage(originalRef, ChatFrame("bad\ntext")))
+
+        val player = adapter.snapshot().players.single().id
+        assertEquals(OperationResult.Accepted,
+            adapter.assignController(tserver.game.RoomControllerAssignment(player, adapter.report().generation)))
+        assertEquals(OperationResult.Accepted, adapter.startMatchAsController(ControllerStartRequest(player, adapter.report().generation)))
+        assertEquals(EnginePhase.IN_MATCH, adapter.report().phase)
+        // Connection refs intentionally survive the lobby -> match generation change.
+        assertEquals(ChatSendResult.Submitted, adapter.sendMessage(originalRef, ChatFrame("after start")))
+
+        disconnectDuringSend = true
+        assertEquals(ChatSendResult.Rejected(ChatSendFailure.STALE_TARGET),
+            adapter.sendMessage(originalRef, ChatFrame("disconnect during send")))
+
+        records = listOf(Official115Connection(original, null, 0, false, false))
+        assertEquals(ChatSendResult.Rejected(ChatSendFailure.STALE_TARGET),
+            adapter.sendMessage(originalRef, ChatFrame("offline")))
+        records = listOf(Official115Connection(reconnected, null, 0, true, true))
+        val reconnectedRef = adapter.messageSnapshot()!!.recipients.single()
+        assertEquals(false, reconnectedRef.player == originalRef.player)
+        assertEquals(ChatSendResult.Rejected(ChatSendFailure.STALE_TARGET),
+            adapter.sendMessage(originalRef, ChatFrame("old connection")))
+        assertEquals(ChatSendResult.Submitted, adapter.sendMessage(reconnectedRef, ChatFrame("new connection")))
+
+        // A different adapter instance cannot use this reference, even with the same session/player labels.
+        val other = newAdapter()
+        assertEquals(OperationResult.Accepted, other.load())
+        assertEquals(OperationResult.Accepted, other.openLobby())
+        assertEquals(ChatSendResult.Rejected(ChatSendFailure.STALE_TARGET), other.sendMessage(reconnectedRef, ChatFrame("cross instance")))
+        adapter.destroy()
+        other.destroy()
+    }
+
     @Test
     fun `unloaded adapter rejects operations and returns an empty snapshot`() {
         val adapter = Official115Adapter()

@@ -22,6 +22,8 @@ internal interface Official115Engine : AutoCloseable {
     /** 官方 {@code j(String)} 系统聊天广播；只在已开房的服务端生效。 */
     fun sendChat(text: String): Boolean = false
     fun sendPrivateChat(connection: Any, text: String): Boolean = false
+    /** 官方 1.15 chat packet 141，严格针对一个现存连接，不触碰 Player 对象。 */
+    fun sendTargetedChat(connection: Any, text: String, sender: String?, colorIndex: Int): Boolean = false
 
     /** 官方 {@code NetworkEngine.ap()}；成功与否由槽位差集判定，不看是否抛异常。 */
     fun addAi(): Boolean = false
@@ -110,6 +112,8 @@ internal class Official115EngineRuntime(
     // 官方五参方法的最后一个连接参数指定单播目标；绝不传 null。
     private val privateChatMethod = networkType.getMethod("a", connectionType, playerType,
         String::class.java, String::class.java, connectionType)
+    private val chatPacketCodec = Official115ChatPacketCodec(loader, connectionType)
+    private val sendPacketToConnection = networkType.getMethod("a", connectionType, chatPacketCodec.packetClass())
     private val serverFlagField = networkType.getField("C")
     // 房间规则采样：room 对象经 NetworkEngine.ay 取得；加入中开关与单位上限在 NetworkEngine 上。
     private val roomField = networkType.getField("ay")
@@ -137,6 +141,11 @@ internal class Official115EngineRuntime(
     private val connectionsField = networkType.getDeclaredField("aM").apply { check(trySetAccessible()) }
     private val playerField = connectionType.getField("z")
     private val connectedField = connectionType.getField("p")
+    // c.a 在官方 handleRemoteDisconnect/d() 中置 true；p 单独不能证明仍可发送。
+    private val disconnectingField = connectionType.getDeclaredField("a").apply {
+        require(type == Boolean::class.javaPrimitiveType)
+        check(trySetAccessible())
+    }
     private val slotField = playerType.getField("k")
     private var callbackObject: Any? = null
     @Volatile private var simulationLoaded = false
@@ -229,7 +238,7 @@ internal class Official115EngineRuntime(
             if (raw is Iterable<*>) for (connection in raw) {
                 if (connection == null || !connectionType.isInstance(connection)) continue
                 val player = playerField.get(connection)
-                val connected = connectedField.getBoolean(connection)
+                val connected = connectedField.getBoolean(connection) && !disconnectingField.getBoolean(connection)
                 val slot = if (player == null) -1 else slotField.getInt(player)
                 val ai = player != null && aiPlayerClass.isInstance(player)
                 val remoteHuman = connected && player != null && !ai
@@ -371,6 +380,23 @@ internal class Official115EngineRuntime(
             privateChatMethod.invoke(net, null, null, "SERVER", text, connection)
             true
         }
+    }
+
+    override fun sendTargetedChat(connection: Any, text: String, sender: String?, colorIndex: Int): Boolean = withLoader {
+        onGameThread {
+            val net = network ?: return@onGameThread false
+            if (!serverFlagField.getBoolean(net) || !isOnline(connection) || !isInNetworkConnections(net, connection)) {
+                return@onGameThread false
+            }
+            val packet = chatPacketCodec.encode(text, sender, colorIndex)
+            sendPacketToConnection.invoke(net, connection, packet)
+            true
+        }
+    }
+
+    private fun isInNetworkConnections(net: Any, connection: Any): Boolean {
+        val live = connectionsField.get(net) as? Iterable<*> ?: return false
+        return live.any { it === connection }
     }
 
     /** 加一个 AI：只在已开房、未在开局中、且引擎是服务端时执行；结果用槽位差集确认。 */
@@ -610,6 +636,7 @@ internal class Official115EngineRuntime(
 
     private fun isOnline(connection: Any): Boolean =
         connectionType.isInstance(connection) && connectedField.getBoolean(connection) &&
+            !disconnectingField.getBoolean(connection) &&
             playerField.get(connection)?.let { !aiPlayerClass.isInstance(it) } == true
 
     /** Official ac.b() success callback: perform the dedicated map/simulation load on the

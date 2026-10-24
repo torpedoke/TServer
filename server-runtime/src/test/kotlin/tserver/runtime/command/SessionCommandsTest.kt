@@ -5,6 +5,10 @@ import org.junit.jupiter.api.Test
 import tserver.game.*
 import tserver.runtime.FakeGame
 import tserver.runtime.GameSession
+import tserver.runtime.message.MessageGrants
+import tserver.runtime.message.MessageLane
+import tserver.runtime.message.SessionMessageTransport
+import tserver.runtime.message.SessionMessages
 
 class SessionCommandsTest {
     @Test
@@ -65,7 +69,7 @@ class SessionCommandsTest {
     }
 
     @Test
-    fun `player command replies are directed and never broadcast or sent to next generation`() {
+    fun `player command replies use captured connection and message service framing`() {
         val id = PlayerId("player")
         val game = FakeGame().apply {
             phase = EnginePhase.LOBBY
@@ -75,16 +79,60 @@ class SessionCommandsTest {
         val input = PlayerTextCommand(id, game.report().sessionId, game.generation, "help")
         commands.submitPlayer(input)
         commands.dispatcher.drain()
-        assertTrue(game.privateChats.isNotEmpty())
-        assertTrue(game.privateChats.all { it.first == id && it.second.length <= 240 })
-        assertTrue(game.privateChats.none { it.second.startsWith("map set") })
+        commands.flushMessages()
+        assertTrue(game.messageFrames.isNotEmpty())
+        assertTrue(game.messageFrames.all { it.first.player == id && it.second.text.length <= 180 })
+        assertTrue(game.messageFrames.joinToString("") { it.second.text }.contains("命令帮助"))
+        assertTrue(game.messageFrames.joinToString("") { it.second.text }.contains("map set").not())
         assertTrue(game.chats.isEmpty())
-        val count = game.privateChats.size
-        game.generation = MatchGeneration(2)
+
+        val beforeStale = game.messageFrames.size
         commands.submitPlayer(input)
+        game.generation = MatchGeneration(2)
         commands.dispatcher.drain()
-        assertEquals(count, game.privateChats.size)
+        commands.flushMessages()
+        assertTrue(game.messageFrames.drop(beforeStale).any { it.first.instanceId == "fake-instance" })
+        assertTrue(game.messageFrames.drop(beforeStale).joinToString("") { it.second.text }.contains("代次已过期"))
         assertTrue(game.chats.isEmpty())
         commands.close()
+    }
+
+    @Test
+    fun `stale command reply is not redirected to a reconnected player with a new id`() {
+        val id = PlayerId("player")
+        val reconnectedId = PlayerId("player-reconnected")
+        val game = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            players = listOf(PlayerView(id, generation, 0, true, true, 0))
+        }
+        val commands = SessionCommands(GameSession(game.ports()))
+        commands.submitPlayer(PlayerTextCommand(id, game.report().sessionId, game.generation, "help"))
+        game.players = listOf(PlayerView(reconnectedId, game.generation, 0, true, true, 0))
+        commands.dispatcher.drain()
+        commands.flushMessages()
+        assertTrue(game.messageFrames.isEmpty())
+        assertTrue(game.chats.isEmpty())
+        commands.close()
+    }
+
+    @Test
+    fun `closing commands using shared message service does not close that service`() {
+        val id = PlayerId("player")
+        val game = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            players = listOf(PlayerView(id, generation, 0, true, true, 0))
+        }
+        val session = GameSession(game.ports())
+        val messages = SessionMessages(SessionMessageTransport(session))
+        val commands = SessionCommands(session, messages)
+        commands.close()
+
+        val sender = messages.sender("test-after-command-close", MessageGrants(direct = true), MessageLane.CORE)
+        sender.send(game.messageSnapshot()!!.recipients.single(), "仍可发送")
+        messages.drain()
+        assertEquals("仍可发送", game.messageFrames.single().second.text)
+        assertTrue(game.chats.isEmpty())
+        sender.close()
+        messages.close()
     }
 }

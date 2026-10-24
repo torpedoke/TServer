@@ -2,6 +2,10 @@ package tserver.headless.official115
 
 import tserver.game.EnginePhase
 import tserver.game.EngineReport
+import tserver.game.ChatColor
+import tserver.game.ChatFrame
+import tserver.game.ChatSendFailure
+import tserver.game.ChatSendResult
 import tserver.game.GamePorts
 import tserver.game.HostLifecycle
 import tserver.game.LobbyAction
@@ -15,6 +19,9 @@ import tserver.game.LockstepSubmitter
 import tserver.game.MatchGeneration
 import tserver.game.MatchObservation
 import tserver.game.MatchSnapshot
+import tserver.game.MessageAppearance
+import tserver.game.MessageConnectionRef
+import tserver.game.MessageRoomSnapshot
 import tserver.game.OperationResult
 import tserver.game.PlayerId
 import tserver.game.RejectReason
@@ -29,6 +36,7 @@ import java.io.IOException
 import java.util.logging.Level
 import java.util.logging.Logger
 import java.util.IdentityHashMap
+import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
 
 /** 官方 PC 1.15 适配器.
@@ -83,6 +91,7 @@ class Official115Adapter internal constructor(
     @Volatile
     private var mapEntries: List<Official115MapEntry> = emptyList()
     private val identities = IdentityHashMap<Any, PlayerIdentity>()
+    private val instanceId = UUID.randomUUID().toString()
     private var nextJoinSequence = 0L
     private var controllerConnection: Any? = null
     private var controller: PlayerId? = null
@@ -319,7 +328,7 @@ class Official115Adapter internal constructor(
         synchronized(identities) {
             // 引擎不再持有的连接对象直接退役，避免身份表随长时间运行无限增长。
             val live = java.util.Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
-            records.forEach { record -> live.add(record.connection) }
+            records.filter { it.connected && (it.remoteHuman || it.ai) }.forEach { record -> live.add(record.connection) }
             identities.keys.removeAll { it !in live }
             records.forEach { record ->
                 if (record.connected && (record.remoteHuman || record.ai)) {
@@ -356,6 +365,60 @@ class Official115Adapter internal constructor(
             players = players,
             controller = controller?.takeIf { id -> players.any { it.id == id && it.connected && it.remoteHuman } },
         )
+    }
+
+    /** Snapshot only real connected remote humans in a ready lobby or active match. */
+    override fun messageSnapshot(): MessageRoomSnapshot? {
+        if (destroyed || !ready) return null
+        val report = report()
+        if (report.phase != EnginePhase.LOBBY && report.phase != EnginePhase.IN_MATCH) return null
+        val records = try { engine?.connections().orEmpty() } catch (_: Exception) { return null }
+        synchronized(identities) {
+            val live = java.util.Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+            records.filter { it.connected && (it.remoteHuman || it.ai) }.forEach { live.add(it.connection) }
+            identities.keys.removeAll { it !in live }
+            records.filter { it.connected && it.remoteHuman }.forEach { record ->
+                identities.getOrPut(record.connection) {
+                    nextJoinSequence += 1
+                    PlayerIdentity(PlayerId("official-115-$nextJoinSequence"), nextJoinSequence, generation)
+                }
+            }
+            val recipients = records.asSequence()
+                .filter { it.connected && it.remoteHuman }
+                .mapNotNull { record ->
+                    val identity = identities[record.connection] ?: return@mapNotNull null
+                    MessageConnectionRef(report.sessionId, instanceId, identity.id)
+                }.toList()
+            return MessageRoomSnapshot(report.sessionId, instanceId, report.generation, report.phase, recipients)
+        }
+    }
+
+    /** Explicit target only. The engine rechecks connection liveness and membership on the game thread. */
+    override fun sendMessage(target: MessageConnectionRef, frame: ChatFrame): ChatSendResult {
+        if (destroyed || !ready || report().phase !in setOf(EnginePhase.LOBBY, EnginePhase.IN_MATCH)) {
+            return ChatSendResult.Rejected(ChatSendFailure.NOT_READY)
+        }
+        if (target.sessionId != SESSION || target.instanceId != instanceId) {
+            return ChatSendResult.Rejected(ChatSendFailure.STALE_TARGET)
+        }
+        if (!validChatText(frame.text)) return ChatSendResult.Rejected(ChatSendFailure.INVALID_CONTENT)
+        val connection = synchronized(identities) {
+            identities.entries.firstOrNull { it.value.id == target.player }?.key
+        } ?: return ChatSendResult.Rejected(ChatSendFailure.STALE_TARGET)
+        // 引擎会在同一个游戏线程任务内检查真人、断开标记和连接表，再发送；
+        // 不在每一帧前额外采样整张名册，避免消息分段放大跨线程往返。
+        val (sender, colorIndex) = when (val appearance = frame.appearance) {
+            MessageAppearance.Plain -> null to -1
+            is MessageAppearance.ServerLabel -> "SERVER" to officialChatColorIndex(appearance.color)
+        }
+        val runtime = engine ?: return ChatSendResult.Rejected(ChatSendFailure.NOT_READY)
+        val submitted = try {
+            runtime.sendTargetedChat(connection, frame.text, sender, colorIndex)
+        } catch (_: Exception) {
+            return ChatSendResult.Rejected(ChatSendFailure.ENGINE_FAILURE)
+        }
+        return if (submitted) ChatSendResult.Submitted
+        else ChatSendResult.Rejected(ChatSendFailure.STALE_TARGET)
     }
 
     override fun submit(command: LockstepCommand): Submission = Submission.Rejected(reason())
@@ -484,6 +547,39 @@ class Official115Adapter internal constructor(
     private fun unavailable(): OperationResult = OperationResult.Rejected(reason())
 
     private fun reason(): RejectReason = if (destroyed) RejectReason.DESTROYED else RejectReason.UNSUPPORTED
+
+    private fun validChatText(text: String): Boolean {
+        if (text.isEmpty() || text.length > 180) return false
+        var index = 0
+        while (index < text.length) {
+            val char = text[index]
+            if (char.isISOControl()) return false
+            when {
+                char.isHighSurrogate() -> {
+                    if (index + 1 >= text.length || !text[index + 1].isLowSurrogate()) return false
+                    index += 2
+                }
+                char.isLowSurrogate() -> return false
+                else -> index++
+            }
+        }
+        return true
+    }
+
+    private fun officialChatColorIndex(color: ChatColor): Int = when (color) {
+        ChatColor.DEFAULT -> -1
+        ChatColor.GREEN -> 0
+        ChatColor.RED -> 1
+        ChatColor.BLUE -> 2
+        ChatColor.YELLOW -> 3
+        ChatColor.CYAN -> 4
+        ChatColor.WHITE -> 5
+        ChatColor.BLACK -> 6
+        ChatColor.PINK -> 7
+        ChatColor.ORANGE -> 8
+        ChatColor.PURPLE -> 9
+        ChatColor.GRAY -> 10
+    }
 
     private companion object {
         val LOG: Logger = Logger.getLogger(Official115Adapter::class.java.name)

@@ -1,10 +1,26 @@
 package tserver.runtime.command
 
 import tserver.game.EnginePhase
+import tserver.game.MessageAppearance
+import tserver.game.MessageConnectionRef
+import tserver.runtime.message.MessageGrants
+import tserver.runtime.message.MessageLane
+import tserver.runtime.message.MessageSender
+import tserver.runtime.message.SessionMessageTransport
+import tserver.runtime.message.SessionMessages
+import java.util.logging.Logger
 import tserver.runtime.GameSession
 
 /** 每会话一个实例。submit/drain 由会话编排器调用，不从网络回调查询引擎。 */
-class SessionCommands(private val session: GameSession) : AutoCloseable {
+class SessionCommands private constructor(
+    private val session: GameSession,
+    private val messages: SessionMessages,
+    private val ownsMessages: Boolean,
+) : AutoCloseable {
+    constructor(session: GameSession) : this(session, SessionMessages(SessionMessageTransport(session)), true)
+    constructor(session: GameSession, messages: SessionMessages) : this(session, messages, false)
+
+    private val replies: MessageSender = messages.sender("core-commands", MessageGrants(direct = true), MessageLane.CORE)
     val registry = CommandRegistry()
     private val permissions = CommandPermissionPolicy { invocation, permission ->
         when (val source = invocation.source) {
@@ -31,21 +47,28 @@ class SessionCommands(private val session: GameSession) : AutoCloseable {
     }
     val dispatcher = CommandDispatcher(registry, permissions, guard, CommandRateLimit())
 
-    fun submitPlayer(input: tserver.game.PlayerTextCommand): CommandMessage = dispatcher.submit(input.text,
-        CommandInvocation(CommandSource.Player(input.player), CommandScope(input.sessionId, input.generation),
-            CommandReply { message ->
-                // 限制回执总量并按官方聊天长度分段。目标失效即停止，不转广播。
-                val lines = message.text.lineSequence().take(8).flatMap { line ->
-                    line.codePoints().toArray().toList().chunked(180).asSequence().map {
-                        String(it.toIntArray(), 0, it.size)
-                    }
-                }.take(12)
-                for (line in lines) {
-                    if (line.isNotBlank() && session.sendPrivateChat(input.player, input.generation, line)
-                            is tserver.game.OperationResult.Rejected) break
-                }
-            },
-        ))
+    fun submitPlayer(input: tserver.game.PlayerTextCommand): CommandMessage {
+        // Capture the currently authenticated connection at acceptance time. A reply may cross
+        // match generations, but can never be redirected to a later reconnect.
+        val target = session.messageSnapshot()?.recipients?.firstOrNull { it.player == input.player }
+        return dispatcher.submit(input.text,
+            CommandInvocation(CommandSource.Player(input.player), CommandScope(input.sessionId, input.generation),
+                CommandReply { message -> target?.let { enqueueReply(it, message.text) } },
+            ))
+    }
+
+    /** Compatibility-constructor tests can explicitly drive the private message queue. */
+    fun flushMessages(maxFrames: Int = 24): Int = if (ownsMessages) messages.drain(maxFrames) else 0
+
+    private fun enqueueReply(target: MessageConnectionRef, text: String) {
+        when (val submission = replies.send(target, text, MessageAppearance.ServerLabel())) {
+            is tserver.runtime.message.MessageSubmission.Rejected -> logger.warning("命令回执入队失败：${submission.reason}")
+            is tserver.runtime.message.MessageSubmission.Accepted -> submission.completion.whenComplete { report, error ->
+                if (error != null) logger.warning("命令回执发送失败：${error.javaClass.simpleName}")
+                else if (report.failure != null) logger.warning("命令回执发送失败：${report.failure}")
+            }
+        }
+    }
 
     init {
         registry.register("tserver", command("help") {
@@ -93,5 +116,9 @@ class SessionCommands(private val session: GameSession) : AutoCloseable {
     override fun close() {
         dispatcher.close()
         registry.unregisterOwner("tserver")
+        replies.close()
+        if (ownsMessages) messages.close()
     }
+
+    private companion object { val logger = Logger.getLogger(SessionCommands::class.java.name) }
 }

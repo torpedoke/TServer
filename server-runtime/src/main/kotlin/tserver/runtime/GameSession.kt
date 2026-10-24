@@ -46,6 +46,11 @@ class GameSession(
 
     fun lobbyCatalog(): LobbyCatalog? = ports.observation.lobbyCatalog()
 
+    fun messageSnapshot(): tserver.game.MessageRoomSnapshot? = ports.room.messageSnapshot()
+
+    fun sendMessage(target: tserver.game.MessageConnectionRef, frame: tserver.game.ChatFrame): tserver.game.ChatSendResult =
+        ports.room.sendMessage(target, frame)
+
     fun drainTextCommands(): List<tserver.game.PlayerTextCommand> = ports.room.drainTextCommands()
 
     fun sendPrivateChat(player: PlayerId, generation: MatchGeneration, text: String): OperationResult {

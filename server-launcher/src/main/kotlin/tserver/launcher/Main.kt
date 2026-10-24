@@ -1,7 +1,9 @@
 package tserver.launcher
 
 import tserver.game.EnginePhase
+import tserver.game.ChatColor
 import tserver.game.LobbyTeam
+import tserver.game.MessageAppearance
 import tserver.game.MatchGeneration
 import tserver.game.MatchSnapshot
 import tserver.game.OperationResult
@@ -14,6 +16,12 @@ import tserver.game.RoomActor
 
 import tserver.headless.official115.Official115Adapter
 import tserver.runtime.GameSession
+import tserver.runtime.message.MessageGrants
+import tserver.runtime.message.MessageLane
+import tserver.runtime.message.MessageSender
+import tserver.runtime.message.MessageSubmission
+import tserver.runtime.message.SessionMessageTransport
+import tserver.runtime.message.SessionMessages
 import kotlin.system.exitProcess
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -85,7 +93,10 @@ private fun runServer(): Int {
 
 /** 当前由主线程串行编排，官方网络与游戏线程只通过适配器交互。 */
 private fun runSessionLoop(session: GameSession) {
-    val commands = tserver.runtime.command.SessionCommands(session)
+    val messages = SessionMessages(SessionMessageTransport(session))
+    val welcome = messages.sender("core-welcome", MessageGrants(broadcast = true))
+    val replies = messages.sender("core-replies", MessageGrants(direct = true), MessageLane.CORE)
+    val commands = tserver.runtime.command.SessionCommands(session, messages)
     val currentScope = java.util.concurrent.atomic.AtomicReference<tserver.runtime.command.CommandScope?>()
     fun updateScope() {
         val report = session.report()
@@ -93,13 +104,16 @@ private fun runSessionLoop(session: GameSession) {
     }
     updateScope()
     val console = ConsoleCommandInput(System.`in`.reader(Charsets.UTF_8), { currentScope.get() })
-    console.start()
-    println("控制台可输入 help 或 status（无需前缀）。")
     try {
-        runSessionLoop(session, commands, console, ::updateScope)
+        console.start()
+        println("控制台可输入 help 或 status（无需前缀）。")
+        runSessionLoop(session, commands, console, messages, welcome, replies, ::updateScope)
     } finally {
         console.close()
         commands.close()
+        welcome.close()
+        replies.close()
+        messages.close()
     }
 }
 
@@ -107,6 +121,9 @@ private fun runSessionLoop(
     session: GameSession,
     commands: tserver.runtime.command.SessionCommands,
     console: ConsoleCommandInput,
+    messages: SessionMessages,
+    welcome: MessageSender,
+    replies: MessageSender,
     updateScope: () -> Unit,
 ) {
     val idle = CountDownLatch(1)
@@ -135,8 +152,8 @@ private fun runSessionLoop(
         // 名册视图与欢迎语当前由组装点驱动；配置化之后移交 runtime／插件。
         roster.observe(snapshot) { player ->
             val name = player.name ?: player.id.value
-            val sent = session.sendChat("SERVER: 欢迎 ${name} 进入战役室；房主可用 -qc start 开局。")
-            if (sent is Rejected) println("欢迎消息发送失败：${sent.toChinese()}")
+            submitCoreMessage(welcome, broadcast = true, text = "欢迎 ${name} 进入战役室；房主可用 -qc start 开局。",
+                appearance = MessageAppearance.ServerLabel(ChatColor.GREEN))
         }
         if (snapshot.controller != lastController) {
             println("房间控制者：${snapshot.controller?.value ?: "无"}")
@@ -144,18 +161,19 @@ private fun runSessionLoop(
         }
         processed.startRequests.forEach { outcome ->
             println("玩家 ${outcome.request.actor.value} 请求开局：${outcome.result.toChinese()}")
-            reportRejection(session, outcome.request.actor, "开局请求", outcome.result)
+            reportRejection(session, replies, outcome.request.actor, "开局请求", outcome.result)
         }
         processed.lobbyActions.forEach { outcome ->
             println("房间操作 ${outcome.request.action}：${outcome.result.toChinese()}")
             val actor = (outcome.request.actor as? RoomActor.Player)?.id
-            if (actor != null) reportRejection(session, actor, "房间操作", outcome.result)
+            if (actor != null) reportRejection(session, replies, actor, "房间操作", outcome.result)
         }
         val phase = session.phase()
         if (phase != lastPhase) {
             println("服务器阶段：${phase.toChinese()}")
             lastPhase = phase
         }
+        messages.drain()
         idle.await(100, TimeUnit.MILLISECONDS)
     }
 }
@@ -279,13 +297,33 @@ private class RoomRosterWatch {
 
 /**
  * 被拒绝的操作回一句系统消息。此前玩家只看到"没反应"，无法区分"没收到"和"被拒绝"。
- * 当前是广播版（`RoomControl.sendChat` 只提供广播），单播待命令系统接入。
+ * 当前通过会话消息服务定向发送；目标只从当前连接快照解析。
  */
-private fun reportRejection(session: GameSession, actor: PlayerId, what: String, result: OperationResult) {
+private fun reportRejection(session: GameSession, replies: MessageSender, actor: PlayerId, what: String, result: OperationResult) {
     if (result !is Rejected) return
-    val name = session.snapshot().players.firstOrNull { it.id == actor }?.name ?: actor.value
-    val sent = session.sendChat("SERVER: $name 的$what 被拒绝：${result.reason.toChinese()}")
-    if (sent is Rejected) println("回执发送失败：${sent.toChinese()}")
+    val target = session.messageSnapshot()?.recipients?.firstOrNull { it.player == actor } ?: return
+    submitCoreMessage(replies, broadcast = false,
+        target = target,
+        text = "你的$what 被拒绝：${result.reason.toChinese()}",
+        appearance = MessageAppearance.ServerLabel(ChatColor.YELLOW))
+}
+
+private fun submitCoreMessage(
+    sender: MessageSender,
+    broadcast: Boolean,
+    text: String,
+    appearance: MessageAppearance,
+    target: tserver.game.MessageConnectionRef? = null,
+) {
+    val submission = if (broadcast) sender.broadcast(text, appearance)
+        else target?.let { sender.send(it, text, appearance) } ?: return
+    when (submission) {
+        is MessageSubmission.Rejected -> System.err.println("消息入队失败：${submission.reason}")
+        is MessageSubmission.Accepted -> submission.completion.whenComplete { report, error ->
+            if (error != null) System.err.println("消息发送失败：${error.javaClass.simpleName}")
+            else if (report.failure != null) System.err.println("消息发送失败：${report.failure}")
+        }
+    }
 }
 
 private fun teamText(team: LobbyTeam?): String = when (team) {

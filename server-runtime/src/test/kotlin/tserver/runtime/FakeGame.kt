@@ -2,6 +2,9 @@ package tserver.runtime
 
 import tserver.game.EnginePhase
 import tserver.game.EngineReport
+import tserver.game.ChatFrame
+import tserver.game.ChatSendFailure
+import tserver.game.ChatSendResult
 import tserver.game.GamePorts
 import tserver.game.HostLifecycle
 import tserver.game.LobbyAssignment
@@ -11,6 +14,8 @@ import tserver.game.LockstepSubmitter
 import tserver.game.MatchGeneration
 import tserver.game.MatchObservation
 import tserver.game.MatchSnapshot
+import tserver.game.MessageConnectionRef
+import tserver.game.MessageRoomSnapshot
 import tserver.game.OperationResult
 import tserver.game.PlayerId
 import tserver.game.RejectReason
@@ -38,6 +43,25 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
     val submitted: MutableList<LockstepCommand> = mutableListOf()
     val chats: MutableList<String> = mutableListOf()
     val privateChats: MutableList<Pair<PlayerId, String>> = mutableListOf()
+    val messageFrames: MutableList<Pair<MessageConnectionRef, ChatFrame>> = mutableListOf()
+    var messageInstanceId: String = "fake-instance"
+    var rejectMessageTargets: Boolean = false
+    override fun messageSnapshot(): MessageRoomSnapshot? {
+        if (phase != EnginePhase.LOBBY && phase != EnginePhase.IN_MATCH) return null
+        val sessionId = SessionId("fake")
+        return MessageRoomSnapshot(
+            sessionId, messageInstanceId, generation, phase,
+            players.filter { it.connected && it.remoteHuman }.map { player ->
+                MessageConnectionRef(sessionId, messageInstanceId, player.id)
+            },
+        )
+    }
+    override fun sendMessage(target: MessageConnectionRef, frame: ChatFrame): ChatSendResult {
+        val snapshot = messageSnapshot() ?: return ChatSendResult.Rejected(ChatSendFailure.NOT_READY)
+        if (rejectMessageTargets || target !in snapshot.recipients) return ChatSendResult.Rejected(ChatSendFailure.STALE_TARGET)
+        messageFrames += target to frame
+        return ChatSendResult.Submitted
+    }
     override fun sendPrivateChat(player: PlayerId, generation: MatchGeneration, text: String): OperationResult {
         if (generation != this.generation || players.none { it.id == player && it.connected }) {
             return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)

@@ -12,6 +12,13 @@ data class RoomControllerAssignment(val player: PlayerId?, val generation: Match
 data class ControllerStartRequest(val actor: PlayerId, val generation: MatchGeneration)
 
 interface RoomControl {
+    /** 在会话编排线程采样；未提供能力或未就绪时为 null。 */
+    fun messageSnapshot(): MessageRoomSnapshot? = null
+
+    /** 只发往显式连接，不允许退回广播；在游戏线程再次验证连接。 */
+    fun sendMessage(target: MessageConnectionRef, frame: ChatFrame): ChatSendResult =
+        ChatSendResult.Rejected(ChatSendFailure.UNSUPPORTED)
+
     /** 非阻塞取走有界文字输入队列；具体命令解析在 runtime。 */
     fun drainTextCommands(): List<PlayerTextCommand> = emptyList()
 
