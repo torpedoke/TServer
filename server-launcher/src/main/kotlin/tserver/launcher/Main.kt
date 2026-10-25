@@ -15,13 +15,18 @@ import tserver.game.RoomActor
 
 
 import tserver.headless.official115.Official115Adapter
+import tserver.api.application.OperationState
+import tserver.api.application.RoomSnapshot
+import tserver.api.application.ServerAction
 import tserver.runtime.GameSession
+import tserver.runtime.application.BackendExecution
 import tserver.runtime.message.MessageGrants
 import tserver.runtime.message.MessageLane
 import tserver.runtime.message.MessageSender
 import tserver.runtime.message.MessageSubmission
 import tserver.runtime.message.SessionMessageTransport
 import tserver.runtime.message.SessionMessages
+import tserver.runtime.plugin.PluginCatalog
 import kotlin.system.exitProcess
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -46,16 +51,32 @@ private fun runServer(): Int {
     val configuration = try { ServerConfiguration.load(serverDir) } catch (error: Exception) {
         System.err.println("服务器配置无效：${error.message}"); return 1
     }
+    // Web 配置独立于官方引擎配置；非法值在启动前明确失败，且不回显 token。
+    val webConfiguration = try { WebConfiguration.load(serverDir) } catch (error: Exception) {
+        System.err.println("Web 配置无效：${error.message}"); return 1
+    }
     val commandPrefixes = System.getenv("TSERVER_COMMAND_PREFIXES")?.split(',')?.map { it.trim() }
         ?: listOf(".", "/")
     val lock = Any()
     lateinit var controls: HostConsoleCommands<HostedGameRoom>
+    // 插件目录只扫描一次：应用插件常驻，房间宿主只取 room 生命周期项，避免两套结论。
+    val catalog = serverDir?.let { root ->
+        try {
+            PluginCatalog.scan(root.resolve("plugins"), configuration.disabledPlugins)
+        } catch (error: Exception) {
+            System.err.println("插件目录扫描失败：${error.javaClass.simpleName}：${error.message}")
+            null
+        }
+    }
     val host = RoomHost {
         HostedGameRoom(Official115Adapter(EngineDirectory.resolve(), publicInfoQueryEnabled,
             serverDir?.resolve("maps"), commandPrefixes, listenPort = configuration.listenPort),
-            configuration, serverDir) { controls.install(it.registry) }
+            configuration, serverDir, catalog) { controls.install(it.registry) }
     }
     val hostId = java.util.UUID.randomUUID().toString()
+    // 应用后端与操作队列都只在当前编排线程使用；HTTP 只投递，不等待房间锁。
+    val backend = RoomHostApplicationBackend(hostId, host)
+    val web = WebApplicationRuntime(webConfiguration, backend, serverDir?.resolve("plugins"), catalog)
     val currentScope = java.util.concurrent.atomic.AtomicReference<tserver.runtime.command.CommandScope?>()
     fun updateScope() {
         val report = host.room?.session?.report()
@@ -70,18 +91,60 @@ private fun runServer(): Int {
     } else null
     controls = HostConsoleCommands(host, restartServer) { currentScope.get() }
     val console = ConsoleCommandInput(System.`in`.reader(Charsets.UTF_8), { currentScope.get() })
-    val shutdown = Thread({ synchronized(lock) { println("TServer 关闭：${host.shutdown().toChinese()}") } }, "tserver-shutdown")
+    // 退出/Hook：先关 HTTP 并撤销插件与队列，再回收房间；Hook 只记录，不改变退出码。
+    val shutdown = Thread({
+        closeWeb(web)
+        synchronized(lock) { println("TServer 关闭：${host.shutdown().toChinese()}") }
+    }, "tserver-shutdown")
     Runtime.getRuntime().addShutdownHook(shutdown)
     var exitCode = 0
     try {
-        if (synchronized(lock) { host.open() } is Rejected) return 1
-        synchronized(lock) { updateScope() }
+        // Web 必须先于引擎初始化：房间失败或未自动开房时管理面仍然可用。
+        val address = try {
+            web.start()
+        } catch (error: Exception) {
+            backend.recordStartupFailure("管理面启动失败")
+            System.err.println("Web 启动失败：${error.message}")
+            return 1
+        }
+        if (address != null) {
+            println("管理面：http://${address.hostString}:${address.port}（需要管理员 token，不回显）")
+        }
+        backend.markReady()
+        synchronized(lock) {
+            updateScope()
+            web.publish()
+        }
+        if (configuration.autoOpen) {
+            val opened = synchronized(lock) { backend.execute(ServerAction.OpenRoom(backend.hostContext())) }
+            val failed = opened !is BackendExecution.Finished || opened.result.state != OperationState.COMPLETED
+            if (failed) {
+                val detail = (opened as? BackendExecution.Finished)?.result?.detail ?: "开房失败"
+                if (!webConfiguration.enabled) {
+                    System.err.println("开房失败且管理面未启用，退出。")
+                    return 1
+                }
+                // 保留应用主循环与控制台：可以查看失败状态并显式重试。
+                println("开房失败（$detail）；管理面与控制台仍可用。")
+            }
+            synchronized(lock) { updateScope(); web.publish() }
+        } else {
+            println("未自动开房（room.auto_open=false）；可通过管理面或控制台显式开房。")
+        }
         if (System.getenv("TSERVER_ONCE") != "1") {
             console.start()
             println("控制台：help 查看当前命令；room help 查看房间命令（无需前缀，兼容 . 和 /）。")
             val idle = CountDownLatch(1)
             while (host.state != HostState.STOPPED) {
                 synchronized(lock) {
+                    updateScope()
+                    // 应用操作只在编排线程执行：开/关/重建/返厅都走同一队列，HTTP 不持锁等待。
+                    try {
+                        web.drainOperations(8)
+                    } catch (error: Exception) {
+                        java.util.logging.Logger.getLogger("tserver.launcher")
+                            .log(java.util.logging.Level.WARNING, "应用操作执行失败，保留管理面", error)
+                    }
                     updateScope()
                     repeat(8) {
                         val line = console.poll() ?: return@repeat
@@ -117,6 +180,13 @@ private fun runServer(): Int {
                             updateScope()
                         }
                     }
+                    // 本轮房间/操作变化后统一发布；网络线程只读已发布快照，不采样引擎。
+                    try {
+                        web.publish()
+                    } catch (error: Exception) {
+                        java.util.logging.Logger.getLogger("tserver.launcher")
+                            .log(java.util.logging.Level.WARNING, "应用状态发布失败", error)
+                    }
                 }
                 idle.await(100, TimeUnit.MILLISECONDS)
             }
@@ -124,21 +194,40 @@ private fun runServer(): Int {
     } finally {
         console.close()
         controls.close()
+        backend.markStopping()
+        val webClosed = closeWeb(web)
         val cleanup = synchronized(lock) { host.shutdown() }
         println("服务器清理：${cleanup.toChinese()}")
+        // 组件清理失败必须反映到退出码，不能被后续成功覆盖。
+        if (!webClosed) exitCode = 1
         if (cleanup is Rejected) exitCode = 1
         try { Runtime.getRuntime().removeShutdownHook(shutdown) } catch (_: IllegalStateException) { }
     }
     return if (restartRequested && exitCode == 0) EngineProcess.RESTART_EXIT_CODE else exitCode
 }
 
+/**
+ * 关闭管理面。组件内部继续回收其余项并保留失败项；这里返回是否全部完成，
+ * 让正常退出把清理失败计入非 0 退出码，同时不吞掉 JVM 致命错误。
+ */
+private fun closeWeb(web: WebApplicationRuntime): Boolean =
+    try {
+        web.close()
+        true
+    } catch (error: Exception) {
+        System.err.println("管理面清理失败：${error.javaClass.simpleName}：${error.message}")
+        false
+    }
+
 /** 每个房间都重新组装所有会话服务，旧插件、消息目标和命令队列不迁入新房。 */
 private class HostedGameRoom(
     private val adapter: Official115Adapter,
     private val configuration: ServerConfiguration,
     private val serverDir: java.nio.file.Path?,
+    /** 与应用宿主共享的目录扫描结果；房间宿主只加载 room 生命周期项。 */
+    private val applicationCatalog: PluginCatalog?,
     private val configureCommands: (tserver.runtime.command.SessionCommands) -> Unit,
-) : HostedRoom {
+) : ApplicationHostedRoom {
     val session = GameSession(adapter.ports(), outcomePolicy = tserver.runtime.MatchOutcomePolicy.STANDARD_ELIMINATION,
         allowControllerReturn = configuration.allowControllerReturn)
     private val cleanup = mutableListOf<AutoCloseable>()
@@ -154,6 +243,36 @@ private class HostedGameRoom(
     private val outcomes = MatchOutcomeWatch()
     private var lastEndOperation: Pair<Long, tserver.runtime.SessionEndState>? = null
 
+    /**
+     * 供应用层读取的不可变房间快照，只在房间循环里随已采样的 MatchSnapshot 更新；
+     * 网络线程只读这个缓存，不触发额外采样。
+     *
+     * 构造时先放一个兜底快照（只读生命周期报告，不采样名册）。否则开房在加载引擎前
+     * 失败且清理未确认时，应用快照会因没有房间而掩盖残留实例。
+     */
+    @Volatile
+    private var cachedSnapshot: RoomSnapshot? = initialRoomSnapshot()
+
+    override fun roomSnapshot(): RoomSnapshot? = cachedSnapshot
+
+    /** 返厅会推进对局代次：编排线程立即刷新缓存，同一批次的后续操作才能看到新上下文。 */
+    override fun returnToLobby(delaySeconds: Int): OperationResult =
+        try {
+            session.returnToLobby(delaySeconds)
+        } finally {
+            refreshRoomSnapshot()
+        }
+
+    override fun lifecycleOperation(): tserver.runtime.SessionEndOperation? = session.lifecycleStatus()
+
+    /** 结束确认同样可能推进代次；网络线程仍只读发布后的缓存。 */
+    override fun pollLifecycle(): tserver.runtime.SessionEndOperation? =
+        try {
+            session.pollLifecycle()
+        } finally {
+            refreshRoomSnapshot()
+        }
+
     override fun open(): OperationResult {
         val loaded = session.load()
         println("引擎加载：${loaded.toChinese()}；当前阶段：${session.phase().toChinese()}")
@@ -168,11 +287,13 @@ private class HostedGameRoom(
         configureCommands(commands)
         notifications = tserver.runtime.notification.SessionNotifications(session, messages).also { cleanup += it }
         val plugins = serverDir?.let {
-            tserver.runtime.plugin.PluginHost(it.resolve("plugins"), commands, configuration.disabledPlugins, notifications = notifications)
+            tserver.runtime.plugin.PluginHost(it.resolve("plugins"), commands, configuration.disabledPlugins,
+                notifications = notifications, catalog = applicationCatalog)
                 .also { cleanup += it }
         }
         plugins?.start()
         adapter.setReturnAnnouncementsManaged(plugins?.enabledPluginIds()?.contains("tserver-room-messages") == true)
+        refreshRoomSnapshot()
         printConnectionMethods(configuration.listenPort)
         println("[房间] 新房已开放；会话=${session.report().sessionId.value}")
         println("胜负观察：启用标准淘汰规则推断（测试），仅记录和播报事件。")
@@ -181,6 +302,8 @@ private class HostedGameRoom(
 
     override fun close(): OperationResult {
         adapter.setReturnAnnouncementsManaged(false)
+        // 关闭前保留一份最近快照，清理失败时管理面仍能看到当时的玩家与阶段。
+        refreshRoomSnapshot()
         // 单个组件失败也继续回收其他组件；失败引用保留给显式重试。
         cleanup.toList().asReversed().forEach { resource ->
             try { resource.close(); cleanup.remove(resource) }
@@ -188,6 +311,30 @@ private class HostedGameRoom(
         }
         val result = session.destroy()
         return if (cleanup.isEmpty()) result else Rejected(tserver.game.RejectReason.RELEASE_FAILED)
+    }
+
+    /** 构造时的兜底快照：只读生命周期报告，不采样名册，也不加载引擎。 */
+    private fun initialRoomSnapshot(): RoomSnapshot {
+        val report = try { session.report() } catch (error: Exception) { null }
+        return pendingRoomSnapshot(
+            sessionId = report?.sessionId?.value.orEmpty(),
+            generation = report?.generation?.value ?: 0L,
+        )
+    }
+
+    /**
+     * 只在房间循环内调用。会话/代次始终取生命周期报告，名册采样失败时保留上一次玩家，
+     * 不向应用层抛错，也不让旧 generation 继续对外发布。
+     */
+    private fun refreshRoomSnapshot() {
+        val report = try { session.report() } catch (error: Exception) { return }
+        val context = tserver.api.application.RoomContext(report.sessionId.value, report.generation.value)
+        val snapshot = try { session.snapshot() } catch (error: Exception) {
+            // 采样失败时仍同步会话/代次，但只有同一代次才保留旧名册。
+            cachedSnapshot = fallbackRoomSnapshot(context, report.phase, cachedSnapshot)
+            return
+        }
+        cachedSnapshot = snapshot.toRoomSnapshot(context, report.phase)
     }
 
     override fun isCloseConfirmed(): Boolean = cleanup.isEmpty() &&
@@ -226,6 +373,9 @@ private class HostedGameRoom(
             if (actor != null) reportRejection(session, replies, actor, "踢出玩家", outcome.result)
         }
         val phase = session.phase()
+        // 复用本轮已采样的快照，避免为应用层再采样一次玩家列表。
+        cachedSnapshot = snapshot.toRoomSnapshot(
+            tserver.api.application.RoomContext(snapshot.sessionId.value, snapshot.generation.value), phase)
         session.lifecycleStatus()?.let { operation ->
             val key = operation.id to operation.state
             if (key != lastEndOperation) {

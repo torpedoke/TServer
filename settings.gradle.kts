@@ -28,6 +28,8 @@ include(
     "server-launcher",
     "plugin-room-commands",
     "plugin-room-messages",
+    "plugin-admin-panel",
 )
 project(":plugin-room-commands").projectDir = file("plugins/room-commands")
 project(":plugin-room-messages").projectDir = file("plugins/room-messages")
+project(":plugin-admin-panel").projectDir = file("plugins/admin-panel")

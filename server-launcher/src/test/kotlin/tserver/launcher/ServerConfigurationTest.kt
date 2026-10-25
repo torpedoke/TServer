@@ -57,6 +57,26 @@ class ServerConfigurationTest {
         }
     }
 
+    @Test
+    fun `auto open defaults to true for legacy configs`(@TempDir root: Path) {
+        write(root, "server.port=5123\n")
+        assertTrue(ServerConfiguration.load(root).autoOpen)
+        // 完全没有配置键时同样保持自动开房。
+        assertTrue(ServerConfiguration.load(null).autoOpen)
+    }
+
+    @Test
+    fun `auto open can be disabled explicitly`(@TempDir root: Path) {
+        write(root, "room.auto_open=false\n")
+        assertEquals(false, ServerConfiguration.load(root).autoOpen)
+
+        write(root, "room.auto_open=true\n")
+        assertTrue(ServerConfiguration.load(root).autoOpen)
+
+        write(root, "room.auto_open=no\n")
+        assertThrows(IllegalArgumentException::class.java) { ServerConfiguration.load(root) }
+    }
+
     private fun write(root: Path, text: String) {
         val file = root.resolve("config/server.properties")
         Files.createDirectories(file.parent)

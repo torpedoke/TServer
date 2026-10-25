@@ -6,8 +6,8 @@ import java.nio.file.Path
 import java.util.logging.Logger
 
 /**
- * 应用级插件契约草案：与房间级 Plugin 分开，关房不触发 onDisable。
- * 当前加载器尚未接入此入口；不能仅在描述文件中声明后就认为能够加载。
+ * 应用级插件契约：描述文件声明 lifecycle=application，与房间级 Plugin 分开。
+ * 应用启动时启用，关房不触发 onDisable；HTTP 是否监听由宿主配置独立控制。
  */
 interface ApplicationPlugin {
     fun onEnable(context: ApplicationPluginContext)

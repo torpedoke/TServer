@@ -4,4 +4,5 @@ plugins {
 
 dependencies {
     api(project(":server-api"))
+    implementation(libs.gson)
 }

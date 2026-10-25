@@ -12,7 +12,10 @@ interface WebPrincipal {
     val permissions: Set<String>
 }
 
-/** 宿主须发布不可变参数/头部集合，所有正文访问均受已验证的请求预算约束。 */
+/**
+ * 宿主须发布不可变参数/头部集合，所有正文访问均受已验证的请求预算约束。
+ * 宿主认证使用 `Authorization`；该敏感请求头不得暴露给插件处理器。
+ */
 interface WebRequest {
     val requestId: String
     val method: WebMethod
@@ -31,7 +34,7 @@ interface WebRequestBody {
     fun json(): WebJson
 }
 
-enum class WebInputFailure { INVALID_UTF8, INVALID_JSON, UNSUPPORTED_MEDIA_TYPE }
+enum class WebInputFailure { INVALID_ARGUMENT, INVALID_UTF8, INVALID_JSON, UNSUPPORTED_MEDIA_TYPE }
 class WebInputException(val reason: WebInputFailure) : IllegalArgumentException(reason.name)
 
 interface WebCall {

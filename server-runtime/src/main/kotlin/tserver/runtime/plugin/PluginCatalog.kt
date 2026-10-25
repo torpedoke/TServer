@@ -1,0 +1,182 @@
+package tserver.runtime.plugin
+
+import tserver.runtime.message.MessageGrants
+import tserver.runtime.message.PluginMessageAccess
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.Collections
+import java.util.Properties
+import java.util.jar.JarFile
+import java.util.logging.Level
+import java.util.logging.Logger
+
+/**
+ * 一次插件目录扫描的不可变结果，由房间宿主与应用宿主共享，避免同一目录被扫描出两套结论。
+ *
+ * - 每个 jar 的 `lifecycle` 缺省为 `room`，新增 `application`；其他值拒绝整个插件；
+ * - `api-version` 仍只接受 `1`，其余元数据校验与旧 [PluginHost] 一致；
+ * - 全目录按 ID 去重：同一 ID 出现在多个 jar（包括 room/application 交叉）时全部拒绝，
+ *   不允许同一插件分别进入两个宿主；
+ * - `server-access` 只记录插件请求的宿主能力（`server.read`、`room.manage`），未知项拒绝；
+ *   该声明只表达需求，不构成授权；
+ * - 禁用集合在扫描阶段过滤，被禁用的插件不会出现在任何生命周期视图中。
+ *
+ * 本类只描述发现结果，不加载入口、不创建类加载器，也不读取 jar 内其他资源。
+ */
+class PluginCatalog private constructor(descriptors: List<PluginDescriptor>) {
+    /** 按 jar 文件名排序的不可变描述列表。 */
+    val descriptors: List<PluginDescriptor> = Collections.unmodifiableList(ArrayList(descriptors))
+
+    /** 指定生命周期的不可变子集，保持扫描顺序。 */
+    fun forLifecycle(lifecycle: PluginLifecycle): List<PluginDescriptor> =
+        Collections.unmodifiableList(descriptors.filter { it.lifecycle == lifecycle })
+
+    companion object {
+        private val logger = Logger.getLogger(PluginCatalog::class.java.name)
+
+        /**
+         * 扫描目录中所有 `*.jar`。单个 jar 的元数据无效只跳过该插件；重复 ID 会拒绝所有同 ID 插件。
+         * 目录不存在时创建空目录，返回空目录视图。
+         */
+        fun scan(directory: Path, disabled: Set<String> = emptySet()): PluginCatalog {
+            Files.createDirectories(directory)
+            val files = Files.list(directory).use { stream ->
+                stream.filter { Files.isRegularFile(it) && it.fileName.toString().endsWith(".jar") }
+                    .sorted()
+                    .toList()
+            }
+            val parsed = files.mapNotNull { file ->
+                try {
+                    PluginDescriptorReader.read(file)
+                } catch (error: Exception) {
+                    logger.log(Level.WARNING, "插件描述无效：${file.fileName}", error)
+                    null
+                }
+            }
+            val duplicates = parsed.groupBy { it.id }.filterValues { it.size > 1 }.keys
+            duplicates.sorted().forEach { id -> logger.warning("插件 ID 重复，拒绝加载：$id") }
+            val accepted = ArrayList<PluginDescriptor>(parsed.size)
+            for (descriptor in parsed) {
+                when {
+                    descriptor.id in duplicates -> Unit
+                    descriptor.id in disabled -> logger.info("插件已禁用：${descriptor.id}")
+                    else -> accepted += descriptor
+                }
+            }
+            return PluginCatalog(accepted)
+        }
+    }
+}
+
+/**
+ * 解析 `tserver-plugin.properties`。房间插件与应用程序入口共用同一套校验，
+ * 只有入口类型由各宿主在加载时按 lifecycle 检查。
+ */
+internal object PluginDescriptorReader {
+    private const val MAX_DESCRIPTOR_BYTES = 65536
+    private val ID_PATTERN = Regex("[a-z][a-z0-9_-]{0,63}")
+    private val MAIN_PATTERN = Regex("[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+")
+
+    /** 插件不能打包宿主 API、实现或官方游戏类，避免绕过父加载器隔离。 */
+    private val FORBIDDEN_PACKAGES = listOf(
+        "tserver/api/",
+        "tserver/runtime/",
+        "tserver/web/",
+        "tserver/game/",
+        "tserver/headless/",
+        "tserver/launcher/",
+        "com/corrodinggames/",
+    )
+
+    /** 只允许宿主明确支持的请求权限；未知项拒绝整个插件，不做静默降级。 */
+    private val KNOWN_SERVER_ACCESS = setOf("server.read", "room.manage")
+
+    fun read(file: Path): PluginDescriptor = JarFile(file.toFile()).use { jar ->
+        val entry = jar.getJarEntry("tserver-plugin.properties") ?: error("缺少 tserver-plugin.properties")
+        require(entry.size in 0..MAX_DESCRIPTOR_BYTES) { "插件描述过大" }
+        val properties = Properties().apply { jar.getInputStream(entry).reader(Charsets.UTF_8).use(::load) }
+        fun value(key: String) = requireNotNull(properties.getProperty(key)?.trim()?.takeIf { it.isNotEmpty() }) {
+            "缺少 $key"
+        }
+        require(value("api-version") == "1") { "不支持的插件 API 版本" }
+        val id = value("id")
+        require(id.matches(ID_PATTERN)) { "插件 ID 无效" }
+        val main = value("main")
+        require(main.matches(MAIN_PATTERN)) { "入口类名无效" }
+        // 缺失表示没有发送范围；未知项直接拒绝整个插件，不做静默降级。
+        val messageAccess: MessageGrants = try {
+            PluginMessageAccess.parse(properties.getProperty("message-access"))
+        } catch (error: IllegalArgumentException) {
+            throw IllegalArgumentException("message-access 无效：${error.message}")
+        }
+        val lifecycle = when (val raw = properties.getProperty("lifecycle")?.trim()) {
+            null -> PluginLifecycle.ROOM
+            "room" -> PluginLifecycle.ROOM
+            "application" -> PluginLifecycle.APPLICATION
+            else -> throw IllegalArgumentException("未知的 lifecycle：$raw")
+        }
+        val serverAccess = parseServerAccess(properties.getProperty("server-access"))
+        require(jar.entries().asSequence().none { item ->
+            item.name.endsWith(".class") && FORBIDDEN_PACKAGES.any(item.name::startsWith)
+        }) { "插件不能打包宿主 API、实现或官方游戏类" }
+        PluginDescriptor(
+            file = file,
+            id = id,
+            name = value("name"),
+            author = value("author"),
+            version = value("version"),
+            main = main,
+            lifecycle = lifecycle,
+            messageAccess = messageAccess,
+            serverAccess = serverAccess,
+        )
+    }
+
+    private fun parseServerAccess(value: String?): Set<String> {
+        if (value == null || value.isBlank()) return emptySet()
+        val granted = LinkedHashSet<String>()
+        value.split(',').forEach { token ->
+            when (val item = token.trim()) {
+                "" -> throw IllegalArgumentException("server-access 包含空项")
+                in KNOWN_SERVER_ACCESS -> granted += item
+                else -> throw IllegalArgumentException("未知的 server-access 值：$item")
+            }
+        }
+        return Collections.unmodifiableSet(granted)
+    }
+}
+
+/**
+ * 插件类加载器的父级：公共 API 与 Kotlin 仍由宿主提供，其余类只走平台加载器，
+ * 防止插件意外链接宿主实现或官方游戏类。不宣称隔离恶意反射或系统访问。
+ */
+internal class PluginApiParent(parent: ClassLoader) : ClassLoader(parent) {
+    override fun loadClass(name: String, resolve: Boolean): Class<*> {
+        return if (name.startsWith("tserver.api.") || name.startsWith("kotlin.")) super.loadClass(name, resolve)
+        else ClassLoader.getPlatformClassLoader().loadClass(name)
+    }
+}
+
+/**
+ * 反射构造与静态初始化会把插件抛出的错误包在 [java.lang.reflect.InvocationTargetException] 或
+ * [ExceptionInInitializerError] 里。判定 JVM 致命错误前先解包，避免包住的 `VirtualMachineError`
+ * 或 `ThreadDeath` 被当成普通插件失败；同时 `AssertionError` 等普通错误仍按插件失败处理。
+ */
+internal fun pluginFailureCause(error: Throwable): Throwable {
+    var current = error
+    val seen = HashSet<Throwable>()
+    while (seen.add(current)) {
+        val next = when (current) {
+            is java.lang.reflect.InvocationTargetException -> current.targetException
+            is ExceptionInInitializerError -> current.exception ?: current.cause
+            else -> null
+        } ?: break
+        current = next
+    }
+    return current
+}
+
+/** 判定解包后的插件错误是否属于必须继续上抛的 JVM 致命错误。 */
+@Suppress("DEPRECATION")
+internal fun isFatalPluginError(error: Throwable): Boolean =
+    error is VirtualMachineError || error is ThreadDeath

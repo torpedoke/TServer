@@ -1,0 +1,663 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TServer Admin</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px 16px 48px;
+    font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    line-height: 1.5;
+    background: #f6f7f9;
+    color: #1f2328;
+  }
+  main { max-width: 880px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 16px; margin: 0 0 12px; }
+  p { margin: 0 0 12px; }
+  section {
+    background: #fff;
+    border: 1px solid #d8dee4;
+    border-radius: 8px;
+    padding: 16px;
+    margin-top: 16px;
+  }
+  .hint { color: #57606a; font-size: 13px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+  label { font-size: 14px; }
+  input {
+    font: inherit;
+    padding: 6px 8px;
+    border: 1px solid #afb8c1;
+    border-radius: 6px;
+    background: #fff;
+    color: inherit;
+    min-width: 200px;
+  }
+  input[type="number"] { min-width: 90px; width: 110px; }
+  button {
+    font: inherit;
+    padding: 7px 14px;
+    border: 1px solid #1f6feb;
+    border-radius: 6px;
+    background: #1f6feb;
+    color: #fff;
+    cursor: pointer;
+  }
+  button.secondary { background: #fff; color: #1f6feb; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  pre {
+    margin: 0;
+    padding: 12px;
+    background: #f6f8fa;
+    border: 1px solid #d8dee4;
+    border-radius: 6px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 13px;
+  }
+  ul { margin: 0; padding-left: 20px; }
+  li { margin: 4px 0; word-break: break-word; }
+  li.empty { color: #57606a; list-style: none; margin-left: -20px; }
+  .banner {
+    margin-top: 16px;
+    padding: 10px 12px;
+    border-radius: 6px;
+    border: 1px solid #d8dee4;
+    background: #fff;
+  }
+  .banner.ok { border-color: #2da44e; background: #f0fff4; color: #116329; }
+  .banner.warn { border-color: #bf8700; background: #fff8c5; color: #7d4e00; }
+  .banner.error { border-color: #cf222e; background: #ffebe9; color: #a40e26; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #0d1117; color: #e6edf3; }
+    section, .banner { background: #161b22; border-color: #30363d; }
+    pre { background: #0d1117; border-color: #30363d; }
+    input { background: #0d1117; border-color: #484f58; }
+    button.secondary { background: #161b22; }
+    .banner.ok { background: #12261e; }
+    .banner.warn { background: #272115; }
+    .banner.error { background: #25171c; }
+    .hint, li.empty { color: #8b949e; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>TServer 管理面板</h1>
+  <p class="hint">管理员 token 只保存在当前页面内存中，不写入浏览器持久存储、Cookie 或 URL。</p>
+
+  <section>
+    <h2>连接</h2>
+    <div class="row">
+      <label for="token">管理员 token</label>
+      <input id="token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+    </div>
+    <div class="row">
+      <button id="connect" type="button">连接并读取状态</button>
+      <button id="forget" type="button" class="secondary">清除 token</button>
+    </div>
+  </section>
+
+  <p id="banner" class="banner" hidden></p>
+
+  <section>
+    <div class="row" style="justify-content: space-between;">
+      <h2 style="margin: 0;">应用状态</h2>
+      <button id="refresh" type="button" class="secondary">刷新状态</button>
+    </div>
+    <pre id="status">尚未连接。</pre>
+  </section>
+
+  <section>
+    <h2>玩家</h2>
+    <ul id="players"><li class="empty">尚未连接。</li></ul>
+  </section>
+
+  <section>
+    <h2>房间操作</h2>
+    <div class="row">
+      <button id="open" type="button" disabled>开房</button>
+      <button id="close" type="button" disabled>关房</button>
+      <button id="restart" type="button" disabled>重建房间</button>
+    </div>
+    <div class="row">
+      <label for="delay">返厅延迟（0–3600 秒）</label>
+      <input id="delay" type="number" min="0" max="3600" step="1" value="0">
+      <button id="return" type="button" disabled>返回大厅</button>
+    </div>
+    <p class="hint">202 只表示操作已进入宿主队列，不代表房间操作已完成；下方显示后续真实查询结果。</p>
+    <pre id="operation">尚未提交操作。</pre>
+  </section>
+</main>
+<script>
+(function () {
+  'use strict';
+
+  var el = {
+    token: document.getElementById('token'),
+    connect: document.getElementById('connect'),
+    forget: document.getElementById('forget'),
+    refresh: document.getElementById('refresh'),
+    banner: document.getElementById('banner'),
+    status: document.getElementById('status'),
+    players: document.getElementById('players'),
+    open: document.getElementById('open'),
+    close: document.getElementById('close'),
+    restart: document.getElementById('restart'),
+    delay: document.getElementById('delay'),
+    returnToLobby: document.getElementById('return'),
+    operation: document.getElementById('operation')
+  };
+
+  var state = {
+    token: '',
+    connected: false,
+    status: null,
+    applicationId: null,
+    statusSeq: 0,
+    epoch: 0,
+    pollSeq: 0,
+    pollTimer: null,
+    refreshTimer: null
+  };
+
+  // 长返厅的观察期：本次延迟 + 宿主确认宽限；到期后不停止，只降低查询频率。
+  var OBSERVATION_GRACE_MS = 120000;
+  var TERMINAL_STATES = ['COMPLETED', 'FAILED', 'CANCELLED', 'UNKNOWN'];
+
+  function apiBase() {
+    var path = window.location.pathname;
+    var marker = path.indexOf('/ui/');
+    if (marker < 0) marker = path.lastIndexOf('/ui');
+    var root = marker >= 0 ? path.slice(0, marker + 1) : path.replace(/[^/]*$/, '');
+    return root + 'api/v1/';
+  }
+
+  var API = apiBase();
+
+  class ApiError extends Error {
+    constructor(status, code, message) {
+      super(message);
+      this.status = status;
+      this.code = code;
+    }
+  }
+
+  // connect/forgetToken 会推进 epoch；旧请求返回时只能静默丢弃，不能改写新身份的状态。
+  class StaleRequest extends Error {
+    constructor() {
+      super('stale request');
+      this.stale = true;
+    }
+  }
+
+  function setBanner(text, kind) {
+    if (!text) {
+      el.banner.hidden = true;
+      el.banner.textContent = '';
+      el.banner.className = 'banner';
+      return;
+    }
+    el.banner.hidden = false;
+    el.banner.className = 'banner ' + (kind || 'info');
+    el.banner.textContent = text;
+  }
+
+  function newIdempotencyKey() {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+      return window.crypto.randomUUID();
+    }
+    var bytes = new Uint8Array(16);
+    window.crypto.getRandomValues(bytes);
+    var out = '';
+    for (var i = 0; i < bytes.length; i += 1) {
+      out += bytes[i].toString(16).padStart(2, '0');
+    }
+    return out;
+  }
+
+  async function request(path, options, epoch) {
+    if (epoch !== state.epoch) throw new StaleRequest();
+    var opts = options || {};
+    var headers = new Headers(opts.headers || {});
+    headers.set('Accept', 'application/json');
+    if (state.token) headers.set('Authorization', 'Bearer ' + state.token);
+
+    var response;
+    try {
+      response = await fetch(API + path, {
+        method: opts.method || 'GET',
+        headers: headers,
+        body: opts.body,
+        credentials: 'same-origin',
+        cache: 'no-store',
+        redirect: 'error'
+      });
+    } catch (error) {
+      if (epoch !== state.epoch) throw new StaleRequest();
+      markDisconnected('无法连接管理接口，worker 可能已重启。请刷新页面并重新输入 token。', epoch);
+      throw new ApiError(0, 'NETWORK', '无法连接管理接口');
+    }
+    if (epoch !== state.epoch) throw new StaleRequest();
+
+    var text;
+    try {
+      text = await response.text();
+    } catch (error) {
+      if (epoch !== state.epoch) throw new StaleRequest();
+      markDisconnected('读取响应失败，worker 可能已重启。请刷新页面并重新连接。', epoch);
+      throw new ApiError(0, 'NETWORK', '读取响应失败');
+    }
+    if (epoch !== state.epoch) throw new StaleRequest();
+
+    var body = null;
+    if (text) {
+      try {
+        body = JSON.parse(text);
+      } catch (ignored) {
+        body = null;
+      }
+    }
+
+    if (response.status === 401) {
+      if (epoch !== state.epoch) throw new StaleRequest();
+      // 认证失败只清除本次身份；推进 epoch 让同批旧请求全部失效。
+      state.token = '';
+      state.connected = false;
+      state.status = null;
+      state.applicationId = null;
+      state.epoch += 1;
+      stopPolling();
+      el.token.value = '';
+      el.status.textContent = '尚未连接。';
+      renderPlayers([]);
+      updateButtons();
+      setBanner('未认证：token 无效或已过期，请重新输入。', 'error');
+      throw new ApiError(401, 'UNAUTHENTICATED', '未认证');
+    }
+    if (response.status === 503 && !(body && typeof body.error === 'string')) {
+      if (epoch !== state.epoch) throw new StaleRequest();
+      markDisconnected('服务暂不可用，worker 可能已重启。请刷新页面并重新连接。', epoch);
+    }
+    if (!response.ok) {
+      var code = body && typeof body.error === 'string' ? body.error : 'HTTP_' + response.status;
+      var message = body && typeof body.message === 'string' ? body.message : '请求失败';
+      throw new ApiError(response.status, code, message);
+    }
+    return { status: response.status, body: body };
+  }
+
+  function markDisconnected(text, epoch) {
+    if (epoch !== state.epoch) return;
+    state.connected = false;
+    updateButtons();
+    setBanner(text, 'warn');
+  }
+
+  function updateButtons() {
+    var room = state.status && state.status.room ? state.status.room : null;
+    var ready = state.connected && !!state.token && !!state.status;
+    el.open.disabled = !ready || !!room;
+    el.close.disabled = !ready || !room;
+    el.restart.disabled = !ready || !room;
+    el.returnToLobby.disabled = !ready || !room;
+  }
+
+  function renderStatus(snapshot) {
+    var lines = [];
+    lines.push('applicationId: ' + snapshot.host.applicationId);
+    lines.push('revision: ' + snapshot.host.revision);
+    lines.push('应用状态: ' + snapshot.state);
+    if (snapshot.room) {
+      lines.push('房间 sessionId: ' + snapshot.room.context.sessionId);
+      lines.push('房间 generation: ' + snapshot.room.context.generation);
+      lines.push('房间状态: ' + snapshot.room.state);
+    } else {
+      lines.push('房间: 无');
+    }
+    if (snapshot.problem) {
+      lines.push('最近问题: ' + snapshot.problem.kind);
+      lines.push('问题说明: ' + snapshot.problem.message);
+    } else {
+      lines.push('最近问题: 无');
+    }
+    el.status.textContent = lines.join('\n');
+    renderPlayers(snapshot.room ? snapshot.room.players : []);
+  }
+
+  function renderPlayers(players) {
+    while (el.players.firstChild) el.players.removeChild(el.players.firstChild);
+    if (!players || players.length === 0) {
+      var empty = document.createElement('li');
+      empty.className = 'empty';
+      empty.textContent = '当前没有玩家。';
+      el.players.appendChild(empty);
+      return;
+    }
+    players.forEach(function (player) {
+      var item = document.createElement('li');
+      var flags = [];
+      if (player.controller) flags.push('控制者');
+      if (player.spectator) flags.push('观察者');
+      item.textContent = player.name + '（ID ' + player.playerId + '，加入序号 ' + player.joinSequence +
+        (flags.length ? '，' + flags.join('、') : '') + '）';
+      el.players.appendChild(item);
+    });
+  }
+
+  function applyStatus(snapshot, epoch, seq) {
+    if (epoch !== state.epoch || seq !== state.statusSeq) return;
+    if (!snapshot || !snapshot.host) {
+      throw new ApiError(0, 'INVALID_RESPONSE', '状态响应缺少 host');
+    }
+    var restarted = !!state.applicationId && snapshot.host.applicationId !== state.applicationId;
+    state.applicationId = snapshot.host.applicationId;
+    state.status = snapshot;
+    renderStatus(snapshot);
+    if (restarted) {
+      stopPolling();
+      markDisconnected('worker 已重启（applicationId 变化）。请刷新页面并重新连接。', epoch);
+      // 旧 worker 的进行中请求也不能再改写新状态。
+      state.epoch += 1;
+      return;
+    }
+    state.connected = true;
+    updateButtons();
+  }
+
+  function report(error, epoch) {
+    if (epoch !== state.epoch) return;
+    if (error instanceof StaleRequest) return;
+    if (error instanceof ApiError) {
+      if (error.status === 401 || error.code === 'NETWORK') return;
+      setBanner(error.message + '（' + error.code + '）', 'error');
+      return;
+    }
+    setBanner('请求失败：' + (error && error.message ? error.message : '未知错误'), 'error');
+  }
+
+  async function refreshStatus(showSuccess, epoch = state.epoch) {
+    if (epoch !== state.epoch) return;
+    if (!state.token) {
+      setBanner('请输入管理员 token。', 'warn');
+      return;
+    }
+    // 手动刷新与定时刷新可以重叠；只允许最后发起的一次改写界面，避免旧响应倒退 revision/名册。
+    var seq = state.statusSeq + 1;
+    state.statusSeq = seq;
+    try {
+      var result = await request('status', {}, epoch);
+      if (epoch !== state.epoch || seq !== state.statusSeq) return;
+      applyStatus(result.body, epoch, seq);
+      if (epoch === state.epoch && seq === state.statusSeq && showSuccess && state.connected) {
+        setBanner('已连接，状态已刷新。', 'ok');
+      }
+    } catch (error) {
+      if (epoch !== state.epoch || seq !== state.statusSeq) return;
+      report(error, epoch);
+    }
+  }
+
+  async function connect() {
+    var token = el.token.value;
+    if (!token.trim()) {
+      setBanner('请输入管理员 token。', 'warn');
+      return;
+    }
+    state.epoch += 1;
+    var epoch = state.epoch;
+    stopPolling();
+    state.token = token;
+    state.status = null;
+    state.applicationId = null;
+    state.connected = false;
+    el.status.textContent = '正在连接…';
+    renderPlayers([]);
+    el.operation.textContent = '尚未提交操作。';
+    updateButtons();
+    await refreshStatus(true, epoch);
+  }
+
+  function forgetToken() {
+    state.epoch += 1;
+    stopPolling();
+    state.token = '';
+    state.connected = false;
+    state.status = null;
+    state.applicationId = null;
+    el.token.value = '';
+    el.status.textContent = '尚未连接。';
+    renderPlayers([]);
+    el.operation.textContent = '尚未提交操作。';
+    updateButtons();
+    setBanner('token 已从本页内存清除。', 'info');
+  }
+
+  function parseDelay() {
+    var raw = el.delay.value.trim();
+    if (!/^[0-9]+$/.test(raw)) {
+      setBanner('返厅延迟必须是 0 到 3600 的整数秒。', 'warn');
+      return null;
+    }
+    var value = Number(raw);
+    if (!Number.isSafeInteger(value) || value < 0 || value > 3600) {
+      setBanner('返厅延迟必须是 0 到 3600 的整数秒。', 'warn');
+      return null;
+    }
+    return value;
+  }
+
+  function actionBody(kind) {
+    var snapshot = state.status;
+    if (!snapshot) {
+      setBanner('请先读取状态。', 'warn');
+      return null;
+    }
+    var body = {
+      expectedHost: {
+        applicationId: snapshot.host.applicationId,
+        revision: snapshot.host.revision
+      }
+    };
+    if (kind === 'return') {
+      if (!snapshot.room) {
+        setBanner('当前没有房间，无法返厅。', 'warn');
+        return null;
+      }
+      var delay = parseDelay();
+      if (delay === null) return null;
+      body.expectedRoom = {
+        sessionId: snapshot.room.context.sessionId,
+        generation: snapshot.room.context.generation
+      };
+      body.delaySeconds = delay;
+    }
+    return body;
+  }
+
+  function setActionBusy(busy) {
+    if (busy) {
+      el.open.disabled = true;
+      el.close.disabled = true;
+      el.restart.disabled = true;
+      el.returnToLobby.disabled = true;
+      return;
+    }
+    updateButtons();
+  }
+
+  async function runAction(kind) {
+    var body = actionBody(kind);
+    if (!body) return;
+    var epoch = state.epoch;
+    var delaySeconds = kind === 'return' && typeof body.delaySeconds === 'number' ? body.delaySeconds : 0;
+    var key = newIdempotencyKey();
+    setActionBusy(true);
+    try {
+      var result = await request('room/' + kind, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': key
+        },
+        body: JSON.stringify(body)
+      }, epoch);
+      if (epoch !== state.epoch) return;
+      var id = result.body && result.body.operationId ? result.body.operationId : null;
+      if (!id) {
+        el.operation.textContent = '宿主返回了 HTTP ' + result.status + '，但响应中没有 operationId。';
+        return;
+      }
+      el.operation.textContent = '已受理（HTTP ' + result.status + '）：' +
+        id.applicationId + ' #' + id.sequence +
+        '\n注意：202 只表示进入队列，不代表房间操作已经完成。';
+      await refreshStatus(false, epoch);
+      if (epoch !== state.epoch) return;
+      pollOperation(id, epoch, delaySeconds);
+    } catch (error) {
+      report(error, epoch);
+    } finally {
+      if (epoch === state.epoch) setActionBusy(false);
+    }
+  }
+
+  function stopPolling() {
+    state.pollSeq += 1;
+    if (state.pollTimer !== null) {
+      window.clearTimeout(state.pollTimer);
+      state.pollTimer = null;
+    }
+  }
+
+  function describeOperation(operation) {
+    if (!operation || !operation.id) return '操作响应格式无效。';
+    var lines = [];
+    lines.push('操作: ' + operation.id.applicationId + ' #' + operation.id.sequence);
+    lines.push('类型: ' + (operation.action && operation.action.type ? operation.action.type : '未知'));
+    if (operation.action && operation.action.expectedHost) {
+      lines.push('预期宿主: ' + operation.action.expectedHost.applicationId +
+        ' revision ' + operation.action.expectedHost.revision);
+    }
+    if (operation.action && operation.action.expectedRoom) {
+      lines.push('预期房间: ' + operation.action.expectedRoom.sessionId +
+        ' generation ' + operation.action.expectedRoom.generation);
+    }
+    if (operation.action && typeof operation.action.delaySeconds === 'number') {
+      lines.push('返厅延迟: ' + operation.action.delaySeconds + ' 秒');
+    }
+    lines.push('状态: ' + operation.state);
+    lines.push('创建时间: ' + operation.createdAt);
+    lines.push('更新时间: ' + operation.updatedAt);
+    if (operation.failure) lines.push('失败类型: ' + operation.failure);
+    if (operation.detail) lines.push('说明: ' + operation.detail);
+    if (operation.state === 'UNKNOWN') {
+      lines.push('结果未知：不要自动重试，请先刷新状态确认。');
+    }
+    return lines.join('\n');
+  }
+
+  function terminalState(stateName) {
+    return TERMINAL_STATES.indexOf(stateName) >= 0;
+  }
+
+  function pollIntervalMs(delaySeconds, pastDeadline) {
+    if (pastDeadline) return 15000;
+    if (delaySeconds >= 300) return 15000;
+    if (delaySeconds >= 30) return 5000;
+    return 1000;
+  }
+
+  function observationNote(operation, pastDeadline, deadline, delaySeconds) {
+    if (!operation || terminalState(operation.state)) return '';
+    var graceSeconds = Math.round(OBSERVATION_GRACE_MS / 1000);
+    var delayPart = delaySeconds > 0 ? '返厅延迟 ' + delaySeconds + ' 秒 + ' : '';
+    if (pastDeadline) {
+      return '\n已超出本次观察期（' + delayPart + '确认宽限 ' + graceSeconds +
+        ' 秒），仍在低频查询，直到终态或重新登录；也可点击“刷新状态”查看房间。';
+    }
+    return '\n本次观察期至 ' + new Date(deadline).toLocaleTimeString() + '（' + delayPart +
+      '确认宽限 ' + graceSeconds + ' 秒）；到期后仍会低频查询，不会静默停止。';
+  }
+
+  function pollOperation(id, epoch, delaySeconds) {
+    stopPolling();
+    var seq = state.pollSeq;
+    var deadline = Date.now() + delaySeconds * 1000 + OBSERVATION_GRACE_MS;
+    var tick = async function () {
+      state.pollTimer = null;
+      if (seq !== state.pollSeq || epoch !== state.epoch || !state.token) return;
+      try {
+        var result = await request('operations/' + encodeURIComponent(id.applicationId) +
+          '/' + encodeURIComponent(String(id.sequence)), {}, epoch);
+        if (seq !== state.pollSeq || epoch !== state.epoch) return;
+        var operation = result.body;
+        if (!operation || !operation.id) {
+          el.operation.textContent = '操作响应格式无效，已停止自动查询。';
+          return;
+        }
+        var pastDeadline = Date.now() >= deadline;
+        el.operation.textContent = describeOperation(operation) +
+          observationNote(operation, pastDeadline, deadline, delaySeconds);
+        if (terminalState(operation.state)) {
+          await refreshStatus(false, epoch);
+          return;
+        }
+        if (seq === state.pollSeq) {
+          state.pollTimer = window.setTimeout(tick, pollIntervalMs(delaySeconds, pastDeadline));
+        }
+      } catch (error) {
+        if (seq !== state.pollSeq || epoch !== state.epoch) return;
+        if (error instanceof StaleRequest) return;
+        report(error, epoch);
+        if (error instanceof ApiError &&
+            (error.status === 401 || error.status === 403 || error.status === 404 ||
+             error.status === 503 || error.code === 'NETWORK')) {
+          return;
+        }
+        // 其他瞬时错误不静默放弃；继续低频查询，终态仍以后端为准。
+        if (seq === state.pollSeq) {
+          state.pollTimer = window.setTimeout(tick, 15000);
+        }
+      }
+    };
+    state.pollTimer = window.setTimeout(tick, 800);
+  }
+
+  el.connect.addEventListener('click', function () {
+    connect();
+  });
+  el.forget.addEventListener('click', forgetToken);
+  el.refresh.addEventListener('click', function () {
+    refreshStatus(true, state.epoch);
+  });
+  el.open.addEventListener('click', function () {
+    runAction('open');
+  });
+  el.close.addEventListener('click', function () {
+    runAction('close');
+  });
+  el.restart.addEventListener('click', function () {
+    runAction('restart');
+  });
+  el.returnToLobby.addEventListener('click', function () {
+    runAction('return');
+  });
+  el.token.addEventListener('keydown', function (event) {
+    if (event.key === 'Enter') connect();
+  });
+
+  updateButtons();
+  state.refreshTimer = window.setInterval(function () {
+    if (!state.connected || !state.token || document.hidden) return;
+    refreshStatus(false, state.epoch);
+  }, 5000);
+})();
+</script>
+</body>
+</html>

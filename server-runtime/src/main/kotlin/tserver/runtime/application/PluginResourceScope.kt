@@ -72,6 +72,16 @@ class PluginResourceScope : PluginResources, AutoCloseable {
         if (failures.isNotEmpty()) throw combine(failures)
     }
 
+    /** 关闭完成后是否已没有保留待重试的资源。 */
+    internal fun isEmpty(): Boolean {
+        lock.lock()
+        try {
+            return leases.isEmpty()
+        } finally {
+            lock.unlock()
+        }
+    }
+
     /**
      * 标记作用域不再接收资源，并返回本轮要尝试的租约（登记逆序）。
      *

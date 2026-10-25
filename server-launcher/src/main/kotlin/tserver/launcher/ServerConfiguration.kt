@@ -10,6 +10,11 @@ internal data class ServerConfiguration(
     val disabledPlugins: Set<String> = emptySet(),
     /** 官方引擎房主监听端口；TCP 与 UDP 共用同一个值。 */
     val listenPort: Int = DEFAULT_LISTEN_PORT,
+    /**
+     * 启动时是否自动创建并开放房间。false 时只运行应用/HTTP/控制台，不加载引擎，
+     * 由管理面显式开房；旧配置缺少 `room.auto_open` 时保持自动开房。
+     */
+    val autoOpen: Boolean = true,
 ) {
     companion object {
         /** 官方 PC 1.15 的默认端口；旧配置缺少 server.port 时沿用它。 */
@@ -20,17 +25,25 @@ internal data class ServerConfiguration(
             val file = root.resolve("config/server.properties")
             Files.createDirectories(file.parent)
             if (!Files.exists(file)) Files.writeString(file,
-                "# UTF-8；修改后重启生效\nroom.allow_controller_return=true\nplugins.disabled=\nserver.port=5123\n",
+                "# UTF-8；修改后重启生效\nroom.allow_controller_return=true\nroom.auto_open=true\n" +
+                    "plugins.disabled=\nserver.port=5123\n",
                 Charsets.UTF_8, StandardOpenOption.CREATE_NEW)
             val properties = Properties().apply { Files.newBufferedReader(file, Charsets.UTF_8).use(::load) }
-            val allow = when (properties.getProperty("room.allow_controller_return", "true").trim()) {
+            // 非法配置统一以 IllegalArgumentException 明确失败，与 server.port/plugins.disabled 一致。
+            val allow = when (val value = properties.getProperty("room.allow_controller_return", "true").trim()) {
                 "true" -> true
                 "false" -> false
-                else -> error("room.allow_controller_return 必须是 true 或 false")
+                else -> throw IllegalArgumentException("room.allow_controller_return 必须是 true 或 false，实际为：$value")
+            }
+            // 旧配置没有该键时沿用自动开房，避免升级后管理面静默停摆。
+            val autoOpen = when (val value = properties.getProperty("room.auto_open", "true").trim()) {
+                "true" -> true
+                "false" -> false
+                else -> throw IllegalArgumentException("room.auto_open 必须是 true 或 false，实际为：$value")
             }
             val disabled = properties.getProperty("plugins.disabled", "").split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
             require(disabled.all { it.matches(Regex("[a-z][a-z0-9_-]{0,63}")) }) { "plugins.disabled 包含无效插件 ID" }
-            return ServerConfiguration(allow, disabled, listenPort(properties))
+            return ServerConfiguration(allow, disabled, listenPort(properties), autoOpen)
         }
 
         /** 缺值沿用 5123；显式值必须是 1..65535 的十进制整数。 */
