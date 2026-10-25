@@ -18,6 +18,8 @@ class CommandDefinition internal constructor(
     val aliases: List<String>,
     val permission: String,
     val arguments: List<CommandArgument<*>>,
+    val examples: List<String>,
+    val phases: Set<tserver.game.EnginePhase>,
     internal val execute: (CommandContext) -> CommandMessage,
 ) {
     fun usage(prefix: String = ""): String = buildString {
@@ -34,21 +36,48 @@ class CommandBuilder internal constructor(private val name: String) {
     var text: String = name
     var description: String = ""
     var permission: String = ""
+    var phases: Set<tserver.game.EnginePhase> = emptySet()
     private val aliases = mutableListOf<String>()
     private val arguments = mutableListOf<CommandArgument<*>>()
+    private val exampleLines = mutableListOf<String>()
     private var handler: ((CommandContext) -> CommandMessage)? = null
 
     fun aliases(vararg names: String) { aliases.addAll(names) }
-    fun <T> required(name: String, type: CommandArgumentType<T>, remaining: Boolean = false): CommandArgument<T> =
-        add(CommandArgument(name, type, false, remaining) { error("缺少必填参数") })
+    fun examples(vararg lines: String) { exampleLines.addAll(lines.map { it.trim() }) }
+    fun example(line: String) = examples(line)
 
-    fun <T> optional(name: String, type: CommandArgumentType<T>, remaining: Boolean = false): CommandArgument<T?> {
-        val nullable = CommandArgumentType<T?> { value, source -> type.parse(value, source) }
-        return add(CommandArgument(name, nullable, true, remaining) { null })
+    fun <T> required(
+        name: String,
+        type: CommandArgumentType<T>,
+        remaining: Boolean = false,
+        purpose: String? = null,
+        example: String? = null,
+    ): CommandArgument<T> =
+        add(CommandArgument(name, type, false, remaining, { error("缺少必填参数") }, purpose, example))
+
+    fun <T> optional(
+        name: String,
+        type: CommandArgumentType<T>,
+        remaining: Boolean = false,
+        purpose: String? = null,
+        example: String? = null,
+    ): CommandArgument<T?> {
+        val nullable = object : CommandArgumentType<T?> {
+            override fun parse(text: String, invocation: CommandInvocation) = type.parse(text, invocation)
+            override val label get() = type.label
+            override val example get() = type.example
+        }
+        return add(CommandArgument(name, nullable, true, remaining, { null }, purpose, example))
     }
 
-    fun <T> optional(name: String, type: CommandArgumentType<T>, default: T): CommandArgument<T> =
-        add(CommandArgument(name, type, true, false) { default })
+    fun <T> optional(
+        name: String,
+        type: CommandArgumentType<T>,
+        default: T,
+        purpose: String? = null,
+        example: String? = null,
+    ): CommandArgument<T> =
+        add(CommandArgument(name, type, true, false, { default }, purpose, example))
 
     private fun <T> add(argument: CommandArgument<T>): CommandArgument<T> {
         require(argument.name.isNotBlank() && argument.name.none { it.isISOControl() || it in "<>[]" })
@@ -68,8 +97,9 @@ class CommandBuilder internal constructor(private val name: String) {
         require(permission.isNotBlank()) { "必须显式声明权限" }
         commandPath(name)
         aliases.forEach(::commandPath)
+        require(exampleLines.all { it.isNotBlank() && it.none { ch -> ch.isISOControl() } }) { "命令示例无效" }
         return CommandDefinition(name, text, description, aliases.toList(), permission, arguments.toList(),
-            requireNotNull(handler) { "缺少执行器" })
+            exampleLines.toList(), phases.toSet(), requireNotNull(handler) { "缺少执行器" })
     }
 }
 

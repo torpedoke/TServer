@@ -2,6 +2,7 @@ package tserver.launcher
 
 import java.io.File
 import java.io.IOException
+import java.io.UncheckedIOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
@@ -11,6 +12,10 @@ import java.util.concurrent.TimeUnit
 /** 官方 AssetManager 依赖真实 CWD，因此在独立 home 中启动同一个 TServer 程序。 */
 internal object EngineProcess {
     private const val WORKER = "TSERVER_ENGINE_WORKER"
+    /** 关闭钩子里先给 worker 自己的清理留出的有界时间。 */
+    private const val GRACEFUL_SHUTDOWN_SECONDS = 10L
+    /** 超过优雅等待后的强制终止等待时间。 */
+    private const val FORCED_SHUTDOWN_SECONDS = 2L
 
     fun startIfConfigured(): Int? {
         if (System.getenv(WORKER) == "1") return null
@@ -48,9 +53,23 @@ internal object EngineProcess {
             process = builder.start()
             val child = process
             shutdown = Thread({
-                if (child.isAlive) {
-                    child.destroy()
-                    if (!child.waitFor(5, TimeUnit.SECONDS)) child.destroyForcibly()
+                // Ctrl+C 会同时到达父子进程：先等 worker 自己的钩子优雅释放引擎，超时才动手。
+                try {
+                    if (!child.waitFor(GRACEFUL_SHUTDOWN_SECONDS, TimeUnit.SECONDS)) {
+                        child.destroy()
+                        if (!child.waitFor(FORCED_SHUTDOWN_SECONDS, TimeUnit.SECONDS)) {
+                            child.destroyForcibly().waitFor()
+                        }
+                    }
+                } catch (_: InterruptedException) {
+                    // 关闭钩子里不重新等待中断：直接强杀，保证 JVM 一定能退出。
+                    child.destroyForcibly()
+                    try {
+                        child.waitFor(FORCED_SHUTDOWN_SECONDS, TimeUnit.SECONDS)
+                    } catch (_: InterruptedException) { }
+                    Thread.currentThread().interrupt()
+                } catch (error: Exception) {
+                    System.err.println("worker 进程关闭失败：${error.javaClass.simpleName}：${error.message}")
                 }
             }, "tserver-worker-shutdown")
             Runtime.getRuntime().addShutdownHook(shutdown)
@@ -65,8 +84,15 @@ internal object EngineProcess {
                     if (!child.waitFor(5, TimeUnit.SECONDS)) child.destroyForcibly().waitFor()
                 }
             }
-            // home 由本次调用创建；不跟随符号链接，不会删除链接指向的官方 assets。
-            Files.walk(home).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach(Files::delete) }
+            // 清理失败只告警，不能盖掉子进程的退出码；只吞清理类 IOException。
+            try {
+                // home 由本次调用创建；不跟随符号链接，不会删除链接指向的官方 assets。
+                Files.walk(home).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach(Files::delete) }
+            } catch (error: UncheckedIOException) {
+                System.err.println("临时运行目录清理失败（不影响退出码）：$home：${error.cause?.message ?: error.message}")
+            } catch (error: IOException) {
+                System.err.println("临时运行目录清理失败（不影响退出码）：$home：${error.message}")
+            }
         }
     }
 

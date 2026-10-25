@@ -3,6 +3,7 @@ package tserver.headless.official115
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import tserver.game.ControllerStartRequest
@@ -780,4 +781,72 @@ class Official115AdapterTest {
         assertEquals(1, sent.size)
         adapter.destroy()
     }
+
+    @Test
+    fun `session id is unique per adapter and stable before loading`() {
+        val first = Official115Adapter()
+        val second = Official115Adapter()
+        try {
+            val sessionId = first.report().sessionId
+            // 未加载的适配器也要有稳定且互不相同的会话标识。
+            assertEquals(EnginePhase.ABSENT, first.report().phase)
+            assertEquals(sessionId, first.report().sessionId)
+            assertEquals(sessionId, first.snapshot().sessionId)
+            assertTrue(sessionId.value.startsWith("official-115-"))
+            assertTrue(sessionId.value != "official-115")
+            assertTrue(sessionId != second.report().sessionId)
+            assertTrue(sessionId != second.snapshot().sessionId)
+        } finally {
+            first.destroy()
+            second.destroy()
+        }
+    }
+
+    @Test
+    fun `connection reference from a previous adapter is rejected after room rebuild`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        fun newAdapter() = Official115Adapter(dir) { _, _ ->
+            object : Official115Engine {
+                private var hosting = false
+                override val lobbyOpen get() = hosting
+                override fun start() {}
+                override fun openLobby(): Boolean { hosting = true; return true }
+                override fun connections() = listOf(Official115Connection(Any(), null, 0, true, true, name = "Alice"))
+                override fun close() { hosting = false }
+            }
+        }
+        val previous = newAdapter()
+        val reference = try {
+            assertEquals(OperationResult.Accepted, previous.load())
+            assertEquals(OperationResult.Accepted, previous.openLobby())
+            previous.messageSnapshot()!!.recipients.single()
+        } finally {
+            previous.destroy()
+        }
+        // 关房重建（新适配器）后，旧会话的连接引用仍然必须被拒绝。
+        val rebuilt = newAdapter()
+        try {
+            assertEquals(OperationResult.Accepted, rebuilt.load())
+            assertEquals(OperationResult.Accepted, rebuilt.openLobby())
+            assertEquals(
+                ChatSendResult.Rejected(ChatSendFailure.STALE_TARGET),
+                rebuilt.sendMessage(reference, ChatFrame("old room")),
+            )
+        } finally {
+            rebuilt.destroy()
+        }
+    }
+
+    @Test
+    fun `listen port outside the valid range is rejected before loading`() {
+        assertThrows(IllegalArgumentException::class.java) { Official115Adapter(listenPort = 0) }
+        assertThrows(IllegalArgumentException::class.java) { Official115Adapter(listenPort = -1) }
+        assertThrows(IllegalArgumentException::class.java) { Official115Adapter(listenPort = 65536) }
+        // 合法边界与常用值都可以构造；不加载即不触碰真实引擎。
+        assertEquals(OperationResult.Accepted, Official115Adapter(listenPort = 1).destroy())
+        assertEquals(OperationResult.Accepted, Official115Adapter(listenPort = 5124).destroy())
+        assertEquals(OperationResult.Accepted, Official115Adapter(listenPort = 65535).destroy())
+    }
+
+
 }

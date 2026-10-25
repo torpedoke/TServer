@@ -59,10 +59,15 @@ class Official115Adapter internal constructor(
     HostLifecycle, MatchObservation,
     // 锁步提交器      // 房间控制
     LockstepSubmitter, RoomControl {
+    /** @param listenPort 官方房主监听端口；TCP 与 UDP 共用，校验后才交给运行时。 */
     constructor(gameDir: Path? = null, publicInfoQueryEnabled: Boolean = false, customMapsDir: Path? = null,
-        commandPrefixes: List<String> = listOf(".", "/")) : this(gameDir, customMapsDir, commandPrefixes, { loader, checked ->
-        Official115EngineRuntime(loader, checked, requireNotNull(gameDir).toAbsolutePath().normalize(), publicInfoQueryEnabled, customMapsDir)
-    })
+        commandPrefixes: List<String> = listOf(".", "/"), listenPort: Int = 5123) : this(
+        gameDir, customMapsDir, commandPrefixes, { loader, checked ->
+            Official115EngineRuntime(loader, checked, requireNotNull(gameDir).toAbsolutePath().normalize(),
+                publicInfoQueryEnabled, customMapsDir, listenPort)
+        }) {
+        Official115ListenPorts.requireValid(listenPort)
+    }
 
     @Volatile
     private var destroyed = false
@@ -94,6 +99,7 @@ class Official115Adapter internal constructor(
     private var mapEntries: List<Official115MapEntry> = emptyList()
     private val identities = IdentityHashMap<Any, PlayerIdentity>()
     private val instanceId = UUID.randomUUID().toString()
+    private val sessionId = SessionId("official-115-$instanceId")
     private var nextJoinSequence = 0L
     private var controllerConnection: Any? = null
     private var controller: PlayerId? = null
@@ -113,7 +119,7 @@ class Official115Adapter internal constructor(
             ready -> EnginePhase.READY
             else -> EnginePhase.ABSENT
         },
-        sessionId = SESSION,
+        sessionId = sessionId,
         generation = generation,
         tick = engine?.tick,
     )
@@ -162,7 +168,7 @@ class Official115Adapter internal constructor(
                         if (text.length <= 1024) synchronized(textCommands) {
                             offerLobby(connection) { identity ->
                                 if (textCommands.count { it.player == identity.id } < 8) {
-                                    textCommands.offer(tserver.game.PlayerTextCommand(identity.id, SESSION, identity.generation, text))
+                                    textCommands.offer(tserver.game.PlayerTextCommand(identity.id, sessionId, identity.generation, text))
                                 }
                             }
                         }
@@ -432,7 +438,7 @@ class Official115Adapter internal constructor(
         if (destroyed || !ready || report().phase !in setOf(EnginePhase.LOBBY, EnginePhase.IN_MATCH)) {
             return ChatSendResult.Rejected(ChatSendFailure.NOT_READY)
         }
-        if (target.sessionId != SESSION || target.instanceId != instanceId) {
+        if (target.sessionId != sessionId || target.instanceId != instanceId) {
             return ChatSendResult.Rejected(ChatSendFailure.STALE_TARGET)
         }
         if (!validChatText(frame.text)) return ChatSendResult.Rejected(ChatSendFailure.INVALID_CONTENT)
@@ -652,6 +658,5 @@ class Official115Adapter internal constructor(
 
         /** 诊断采样开关；默认关闭，不进入正常运行输出。 */
         val SAMPLING: Boolean = System.getenv("TSERVER_SAMPLE") == "1"
-        val SESSION = SessionId("official-115")
     }
 }

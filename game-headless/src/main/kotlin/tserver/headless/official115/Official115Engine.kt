@@ -69,7 +69,9 @@ internal class Official115EngineRuntime(
     private val gameDir: Path,
     private val publicInfoQueryEnabled: Boolean = false,
     private val customMapsDir: Path? = null,
+    private val listenPort: Int = Official115ListenPorts.DEFAULT,
 ) : Official115Engine {
+    init { Official115ListenPorts.requireValid(listenPort) }
     private var engine: Any? = null
     private var gameThread: Thread? = null
     private var factoryAttempted = false
@@ -88,6 +90,25 @@ internal class Official115EngineRuntime(
     private val acceptorField = networkType.getDeclaredField("aE").apply { check(trySetAccessible()) }
     private val socketField = Class.forName("com.corrodinggames.rts.gameFramework.j.ao", false, loader)
         .getDeclaredField("d").apply { check(trySetAccessible()) }
+    // 端口链路（反编译 + javap 交叉核对）：SettingsEngine.networkPort 是官方 b(boolean) 唯一的端口来源，
+    // 它先覆盖 NetworkEngine.m，再由 ao.a(boolean) 用 m 绑定 TCP 与 UDP 两个 socket。
+    private val settingsField = bindings.engineClass.getField("bQ").apply {
+        require(type.name == "com.corrodinggames.rts.gameFramework.SettingsEngine") {
+            "官方设置字段类型不匹配：${type.name}"
+        }
+    }
+    private val settingsPortField = settingsField.type.getField("networkPort").apply {
+        require(type == Int::class.javaPrimitiveType && !Modifier.isStatic(modifiers) && !Modifier.isFinal(modifiers)) {
+            "官方 networkPort 字段签名不匹配：$this"
+        }
+    }
+    private val networkPortField = networkType.getField("m").apply {
+        require(type == Int::class.javaPrimitiveType && !Modifier.isStatic(modifiers) && !Modifier.isFinal(modifiers)) {
+            "官方网络端口字段签名不匹配：$this"
+        }
+    }
+    private val udpAcceptorField = networkType.getDeclaredField("aG").apply { check(trySetAccessible()) }
+    private var settings: Any? = null
     private val threadField = bindings.engineClass.getDeclaredField("dk").apply {
         require(Thread::class.java.isAssignableFrom(type) && !Modifier.isStatic(modifiers))
         check(trySetAccessible()) { "无法访问官方游戏线程字段" }
@@ -186,6 +207,7 @@ internal class Official115EngineRuntime(
             ?: error("官方设置对象尚未就绪")
         settings.javaClass.getField("udpInMultiplayer").setBoolean(settings, false)
         settings.javaClass.getField("saveMultiplayerReplays").setBoolean(settings, false)
+        this.settings = settingsField.get(created) ?: error("官方设置对象尚未就绪")
         startMethod.invoke(created)
         val thread = threadField.get(created) as? Thread ?: error("官方没有创建游戏线程")
         gameThread = thread
@@ -566,8 +588,15 @@ internal class Official115EngineRuntime(
         if (lobbyOpen) return@withLoader true
         onGameThread {
             val net = requireNotNull(network)
+            val settingsObject = requireNotNull(settings) { "官方设置对象尚未就绪" }
             // TODO(HTTP兼容): 接入官方列表/HTTPS 时补齐 Android HTTP 空桩，再验证开启路径。
             publicInfoQuery.setBoolean(null, publicInfoQueryEnabled)
+            // 官方 b(boolean) 会无条件用 SettingsEngine.networkPort 覆盖 NetworkEngine.m，
+            // 所以必须在调用前写入配置端口；无头环境写 Preferences 无效（getIntPref 走默认值）。
+            settingsPortField.setInt(settingsObject, listenPort)
+            check(settingsPortField.getInt(settingsObject) == listenPort) {
+                "官方 networkPort 写入未生效：期望 $listenPort"
+            }
             hostingAttempted = true
             if (hostMethod.invoke(net, false) != true) {
                 disconnectMethod.invoke(net, "TServer hosting failed")
@@ -577,8 +606,20 @@ internal class Official115EngineRuntime(
             hostPlayer.detachDefaultHost(net)
             println("内部房主已移出普通玩家槽位。")
             val acceptor = acceptorField.get(net) ?: error("官方 TCP 接收器未创建")
-            listener = socketField.get(acceptor) as? ServerSocket ?: error("官方 TCP socket 未创建")
+            val tcp = socketField.get(acceptor) as? ServerSocket ?: error("官方 TCP socket 未创建")
+            val udpAcceptor = udpAcceptorField.get(net) ?: error("官方 UDP 接收器未创建")
+            val udp = socketField.get(udpAcceptor) as? ServerSocket ?: error("官方 UDP socket 未创建")
+            listener = tcp
             check(lobbyOpen) { "官方开房返回成功但 TCP 监听未就绪" }
+            val appliedPort = networkPortField.getInt(net)
+            check(appliedPort == listenPort) {
+                "官方网络端口字段与配置不一致：期望 $listenPort，实际 $appliedPort"
+            }
+            // 回读真实 socket：TCP 与 UDP 都必须落在配置端口，日志一致不算数。
+            check(Official115ListenPorts.allMatch(listenPort, tcp.localPort, udp.localPort)) {
+                "官方监听端口与配置不一致：期望 $listenPort，TCP=${tcp.localPort}，UDP=${udp.localPort}"
+            }
+            println("官方监听端口：TCP=${tcp.localPort} UDP=${udp.localPort}（配置 $listenPort）")
             true
         }
     }
@@ -679,13 +720,21 @@ internal class Official115EngineRuntime(
         // 工厂中途抛错时，官方可能已经发布部分单例，仍尝试通过正式停止入口回收。
         val instance = engine ?: if (factoryAttempted) bindings.singletonGetter.invoke(null) else null
         if (instance != null) {
+            // 先解析线程引用：断开监听要依据它是否存活决定在哪执行。
+            gameThread = gameThread ?: threadField.get(instance) as? Thread
             if (hostingAttempted) {
-                onGameThread { disconnectMethod.invoke(requireNotNull(network), "TServer shutdown") }
+                val net = requireNotNull(network)
+                // 游戏线程已退出时排队调用会立刻抛错，监听就永远无法回收；官方 ad.b(String)
+                // 是 public synchronized 且只 join TCP/UDP accept 线程，可直接在调用线程执行。
+                runShutdownDisconnect(
+                    alive = gameThread?.isAlive == true,
+                    onThread = { onGameThread { disconnectMethod.invoke(net, "TServer shutdown") } },
+                    direct = { disconnectMethod.invoke(net, "TServer shutdown") },
+                )
                 check(listener?.isClosed != false) { "官方监听尚未关闭" }
                 listener = null
                 hostingAttempted = false
             }
-            gameThread = gameThread ?: threadField.get(instance) as? Thread
             stopMethod.invoke(instance)
             if (gameThread?.isAlive == true) throw IOException("官方游戏线程仍在运行")
             solvers.stop(instance)
@@ -712,4 +761,14 @@ internal class Official115EngineRuntime(
         current.contextClassLoader = loader
         return try { action() } finally { current.contextClassLoader = previous }
     }
+}
+
+/**
+ * 关闭监听时的执行线程选择。
+ *
+ * 游戏线程存活时必须排队到游戏线程执行；线程已经退出（崩溃）时排队会立刻抛错，
+ * 使监听无法回收，此时只能直接调用官方的同步断开入口。
+ */
+internal fun runShutdownDisconnect(alive: Boolean, onThread: () -> Unit, direct: () -> Unit) {
+    if (alive) onThread() else direct()
 }

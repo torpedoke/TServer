@@ -35,55 +35,90 @@ fun main() {
 }
 
 private fun runServer(): Int {
-    // 解析引擎目录然后创建 适配器.
+    println("[宿主] 进程=${ProcessHandle.current().pid()}")
     val publicInfoQueryEnabled = when (val value = System.getenv("TSERVER_PUBLIC_INFO_QUERY")) {
         null, "0", "false" -> false
         "1", "true" -> true
-        else -> {
-            System.err.println("TSERVER_PUBLIC_INFO_QUERY 只接受 0、1、false、true，实际为：$value")
-            return 1
-        }
+        else -> { System.err.println("TSERVER_PUBLIC_INFO_QUERY 无效：$value"); return 1 }
     }
     val serverDir = ServerDirectory.resolve()
     serverDir?.let { ServerDirectory.prepare(it) }
+    val configuration = try { ServerConfiguration.load(serverDir) } catch (error: Exception) {
+        System.err.println("服务器配置无效：${error.message}"); return 1
+    }
     val commandPrefixes = System.getenv("TSERVER_COMMAND_PREFIXES")?.split(',')?.map { it.trim() }
         ?: listOf(".", "/")
-    val adapter = Official115Adapter(EngineDirectory.resolve(), publicInfoQueryEnabled, serverDir?.resolve("maps"), commandPrefixes)
-    // 将适配器的能力接口交给游戏会话, 创建会话对象.
-    val session = GameSession(adapter.ports())
-    val shutdown = Thread({
-        println("TServer 关闭= ${session.destroy()}")
-    }, "tserver-shutdown")
+    val lock = Any()
+    lateinit var controls: HostConsoleCommands<HostedGameRoom>
+    val host = RoomHost {
+        HostedGameRoom(Official115Adapter(EngineDirectory.resolve(), publicInfoQueryEnabled,
+            serverDir?.resolve("maps"), commandPrefixes, listenPort = configuration.listenPort),
+            configuration, serverDir) { controls.install(it.registry) }
+    }
+    val hostId = java.util.UUID.randomUUID().toString()
+    val currentScope = java.util.concurrent.atomic.AtomicReference<tserver.runtime.command.CommandScope?>()
+    fun updateScope() {
+        val report = host.room?.session?.report()
+        // 控制台使用宿主作用域；即便关房后暂时没有会话，也能淘汰旧输入。
+        currentScope.set(tserver.runtime.command.CommandScope(
+            tserver.game.SessionId("$hostId:${host.revision}:${report?.sessionId?.value.orEmpty()}"),
+            report?.generation ?: MatchGeneration(0)))
+    }
+    controls = HostConsoleCommands(host) { currentScope.get() }
+    val console = ConsoleCommandInput(System.`in`.reader(Charsets.UTF_8), { currentScope.get() })
+    val shutdown = Thread({ synchronized(lock) { println("TServer 关闭：${host.shutdown().toChinese()}") } }, "tserver-shutdown")
     Runtime.getRuntime().addShutdownHook(shutdown)
     var exitCode = 0
     try {
-        println("服务器阶段：${session.phase().toChinese()}")
-        val load: OperationResult = session.load()
-        println("引擎加载：${load.toChinese()}；当前阶段：${session.phase().toChinese()}")
-
-        when (load) {
-            // 拒绝启动
-            is Rejected -> {
-                println("启动失败：引擎加载被拒绝")
-                exitCode = 1
-            }
-            // 允许启动
-            is Accepted -> {
-                println("引擎加载成功，准备开放战役室")
-                // 创建战役室, 开放连接( 不是公开房间 )
-                val opened = session.openLobby()
-                println("战役室：${opened.toChinese()}；当前阶段：${session.phase().toChinese()}")
-                if (opened is Rejected) exitCode = 1
-                else if (System.getenv("TSERVER_ONCE") != "1") {
-                    printConnectionMethods()
-                    println("按 Ctrl+C 停止服务端。")
-                    runSessionLoop(session)
+        if (synchronized(lock) { host.open() } is Rejected) return 1
+        synchronized(lock) { updateScope() }
+        if (System.getenv("TSERVER_ONCE") != "1") {
+            console.start()
+            println("控制台：help、status；room close 关房、room open 开新房、room restart 重建、shutdown 关服。")
+            val idle = CountDownLatch(1)
+            while (host.state != HostState.STOPPED) {
+                synchronized(lock) {
+                    updateScope()
+                    repeat(8) {
+                        val line = console.poll() ?: return@repeat
+                        if (line.scope != currentScope.get()) {
+                            println("[命令] 房间或对局已改变，请重新输入命令")
+                            return@repeat
+                        }
+                        val reply = tserver.runtime.command.CommandReply { println("[命令] ${it.text}") }
+                        if (controls.handles(line.text) || host.state != HostState.OPEN) {
+                            controls.dispatcher.submit(line.text, tserver.runtime.command.CommandInvocation(
+                                tserver.runtime.command.CommandSource.Console, line.scope, reply))
+                        } else {
+                            val room = requireNotNull(host.room)
+                            val report = room.session.report()
+                            room.commands.dispatcher.submit(line.text, tserver.runtime.command.CommandInvocation(
+                                tserver.runtime.command.CommandSource.Console,
+                                tserver.runtime.command.CommandScope(report.sessionId, report.generation), reply))
+                        }
+                    }
+                    // 一次只执行一条应用操作，先更新作用域再处理后续输入。
+                    controls.dispatcher.drain(1)
+                    updateScope()
+                    if (host.state == HostState.OPEN) {
+                        val room = requireNotNull(host.room)
+                        try { room.step() }
+                        catch (error: Exception) {
+                            if (error is InterruptedException) Thread.currentThread().interrupt()
+                            java.util.logging.Logger.getLogger("tserver.launcher")
+                                .log(java.util.logging.Level.SEVERE, "房间循环失败，停止当前房间并保留控制台", error)
+                            println("房间故障清理：${host.close().toChinese()}；控制台仍可使用 host status、room close、room open、shutdown。")
+                            updateScope()
+                        }
+                    }
                 }
+                idle.await(100, TimeUnit.MILLISECONDS)
             }
         }
     } finally {
-        // main 正常结束或提前 return 时，都释放初始化线程和类加载器。
-        val cleanup = session.destroy()
+        console.close()
+        controls.close()
+        val cleanup = synchronized(lock) { host.shutdown() }
         println("服务器清理：${cleanup.toChinese()}")
         if (cleanup is Rejected) exitCode = 1
         try { Runtime.getRuntime().removeShutdownHook(shutdown) } catch (_: IllegalStateException) { }
@@ -91,62 +126,64 @@ private fun runServer(): Int {
     return exitCode
 }
 
-/** 当前由主线程串行编排，官方网络与游戏线程只通过适配器交互。 */
-private fun runSessionLoop(session: GameSession) {
-    val messages = SessionMessages(SessionMessageTransport(session))
-    val welcome = messages.sender("core-welcome", MessageGrants(broadcast = true))
-    val replies = messages.sender("core-replies", MessageGrants(direct = true), MessageLane.CORE)
-    val commands = tserver.runtime.command.SessionCommands(session, messages)
-    val currentScope = java.util.concurrent.atomic.AtomicReference<tserver.runtime.command.CommandScope?>()
-    fun updateScope() {
-        val report = session.report()
-        currentScope.set(tserver.runtime.command.CommandScope(report.sessionId, report.generation))
-    }
-    updateScope()
-    val console = ConsoleCommandInput(System.`in`.reader(Charsets.UTF_8), { currentScope.get() })
-    try {
-        console.start()
-        println("控制台可输入 help 或 status（无需前缀）。")
-        runSessionLoop(session, commands, console, messages, welcome, replies, ::updateScope)
-    } finally {
-        console.close()
-        commands.close()
-        welcome.close()
-        replies.close()
-        messages.close()
-    }
-}
+/** 每个房间都重新组装所有会话服务，旧插件、消息目标和命令队列不迁入新房。 */
+private class HostedGameRoom(
+    private val adapter: Official115Adapter,
+    private val configuration: ServerConfiguration,
+    private val serverDir: java.nio.file.Path?,
+    private val configureCommands: (tserver.runtime.command.SessionCommands) -> Unit,
+) : HostedRoom {
+    val session = GameSession(adapter.ports())
+    private val cleanup = mutableListOf<AutoCloseable>()
+    private lateinit var messages: SessionMessages
+    private lateinit var welcome: MessageSender
+    private lateinit var replies: MessageSender
+    lateinit var commands: tserver.runtime.command.SessionCommands
+        private set
+    private var lastController: PlayerId? = null
+    private var lastPhase = session.phase()
+    private var lastControllerFailure: OperationResult? = null
+    private val roster = RoomRosterWatch()
+    private var lastEndOperation: Pair<Long, tserver.runtime.SessionEndState>? = null
 
-private fun runSessionLoop(
-    session: GameSession,
-    commands: tserver.runtime.command.SessionCommands,
-    console: ConsoleCommandInput,
-    messages: SessionMessages,
-    welcome: MessageSender,
-    replies: MessageSender,
-    updateScope: () -> Unit,
-) {
-    val idle = CountDownLatch(1)
-    var lastController: PlayerId? = null
-    var lastPhase = session.phase()
-    var lastControllerFailure: OperationResult? = null
-    val roster = RoomRosterWatch()
-    while (session.phase() != EnginePhase.DESTROYED) {
-        val processed = session.processPendingRoomRequests()
-        updateScope()
-        session.drainTextCommands().forEach(commands::submitPlayer)
-        repeat(8) {
-            val line = console.poll() ?: return@repeat
-            commands.dispatcher.submit(line.text, tserver.runtime.command.CommandInvocation(
-                tserver.runtime.command.CommandSource.Console, line.scope,
-                tserver.runtime.command.CommandReply { println("[命令] ${it.text}") },
-            ))
+    override fun open(): OperationResult {
+        val loaded = session.load()
+        println("引擎加载：${loaded.toChinese()}；当前阶段：${session.phase().toChinese()}")
+        if (loaded is Rejected) return loaded
+        val opened = session.openLobby()
+        println("战役室：${opened.toChinese()}；当前阶段：${session.phase().toChinese()}")
+        if (opened is Rejected) return opened
+        messages = SessionMessages(SessionMessageTransport(session)).also { cleanup += it }
+        welcome = messages.sender("core-welcome", MessageGrants(broadcast = true)).also { cleanup += it }
+        replies = messages.sender("core-replies", MessageGrants(direct = true), MessageLane.CORE).also { cleanup += it }
+        commands = tserver.runtime.command.SessionCommands(session, messages).also { cleanup += it }
+        // 先注册宿主命令，再启用插件；插件冲突只使该插件启用失败。
+        configureCommands(commands)
+        printConnectionMethods(configuration.listenPort)
+        println("[房间] 新房已开放；会话=${session.report().sessionId.value}")
+        return Accepted
+    }
+
+    override fun close(): OperationResult {
+        // 单个组件失败也继续回收其他组件；失败引用保留给显式重试。
+        cleanup.toList().asReversed().forEach { resource ->
+            try { resource.close(); cleanup.remove(resource) }
+            catch (error: Exception) { System.err.println("房间服务清理失败：${error.javaClass.simpleName}：${error.message}") }
         }
+        val result = session.destroy()
+        return if (cleanup.isEmpty()) result else Rejected(tserver.game.RejectReason.RELEASE_FAILED)
+    }
+
+    override fun isCloseConfirmed(): Boolean = cleanup.isEmpty() &&
+        session.lifecycleStatus()?.let { it.request.target == tserver.runtime.SessionEndTarget.CLOSE &&
+            it.state == tserver.runtime.SessionEndState.COMPLETED } == true
+
+    fun step() {
+        val processed = session.processPendingRoomRequests()
+        session.drainTextCommands().forEach(commands::submitPlayer)
         commands.dispatcher.drain()
         val failure = processed.controllerUpdate?.takeIf { it is Rejected }
-        if (failure != null && failure != lastControllerFailure) {
-            println("房间控制权更新：${failure.toChinese()}")
-        }
+        if (failure != null && failure != lastControllerFailure) println("房间控制权更新：${failure.toChinese()}")
         lastControllerFailure = failure
         val snapshot = session.snapshot()
         // 名册视图与欢迎语当前由组装点驱动；配置化之后移交 runtime／插件。
@@ -169,15 +206,22 @@ private fun runSessionLoop(
             if (actor != null) reportRejection(session, replies, actor, "房间操作", outcome.result)
         }
         val phase = session.phase()
-        if (phase != lastPhase) {
-            println("服务器阶段：${phase.toChinese()}")
-            lastPhase = phase
+        session.lifecycleStatus()?.let { operation ->
+            val key = operation.id to operation.state
+            if (key != lastEndOperation) {
+                val status = when (operation.state) {
+                    tserver.runtime.SessionEndState.PENDING -> "处理中"
+                    tserver.runtime.SessionEndState.COMPLETED -> "已完成"
+                    tserver.runtime.SessionEndState.FAILED -> "失败：${operation.failure}"
+                }
+                println("[生命周期] 操作=${operation.request.target} 编号=${operation.id}：$status")
+                lastEndOperation = key
+            }
         }
+        if (phase != lastPhase) { println("服务器阶段：${phase.toChinese()}"); lastPhase = phase }
         messages.drain()
-        idle.await(100, TimeUnit.MILLISECONDS)
     }
 }
-
 private fun OperationResult.toChinese(): String = when (this) {
     Accepted -> "成功"
     is Rejected -> "拒绝（${reason.toChinese()}）"
@@ -204,8 +248,8 @@ private fun tserver.game.RejectReason.toChinese(): String = when (this) {
     tserver.game.RejectReason.INVALID_ARGUMENT -> "操作参数无效"
 }
 
-private fun printConnectionMethods() {
-    val port = 5123 // 官方 PC 1.15 当前使用固定端口；配置化后从引擎实际监听读取。
+private fun printConnectionMethods(port: Int) {
+
     val privateIps = NetworkInterface.getNetworkInterfaces().toList()
         .asSequence()
         .filter { it.isUp && !it.isLoopback }

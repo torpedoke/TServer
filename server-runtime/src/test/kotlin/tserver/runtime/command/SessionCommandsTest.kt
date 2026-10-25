@@ -166,4 +166,40 @@ class SessionCommandsTest {
         sender.close()
         messages.close()
     }
+
+    @Test
+    fun `cli probe mistakes keep their headline and caret`() {
+        val game = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            catalog = LobbyCatalog(generation, emptyList(), emptyList())
+        }
+        val commands = SessionCommands(GameSession(game.ports()))
+        val replies = mutableListOf<CommandMessage>()
+        fun execute(text: String): CommandMessage {
+            commands.dispatcher.submit(text, CommandInvocation(CommandSource.Console,
+                CommandScope(game.report().sessionId, game.generation), CommandReply { replies += it }))
+            commands.dispatcher.drain()
+            return replies.last()
+        }
+        val cases = listOf(
+            Triple("map", CommandStatus.INVALID_ARGUMENT, "缺少子命令：map"),
+            Triple("map ?", CommandStatus.UNKNOWN_COMMAND, "未知子命令「?」：map"),
+            Triple("map set custom", CommandStatus.INVALID_ARGUMENT, "缺少参数：第 2 个参数「地图」"),
+            Triple("map list custom abc", CommandStatus.INVALID_ARGUMENT, "参数 2「页码」的值「abc」无效"),
+            Triple("map list custom 1 extra", CommandStatus.INVALID_ARGUMENT, "参数过多：第 5 个词「extra」多余"),
+            Triple("map 'abc", CommandStatus.INVALID_ARGUMENT, "输入有误：引号未闭合"),
+            Triple("status extra", CommandStatus.INVALID_ARGUMENT, "参数过多：第 2 个词「extra」多余"),
+        )
+        for ((text, status, headline) in cases) {
+            val message = execute(text)
+            assertEquals(status, message.status, text)
+            assertTrue(message.text.contains(headline), "$text\n${message.text}")
+            val lines = message.text.lines()
+            assertTrue(lines.any { it.startsWith(".") && it.contains("↑") }, "$text\n${message.text}")
+        }
+        assertTrue(execute("status extra").text.contains("例：status"))
+        commands.close()
+    }
+
+
 }

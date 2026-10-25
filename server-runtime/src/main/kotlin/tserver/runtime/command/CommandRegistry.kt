@@ -50,8 +50,16 @@ class CommandRegistry {
     }
 
     fun visible(invocation: CommandInvocation, policy: CommandPermissionPolicy): List<CommandDefinition> {
+        return visibleEntries(invocation, policy).map { it.definition }
+    }
+
+    /** 权限过滤后的注册快照；供诊断列出允许的子命令，不得用于执行。 */
+    internal fun visibleEntries(
+        invocation: CommandInvocation,
+        policy: CommandPermissionPolicy,
+    ): List<RegisteredCommand> {
         val snapshot = synchronized(this) { entries.toList() }
         return snapshot.filter { it.active.get() && policy.allows(invocation, it.definition.permission) }
-            .map { it.definition }
     }
+
 }
