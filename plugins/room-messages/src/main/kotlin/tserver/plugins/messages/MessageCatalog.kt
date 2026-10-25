@@ -42,7 +42,7 @@ internal fun unicodeProblem(text: String): String? {
         val char = text[index]
         when {
             char == '\n' -> index++
-            char.code < 0x20 || char.code == 0x7F -> return "包含控制字符 U+%04X".format(char.code)
+            Character.isISOControl(char) -> return "包含控制字符 U+%04X".format(char.code)
             Character.isHighSurrogate(char) -> {
                 if (index + 1 >= text.length || !Character.isLowSurrogate(text[index + 1])) {
                     return "包含未配对的代理字符 U+%04X".format(char.code)

@@ -13,6 +13,22 @@ import tserver.api.*
 
 class SessionCommandsTest {
     @Test
+    fun `match diagnostics only suggest commands executable in the current phase`() {
+        val game = FakeGame().apply { phase = EnginePhase.IN_MATCH }
+        SessionCommands(GameSession(game.ports())).use { commands ->
+            val invocation = CommandInvocation(CommandSource.Console,
+                CommandScope(game.report().sessionId, game.generation), CommandReply { })
+            for (text in listOf("map", "map xyz", "unknown")) {
+                val diagnostic = commands.dispatcher.submit(text, invocation)
+                assertTrue(diagnostic.text.contains("map list"), diagnostic.text)
+                assertFalse(diagnostic.text.contains("map set"), diagnostic.text)
+            }
+            game.phase = EnginePhase.LOBBY
+            assertTrue(commands.dispatcher.submit("map", invocation).text.contains("map set"))
+        }
+    }
+
+    @Test
     fun `console and online players can query but stale sessions cannot execute`() {
         val game = FakeGame().apply { phase = EnginePhase.LOBBY }
         val session = GameSession(game.ports())

@@ -188,6 +188,18 @@ class RoomMessagesPluginTest {
     }
 
     @Test
+    fun `C1 controls in required templates fail enable before taking over announcements`(@TempDir dir: Path) {
+        for (code in listOf("0080", "0085", "009F")) {
+            Files.writeString(dir.resolve("messages.properties"),
+                "return.started.text=return \\u$code {seconds}\n", StandardCharsets.UTF_8)
+            val context = TestContext(dir)
+            val error = assertThrows(IllegalStateException::class.java) { RoomMessagesPlugin().onEnable(context) }
+            assertTrue(error.message.orEmpty().contains("return.started.text"))
+            assertEquals(0, context.bus.subscriptions)
+        }
+    }
+
+    @Test
     fun `every message carries the scope of the event that produced it`(@TempDir dir: Path) {
         val running = start(dir)
         val lobby = scope(RoomPhase.LOBBY, generation = 7)

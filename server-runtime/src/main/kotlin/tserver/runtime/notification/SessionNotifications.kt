@@ -187,6 +187,11 @@ class SessionNotifications(
             } ?: return@mapNotNull null
             key to Connected(ref, member(ref, player, snapshot))
         }.toMap()
+        // 同一连接可能改名、换位、换队或接任房主；离开事件保留最后一次可确认的资料，
+        // 不能一直沿用入场时的成员信息，也不能因此重新发布加入事件。
+        resolved.forEach { (key, connected) ->
+            if (key in online) online[key] = connected
+        }
         val connectionEvents = session.drainConnectionEvents()
         // 保持同一批官方事实的顺序；成员资料只从本轮快照补全。
         connectionEvents.forEach { fact ->

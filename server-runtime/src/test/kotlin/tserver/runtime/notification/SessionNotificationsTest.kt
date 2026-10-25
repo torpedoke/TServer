@@ -202,6 +202,35 @@ class SessionNotificationsTest {
     }
 
     @Test
+    fun `leave event uses latest member details after controller and assignment changes`() {
+        val harness = Harness()
+        val seen = mutableListOf<RoomEvent>()
+        harness.notifications.pluginServices("probe", MessageGrants()) { true }
+            .events.subscribe { seen += it }
+        harness.notifications.use {
+            harness.game.players = listOf(player("member", slot = 1, team = 0, name = "Before"))
+            harness.observe()
+
+            harness.game.controller = PlayerId("member")
+            harness.game.players = listOf(player("member", slot = 3, team = 2, name = "After"))
+            harness.observe()
+            assertEquals(1, seen.filterIsInstance<RoomEvent.PlayerJoined>().size)
+
+            harness.game.players = emptyList()
+            harness.game.pendingConnectionEvents += ConnectionEvent(
+                SessionId("fake"), "fake-instance", PlayerId("member"), ConnectionEvent.Kind.CLOSED,
+                harness.game.generation,
+            )
+            harness.observe()
+            val left = seen.filterIsInstance<RoomEvent.PlayerLeft>().single().player
+            assertEquals("After", left.name)
+            assertEquals(3, left.slot)
+            assertEquals(2, left.team)
+            assertTrue(left.controller)
+        }
+    }
+
+    @Test
     fun `registration closed before roster does not announce a phantom join or leave`() {
         val harness = Harness()
         val seen = mutableListOf<RoomEvent>()

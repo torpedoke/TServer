@@ -62,7 +62,8 @@ class CommandDispatcher(
         }
         val tokens = scanned.map { it.text }
         if (tokens.isEmpty() || tokens.first().isEmpty()) {
-            return CommandDiagnostics.emptyCommand(registry.visible(invocation, permissions))
+            return CommandDiagnostics.emptyCommand(registry.visible(invocation, permissions)
+                .filter { guard.rejection(invocation, it) == null })
         }
         val resolved = registry.resolve(tokens)
             ?: return registry.resolveUnavailable(tokens, invocation, permissions)?.let {
@@ -120,6 +121,7 @@ class CommandDispatcher(
         invocation: CommandInvocation,
     ): CommandMessage {
         val entries = registry.visibleEntries(invocation, permissions)
+            .filter { guard.rejection(invocation, it.definition) == null }
         val visible = entries.map { it.definition }.distinctBy { it.name to it.permission }
         val words = tokens.map { it.text.lowercase(Locale.ROOT) }
         data class Shared(val entry: RegisteredCommand, val common: Int, val pathLength: Int)

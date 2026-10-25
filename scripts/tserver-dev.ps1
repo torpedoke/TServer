@@ -28,21 +28,43 @@ function Get-TServerProcesses {
         }
 }
 
+function Get-TServerListeners {
+    $serverPids = @(Get-TServerProcesses | ForEach-Object ProcessId)
+    if ($serverPids.Count -eq 0) { return }
+    Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+        Where-Object { $serverPids -contains $_.OwningProcess }
+}
+
+function Test-DevLauncherProcess {
+    param($Process)
+    if (-not $Process -or $Process.Name -notmatch '^(pwsh|powershell)\.exe$' -or
+        -not $Process.CommandLine) { return $false }
+
+    $command = $Process.CommandLine
+    if ($command -match '(?i)(?:^|\s)-EncodedCommand\s+([A-Za-z0-9+/=]+)(?:\s|$)') {
+        try {
+            $command = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($Matches[1]))
+        } catch { return $false }
+    }
+    # PID 文件可能比启动窗口活得更久；只有命令明确指向本实例启动器才允许结束进程树。
+    $command.Replace('/', '\').IndexOf($bat, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+}
+
 function Get-DevLauncherProcessIds {
     $launcherPids = [System.Collections.Generic.HashSet[int]]::new()
     if (Test-Path -LiteralPath $launcherPidFile) {
-        $saved = (Get-Content -LiteralPath $launcherPidFile -ErrorAction SilentlyContinue | Select-Object -First 1).Trim()
-        if ($saved -match '^\d+$') { $launcherPids.Add([int]$saved) | Out-Null }
+        $saved = ([string](Get-Content -LiteralPath $launcherPidFile -Encoding utf8 -ErrorAction SilentlyContinue | Select-Object -First 1)).Trim()
+        if ($saved -match '^\d+$') {
+            $candidate = Get-CimInstance Win32_Process -Filter "ProcessId=$saved" -ErrorAction SilentlyContinue
+            if (Test-DevLauncherProcess $candidate) { $launcherPids.Add([int]$saved) | Out-Null }
+        }
     }
     foreach ($java in Get-TServerProcesses) {
         $walkPid = $java.ParentProcessId
         while ($walkPid) {
             $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$walkPid" -ErrorAction SilentlyContinue
             if (-not $parent) { break }
-            if ($parent.Name -match '^(pwsh|powershell)\.exe$' -and
-                $parent.CommandLine -and
-                ($parent.CommandLine -match 'EncodedCommand' -or
-                 $parent.CommandLine.Replace('/', '\').IndexOf($dist, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) {
+            if (Test-DevLauncherProcess $parent) {
                 $launcherPids.Add($walkPid) | Out-Null
                 break
             }
@@ -57,7 +79,7 @@ function Stop-DevLauncherWindows {
     if ($launcherPids.Count -eq 0) { return }
     foreach ($launcherPid in $launcherPids) {
         $alive = Get-CimInstance Win32_Process -Filter "ProcessId=$launcherPid" -ErrorAction SilentlyContinue
-        if (-not $alive) { continue }
+        if (-not (Test-DevLauncherProcess $alive)) { continue }
         Write-Host ("关闭 TServer 启动窗口 pid {0}" -f $launcherPid) -ForegroundColor Cyan
         taskkill.exe /F /T /PID $launcherPid 2>&1 | ForEach-Object { Write-Host "  $_" }
     }
@@ -87,10 +109,6 @@ function Stop-TServer {
     # 临时目录属于引擎生命周期；不能在这里清理其他实例可能仍在使用的目录。
     if (Get-TServerProcesses) {
         throw 'TServer 进程仍然存在，拒绝启动新的实例。'
-    }
-    if (Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
-        Where-Object LocalPort -eq 5123) {
-        throw '5123 端口仍被占用，拒绝启动新的实例。'
     }
 }
 
@@ -128,14 +146,14 @@ Write-Host ("日志：{0}" -f $log)
 
 for ($i = 0; $i -lt 60; $i++) {
     Start-Sleep -Milliseconds 500
-    $listen = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
-        Where-Object LocalPort -eq 5123
+    # 监听端口由 server.properties 决定；只认本实例进程实际打开的监听。
+    $listen = Get-TServerListeners | Select-Object -First 1
     if ($listen) {
-        Write-Host ("5123 已监听（引擎 pid {0}），战役室已开放。" -f $listen.OwningProcess) -ForegroundColor Green
+        Write-Host ("{0} 已监听（引擎 pid {1}），战役室已开放。" -f $listen.LocalPort, $listen.OwningProcess) -ForegroundColor Green
         exit 0
     }
     if ($window.HasExited) {
         throw ("启动窗口已退出，退出码 {0}；请查看日志：{1}" -f $window.ExitCode, $log)
     }
 }
-throw "30 秒内未检测到 5123 监听，请检查日志：$log"
+throw "30 秒内未检测到本实例的游戏监听，请检查日志：$log"
