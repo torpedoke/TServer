@@ -1,0 +1,153 @@
+export interface OperationId {
+  applicationId: string;
+  sequence: number;
+}
+
+export interface Player {
+  playerId: string;
+  joinSequence: number;
+  name: string;
+  controller: boolean;
+  spectator: boolean;
+}
+
+export interface Room {
+  context: { sessionId: string; generation: number };
+  state: string;
+  players: Player[];
+}
+
+export interface Snapshot {
+  host: { applicationId: string; revision: number };
+  state: string;
+  room: Room | null;
+  problem: { kind: string; message: string } | null;
+}
+
+export interface OperationAction {
+  type?: string;
+  expectedHost?: { applicationId: string; revision: number };
+  expectedRoom?: { sessionId: string; generation: number };
+  delaySeconds?: number;
+}
+
+export interface Operation {
+  id: OperationId;
+  action: OperationAction | null;
+  state: string;
+  createdAt: string;
+  updatedAt: string;
+  failure: string | null;
+  detail: string | null;
+}
+
+export type JsonObject = Record<string, unknown>;
+
+function object(value: unknown, label: string): JsonObject {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`${label} 响应格式无效`);
+  }
+  return value as JsonObject;
+}
+
+function text(value: unknown, label: string): string {
+  if (typeof value !== "string") throw new Error(`${label} 响应格式无效`);
+  return value;
+}
+
+function number(value: unknown, label: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new Error(`${label} 响应格式无效`);
+  }
+  return value;
+}
+
+function optionalNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+export function parseOperationId(value: unknown): OperationId {
+  const id = object(value, "operationId");
+  return {
+    applicationId: text(id.applicationId, "applicationId"),
+    sequence: number(id.sequence, "sequence"),
+  };
+}
+
+export function parseSnapshot(value: unknown): Snapshot {
+  const root = object(value, "状态");
+  const host = object(root.host, "host");
+  let room: Room | null = null;
+  if (root.room !== null && root.room !== undefined) {
+    const source = object(root.room, "room");
+    const context = object(source.context, "room.context");
+    if (!Array.isArray(source.players)) throw new Error("players 响应格式无效");
+    const players = source.players.map((value): Player => {
+      const player = object(value, "player");
+      return {
+        playerId: text(player.playerId, "playerId"),
+        joinSequence: number(player.joinSequence, "joinSequence"),
+        name: text(player.name, "player.name"),
+        controller: player.controller === true,
+        spectator: player.spectator === true,
+      };
+    });
+    room = {
+      context: {
+        sessionId: text(context.sessionId, "sessionId"),
+        generation: number(context.generation, "generation"),
+      },
+      state: text(source.state, "room.state"),
+      players,
+    };
+  }
+  let problem: Snapshot["problem"] = null;
+  if (root.problem !== null && root.problem !== undefined) {
+    const source = object(root.problem, "problem");
+    problem = { kind: text(source.kind, "problem.kind"), message: text(source.message, "problem.message") };
+  }
+  return {
+    host: {
+      applicationId: text(host.applicationId, "applicationId"),
+      revision: number(host.revision, "revision"),
+    },
+    state: text(root.state, "state"),
+    room,
+    problem,
+  };
+}
+
+export function parseOperation(value: unknown): Operation {
+  const root = object(value, "操作");
+  let action: OperationAction | null = null;
+  if (root.action !== null && root.action !== undefined) {
+    const source = object(root.action, "action");
+    action = {
+      type: typeof source.type === "string" ? source.type : undefined,
+      delaySeconds: optionalNumber(source.delaySeconds),
+    };
+    if (source.expectedHost !== null && source.expectedHost !== undefined) {
+      const host = object(source.expectedHost, "expectedHost");
+      action.expectedHost = {
+        applicationId: text(host.applicationId, "expectedHost.applicationId"),
+        revision: number(host.revision, "expectedHost.revision"),
+      };
+    }
+    if (source.expectedRoom !== null && source.expectedRoom !== undefined) {
+      const room = object(source.expectedRoom, "expectedRoom");
+      action.expectedRoom = {
+        sessionId: text(room.sessionId, "expectedRoom.sessionId"),
+        generation: number(room.generation, "expectedRoom.generation"),
+      };
+    }
+  }
+  return {
+    id: parseOperationId(root.id),
+    action,
+    state: text(root.state, "operation.state"),
+    createdAt: text(root.createdAt, "createdAt"),
+    updatedAt: text(root.updatedAt, "updatedAt"),
+    failure: typeof root.failure === "string" ? root.failure : null,
+    detail: typeof root.detail === "string" ? root.detail : null,
+  };
+}

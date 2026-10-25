@@ -47,27 +47,35 @@ class AdminPanelDescriptorTest {
         val html = page!!.readText(Charsets.UTF_8)
 
         assertTrue(html.contains("TServer 管理面板"))
-        assertTrue(html.contains("Idempotency-Key"))
-        assertTrue(html.contains("textContent"))
-        assertFalse(html.contains("innerHTML"))
-        assertFalse(html.contains("localStorage"))
-        assertFalse(html.contains("sessionStorage"))
+        assertTrue(html.contains("app.js"))
+        assertTrue(html.contains("panel.css"))
+        assertFalse(html.contains("<script>("))
         assertFalse(html.contains("http://"))
         assertFalse(html.contains("https://"))
+
+        val script = javaClass.classLoader.getResource("panel/app.js")
+        assertNotNull(script, "缺少 panel/app.js")
+        val javascript = script!!.readText(Charsets.UTF_8)
+        assertTrue(javascript.contains("Idempotency-Key"))
+        assertTrue(javascript.contains("textContent"))
+        assertFalse(javascript.contains("innerHTML"))
+        assertFalse(javascript.contains("localStorage"))
+        assertTrue(javascript.contains("sessionStorage"))
     }
 
     @Test
     fun `panel page observes long operations and fences stale identities`() {
         val page = javaClass.classLoader.getResource("panel/index.html")
         assertNotNull(page, "缺少 panel/index.html")
-        val html = page!!.readText(Charsets.UTF_8)
+        val sourceRoot = java.nio.file.Paths.get(page!!.toURI()).parent.parent.parent.parent.parent
+        val javascript = java.nio.file.Files.readString(sourceRoot.resolve("web/main.ts"), Charsets.UTF_8)
 
-        assertTrue(html.contains("OBSERVATION_GRACE_MS"))
-        assertTrue(html.contains("已超出本次观察期"))
-        assertTrue(html.contains("pollIntervalMs"))
-        assertTrue(html.contains("StaleRequest"))
-        assertTrue(html.contains("state.epoch"))
-        assertTrue(html.contains("pollSeq"))
-        assertFalse(html.contains("attempts < 20"))
+        assertTrue(javascript.contains("OBSERVATION_GRACE_MS"))
+        assertTrue(javascript.contains("已超出本次观察期"))
+        assertTrue(javascript.contains("pollIntervalMs"))
+        assertTrue(javascript.contains("StaleRequest"))
+        assertTrue(javascript.contains("state.epoch"))
+        assertTrue(javascript.contains("pollSeq"))
+        assertFalse(javascript.contains("attempts < 20"))
     }
 }

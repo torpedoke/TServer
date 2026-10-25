@@ -8,14 +8,9 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const HTML_PATH = path.join(__dirname, '..', 'src', 'main', 'resources', 'panel', 'index.html');
+const SCRIPT_PATH = path.join(__dirname, '..', 'build', 'web', 'panel', 'app.js');
 
-function extractScript() {
-  const html = fs.readFileSync(HTML_PATH, 'utf8');
-  const match = html.match(/<script>([\s\S]*?)<\/script>/);
-  if (!match) throw new Error('panel/index.html 缺少内联 script');
-  return match[1];
-}
+const SCRIPT = fs.readFileSync(SCRIPT_PATH, 'utf8');
 
 function response(status, body) {
   return {
@@ -62,6 +57,8 @@ class FakeElement {
     this.disabled = false;
     this.value = '';
     this.listeners = Object.create(null);
+    this.dataset = {};
+    this.parentNode = null;
   }
 
   addEventListener(type, listener) {
@@ -72,6 +69,8 @@ class FakeElement {
   click() {
     const listeners = this.listeners.click || [];
     listeners.forEach(function (listener) { listener({}); });
+    const submits = this.listeners.submit || [];
+    submits.forEach(function (listener) { listener({ preventDefault() {} }); });
   }
 
   appendChild(child) {
@@ -80,10 +79,51 @@ class FakeElement {
     return child;
   }
 
+  insertBefore(child, ref) {
+    if (child.parentNode && child.parentNode.removeChild) child.parentNode.removeChild(child);
+    const index = ref ? this.children.indexOf(ref) : -1;
+    if (index >= 0) this.children.splice(index, 0, child);
+    else this.children.push(child);
+    child.parentNode = this;
+    return child;
+  }
+
   removeChild(child) {
     const index = this.children.indexOf(child);
     if (index >= 0) this.children.splice(index, 1);
     return child;
+  }
+
+  replaceChildren(...children) {
+    this.children = [];
+    this.text = '';
+    children.forEach((child) => this.appendChild(child));
+  }
+
+  prepend(child) {
+    this.insertBefore(child, this.firstChild);
+  }
+
+  append(...children) {
+    children.forEach((child) => this.appendChild(child));
+  }
+
+  querySelector() {
+    return null;
+  }
+
+  showModal() {
+    this.open = true;
+  }
+
+  close(value) {
+    this.open = false;
+    this.returnValue = value;
+    (this.listeners.close || []).forEach((listener) => listener({}));
+  }
+
+  setAttribute(name, value) {
+    this[name] = String(value);
   }
 
   get firstChild() {
@@ -100,7 +140,7 @@ class FakeElement {
   }
 }
 
-function createHarness() {
+function createHarness(options) {
   const elements = new Map();
   const requests = [];
   const timers = new Map();
@@ -144,8 +184,17 @@ function createHarness() {
 
   const document = {
     hidden: true,
+    documentElement: new FakeElement('html'),
     getElementById(id) {
-      return elements.get(id) || null;
+      if (id === 'login-form') return elements.get('connect');
+      if (!elements.has(id)) elements.set(id, new FakeElement('div'));
+      return elements.get(id);
+    },
+    querySelector() {
+      return null;
+    },
+    querySelectorAll() {
+      return [];
     },
     createElement(tag) {
       return new FakeElement(tag);
@@ -153,7 +202,7 @@ function createHarness() {
   };
 
   ['token', 'connect', 'forget', 'refresh', 'banner', 'status', 'players',
-    'open', 'close', 'restart', 'delay', 'return', 'operation'].forEach(function (id) {
+    'open', 'close', 'restart', 'delay', 'return', 'operation', 'login', 'console'].forEach(function (id) {
     const element = new FakeElement('div');
     element.id = id;
     elements.set(id, element);
@@ -161,12 +210,41 @@ function createHarness() {
 
   elements.get('token').value = '';
   elements.get('delay').value = '0';
+  document.getElementById('action-dialog').showModal = function () {
+    setTimer(() => {
+      this.returnValue = 'confirm';
+      (this.listeners.close || []).forEach((listener) => listener({}));
+    }, 0);
+  };
   elements.get('banner').hidden = true;
   elements.get('status').textContent = '尚未连接。';
   elements.get('operation').textContent = '尚未提交操作。';
+  elements.get('connect').querySelector = () => new FakeElement('span');
   const initialPlayer = new FakeElement('li');
   initialPlayer.textContent = '尚未连接。';
   elements.get('players').appendChild(initialPlayer);
+  const statusSummary = {
+    get textContent() {
+      return ['application-id', 'revision', 'session-id', 'generation', 'room-state']
+        .map((id) => `${id}: ${elements.get(id).textContent}`).join('\n');
+    },
+    set textContent(_) {},
+  };
+  elements.set('status', statusSummary);
+
+  const stored = {};
+  if (options && options.token) stored['tserver-admin-token'] = options.token;
+  const sessionStorage = {
+    getItem(key) {
+      return Object.prototype.hasOwnProperty.call(stored, key) ? stored[key] : null;
+    },
+    setItem(key, value) {
+      stored[key] = String(value);
+    },
+    removeItem(key) {
+      delete stored[key];
+    }
+  };
 
   const windowObject = {
     location: { pathname: '/plugins/tserver-admin/ui/index.html' },
@@ -179,6 +257,8 @@ function createHarness() {
         return array;
       }
     },
+    sessionStorage,
+    matchMedia() { return { matches: false }; },
     setTimeout: setTimer,
     clearTimeout: clearTimer,
     setInterval: setIntervalTimer,
@@ -212,6 +292,8 @@ function createHarness() {
     Headers: FakeHeaders,
     fetch: fetchImpl,
     Date: FakeDate,
+    HTMLInputElement: FakeElement,
+    HTMLButtonElement: FakeElement,
     setTimeout: setTimer,
     clearTimeout: clearTimer,
     setInterval: setIntervalTimer,
@@ -219,7 +301,7 @@ function createHarness() {
   };
 
   vm.createContext(sandbox);
-  vm.runInContext(extractScript(), sandbox, { filename: 'panel-inline.js' });
+  vm.runInContext(SCRIPT, sandbox, { filename: 'panel-app.js' });
 
   async function settle() {
     for (let index = 0; index < 5; index += 1) {
@@ -277,6 +359,7 @@ function createHarness() {
     document,
     requests,
     el(id) { return elements.get(id); },
+    storage: sessionStorage,
     settle,
     advance,
     respond,
@@ -369,6 +452,7 @@ async function startReturn(harness, delaySeconds, sequence) {
   harness.el('delay').value = String(delaySeconds);
   harness.el('return').click();
   await harness.settle();
+  await harness.advance(0);
   await harness.respond(
     function (request) { return isPost(request, '/room/return'); },
     202,
@@ -438,7 +522,7 @@ async function testForgetFencesInFlightRefresh() {
   );
   assert.ok(harness.el('status').textContent.includes('尚未连接'));
   assert.ok(!harness.el('players').textContent.includes('Mallory'));
-  assert.strictEqual(harness.el('operation').textContent, '尚未提交操作。');
+    assert.ok(harness.el('operation').textContent.includes('尚未提交操作'));
 }
 
 async function testForgetFencesInFlightPoll() {
@@ -450,7 +534,7 @@ async function testForgetFencesInFlightPoll() {
   assert.strictEqual(harness.pending(isOperation).length, 1);
 
   harness.el('forget').click();
-  assert.strictEqual(harness.el('operation').textContent, '尚未提交操作。');
+  assert.ok(harness.el('operation').textContent.includes('尚未提交操作'));
 
   // 旧 poll 回调晚到：不得把已清除的操作结果写回页面。
   await harness.respond(
@@ -458,7 +542,7 @@ async function testForgetFencesInFlightPoll() {
     200,
     operationBody('app-1', 7, 'RUNNING', returnAction(10))
   );
-  assert.strictEqual(harness.el('operation').textContent, '尚未提交操作。');
+  assert.ok(harness.el('operation').textContent.includes('尚未提交操作'));
   assert.ok(!harness.el('status').textContent.includes('app-1'));
 }
 
@@ -491,7 +575,7 @@ async function testNewLoginFencesInFlightPoll() {
   );
   assert.ok(harness.el('status').textContent.includes('app-B'));
   assert.ok(harness.el('players').textContent.includes('Bob'));
-  assert.strictEqual(harness.el('operation').textContent, '尚未提交操作。');
+  assert.ok(harness.el('operation').textContent.includes('尚未提交操作'));
 }
 
 async function testStaleAuthAndErrorResponsesDoNotAffectNewLogin() {
@@ -558,7 +642,7 @@ async function testOlderStatusResponseCannotOverwriteNewer() {
     200,
     snapshot('app-1', [], null, 8)
   );
-  assert.ok(harness.el('status').textContent.includes('revision: 8'));
+  assert.ok(harness.el('revision').textContent.includes('8'));
 
   await harness.respond(
     function (request) { return request === pending[0]; },
@@ -566,7 +650,7 @@ async function testOlderStatusResponseCannotOverwriteNewer() {
     snapshot('app-1', [player('Alice')], roomBody([player('Alice')]), 4)
   );
   // 旧响应不能把 revision、房间和玩家列表回退到刷新前。
-  assert.ok(harness.el('status').textContent.includes('revision: 8'));
+  assert.ok(harness.el('revision').textContent.includes('8'));
   assert.ok(!harness.el('status').textContent.includes('sessionId'));
   assert.ok(!harness.el('players').textContent.includes('Alice'));
 }
@@ -582,7 +666,7 @@ async function testLongDelayKeepsPollingPastOldLimit() {
   });
 
   await harness.advance(800);
-  assert.ok(harness.el('operation').textContent.includes('RUNNING'));
+  assert.ok(harness.el('operation').textContent.includes('执行中'));
   assert.ok(harness.el('operation').textContent.includes('本次观察期至'));
   assert.ok(harness.el('operation').textContent.includes('不会静默停止'));
 
@@ -590,7 +674,7 @@ async function testLongDelayKeepsPollingPastOldLimit() {
   await harness.advance(25 * 15000);
   const polls = harness.requests.filter(isOperation).length;
   assert.ok(polls > 20, '应超过旧的 20 次限制，实际 ' + polls);
-  assert.ok(harness.el('operation').textContent.includes('RUNNING'));
+  assert.ok(harness.el('operation').textContent.includes('执行中'));
   assert.ok(!harness.el('operation').textContent.includes('已超出本次观察期'));
 
   await harness.advance(15000);
@@ -619,6 +703,64 @@ async function testObservationWindowEndsExplicitlyAndKeepsPolling() {
   assert.ok(harness.requests.filter(isOperation).length > before, '超出观察期后仍应继续查询');
 }
 
+async function testConsoleReplacesLoginAfterConnect() {
+  const harness = createHarness();
+  await harness.settle();
+  assert.strictEqual(harness.el('login').hidden, false);
+  assert.strictEqual(harness.el('console').hidden, true);
+  assert.strictEqual(harness.el('forget').hidden, true);
+
+  harness.el('token').value = 'token-A';
+  harness.el('connect').click();
+  await harness.settle();
+  assert.strictEqual(harness.el('console').hidden, true, '成功前仍停留在登录页');
+
+  await harness.respond(isStatus, 200, snapshot('app-1', [], null));
+  assert.strictEqual(harness.el('login').hidden, true);
+  assert.strictEqual(harness.el('console').hidden, false);
+  assert.strictEqual(harness.el('forget').hidden, false);
+  assert.ok(harness.el('status').textContent.includes('app-1'));
+
+  harness.el('forget').click();
+  assert.strictEqual(harness.el('login').hidden, false);
+  assert.strictEqual(harness.el('console').hidden, true);
+  assert.strictEqual(harness.el('token').value, '');
+}
+
+async function testSavedTokenReconnectsAfterReload() {
+  const harness = createHarness({ token: 'token-A' });
+  await harness.settle();
+  assert.strictEqual(harness.el('token').value, 'token-A');
+  assert.strictEqual(harness.pending(isStatus).length, 1);
+
+  await harness.respond(isStatus, 200, snapshot('app-1', [], null));
+  assert.ok(harness.el('status').textContent.includes('app-1'));
+  assert.strictEqual(harness.storage.getItem('tserver-admin-token'), 'token-A');
+}
+
+async function testRejectedTokenIsForgotten() {
+  const harness = createHarness({ token: 'bad-token' });
+  await harness.settle();
+  await harness.respond(
+    isStatus,
+    401,
+    { error: 'UNAUTHORIZED', message: '未认证' }
+  );
+  assert.strictEqual(harness.el('token').value, '');
+  assert.strictEqual(harness.storage.getItem('tserver-admin-token'), null);
+  assert.ok(harness.el('status').textContent.includes('尚未连接'));
+}
+
+async function testForgetRemovesSavedToken() {
+  const harness = createHarness();
+  await connectWithRoom(harness);
+  assert.strictEqual(harness.storage.getItem('tserver-admin-token'), 'token-A');
+
+  harness.el('forget').click();
+  assert.strictEqual(harness.storage.getItem('tserver-admin-token'), null);
+  assert.strictEqual(harness.el('token').value, '');
+}
+
 async function main() {
   const tests = [
     ['late old connect response is ignored', testLateConnectResponseIsIgnored],
@@ -630,7 +772,11 @@ async function main() {
     ['older status response cannot overwrite newer', testOlderStatusResponseCannotOverwriteNewer],
     ['long delay keeps polling past old limit', testLongDelayKeepsPollingPastOldLimit],
     ['observation window ends explicitly and keeps polling',
-      testObservationWindowEndsExplicitlyAndKeepsPolling]
+      testObservationWindowEndsExplicitlyAndKeepsPolling],
+    ['console replaces login after connect', testConsoleReplacesLoginAfterConnect],
+    ['saved token reconnects after reload', testSavedTokenReconnectsAfterReload],
+    ['rejected token is forgotten', testRejectedTokenIsForgotten],
+    ['forget removes saved token', testForgetRemovesSavedToken]
   ];
   let failures = 0;
   for (const entry of tests) {
