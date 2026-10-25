@@ -401,6 +401,10 @@ class PluginHttpServerTest {
         val lease = newLease()
         lease.get("/denied", WebAccess.Public) { throw ServerAccessDeniedException() }
         lease.get("/bad", WebAccess.Public) { throw WebInputException(WebInputFailure.INVALID_ARGUMENT) }
+        // 插件自己的线程池拒绝也会抛这个异常；不能被当作“宿主正在关闭”静默丢弃。
+        lease.get("/rejected", WebAccess.Public) {
+            throw java.util.concurrent.RejectedExecutionException("plugin pool saturated")
+        }
         lease.getAsync("/broken", WebAccess.Public) {
             CompletableFuture.failedFuture(IllegalStateException("secret detail"))
         }
@@ -413,6 +417,10 @@ class PluginHttpServerTest {
         val bad = request("/plugins/$PLUGIN/api/v1/bad")
         assertEquals(400, bad.statusCode())
         assertEquals("""{"error":"invalid_argument"}""", bad.body())
+
+        val rejected = request("/plugins/$PLUGIN/api/v1/rejected")
+        assertEquals(500, rejected.statusCode())
+        assertEquals("""{"error":"internal_error"}""", rejected.body())
 
         val broken = request("/plugins/$PLUGIN/api/v1/broken")
         assertEquals(500, broken.statusCode())

@@ -174,23 +174,30 @@ class PluginHttpServer(
 
             RequestDispatcher.Admission.ACCEPTED -> Unit
         }
-        if (closed.get() || !started) {
-            sendImmediate(exchange, 503, "server_stopping")
-            return
-        }
-
         val context = RequestContext(exchange)
-        openRequests.add(context)
+        // 登记与关闭互斥：close 在同一把锁下撤销全部已登记请求；登记后复查关闭标志，
+        // 避免请求落在“初次检查”和“加入集合”之间而逃过撤销。
+        synchronized(stateLock) {
+            if (closed.get() || !started) {
+                sendImmediate(exchange, 503, "server_stopping")
+                return
+            }
+            openRequests.add(context)
+        }
         var deadline: ScheduledFuture<*>? = null
         try {
-            deadline = scheduler.schedule(
-                { onDeadline(context) },
-                config.requestTimeout.toMillis(),
-                TimeUnit.MILLISECONDS,
-            )
+            // 只在这里吞掉调度拒绝：close 已撤销本次请求，不写响应也不进入处理器。
+            // 不能扩大捕获范围，否则插件处理器自己抛出的同名异常也会被静默吞掉。
+            deadline = try {
+                scheduler.schedule(
+                    { onDeadline(context) },
+                    config.requestTimeout.toMillis(),
+                    TimeUnit.MILLISECONDS,
+                )
+            } catch (_: RejectedExecutionException) {
+                return
+            }
             process(context)
-        } catch (_: RejectedExecutionException) {
-            // close 撤销了本次请求；调度被拒绝时不再进入插件处理器。
         } catch (_: WebClientAbortException) {
             // 客户端已断开或请求已超时关闭：不写响应。
         } catch (fatal: Error) {

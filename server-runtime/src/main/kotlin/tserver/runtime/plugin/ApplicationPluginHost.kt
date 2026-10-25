@@ -220,9 +220,10 @@ class ApplicationPluginHost(
                 logger.log(Level.WARNING, "应用插件资源回收失败：${descriptor.id}", error)
                 failure = combine(failure, error)
             }
-            if (failure == null) {
+            // 服务关闭可能持续失败；资源和服务的清理是独立进度，不能被另一项失败挡住。
+            // 只有两者都确认完成后才关闭加载器，避免把仍可重试的服务和插件对象一并丢弃。
+            if (services == null && scope.isEmpty()) {
                 try {
-                    // 只有路由、资源均确认释放后才关闭类加载器。
                     loader.close()
                     fullyClosed = true
                 } catch (error: Throwable) {

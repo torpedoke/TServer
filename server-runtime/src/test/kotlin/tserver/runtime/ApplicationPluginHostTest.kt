@@ -482,6 +482,32 @@ class ApplicationPluginHostTest {
     }
 
     @Test
+    fun `resource cleanup progresses while service close keeps failing`() {
+        PluginTestJars.write(
+            root, id = "app-service-stuck", main = ApplicationFixturePlugin::class.java, lifecycle = "application",
+        )
+        val factory = FakeFactory()
+        val host = ApplicationPluginHost(root, PluginCatalog.scan(root), factory)
+        host.start()
+        val services = factory.created.getValue("app-service-stuck")
+        // 服务持续失败，但资源可以在首轮成功释放；第二次 close 仍要重试服务。
+        services.failCloses = Int.MAX_VALUE
+
+        assertThrows(IllegalStateException::class.java) { host.close() }
+        assertEquals("true", System.getProperty(ApplicationFixturePlugin.RESOURCE_CLOSED))
+        assertEquals(1, services.closeAttempts)
+
+        assertThrows(IllegalStateException::class.java) { host.close() }
+        assertEquals(2, services.closeAttempts)
+        assertEquals(1, retainedLeaseCount(host))
+
+        services.failCloses = 2
+        host.close()
+        assertEquals(3, services.closeAttempts)
+        assertEquals(0, retainedLeaseCount(host))
+    }
+
+    @Test
     fun `one failing lease does not block cleanup of other application plugins`() {
         PluginTestJars.write(
             root, "a.jar", id = "app-a", main = ApplicationFixturePlugin::class.java, lifecycle = "application",
