@@ -9,6 +9,7 @@ import tserver.runtime.command.*
 import tserver.runtime.message.SessionMessageTransport
 import tserver.runtime.message.SessionMessages
 import tserver.runtime.notification.SessionNotifications
+import tserver.runtime.application.PluginResourceScope
 import tserver.runtime.plugin.PluginHost
 import example.plugin.FixturePlugin
 import example.plugin.MessageFixturePlugin
@@ -66,6 +67,15 @@ class PluginHostTest {
         CommandInvocation(player?.let { CommandSource.Player(PlayerId(it)) } ?: CommandSource.Console,
             CommandScope(game.report().sessionId, game.generation), CommandReply { replies += it })
 
+    private fun registrationScopeOf(host: PluginHost): PluginResourceScope {
+        val loadedField = PluginHost::class.java.getDeclaredField("loaded")
+        loadedField.isAccessible = true
+        val lease = requireNotNull((loadedField.get(host) as List<*>).single())
+        val scopeField = lease.javaClass.getDeclaredField("registrations")
+        scopeField.isAccessible = true
+        return scopeField.get(lease) as PluginResourceScope
+    }
+
     @Test
     fun `ordinary jar commands aliases permissions phases and completion use runtime`() {
         listOf("return", "return 0", "return 0s", "return 5s", "returnRoom", "回房", "返回战役室").forEachIndexed { index, text ->
@@ -109,6 +119,32 @@ class PluginHostTest {
             assertEquals(CommandStatus.STALE, replies.last().status)
             assertEquals(EnginePhase.IN_MATCH, game.phase)
             assertEquals(CommandStatus.UNKNOWN_COMMAND, commands.dispatcher.submit("return", invocation(game, replies)).status)
+        }
+    }
+
+    @Test
+    fun `cleanup failure keeps room plugin retryable and closes its loader after recovery`() {
+        fixtureJar(root)
+        val game = game()
+        var attempts = 0
+        SessionCommands(GameSession(game.ports())).use { commands ->
+            val host = PluginHost(root, commands)
+            host.start()
+            // 注入一个首次关闭失败、之后可恢复的注册，验证宿主不会清空失败租约。
+            registrationScopeOf(host).own(AutoCloseable {
+                attempts += 1
+                if (attempts == 1) throw IllegalStateException("测试注册首次关闭失败")
+            })
+
+            assertThrows(IllegalStateException::class.java) { host.close() }
+            assertEquals(1, attempts)
+            assertTrue(host.enabledPluginIds().isEmpty())
+
+            host.close()
+            assertEquals(2, attempts)
+            assertTrue(host.enabledPluginIds().isEmpty())
+            // 类加载器已释放，Windows 上可以删除插件 jar。
+            assertTrue(Files.deleteIfExists(root.resolve("plugin.jar")))
         }
     }
 

@@ -1,0 +1,106 @@
+package tserver.plugins.admin
+
+import tserver.api.application.ApplicationProblem
+import tserver.api.application.ApplicationSnapshot
+import tserver.api.application.HostContext
+import tserver.api.application.OperationId
+import tserver.api.application.OperationSnapshot
+import tserver.api.application.RoomContext
+import tserver.api.application.RoomPlayer
+import tserver.api.application.RoomSnapshot
+import tserver.api.application.ServerAction
+import tserver.api.web.WebJson
+import java.math.BigDecimal
+
+/**
+ * 把宿主发布的只读状态与操作快照写成 [WebJson] 树。
+ *
+ * 这里不反射插件 DTO，也不引入 Gson/Ktor；字段名是面板页面的稳定契约。
+ */
+internal object AdminJson {
+    fun snapshot(snapshot: ApplicationSnapshot): WebJson.Object = obj(
+        "host" to host(snapshot.context),
+        "state" to WebJson.String(snapshot.state.name),
+        "room" to (snapshot.room?.let { room(it) } ?: WebJson.Null),
+        "problem" to (snapshot.problem?.let { problem(it) } ?: WebJson.Null),
+    )
+
+    fun host(context: HostContext): WebJson.Object = obj(
+        "applicationId" to WebJson.String(context.applicationId),
+        "revision" to number(context.revision),
+    )
+
+    fun roomContext(context: RoomContext): WebJson.Object = obj(
+        "sessionId" to WebJson.String(context.sessionId),
+        "generation" to number(context.generation),
+    )
+
+    fun room(room: RoomSnapshot): WebJson.Object = obj(
+        "context" to roomContext(room.context),
+        "state" to WebJson.String(room.state.name),
+        "players" to WebJson.Array(room.players.map { player(it) }),
+    )
+
+    fun player(player: RoomPlayer): WebJson.Object = obj(
+        "playerId" to WebJson.String(player.playerId),
+        "joinSequence" to number(player.joinSequence),
+        "name" to WebJson.String(player.name),
+        "controller" to WebJson.Boolean(player.controller),
+        "spectator" to WebJson.Boolean(player.spectator),
+    )
+
+    fun problem(problem: ApplicationProblem): WebJson.Object = obj(
+        "kind" to WebJson.String(problem.kind.name),
+        "message" to WebJson.String(problem.message),
+    )
+
+    fun operationId(id: OperationId): WebJson.Object = obj(
+        "applicationId" to WebJson.String(id.applicationId),
+        "sequence" to number(id.sequence),
+    )
+
+    fun operation(operation: OperationSnapshot): WebJson.Object = obj(
+        "id" to operationId(operation.id),
+        "action" to action(operation.action),
+        "state" to WebJson.String(operation.state.name),
+        "createdAt" to WebJson.String(operation.createdAt.toString()),
+        "updatedAt" to WebJson.String(operation.updatedAt.toString()),
+        "failure" to (operation.failure?.let { WebJson.String(it.name) } ?: WebJson.Null),
+        "detail" to (operation.detail?.let { WebJson.String(it) } ?: WebJson.Null),
+    )
+
+    fun action(action: ServerAction): WebJson.Object = when (action) {
+        is ServerAction.OpenRoom -> obj(
+            "type" to WebJson.String("OPEN_ROOM"),
+            "expectedHost" to host(action.expectedHost),
+        )
+
+        is ServerAction.CloseRoom -> obj(
+            "type" to WebJson.String("CLOSE_ROOM"),
+            "expectedHost" to host(action.expectedHost),
+        )
+
+        is ServerAction.RestartRoom -> obj(
+            "type" to WebJson.String("RESTART_ROOM"),
+            "expectedHost" to host(action.expectedHost),
+        )
+
+        is ServerAction.ReturnToLobby -> obj(
+            "type" to WebJson.String("RETURN_TO_LOBBY"),
+            "expectedHost" to host(action.expectedHost),
+            "expectedRoom" to roomContext(action.expectedRoom),
+            "delaySeconds" to number(action.delaySeconds.toLong()),
+        )
+    }
+
+    /** 错误只暴露稳定的枚举名和脱敏文案，不冒充已完成结果。 */
+    fun error(code: String, message: String): WebJson.Object = obj(
+        "error" to WebJson.String(code),
+        "message" to WebJson.String(message),
+    )
+
+    fun obj(vararg fields: Pair<String, WebJson>): WebJson.Object =
+        WebJson.Object(linkedMapOf(*fields))
+
+    fun number(value: Long): WebJson.Number = WebJson.Number(BigDecimal.valueOf(value))
+}

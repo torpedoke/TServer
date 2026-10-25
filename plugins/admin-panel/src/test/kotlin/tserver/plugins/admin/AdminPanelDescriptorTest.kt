@@ -1,0 +1,73 @@
+package tserver.plugins.admin
+
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import tserver.api.application.ApplicationPlugin
+import java.util.Properties
+
+class AdminPanelDescriptorTest {
+    private fun descriptor(): Properties {
+        val stream = javaClass.classLoader.getResourceAsStream("tserver-plugin.properties")
+        assertNotNull(stream, "缺少 tserver-plugin.properties")
+        return Properties().also { properties ->
+            stream!!.reader(Charsets.UTF_8).use { reader -> properties.load(reader) }
+        }
+    }
+
+    @Test
+    fun `descriptor declares application lifecycle and server access`() {
+        val properties = descriptor()
+
+        assertEquals("tserver-admin", properties.getProperty("id"))
+        assertEquals("TServer Admin", properties.getProperty("name"))
+        assertEquals("1", properties.getProperty("api-version"))
+        assertEquals("application", properties.getProperty("lifecycle"))
+        assertEquals("tserver.plugins.admin.AdminPanelPlugin", properties.getProperty("main"))
+        assertEquals(
+            setOf("server.read", "room.manage"),
+            properties.getProperty("server-access").split(",").map { it.trim() }.toSet(),
+        )
+    }
+
+    @Test
+    fun `entry point is an application plugin with a public no-arg constructor`() {
+        val type = Class.forName("tserver.plugins.admin.AdminPanelPlugin")
+
+        assertTrue(ApplicationPlugin::class.java.isAssignableFrom(type))
+        assertNotNull(type.getConstructor())
+    }
+
+    @Test
+    fun `panel page is bundled without external resources`() {
+        val page = javaClass.classLoader.getResource("panel/index.html")
+        assertNotNull(page, "缺少 panel/index.html")
+        val html = page!!.readText(Charsets.UTF_8)
+
+        assertTrue(html.contains("TServer 管理面板"))
+        assertTrue(html.contains("Idempotency-Key"))
+        assertTrue(html.contains("textContent"))
+        assertFalse(html.contains("innerHTML"))
+        assertFalse(html.contains("localStorage"))
+        assertFalse(html.contains("sessionStorage"))
+        assertFalse(html.contains("http://"))
+        assertFalse(html.contains("https://"))
+    }
+
+    @Test
+    fun `panel page observes long operations and fences stale identities`() {
+        val page = javaClass.classLoader.getResource("panel/index.html")
+        assertNotNull(page, "缺少 panel/index.html")
+        val html = page!!.readText(Charsets.UTF_8)
+
+        assertTrue(html.contains("OBSERVATION_GRACE_MS"))
+        assertTrue(html.contains("已超出本次观察期"))
+        assertTrue(html.contains("pollIntervalMs"))
+        assertTrue(html.contains("StaleRequest"))
+        assertTrue(html.contains("state.epoch"))
+        assertTrue(html.contains("pollSeq"))
+        assertFalse(html.contains("attempts < 20"))
+    }
+}

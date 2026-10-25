@@ -1,15 +1,12 @@
 package tserver.runtime.plugin
 
 import tserver.api.*
+import tserver.runtime.application.PluginResourceScope
 import tserver.runtime.command.SessionCommands
-import tserver.runtime.message.MessageGrants
-import tserver.runtime.message.PluginMessageAccess
 import tserver.runtime.notification.SessionNotifications
 import java.net.URLClassLoader
 import java.nio.file.Files
 import java.nio.file.Path
-import java.util.Properties
-import java.util.jar.JarFile
 import java.util.logging.Level
 import java.util.logging.Logger
 
@@ -20,62 +17,35 @@ class PluginHost(
     private val disabled: Set<String> = emptySet(),
     /** 会话事实发布器；提供时才向插件借出消息与事件能力，省略时保持原有仅命令行为。 */
     private val notifications: SessionNotifications? = null,
+    /**
+     * 与 [ApplicationPluginHost] 共享的目录扫描结果；省略时在 [start] 中自行扫描。
+     * 共享目录已按生命周期与禁用集合过滤，本宿主只加载 room 项。
+     */
+    private val catalog: PluginCatalog? = null,
 ) : AutoCloseable {
-    private data class Descriptor(val file: Path, val id: String, val name: String, val author: String,
-        val version: String, val main: String, val messageAccess: MessageGrants)
     private val logger = Logger.getLogger(PluginHost::class.java.name)
     private val loaded = mutableListOf<Lease>()
     private var started = false
 
     /** 只报告本次实际启用成功的插件 ID；禁用、重复或启用失败的插件不在其中。 */
-    fun enabledPluginIds(): Set<String> = loaded.mapTo(LinkedHashSet()) { it.descriptor.id }
+    fun enabledPluginIds(): Set<String> =
+        loaded.filterTo(LinkedHashSet()) { it.active }.mapTo(LinkedHashSet()) { it.descriptor.id }
 
     fun start() {
         check(!started) { "插件宿主已经启动" }
         started = true
         Files.createDirectories(directory)
-        val descriptors = Files.list(directory).use { files ->
-            files.filter { Files.isRegularFile(it) && it.fileName.toString().endsWith(".jar") }.sorted().toList()
-        }.mapNotNull { file ->
-            try { descriptor(file) } catch (error: Exception) {
-                logger.log(Level.WARNING, "插件描述无效：${file.fileName}", error); null
-            }
-        }
-        val duplicates = descriptors.groupBy { it.id }.filterValues { it.size > 1 }.keys
-        descriptors.forEach { descriptor ->
+        val shared = catalog ?: PluginCatalog.scan(directory, disabled)
+        shared.forLifecycle(PluginLifecycle.ROOM).forEach { descriptor ->
             when {
-                descriptor.id in duplicates -> logger.warning("插件 ID 重复，拒绝加载：${descriptor.id}")
                 descriptor.id in disabled -> logger.info("插件已禁用：${descriptor.id}")
                 else -> enable(descriptor)
             }
         }
     }
 
-    private fun descriptor(file: Path): Descriptor = JarFile(file.toFile()).use { jar ->
-        val entry = jar.getJarEntry("tserver-plugin.properties") ?: error("缺少 tserver-plugin.properties")
-        require(entry.size in 0..65536) { "插件描述过大" }
-        val properties = Properties().apply { jar.getInputStream(entry).reader(Charsets.UTF_8).use(::load) }
-        fun value(key: String) = requireNotNull(properties.getProperty(key)?.trim()?.takeIf { it.isNotEmpty() }) { "缺少 $key" }
-        require(value("api-version") == "1") { "不支持的插件 API 版本" }
-        val id = value("id")
-        require(id.matches(Regex("[a-z][a-z0-9_-]{0,63}"))) { "插件 ID 无效" }
-        val main = value("main")
-        require(main.matches(Regex("[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+"))) { "入口类名无效" }
-        // 缺失表示没有发送范围；未知项直接拒绝整个插件，不做静默降级。
-        val messageAccess = try {
-            PluginMessageAccess.parse(properties.getProperty("message-access"))
-        } catch (error: IllegalArgumentException) {
-            throw IllegalArgumentException("message-access 无效：${error.message}")
-        }
-        val forbidden = listOf("tserver/api/", "tserver/runtime/", "tserver/game/", "tserver/headless/", "tserver/launcher/", "com/corrodinggames/")
-        require(jar.entries().asSequence().none { item -> item.name.endsWith(".class") && forbidden.any(item.name::startsWith) }) {
-            "插件不能打包宿主 API、实现或官方游戏类"
-        }
-        Descriptor(file, id, value("name"), value("author"), value("version"), main, messageAccess)
-    }
-
-    private fun enable(descriptor: Descriptor) {
-        val loader = URLClassLoader(arrayOf(descriptor.file.toUri().toURL()), ApiParent(Plugin::class.java.classLoader))
+    private fun enable(descriptor: PluginDescriptor) {
+        val loader = URLClassLoader(arrayOf(descriptor.file.toUri().toURL()), PluginApiParent(Plugin::class.java.classLoader))
         var lease: Lease? = null
         try {
             val entry = Class.forName(descriptor.main, true, loader)
@@ -87,16 +57,44 @@ class PluginHost(
             loaded += owned
             logger.info("插件已启用：${descriptor.name} ${descriptor.version}，作者=${descriptor.author}，ID=${descriptor.id}")
         } catch (error: Throwable) {
-            rethrowFatalPluginError(error)
-            lease?.close() ?: loader.close()
+            // 反射构造/静态初始化可能把插件错误包在包装异常里；先清理再按致命性决定是否上抛，
+            // 避免致命错误时跳过关闭类加载器而泄漏 jar 句柄。清理失败不覆盖 fatal。
+            val cause = pluginFailureCause(error)
+            val fatal = cause.takeIf { isFatalPluginError(it) }
+            try {
+                if (lease == null) {
+                    loader.close()
+                } else {
+                    try {
+                        lease.close()
+                    } finally {
+                        // 清理失败时保留租约，宿主 close 会继续重试；成功回滚的租约不能泄漏。
+                        if (!lease.isFullyClosed) loaded += lease
+                    }
+                }
+            } catch (cleanup: Throwable) {
+                val cleanupCause = pluginFailureCause(cleanup)
+                if (fatal != null) {
+                    if (cleanupCause !== fatal) fatal.addSuppressed(cleanupCause)
+                } else {
+                    rethrowFatalPluginError(cleanupCause)
+                    throw cleanup
+                }
+            }
             logger.log(Level.WARNING, "插件启用失败：${descriptor.id}", error)
+            if (fatal != null) throw fatal
         }
     }
 
-    private inner class Lease(val descriptor: Descriptor, val plugin: Plugin, val loader: URLClassLoader) : AutoCloseable {
+    private inner class Lease(val descriptor: PluginDescriptor, val plugin: Plugin, val loader: URLClassLoader) : AutoCloseable {
         @Volatile var active = true
         val ownerThread = Thread.currentThread()
-        val registrations = mutableListOf<Registration>()
+        private val registrations = PluginResourceScope()
+        private var disableCalled = false
+
+        @Volatile private var fullyClosed = false
+        val isFullyClosed: Boolean get() = fullyClosed
+
         private val baseContext: PluginContext = object : PluginContext {
             override val dataDirectory = directory.resolve(descriptor.id).also { Files.createDirectories(it) }
             override val logger: Logger = Logger.getLogger("tserver.plugin.${descriptor.id}")
@@ -105,12 +103,29 @@ class PluginHost(
                 override fun register(command: PluginCommand, handler: PluginCommandHandler): Registration {
                     check(active) { "插件已停用" }
                     check(Thread.currentThread() === ownerThread) { "插件注册必须在宿主线程执行" }
-                    return registrar.register(command, handler).also(registrations::add)
+                    val registration = registrar.register(command, handler)
+                    val owned = try {
+                        registrations.own(registration)
+                    } catch (error: Throwable) {
+                        // 登记被拒时不接管所有权，调用方创建的注册仍须在这里撤销。
+                        try {
+                            registration.close()
+                        } catch (cleanup: Throwable) {
+                            val cleanupCause = pluginFailureCause(cleanup)
+                            if (isFatalPluginError(cleanupCause)) {
+                                if (cleanupCause !== error) cleanupCause.addSuppressed(error)
+                                throw cleanupCause
+                            }
+                            if (cleanup !== error) error.addSuppressed(cleanup)
+                        }
+                        throw error
+                    }
+                    return Registration { owned.close() }
                 }
             }
         }
         // 消息与事件能力绑定本次启用租约：启用失败、停用或宿主关闭时一并撤销。
-        private val pluginServices: SessionNotifications.PluginServices? =
+        private var pluginServices: SessionNotifications.PluginServices? =
             notifications?.pluginServices(descriptor.id, descriptor.messageAccess) { active }
         val context: PluginContext = pluginServices?.let { service ->
             object : PluginContext by baseContext {
@@ -118,36 +133,97 @@ class PluginHost(
                 override val events: PluginEvents get() = service.events
             }
         } ?: baseContext
+        @Synchronized
         override fun close() {
-            if (!active) return
+            if (fullyClosed) return
             active = false
-            try { plugin.onDisable() } catch (error: Throwable) {
-                rethrowFatalPluginError(error)
-                logger.log(Level.WARNING, "插件停用异常：${descriptor.id}", error)
-            } finally {
-                registrations.asReversed().forEach { it.close() }
-                registrations.clear()
-                pluginServices?.close()
-                loader.close()
+            var fatal: Throwable? = null
+            if (!disableCalled) {
+                disableCalled = true
+                try {
+                    plugin.onDisable()
+                } catch (error: Throwable) {
+                    val cause = pluginFailureCause(error)
+                    if (isFatalPluginError(cause)) {
+                        fatal = cause
+                    } else {
+                        logger.log(Level.WARNING, "插件停用异常：${descriptor.id}", error)
+                    }
+                }
             }
-        }
-    }
 
-    /** 防止插件意外链接宿主实现；不宣称隔离恶意反射或系统访问。 */
-    private class ApiParent(parent: ClassLoader) : ClassLoader(parent) {
-        override fun loadClass(name: String, resolve: Boolean): Class<*> {
-            return if (name.startsWith("tserver.api.") || name.startsWith("kotlin.")) super.loadClass(name, resolve)
-                else ClassLoader.getPlatformClassLoader().loadClass(name)
+            var failure: Throwable? = null
+            try {
+                // 逆序关闭注册；单项失败不阻止其余项，失败项保留到下一次 close 重试。
+                registrations.close()
+            } catch (error: Throwable) {
+                val cause = pluginFailureCause(error)
+                if (isFatalPluginError(cause)) throw combineFatal(fatal, cause)
+                logger.log(Level.WARNING, "插件注册清理失败：${descriptor.id}", error)
+                failure = combine(failure, error)
+            }
+
+            val services = pluginServices
+            if (services != null) {
+                try {
+                    services.close()
+                    pluginServices = null
+                } catch (error: Throwable) {
+                    val cause = pluginFailureCause(error)
+                    if (isFatalPluginError(cause)) throw combineFatal(fatal, cause)
+                    logger.log(Level.WARNING, "插件消息/事件能力清理失败：${descriptor.id}", error)
+                    failure = combine(failure, error)
+                }
+            }
+
+            if (registrations.isEmpty() && pluginServices == null) {
+                try {
+                    loader.close()
+                    fullyClosed = true
+                } catch (error: Throwable) {
+                    val cause = pluginFailureCause(error)
+                    if (isFatalPluginError(cause)) throw combineFatal(fatal, cause)
+                    logger.log(Level.WARNING, "插件类加载器关闭失败：${descriptor.id}", error)
+                    failure = combine(failure, error)
+                }
+            }
+            fatal?.let { throw it }
+            if (failure != null) throw failure
+        }
+
+        private fun combine(current: Throwable?, next: Throwable): Throwable {
+            if (current == null) return next
+            if (next !== current) current.addSuppressed(next)
+            return current
+        }
+
+        private fun combineFatal(current: Throwable?, next: Throwable): Throwable {
+            if (current == null) return next
+            if (next !== current) current.addSuppressed(next)
+            return current
         }
     }
 
     override fun close() {
-        loaded.asReversed().forEach { lease ->
-            try { lease.close() } catch (error: Throwable) {
-                rethrowFatalPluginError(error)
+        val failures = ArrayList<Throwable>()
+        // 与启用顺序相反释放，保持原有生命周期语义；失败租约留在原位供下一次 close 重试。
+        for (index in loaded.indices.reversed()) {
+            val lease = loaded[index]
+            try {
+                lease.close()
+                if (lease.isFullyClosed) loaded.removeAt(index)
+            } catch (error: Throwable) {
+                val cause = pluginFailureCause(error)
+                if (isFatalPluginError(cause)) throw cause
                 logger.log(Level.WARNING, "插件资源清理失败：${lease.descriptor.id}", error)
+                failures += error
+                // 清理步骤即使报错也可能已全部完成；确认完成才丢弃引用。
+                if (lease.isFullyClosed) loaded.removeAt(index)
             }
         }
-        loaded.clear()
+        if (failures.isEmpty()) return
+        val primary = failures.first()
+        failures.drop(1).forEach { if (it !== primary) primary.addSuppressed(it) }
+        throw primary
     }
 }
