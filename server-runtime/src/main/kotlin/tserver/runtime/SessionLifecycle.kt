@@ -20,6 +20,7 @@ data class SessionEndRequest(
     val generation: MatchGeneration,
     val target: SessionEndTarget,
     val reason: SessionEndReason,
+    val returnDelaySeconds: Int = 0,
 )
 
 enum class SessionEndState { PENDING, COMPLETED, FAILED }
@@ -60,6 +61,10 @@ class SessionLifecycle(
 
     @Synchronized
     fun request(request: SessionEndRequest): OperationResult {
+        if (request.returnDelaySeconds !in 0..3600 ||
+            (request.target != SessionEndTarget.RETURN_TO_LOBBY && request.returnDelaySeconds != 0)) {
+            return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+        }
         val report = host.report()
         if (report.sessionId != request.sessionId || report.generation != request.generation) {
             return OperationResult.Rejected(RejectReason.STALE_GENERATION)
@@ -84,7 +89,7 @@ class SessionLifecycle(
         startedAt = nanoTime()
         val result = try {
             when (request.target) {
-                SessionEndTarget.RETURN_TO_LOBBY -> host.returnToLobby()
+                SessionEndTarget.RETURN_TO_LOBBY -> host.returnToLobby(request.returnDelaySeconds)
                 SessionEndTarget.CLOSE -> host.destroy()
             }
         } catch (error: Exception) {
@@ -114,6 +119,12 @@ class SessionLifecycle(
     fun poll(): SessionEndOperation? {
         val current = operation ?: return null
         if (current.state != SessionEndState.PENDING) return current
+        try { host.pollLifecycle() } catch (error: Exception) {
+            if (error is InterruptedException) Thread.currentThread().interrupt()
+            LOG.log(Level.WARNING, "会话结束确认失败", error)
+            return current.copy(state = SessionEndState.FAILED, failure = SessionEndFailure.EXECUTION_FAILED,
+                uncertain = true).also { operation = it }
+        }
         val report = host.report()
         val sameSession = report.sessionId == current.request.sessionId
         val completed = sameSession && when (current.request.target) {
@@ -121,11 +132,13 @@ class SessionLifecycle(
                 report.generation.value > current.request.generation.value
             SessionEndTarget.CLOSE -> report.phase == EnginePhase.DESTROYED
         }
+        val delayNanos = java.util.concurrent.TimeUnit.SECONDS.toNanos(current.request.returnDelaySeconds.toLong())
+        val confirmationLimit = timeoutNanos.coerceAtMost(Long.MAX_VALUE - delayNanos) + delayNanos
         operation = when {
             completed -> current.copy(state = SessionEndState.COMPLETED)
             !sameSession || report.generation != current.request.generation -> current.copy(
                 state = SessionEndState.FAILED, failure = SessionEndFailure.CONTEXT_CHANGED, uncertain = true)
-            nanoTime() - startedAt >= timeoutNanos -> current.copy(
+            nanoTime() - startedAt >= confirmationLimit -> current.copy(
                 state = SessionEndState.FAILED, failure = SessionEndFailure.TIMED_OUT, uncertain = true)
             else -> current
         }

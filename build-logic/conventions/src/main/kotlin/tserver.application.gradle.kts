@@ -21,9 +21,36 @@ val engineDir = engineDirProperty
     .orElse(workspaceEngineDir)
     .map { layout.projectDirectory.dir(it) }
 
+val bundledPlugins = configurations.create("bundledPlugins") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+    isTransitive = false
+}
+dependencies {
+    add(bundledPlugins.name, project(":plugin-room-commands"))
+    add(bundledPlugins.name, project(":plugin-room-messages"))
+}
+
+// 每个内置插件按项目名映射到发行包内的固定文件名。
+// 不能对所有 jar 统一 rename 成一个名字，否则多插件时后一个会覆盖前一个。
+val bundledPluginFileNames = mapOf(
+    "plugin-room-commands" to "tserver-room-commands.jar",
+    "plugin-room-messages" to "tserver-room-messages.jar",
+)
+
 distributions {
     main {
         contents {
+            from(bundledPlugins) {
+                into("plugins")
+                rename { originalName ->
+                    val projectName = bundledPluginFileNames.keys.firstOrNull { key ->
+                        originalName == "$key.jar" || (originalName.startsWith("$key-") && originalName.endsWith(".jar"))
+                    }
+                    projectName?.let(bundledPluginFileNames::getValue)
+                        ?: throw GradleException("内置插件 jar 没有配置发行文件名：$originalName")
+                }
+            }
             // 官方运行资源以普通文件放进 engine/official115/，libs/ 原样保留。
             // 拷贝是文件拷贝；源码仓库不保存这些二进制，构建脚本里也不写本机路径。
             if (engineDir.isPresent) {
@@ -70,7 +97,7 @@ val devDistributionTask = tasks.register<Sync>("devDistribution") {
     description = "Build a runnable development directory at dist/dev/tserver."
     with(distributions.named("main").get().contents)
     into(rootProject.layout.projectDirectory.dir("dist/dev/tserver"))
-    preserve { include("maps/**", "mods/**", "plugins/**") }
+    preserve { include("maps/**", "mods/**", "plugins/**", "config/**") }
 }
 
 // 优先使用 PowerShell 7；旧环境可用 TSERVER_POWERSHELL 指定 powershell.exe。

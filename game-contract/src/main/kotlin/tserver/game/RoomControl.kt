@@ -12,6 +12,13 @@ data class RoomControllerAssignment(val player: PlayerId?, val generation: Match
 data class ControllerStartRequest(val actor: PlayerId, val generation: MatchGeneration)
 
 interface RoomControl {
+    /** 独立于普通断开和返厅；执行时复查代次、控制者及真实目标连接。 */
+    fun kickPlayer(request: PlayerKickRequest): OperationResult =
+        OperationResult.Rejected(RejectReason.UNSUPPORTED)
+
+    /** 官方管理按钮只入队，实际授权和执行由会话循环完成。 */
+    fun drainKickRequests(): List<PlayerKickRequest> = emptyList()
+
     /** 在会话编排线程采样；未提供能力或未就绪时为 null。 */
     fun messageSnapshot(): MessageRoomSnapshot? = null
 
@@ -21,6 +28,9 @@ interface RoomControl {
 
     /** 非阻塞取走有界文字输入队列；具体命令解析在 runtime。 */
     fun drainTextCommands(): List<PlayerTextCommand> = emptyList()
+
+    /** 非阻塞取走官方注册完成／关闭事实；空列表不是“没有人在线”。 */
+    fun drainConnectionEvents(): List<ConnectionEvent> = emptyList()
 
     /** 只发给指定玩家连接；目标离线或代次过期时拒绝，禁止退回广播。 */
     fun sendPrivateChat(player: PlayerId, generation: MatchGeneration, text: String): OperationResult =

@@ -1,5 +1,11 @@
 package tserver.game
 
+/** 本代次参赛身份；跨重连／重同步稳定，不用作连接授权或消息目标。 */
+@JvmInline
+value class MatchParticipantId(val value: String)
+
+data class MatchRules(val sharedControl: Boolean)
+
 data class PlayerView(
     val id: PlayerId,
     val generation: MatchGeneration,
@@ -15,6 +21,24 @@ data class PlayerView(
     val pingMillis: Int? = null,
     val ai: Boolean? = null,
     val spectator: Boolean? = null,
+    /** 对局内的官方玩家状态；战役室或未支持的实现为 null。 */
+    val matchState: PlayerMatchState? = null,
+    val participantId: MatchParticipantId? = null,
+)
+
+/** 单次游戏线程采样的玩家结果字段，不包含任何官方引擎对象。 */
+data class PlayerMatchState(
+    /** 官方宣布胜利的标记；不保证所有对局结束路径都会设置。 */
+    val victory: Boolean,
+    val defeatedByTech: Boolean,
+    val wipedOut: Boolean,
+    /** 投降已经执行；单位可能尚未清除，不能直接视为单位全灭。 */
+    val surrendered: Boolean = false,
+    val sharedControlManual: Boolean = false,
+    /** 断线／挂机等官方自动共享控制状态，不代表失败。 */
+    val sharedControlAutomatic: Boolean = false,
+    /** 这组字段在游戏线程上实际采样时的 tick；缓存快照可能早于当前 tick。 */
+    val sampledTick: Long? = null,
 )
 
 data class MatchSnapshot(
@@ -22,10 +46,14 @@ data class MatchSnapshot(
     val generation: MatchGeneration,
     val tick: Long?,
     val players: List<PlayerView>,
+    /** 本代次已观察到的参赛玩家，包含已断开者；普通名册仍使用 [players]。 */
+    val participants: List<PlayerView> = players,
     /** 已被引擎适配器确认授权的房间控制者；不是模拟主机。 */
     val controller: PlayerId? = null,
     /** null 表示尚未支持／未采样，不等于默认设置。 */
     val lobbySettings: LobbySettings? = null,
+    /** 与最近一次参赛状态一同采样；null 时不能假定未开启共享控制。 */
+    val matchRules: MatchRules? = null,
 )
 
 interface MatchObservation {

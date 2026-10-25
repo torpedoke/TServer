@@ -13,6 +13,8 @@ class ServerConfigurationTest {
     fun `missing root keeps the official default port`() {
         val configuration = ServerConfiguration.load(null)
         assertEquals(5123, configuration.listenPort)
+        assertTrue(configuration.allowControllerReturn)
+        assertEquals(emptySet<String>(), configuration.disabledPlugins)
     }
 
     @Test
@@ -30,6 +32,8 @@ class ServerConfigurationTest {
         write(root, "room.allow_controller_return=false\nplugins.disabled=demo-plugin\n")
         val configuration = ServerConfiguration.load(root)
         assertEquals(5123, configuration.listenPort)
+        assertEquals(false, configuration.allowControllerReturn)
+        assertEquals(setOf("demo-plugin"), configuration.disabledPlugins)
     }
 
     @Test

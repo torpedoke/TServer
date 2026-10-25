@@ -93,6 +93,37 @@ class CommandDeclarationTest {
     }
 
     @Test
+    fun `unavailable definitions are hidden guarded and never throw into dispatch`() {
+        val registry = CommandRegistry()
+        var available = true
+        var executions = 0
+        registry.register("tserver", command("conditional") {
+            permission = "conditional"
+            this.available = { available }
+            execute { executions++; CommandMessage(CommandStatus.SUCCESS, "ok") }
+        })
+        var throwing = false
+        registry.register("tserver", command("faulty") {
+            permission = "faulty"
+            this.available = { if (throwing) error("test availability failure") else true }
+            execute { executions++; CommandMessage(CommandStatus.SUCCESS, "ok") }
+        })
+        val dispatcher = dispatcher(registry)
+        val console = invocation(CommandSource.Console)
+        available = false
+        assertEquals(listOf("faulty"),
+            registry.visible(console, CommandPermissionPolicy { _, _ -> true }).map { it.name })
+        val denied = dispatcher.submit("conditional", console)
+        assertEquals(CommandStatus.DENIED, denied.status)
+        assertEquals("此命令当前不可用", denied.text)
+        assertEquals(0, executions)
+
+        throwing = true
+        assertEquals(CommandStatus.DENIED, dispatcher.submit("faulty", console).status)
+        assertEquals(0, executions)
+    }
+
+    @Test
     fun `queued command keeps its immutable source and declaration snapshot`() {
         var executions = 0
         var observedSource: CommandSource? = null

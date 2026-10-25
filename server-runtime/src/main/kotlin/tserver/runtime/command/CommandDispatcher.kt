@@ -65,15 +65,19 @@ class CommandDispatcher(
             return CommandDiagnostics.emptyCommand(registry.visible(invocation, permissions))
         }
         val resolved = registry.resolve(tokens)
-            ?: return diagnoseUnknown(text, scanned, invocation)
+            ?: return registry.resolveUnavailable(tokens, invocation, permissions)?.let {
+                CommandMessage(CommandStatus.DENIED, "${it.name}当前不可用，请使用 help 查看可用命令")
+            } ?: diagnoseUnknown(text, scanned, invocation)
         val (entry, consumed) = resolved
+        // 顺序：来源 -> guard（会话/代次与阶段）-> available -> permission -> 参数。
         if (!entry.definition.accepts(invocation.source)) {
             return CommandMessage(CommandStatus.DENIED, "当前来源不能执行此命令")
         }
+        guard.rejection(invocation, entry.definition)?.let { return it }
+        if (!entry.definition.isAvailable()) return CommandMessage(CommandStatus.DENIED, "此命令当前不可用")
         if (!permissions.allows(invocation, entry.definition.permission)) {
             return CommandMessage(CommandStatus.DENIED, "没有执行此命令的权限")
         }
-        guard.rejection(invocation, entry.definition)?.let { return it }
         val values = mutableMapOf<CommandArgument<*>, Any?>()
         var index = consumed
         for ((argumentIndex, argument) in entry.definition.arguments.withIndex()) {
@@ -158,9 +162,14 @@ class CommandDispatcher(
                         !pending.entry.active.get() -> CommandMessage(CommandStatus.STALE, "命令已注销")
                         !pending.entry.definition.accepts(invocation.source) ->
                             CommandMessage(CommandStatus.DENIED, "当前来源不能执行此命令")
-                        !permissions.allows(invocation, pending.entry.definition.permission) ->
-                            CommandMessage(CommandStatus.DENIED, "执行权限已失效")
-                        else -> guard.rejection(invocation, pending.entry.definition) ?: pending.entry.definition.execute(pending.context)
+                        else -> guard.rejection(invocation, pending.entry.definition)
+                            ?: when {
+                                !pending.entry.definition.isAvailable() ->
+                                    CommandMessage(CommandStatus.DENIED, "此命令当前不可用")
+                                !permissions.allows(invocation, pending.entry.definition.permission) ->
+                                    CommandMessage(CommandStatus.DENIED, "执行权限已失效")
+                                else -> pending.entry.definition.execute(pending.context)
+                            }
                     }
                 } catch (error: Exception) {
                     report(error)

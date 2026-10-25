@@ -9,6 +9,38 @@ import java.time.Duration
 
 class SessionLifecycleTest {
     @Test
+    fun `official countdown extends confirmation deadline and duplicate requests do not restart it`() {
+        val host = Host()
+        var now = 0L
+        val lifecycle = SessionLifecycle(host, Duration.ofSeconds(30)) { now }
+        val request = host.request(SessionEndTarget.RETURN_TO_LOBBY).copy(returnDelaySeconds = 60)
+        assertEquals(OperationResult.Accepted, lifecycle.request(request))
+        assertEquals(60, host.lastReturnDelay)
+        now = Duration.ofSeconds(40).toNanos()
+        assertEquals(SessionEndState.PENDING, lifecycle.poll()!!.state)
+        assertEquals(OperationResult.Accepted, lifecycle.request(request))
+        assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), lifecycle.request(request.copy(returnDelaySeconds = 0)))
+        assertEquals(1, host.returnCalls)
+        now = Duration.ofSeconds(90).toNanos()
+        assertEquals(SessionEndFailure.TIMED_OUT, lifecycle.poll()!!.failure)
+    }
+
+    @Test
+    fun `invalid delays never reach official host or replace lifecycle operation`() {
+        val host = Host()
+        val lifecycle = SessionLifecycle(host)
+        for (delay in listOf(-1, 3601, Int.MAX_VALUE)) {
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT),
+                lifecycle.request(host.request(SessionEndTarget.RETURN_TO_LOBBY).copy(returnDelaySeconds = delay)))
+        }
+        assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT),
+            lifecycle.request(host.request(SessionEndTarget.CLOSE).copy(returnDelaySeconds = 5)))
+        assertEquals(0, host.returnCalls)
+        assertEquals(0, host.closeCalls)
+        assertEquals(null, lifecycle.status())
+    }
+
+    @Test
     fun `accepted return waits for lobby and a new generation without resending`() {
         val host = Host()
         val lifecycle = SessionLifecycle(host)
@@ -92,6 +124,7 @@ class SessionLifecycleTest {
         var phase = EnginePhase.IN_MATCH
         var generation = MatchGeneration(1)
         var returnCalls = 0
+        var lastReturnDelay: Int? = null
         var closeCalls = 0
         var rejectClose = false
         var rejectReturn = false
@@ -101,8 +134,9 @@ class SessionLifecycleTest {
         override fun load() = OperationResult.Rejected(RejectReason.UNSUPPORTED)
         override fun openLobby() = OperationResult.Rejected(RejectReason.UNSUPPORTED)
         override fun startMatch() = OperationResult.Rejected(RejectReason.UNSUPPORTED)
-        override fun returnToLobby(): OperationResult {
+        override fun returnToLobby(delaySeconds: Int): OperationResult {
             returnCalls++
+            lastReturnDelay = delaySeconds
             return if (rejectReturn) OperationResult.Rejected(RejectReason.UNSUPPORTED) else OperationResult.Accepted
         }
         override fun destroy(): OperationResult {

@@ -78,7 +78,7 @@ private fun runServer(): Int {
         synchronized(lock) { updateScope() }
         if (System.getenv("TSERVER_ONCE") != "1") {
             console.start()
-            println("控制台：help、status、room help；room close 关房、room open 开新房、room restart 重建、shutdown 关服、server restart 重启服（无需前缀）。")
+            println("控制台：help 查看当前命令；room help 查看房间命令（无需前缀，兼容 . 和 /）。")
             val idle = CountDownLatch(1)
             while (host.state != HostState.STOPPED) {
                 synchronized(lock) {
@@ -91,8 +91,9 @@ private fun runServer(): Int {
                         }
                         val text = consoleCommandText(line.text)
                         val reply = tserver.runtime.command.CommandReply { println("[命令] ${it.text}") }
-                        if (controls.handles(text) || host.state != HostState.OPEN) {
-                            controls.dispatcher.submit(text, tserver.runtime.command.CommandInvocation(
+                        val normalized = controls.normalize(text)
+                        if (controls.handles(normalized) || host.state != HostState.OPEN) {
+                            controls.dispatcher.submit(normalized, tserver.runtime.command.CommandInvocation(
                                 tserver.runtime.command.CommandSource.Console, line.scope, reply))
                         } else {
                             val room = requireNotNull(host.room)
@@ -138,17 +139,19 @@ private class HostedGameRoom(
     private val serverDir: java.nio.file.Path?,
     private val configureCommands: (tserver.runtime.command.SessionCommands) -> Unit,
 ) : HostedRoom {
-    val session = GameSession(adapter.ports())
+    val session = GameSession(adapter.ports(), outcomePolicy = tserver.runtime.MatchOutcomePolicy.STANDARD_ELIMINATION,
+        allowControllerReturn = configuration.allowControllerReturn)
     private val cleanup = mutableListOf<AutoCloseable>()
     private lateinit var messages: SessionMessages
-    private lateinit var welcome: MessageSender
     private lateinit var replies: MessageSender
     lateinit var commands: tserver.runtime.command.SessionCommands
         private set
+    private lateinit var notifications: tserver.runtime.notification.SessionNotifications
     private var lastController: PlayerId? = null
     private var lastPhase = session.phase()
     private var lastControllerFailure: OperationResult? = null
     private val roster = RoomRosterWatch()
+    private val outcomes = MatchOutcomeWatch()
     private var lastEndOperation: Pair<Long, tserver.runtime.SessionEndState>? = null
 
     override fun open(): OperationResult {
@@ -159,17 +162,25 @@ private class HostedGameRoom(
         println("战役室：${opened.toChinese()}；当前阶段：${session.phase().toChinese()}")
         if (opened is Rejected) return opened
         messages = SessionMessages(SessionMessageTransport(session)).also { cleanup += it }
-        welcome = messages.sender("core-welcome", MessageGrants(broadcast = true)).also { cleanup += it }
         replies = messages.sender("core-replies", MessageGrants(direct = true), MessageLane.CORE).also { cleanup += it }
         commands = tserver.runtime.command.SessionCommands(session, messages).also { cleanup += it }
         // 先注册宿主命令，再启用插件；插件冲突只使该插件启用失败。
         configureCommands(commands)
+        notifications = tserver.runtime.notification.SessionNotifications(session, messages).also { cleanup += it }
+        val plugins = serverDir?.let {
+            tserver.runtime.plugin.PluginHost(it.resolve("plugins"), commands, configuration.disabledPlugins, notifications = notifications)
+                .also { cleanup += it }
+        }
+        plugins?.start()
+        adapter.setReturnAnnouncementsManaged(plugins?.enabledPluginIds()?.contains("tserver-room-messages") == true)
         printConnectionMethods(configuration.listenPort)
         println("[房间] 新房已开放；会话=${session.report().sessionId.value}")
+        println("胜负观察：启用标准淘汰规则推断（测试），仅记录和播报事件。")
         return Accepted
     }
 
     override fun close(): OperationResult {
+        adapter.setReturnAnnouncementsManaged(false)
         // 单个组件失败也继续回收其他组件；失败引用保留给显式重试。
         cleanup.toList().asReversed().forEach { resource ->
             try { resource.close(); cleanup.remove(resource) }
@@ -191,12 +202,11 @@ private class HostedGameRoom(
         if (failure != null && failure != lastControllerFailure) println("房间控制权更新：${failure.toChinese()}")
         lastControllerFailure = failure
         val snapshot = session.snapshot()
-        // 名册视图与欢迎语当前由组装点驱动；配置化之后移交 runtime／插件。
-        roster.observe(snapshot) { player ->
-            val name = player.name ?: player.id.value
-            submitCoreMessage(welcome, broadcast = true, text = "欢迎 ${name} 进入战役室；房主可用 -qc start 开局。",
-                appearance = MessageAppearance.ServerLabel(ChatColor.GREEN))
-        }
+        val matchEvents = session.pollMatchEvents(snapshot)
+        matchEvents.forEach(::printMatchEvent)
+        notifications.observe(snapshot, matchEvents)
+        outcomes.observe(snapshot)
+        roster.observe(snapshot)
         if (snapshot.controller != lastController) {
             println("房间控制者：${snapshot.controller?.value ?: "无"}")
             lastController = snapshot.controller
@@ -209,6 +219,11 @@ private class HostedGameRoom(
             println("房间操作 ${outcome.request.action}：${outcome.result.toChinese()}")
             val actor = (outcome.request.actor as? RoomActor.Player)?.id
             if (actor != null) reportRejection(session, replies, actor, "房间操作", outcome.result)
+        }
+        processed.kicks.forEach { outcome ->
+            println("踢出玩家 ${outcome.request.target.value}：${outcome.result.toChinese()}")
+            val actor = (outcome.request.actor as? RoomActor.Player)?.id
+            if (actor != null) reportRejection(session, replies, actor, "踢出玩家", outcome.result)
         }
         val phase = session.phase()
         session.lifecycleStatus()?.let { operation ->
@@ -227,6 +242,72 @@ private class HostedGameRoom(
         messages.drain()
     }
 }
+/** 对局结果原始观察日志；展示官方采样字段，不自行推断整局胜负。 */
+private class MatchOutcomeWatch {
+    private var generation: MatchGeneration? = null
+    private var previous: Map<tserver.game.MatchParticipantId, Pair<tserver.game.PlayerMatchState, Boolean>> = emptyMap()
+
+    fun observe(snapshot: MatchSnapshot) {
+        if (snapshot.generation != generation) {
+            generation = snapshot.generation
+            previous = emptyMap()
+        }
+        if (snapshot.participants.isEmpty()) return
+        val current = snapshot.participants.asSequence()
+            .filter { !it.spectator.orFalse() }
+            .mapNotNull { player -> player.participantId?.let { id ->
+                player.matchState?.let { id to (it.copy(sampledTick = null) to player.connected) }
+            } }
+            .toMap()
+        current.forEach { (id, value) ->
+            if (previous[id] != value) {
+                val player = snapshot.participants.firstOrNull { it.participantId == id } ?: return@forEach
+                val state = requireNotNull(player.matchState)
+                println(
+                    "[对局状态采样] 代次=${snapshot.generation.value} tick=${state.sampledTick ?: "-"} " +
+                        "参赛者=${id.value} 连接身份=${player.id.value} 槽位=${player.slot} 队伍=${teamText(player.team)} " +
+                        "在线=${if (value.second) "是" else "否"} " +
+                        "投降(E)=${state.surrendered} 科技失败(F)=${state.defeatedByTech} " +
+                        "单位全灭(G)=${state.wipedOut} 胜利广播标记(H)=${state.victory} " +
+                        "手动共享控制(I)=${state.sharedControlManual} 自动共享控制(J)=${state.sharedControlAutomatic}",
+                )
+            }
+        }
+        previous = current
+    }
+}
+
+private fun printMatchEvent(event: tserver.runtime.MatchEvent) {
+    val prefix = "代次=${event.context.generation.value} tick=${event.context.tick}"
+    when (event) {
+        is tserver.runtime.MatchEvent.PlayerState -> {
+            val action = when (event.kind) {
+                tserver.runtime.PlayerMatchEventKind.SURRENDERED -> "已执行投降"
+                tserver.runtime.PlayerMatchEventKind.TECH_DEFEATED -> "科技失败标记已设置"
+                tserver.runtime.PlayerMatchEventKind.WIPED_OUT -> "单位全灭"
+                tserver.runtime.PlayerMatchEventKind.VICTORY_ANNOUNCED -> "官方已播报胜利"
+            }
+            println("[对局事件] $prefix 玩家=${event.participant.name ?: event.participant.id.value} " +
+                "参赛者=${event.participant.id.value}：$action")
+        }
+        is tserver.runtime.MatchEvent.Finished -> {
+            val result = event.result
+            val source = when (result.source) {
+                tserver.runtime.MatchResultSource.OFFICIAL_VICTORY_ANNOUNCEMENT -> "官方胜利播报标记"
+                tserver.runtime.MatchResultSource.INFERRED_STANDARD_ELIMINATION -> "标准淘汰规则推断"
+            }
+            fun names(players: List<tserver.runtime.MatchParticipant>) = players.joinToString { player ->
+                "${player.name ?: player.id.value}（${teamText(player.team)}）"
+            }
+            val detail = if (result.draw) "无存活队伍，记录平局"
+                else "胜方：${names(result.winners)}；败方：${names(result.losers)}"
+            println("[对局结果] $prefix 来源=$source；$detail；结果已记录，等待后续操作。")
+        }
+    }
+}
+
+private fun Boolean?.orFalse(): Boolean = this == true
+
 private fun OperationResult.toChinese(): String = when (this) {
     Accepted -> "成功"
     is Rejected -> "拒绝（${reason.toChinese()}）"
@@ -286,7 +367,7 @@ private class RoomRosterWatch {
     private var previous: Map<PlayerId, String> = emptyMap()
     private var lastPrintAt = 0L
 
-    fun observe(snapshot: MatchSnapshot, onJoined: (PlayerView) -> Unit) {
+    fun observe(snapshot: MatchSnapshot) {
         if (snapshot.generation != generation) {
             generation = snapshot.generation
             println("名册代次：${snapshot.generation.value}")
@@ -300,7 +381,6 @@ private class RoomRosterWatch {
             joined.forEach { id ->
                 val player = current.getValue(id)
                 println("玩家加入：${describe(player)}")
-                onJoined(player)
             }
             left.forEach { println("玩家离开：${it.value}") }
             previous = stable

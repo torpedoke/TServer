@@ -9,6 +9,7 @@ import tserver.runtime.message.MessageGrants
 import tserver.runtime.message.MessageLane
 import tserver.runtime.message.SessionMessageTransport
 import tserver.runtime.message.SessionMessages
+import tserver.api.*
 
 class SessionCommandsTest {
     @Test
@@ -100,6 +101,226 @@ class SessionCommandsTest {
     }
 
     @Test
+    fun `map diagnostics show real syntax and never leak subcommands the source cannot use`() {
+        val host = PlayerId("host")
+        val guest = PlayerId("guest")
+        val game = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            controller = host
+            players = listOf(host, guest).mapIndexed { slot, id ->
+                PlayerView(id, generation, slot, true, true, slot.toLong())
+            }
+            catalog = LobbyCatalog(generation, emptyList(), emptyList())
+        }
+        val commands = SessionCommands(GameSession(game.ports()))
+        val replies = mutableListOf<CommandMessage>()
+        fun execute(text: String, player: PlayerId = guest): CommandMessage {
+            commands.dispatcher.submit(text, CommandInvocation(CommandSource.Player(player),
+                CommandScope(game.report().sessionId, game.generation), CommandReply { replies += it }))
+            commands.dispatcher.drain()
+            return replies.last()
+        }
+
+        val badPage = execute("map list custom abc")
+        assertEquals(CommandStatus.INVALID_ARGUMENT, badPage.status)
+        assertTrue(badPage.text.contains("参数 2「页码」的值「abc」无效"))
+        assertTrue(badPage.text.contains("需：1 起的整数"))
+        assertTrue(badPage.text.contains("用法：map list [类型] [页码]"))
+        assertTrue(badPage.text.contains("例：map list custom 2"))
+        assertTrue(badPage.text.contains("↑"))
+
+        val upper = execute("MAP LIST CUSTOM")
+        assertEquals(CommandStatus.SUCCESS, upper.status)
+        assertTrue(upper.text.contains("地图目录"))
+
+        val extra = execute("map list custom 1 extra")
+        assertEquals(CommandStatus.INVALID_ARGUMENT, extra.status)
+        assertTrue(extra.text.contains("参数过多"))
+
+        val guestMissing = execute("map")
+        assertEquals(CommandStatus.INVALID_ARGUMENT, guestMissing.status)
+        assertTrue(guestMissing.text.contains("缺少子命令：map"))
+        assertTrue(guestMissing.text.contains("map list [类型] [页码]"))
+        assertFalse(guestMissing.text.contains("map set"))
+
+        val guestUnknown = execute("map xyz")
+        assertEquals(CommandStatus.UNKNOWN_COMMAND, guestUnknown.status)
+        assertTrue(guestUnknown.text.contains("未知子命令「xyz」：map"))
+        assertFalse(guestUnknown.text.contains("map set"))
+
+        val hostMissing = execute("map", host)
+        assertTrue(hostMissing.text.contains("map list [类型] [页码]"))
+        assertTrue(hostMissing.text.contains("map set <类型> <地图…>"))
+        assertTrue(game.lobbyActions.isEmpty())
+        commands.close()
+    }
+
+    @Test
+    fun `long diagnostics still fit the player message frame budget`() {
+        val id = PlayerId("player")
+        val game = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            players = listOf(PlayerView(id, generation, 0, true, true, 0))
+        }
+        val commands = SessionCommands(GameSession(game.ports()))
+        val plugin = commands.pluginCommands("long") { true }
+        val registrations = (0 until 6).map { index ->
+            plugin.register(PluginCommand(
+                name = "long$index",
+                description = "很长的用途说明".repeat(20),
+                access = CommandAccess.EVERYONE,
+                phases = setOf(RoomPhase.LOBBY),
+                examples = listOf("long$index"),
+            )) { CommandResponse(ReplyStatus.SUCCESS, "ok") }
+        }
+
+        commands.submitPlayer(PlayerTextCommand(id, game.report().sessionId, game.generation, "nope"))
+        commands.dispatcher.drain()
+        commands.flushMessages()
+        val frames = game.messageFrames.map { it.second.text }
+        assertTrue(frames.isNotEmpty(), "多命令未知提示被消息服务整条拒绝")
+        assertTrue(frames.size <= 12, "单条提示超过消息帧上限：${frames.size}")
+        assertTrue(frames.all { it.length <= 180 })
+        assertTrue(frames.joinToString("\n").contains("未知命令"))
+        assertTrue(frames.joinToString("\n").contains("long0"))
+
+        val before = game.messageFrames.size
+        commands.submitPlayer(PlayerTextCommand(id, game.report().sessionId, game.generation,
+            "map " + "中".repeat(100)))
+        commands.dispatcher.drain()
+        commands.flushMessages()
+        val longFrames = game.messageFrames.drop(before).map { it.second.text }
+        assertTrue(longFrames.isNotEmpty(), "长中文回显被消息服务整条拒绝")
+        assertTrue(longFrames.size <= 12)
+        assertTrue(longFrames.all { it.length <= 180 })
+        assertTrue(longFrames.joinToString("\n").contains("↑"))
+
+        registrations.forEach { it.close() }
+        commands.close()
+    }
+
+    @Test
+    fun `plugin typed arguments are validated centrally while handlers receive raw text`() {
+        val id = PlayerId("player")
+        val game = FakeGame().apply {
+            phase = EnginePhase.IN_MATCH
+            players = listOf(PlayerView(id, generation, 0, true, true, 0))
+        }
+        val commands = SessionCommands(GameSession(game.ports()))
+        var received: String? = null
+        var calls = 0
+        fun handler() = PluginCommandHandler { call ->
+            calls++
+            received = call.argument("延迟")
+            CommandResponse(ReplyStatus.SUCCESS, "ok")
+        }
+        val registration = commands.pluginCommands("demo") { true }.register(PluginCommand(
+            name = "return",
+            description = "整局返回战役室",
+            access = CommandAccess.EVERYONE,
+            phases = setOf(RoomPhase.IN_MATCH),
+            arguments = listOf(TextArgument("延迟", optional = true, defaultValue = "5s",
+                type = TextArgumentType.INTEGER_SECONDS,
+                purpose = "返厅延迟秒数；0 表示立即返回",
+                example = "5s")),
+            examples = listOf("return 5s"),
+        ), handler())
+
+        val replies = mutableListOf<CommandMessage>()
+        fun execute(text: String): CommandMessage {
+            commands.dispatcher.submit(text, CommandInvocation(CommandSource.Console,
+                CommandScope(game.report().sessionId, game.generation), CommandReply { replies += it }))
+            commands.dispatcher.drain()
+            return replies.last()
+        }
+
+        assertEquals(CommandStatus.SUCCESS, execute("return 5s").status)
+        assertEquals("5s", received)
+        assertEquals(CommandStatus.SUCCESS, execute("return 3600S").status)
+        assertEquals("3600S", received)
+        assertEquals(CommandStatus.SUCCESS, execute("return").status)
+        assertEquals("5s", received)
+
+        val callsBeforeInvalid = calls
+        val invalid = execute("return 3601s")
+        assertEquals(CommandStatus.INVALID_ARGUMENT, invalid.status)
+        assertTrue(invalid.text.contains("参数 1「延迟」的值「3601s」无效"))
+        assertTrue(invalid.text.contains("需：0 到 3600 的整数秒（可带 s）"))
+        assertTrue(invalid.text.contains("用途：返厅延迟秒数；0 表示立即返回"))
+        assertTrue(invalid.text.contains("示例值：5s"))
+        assertTrue(invalid.text.contains("例：return 5s"))
+        assertTrue(invalid.text.contains("↑"))
+        assertEquals(callsBeforeInvalid, calls)
+
+        val playerReplies = mutableListOf<CommandMessage>()
+        commands.dispatcher.submit("return 1ms", CommandInvocation(CommandSource.Player(id),
+            CommandScope(game.report().sessionId, game.generation), CommandReply { playerReplies += it }))
+        commands.dispatcher.drain()
+        assertEquals(CommandStatus.INVALID_ARGUMENT, playerReplies.last().status)
+        assertTrue(playerReplies.last().text.contains("参数 1「延迟」的值「1ms」无效"))
+        assertTrue(playerReplies.last().text.contains("↑"))
+        assertEquals(callsBeforeInvalid, calls)
+
+        assertThrows(IllegalArgumentException::class.java) {
+            commands.pluginCommands("bad") { true }.register(PluginCommand(
+                name = "bad",
+                description = "坏默认值",
+                access = CommandAccess.EVERYONE,
+                phases = setOf(RoomPhase.IN_MATCH),
+                arguments = listOf(TextArgument("延迟", optional = true, defaultValue = "3601s",
+                    type = TextArgumentType.INTEGER_SECONDS)),
+            ), handler())
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            commands.pluginCommands("worse") { true }.register(PluginCommand(
+                name = "worse",
+                description = "坏示例",
+                access = CommandAccess.EVERYONE,
+                phases = setOf(RoomPhase.IN_MATCH),
+                arguments = listOf(TextArgument("延迟", optional = true, example = "1ms",
+                    type = TextArgumentType.INTEGER_SECONDS)),
+            ), handler())
+        }
+
+        registration.close()
+        commands.close()
+    }
+
+    @Test
+    fun `cli probe mistakes keep their headline and caret`() {
+        val game = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            catalog = LobbyCatalog(generation, emptyList(), emptyList())
+        }
+        val commands = SessionCommands(GameSession(game.ports()))
+        val replies = mutableListOf<CommandMessage>()
+        fun execute(text: String): CommandMessage {
+            commands.dispatcher.submit(text, CommandInvocation(CommandSource.Console,
+                CommandScope(game.report().sessionId, game.generation), CommandReply { replies += it }))
+            commands.dispatcher.drain()
+            return replies.last()
+        }
+        val cases = listOf(
+            Triple("map", CommandStatus.INVALID_ARGUMENT, "缺少子命令：map"),
+            Triple("map ?", CommandStatus.UNKNOWN_COMMAND, "未知子命令「?」：map"),
+            Triple("map set custom", CommandStatus.INVALID_ARGUMENT, "缺少参数：第 2 个参数「地图」"),
+            Triple("map list custom abc", CommandStatus.INVALID_ARGUMENT, "参数 2「页码」的值「abc」无效"),
+            Triple("map list custom 1 extra", CommandStatus.INVALID_ARGUMENT, "参数过多：第 5 个词「extra」多余"),
+            Triple("map 'abc", CommandStatus.INVALID_ARGUMENT, "输入有误：引号未闭合"),
+            Triple("status extra", CommandStatus.INVALID_ARGUMENT, "参数过多：第 2 个词「extra」多余"),
+        )
+        for ((text, status, headline) in cases) {
+            val message = execute(text)
+            assertEquals(status, message.status, text)
+            assertTrue(message.text.contains(headline), "$text\n${message.text}")
+            val lines = message.text.lines()
+            assertTrue(lines.any { it.startsWith(".") && it.contains("↑") }, "$text\n${message.text}")
+        }
+        assertTrue(execute("status extra").text.contains("例：status"))
+        commands.close()
+    }
+
+    @Test
     fun `player command replies use captured connection and message service framing`() {
         val id = PlayerId("player")
         val game = FakeGame().apply {
@@ -166,40 +387,4 @@ class SessionCommandsTest {
         sender.close()
         messages.close()
     }
-
-    @Test
-    fun `cli probe mistakes keep their headline and caret`() {
-        val game = FakeGame().apply {
-            phase = EnginePhase.LOBBY
-            catalog = LobbyCatalog(generation, emptyList(), emptyList())
-        }
-        val commands = SessionCommands(GameSession(game.ports()))
-        val replies = mutableListOf<CommandMessage>()
-        fun execute(text: String): CommandMessage {
-            commands.dispatcher.submit(text, CommandInvocation(CommandSource.Console,
-                CommandScope(game.report().sessionId, game.generation), CommandReply { replies += it }))
-            commands.dispatcher.drain()
-            return replies.last()
-        }
-        val cases = listOf(
-            Triple("map", CommandStatus.INVALID_ARGUMENT, "缺少子命令：map"),
-            Triple("map ?", CommandStatus.UNKNOWN_COMMAND, "未知子命令「?」：map"),
-            Triple("map set custom", CommandStatus.INVALID_ARGUMENT, "缺少参数：第 2 个参数「地图」"),
-            Triple("map list custom abc", CommandStatus.INVALID_ARGUMENT, "参数 2「页码」的值「abc」无效"),
-            Triple("map list custom 1 extra", CommandStatus.INVALID_ARGUMENT, "参数过多：第 5 个词「extra」多余"),
-            Triple("map 'abc", CommandStatus.INVALID_ARGUMENT, "输入有误：引号未闭合"),
-            Triple("status extra", CommandStatus.INVALID_ARGUMENT, "参数过多：第 2 个词「extra」多余"),
-        )
-        for ((text, status, headline) in cases) {
-            val message = execute(text)
-            assertEquals(status, message.status, text)
-            assertTrue(message.text.contains(headline), "$text\n${message.text}")
-            val lines = message.text.lines()
-            assertTrue(lines.any { it.startsWith(".") && it.contains("↑") }, "$text\n${message.text}")
-        }
-        assertTrue(execute("status extra").text.contains("例：status"))
-        commands.close()
-    }
-
-
 }

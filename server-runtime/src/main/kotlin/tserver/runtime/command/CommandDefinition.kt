@@ -23,9 +23,14 @@ class CommandDefinition internal constructor(
     val arguments: List<CommandArgument<*>>,
     val examples: List<String>,
     val phases: Set<tserver.game.EnginePhase>,
+    /** 控制帮助可见性，并在接收与执行时复查；不替代权限/会话校验。 */
+    val available: () -> Boolean,
     internal val execute: (CommandContext) -> CommandMessage,
 ) {
     fun accepts(source: CommandSource): Boolean = source.kind in sources
+
+    /** 可见性谓词异常按不可用处理，避免把异常带入命令循环。 */
+    internal fun isAvailable(): Boolean = try { available() } catch (_: Exception) { false }
 
     fun usage(prefix: String = ""): String = buildString {
         append(prefix).append(name)
@@ -44,6 +49,7 @@ class CommandBuilder internal constructor(private val name: String) {
     var domain: CommandDomain = CommandDomain.ROOM
     var sources: Set<CommandSourceKind> = setOf(CommandSourceKind.CONSOLE, CommandSourceKind.PLAYER)
     var phases: Set<tserver.game.EnginePhase> = emptySet()
+    var available: () -> Boolean = { true }
     private val aliases = mutableListOf<String>()
     private val arguments = mutableListOf<CommandArgument<*>>()
     private val exampleLines = mutableListOf<String>()
@@ -118,6 +124,7 @@ class CommandBuilder internal constructor(private val name: String) {
             arguments.toList(),
             exampleLines.toList(),
             phases.toSet(),
+            available,
             requireNotNull(handler) { "缺少执行器" },
         )
     }

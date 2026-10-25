@@ -8,6 +8,7 @@ import tserver.game.LockstepCommand
 import tserver.game.MatchSnapshot
 import tserver.game.OperationResult
 import tserver.game.PlayerId
+import tserver.game.PlayerKickRequest
 import tserver.game.RejectReason
 import tserver.game.Submission
 import tserver.game.MatchGeneration
@@ -21,15 +22,19 @@ import tserver.game.LobbyRequest
 import tserver.game.LobbySettingsPatch
 import tserver.game.LobbyTeam
 import tserver.game.StartingCredits
+import tserver.game.validKickReason
 
 data class RoomRequestOutcome(val request: ControllerStartRequest, val result: OperationResult)
 
 data class LobbyRequestOutcome(val request: LobbyRequest, val result: OperationResult)
 
+data class PlayerKickOutcome(val request: PlayerKickRequest, val result: OperationResult)
+
 data class RoomProcessingResult(
     val controllerUpdate: OperationResult?,
     val startRequests: List<RoomRequestOutcome>,
     val lobbyActions: List<LobbyRequestOutcome> = emptyList(),
+    val kicks: List<PlayerKickOutcome> = emptyList(),
 )
 
 // 游戏会话, 参数的ports是无头适配器Adapter的能力接口, 不是端口这里.
@@ -37,8 +42,21 @@ data class RoomProcessingResult(
 class GameSession(
     private val ports: GamePorts,
     private val hostPolicy: RoomHostPolicy = FirstPlayerHostPolicy,
+    outcomePolicy: MatchOutcomePolicy = MatchOutcomePolicy.OBSERVE_ONLY,
+    private val allowControllerReturn: Boolean = true,
 ) {
     private val lifecycle = SessionLifecycle(ports.lifecycle)
+    private val outcomes = SessionMatchOutcomes(outcomePolicy)
+
+    /** 在会话循环中消费同一份快照；只发布新事件，不触发返厅或关房。 */
+    fun pollMatchEvents(observation: MatchSnapshot = snapshot()): List<MatchEvent> = outcomes.observe(report(), observation)
+
+    fun matchResult(): MatchResult? {
+        val report = report()
+        return outcomes.result()?.takeIf {
+            it.context.sessionId == report.sessionId && it.context.generation == report.generation
+        }
+    }
 
     fun lifecycleStatus(): SessionEndOperation? = lifecycle.status()
 
@@ -61,6 +79,8 @@ class GameSession(
         ports.room.sendMessage(target, frame)
 
     fun drainTextCommands(): List<tserver.game.PlayerTextCommand> = ports.room.drainTextCommands()
+
+    fun drainConnectionEvents(): List<tserver.game.ConnectionEvent> = ports.room.drainConnectionEvents()
 
     fun sendPrivateChat(player: PlayerId, generation: MatchGeneration, text: String): OperationResult {
         if (report().generation != generation) return OperationResult.Rejected(RejectReason.STALE_GENERATION)
@@ -155,7 +175,38 @@ class GameSession(
         val lobbyOutcomes = ports.room.drainLobbyRequests().map { request ->
             LobbyRequestOutcome(request, applyLobbyAction(request))
         }
-        return RoomProcessingResult(update, outcomes, lobbyOutcomes)
+        val kicks = ports.room.drainKickRequests().map { request -> PlayerKickOutcome(request, kickPlayer(request)) }
+        return RoomProcessingResult(update, outcomes, lobbyOutcomes, kicks)
+    }
+
+    /** 控制台与已认证房间管理员共用；不把昵称、槽位作为执行时目标。 */
+    fun kickPlayer(request: PlayerKickRequest): OperationResult {
+        if (lifecycle.blocksMutations()) return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        val report = report()
+        if (report.phase != EnginePhase.LOBBY && report.phase != EnginePhase.IN_MATCH) {
+            return OperationResult.Rejected(phaseReason(report.phase))
+        }
+        if (request.sessionId != report.sessionId || request.generation != report.generation) {
+            return OperationResult.Rejected(RejectReason.STALE_GENERATION)
+        }
+        val roster = snapshot()
+        if (roster.sessionId != request.sessionId || roster.generation != request.generation) {
+            return OperationResult.Rejected(RejectReason.STALE_GENERATION)
+        }
+        val actor = request.actor
+        if (actor is RoomActor.Player) {
+            val actorId = actor.id
+            if (roster.controller != actorId || roster.players.none {
+                    it.id == actorId && it.connected && it.remoteHuman && it.ai != true &&
+                        it.generation == request.generation
+                } || actorId == request.target) return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+        }
+        if (!validKickReason(request.reason)) return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+        if (roster.players.none {
+                it.id == request.target && it.connected && it.remoteHuman && it.ai != true &&
+                    it.generation == request.generation
+            }) return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+        return ports.room.kickPlayer(request)
     }
 
     /** 由会话编排器在战役室名册变化后串行调用；不缓存另一套授权事实。 */
@@ -206,10 +257,24 @@ class GameSession(
     }
 
     // 返回大厅
-    fun returnToLobby(): OperationResult {
+    fun returnToLobby(delaySeconds: Int = 0): OperationResult {
         val report = report()
         return requestEnd(SessionEndRequest(report.sessionId, report.generation,
-            SessionEndTarget.RETURN_TO_LOBBY, SessionEndReason.ADMINISTRATIVE))
+            SessionEndTarget.RETURN_TO_LOBBY, SessionEndReason.ADMINISTRATIVE, delaySeconds))
+    }
+
+    /** 插件命令使用的应用入口；权限由当前真实连接与控制者事实再次确认。 */
+    fun requestReturnToLobby(actor: RoomActor, generation: MatchGeneration, delaySeconds: Int = 0): OperationResult {
+        val report = report()
+        if (generation != report.generation) return OperationResult.Rejected(RejectReason.STALE_GENERATION)
+        if (report.phase != EnginePhase.IN_MATCH) return rejectedForPhase()
+        if (actor is RoomActor.Player) {
+            val snapshot = snapshot()
+            if (!allowControllerReturn || snapshot.controller != actor.id || snapshot.players.none {
+                    it.id == actor.id && it.connected && it.remoteHuman
+                }) return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+        }
+        return returnToLobby(delaySeconds)
     }
 
     fun destroy(): OperationResult {

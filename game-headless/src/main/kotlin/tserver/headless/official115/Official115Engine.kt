@@ -9,6 +9,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.FutureTask
 import java.util.concurrent.ExecutionException
 import java.net.ServerSocket
+import tserver.game.PlayerMatchState
 
 /** 一个适配器私有的一颗引擎。不是全局服务，也不向上层返回官方对象。 */
 internal interface Official115Engine : AutoCloseable {
@@ -18,6 +19,13 @@ internal interface Official115Engine : AutoCloseable {
     fun assignController(connection: Any?): Boolean = false
     fun startMatch(): Boolean = false
     fun startMatchAsController(connection: Any?): Boolean = false
+    fun returnToLobby(delaySeconds: Int = 0): Boolean = false
+    fun pollReturnToLobby(): Boolean = false
+    /**
+     * 是否隐藏本适配器调用官方 {@code d(float)} 时产生的那一条英文返厅通知。
+     * 默认 false，完整保留原版通知；只影响这次同步调用内的广播。
+     */
+    fun setReturnAnnouncementsManaged(enabled: Boolean) {}
 
     /** 官方 {@code j(String)} 系统聊天广播；只在已开房的服务端生效。 */
     fun sendChat(text: String): Boolean = false
@@ -34,11 +42,18 @@ internal interface Official115Engine : AutoCloseable {
     fun updateMember(target: Official115Connection, actor: Any?, position: tserver.game.LobbyPosition?,
         team: tserver.game.LobbyTeam?): tserver.game.OperationResult =
         tserver.game.OperationResult.Rejected(tserver.game.RejectReason.UNSUPPORTED)
+    /**
+     * 定向踢出当前网络连接。actor=null 表示可信控制台，非 null 必须是当前房间 controller。
+     * Accepted 只表示官方 150→111 调用完成，不代表客户端已收到或已切换界面。
+     */
+    fun kickPlayer(target: Any, actor: Any?, reason: String): tserver.game.OperationResult =
+        tserver.game.OperationResult.Rejected(tserver.game.RejectReason.UNSUPPORTED)
 
     fun connections(): List<Official115Connection> = emptyList()
     val lobbyOpen: Boolean get() = false
     val inMatch: Boolean get() = false
     val tick: Long? get() = null
+    val matchRules: tserver.game.MatchRules? get() = null
 }
 
 /**
@@ -61,6 +76,7 @@ internal data class Official115Connection(
     val pingMillis: Int? = null,
     val ai: Boolean = false,
     val spectator: Boolean = false,
+    val matchState: PlayerMatchState? = null,
 )
 
 internal class Official115EngineRuntime(
@@ -122,12 +138,20 @@ internal class Official115EngineRuntime(
     }
     private val connectionType = Class.forName("com.corrodinggames.rts.gameFramework.j.c", false, loader)
     private val playerType = Class.forName("com.corrodinggames.rts.game.n", false, loader)
+    private val playerModeration = Official115PlayerModeration(networkType, connectionType)
+    // 关房时按官方收尾语义关闭本引擎见过的连接（见 Official115ConnectionShutdown）。
+    private val connectionShutdown = Official115ConnectionShutdown(connectionType)
     // 名册采样字段：旧 Server 绑定常量 PLAYER_NAME_FIELD/PLAYER_LOBBY_TEAM/PLAYER_PING 与 Unify named 一致。
     private val playerNameField = playerType.getField("v")
     private val playerTeamField = playerType.getField("r")
     private val playerPingField = playerType.getField("W")
     // 官方 b() 判断队伍 -3 为观战；w 是另一状态，不能把它当成观战标记。
     private val playerSpectatorMethod = playerType.getMethod("b")
+    private val matchOutcomes = Official115MatchOutcomes(playerType)
+    private var lastMatchRosterSampleNanos = 0L
+    private var matchRosterCache: List<Official115Connection> = emptyList()
+    @Volatile private var matchRulesCache: tserver.game.MatchRules? = null
+    override val matchRules: tserver.game.MatchRules? get() = matchRulesCache
     private val lobbyMembers = Official115LobbyMembers(networkType, playerType, connectionType)
     // 加 AI：官方 ap() 无参；槽位表（Player.c 数量、Player.k(int) 取玩家）用于结果确认。
     private val addAiMethod = networkType.getMethod("ap")
@@ -142,6 +166,9 @@ internal class Official115EngineRuntime(
     private val serverFlagField = networkType.getField("C")
     // 房间规则采样：room 对象经 NetworkEngine.ay 取得；加入中开关与单位上限在 NetworkEngine 上。
     private val roomField = networkType.getField("ay")
+    private val sharedControlField = roomField.type.getField("l").apply {
+        require(type == Boolean::class.javaPrimitiveType && !Modifier.isStatic(modifiers))
+    }
     private val allowJoinInProgressField = networkType.getField("s")
     private val unitCapField = networkType.getField("ax")
     private val lastRuleSignature = java.util.concurrent.atomic.AtomicReference("")
@@ -176,6 +203,10 @@ internal class Official115EngineRuntime(
     @Volatile private var simulationLoaded = false
     @Volatile private var assignedController: Any? = null
     private var startPending = false
+    private var returnRequested = false
+    private var returnDelaySeconds = 0
+    private var returnCompleted = false
+    @Volatile private var returnAnnouncementsManaged = false
     private val aiPlayerClass = Class.forName("com.corrodinggames.rts.game.a.a", false, loader)
     private val mapField = bindings.engineClass.getField("bL")
     private val tickField = bindings.engineClass.getField("bx")
@@ -188,6 +219,60 @@ internal class Official115EngineRuntime(
     private val startFailedMethod = networkType.getMethod("af")
     private val broadcastTeamList = networkType.getMethod("Q")
     private val broadcastServerInfo = networkType.getMethod("L")
+    private val scheduleReturn = networkType.getMethod("d", Float::class.javaPrimitiveType)
+    private val returnTimerPending = networkType.getDeclaredField("aZ").apply { check(trySetAccessible()) }
+    private val returnLocalPending = networkType.getDeclaredField("aY").apply { check(trySetAccessible()) }
+    // e() 会先 K() 停线程；常驻无头返厅须复用 resetGame(false)，即 GameLogic.b(false)。
+    private val resetFinishedGame = bindings.gameLogicClass.getMethod("b", Boolean::class.javaPrimitiveType)
+
+    override fun setReturnAnnouncementsManaged(enabled: Boolean) {
+        returnAnnouncementsManaged = enabled
+    }
+
+    override fun returnToLobby(delaySeconds: Int): Boolean = withLoader {
+        require(delaySeconds in 0..3600) { "返厅延迟必须为 0 到 3600 秒" }
+        onGameThread {
+            if (returnRequested) return@onGameThread delaySeconds == returnDelaySeconds
+            val net = network ?: return@onGameThread false
+            if (!inMatch || startPending || !serverFlagField.getBoolean(net)) return@onGameThread false
+            returnRequested = true
+            returnDelaySeconds = delaySeconds
+            returnCompleted = false
+            // 只在这次同步调用内识别官方 d(float) 自己发出的 null/null 通知。
+            val pending = Official115ReturnAnnouncements.begin(
+                net,
+                returnAnnouncementsManaged,
+                Official115ReturnAnnouncementPolicy.officialText(delaySeconds),
+            )
+            try {
+                scheduleReturn.invoke(net, delaySeconds.toFloat())
+            } finally {
+                pending.close()
+            }
+            true
+        }
+    }
+
+    override fun pollReturnToLobby(): Boolean = withLoader {
+        onGameThread {
+            if (!returnRequested) return@onGameThread returnCompleted
+            val net = requireNotNull(network)
+            if (networkType.getMethod("n").invoke(net) == true ||
+                returnTimerPending.getBoolean(net) || returnLocalPending.getBoolean(net)) return@onGameThread false
+            check(lobbyOpen) { "官方房间已关闭，无法确认原地返厅" }
+            // 原版 aD 已通知客户端、复位 Player、tick 和网络开局标记，再释放无头地图资源。
+            resetFinishedGame.invoke(requireNotNull(engine), false)
+            stoppedField.setBoolean(engine, true)
+            simulationLoaded = false
+            startPending = false
+            matchRosterCache = emptyList()
+            matchRulesCache = null
+            lastMatchRosterSampleNanos = 0L
+            returnRequested = false
+            returnCompleted = true
+            true
+        }
+    }
 
     override fun start() = withLoader {
         check(engine == null) { "官方引擎不能重复创建" }
@@ -203,11 +288,10 @@ internal class Official115EngineRuntime(
         engine = created
         check(bindings.gameLogicClass.isInstance(created)) { "官方工厂返回了错误的引擎类型" }
         environment.attachTo(created)
-        val settings = bindings.engineClass.getField("bQ").get(created)
-            ?: error("官方设置对象尚未就绪")
-        settings.javaClass.getField("udpInMultiplayer").setBoolean(settings, false)
-        settings.javaClass.getField("saveMultiplayerReplays").setBoolean(settings, false)
-        this.settings = settingsField.get(created) ?: error("官方设置对象尚未就绪")
+        val createdSettings = settingsField.get(created) ?: error("官方设置对象尚未就绪")
+        createdSettings.javaClass.getField("udpInMultiplayer").setBoolean(createdSettings, false)
+        createdSettings.javaClass.getField("saveMultiplayerReplays").setBoolean(createdSettings, false)
+        this.settings = createdSettings
         startMethod.invoke(created)
         val thread = threadField.get(created) as? Thread ?: error("官方没有创建游戏线程")
         gameThread = thread
@@ -222,6 +306,12 @@ internal class Official115EngineRuntime(
             override fun controller(connection: Any?): Boolean =
                 connection != null && connection === assignedController && isOnline(connection) && sink.controller(connection)
             override fun chat(connection: Any?, first: String?, second: String?): Boolean = sink.chat(connection, first, second)
+            override fun playerRegistered(connection: Any?, name: String?, previousName: String?) {
+                // 官方注册回调在本引擎装载的类里执行；先记录连接线程，再交给上层 sink。
+                connectionShutdown.track(connection)
+                sink.playerRegistered(connection, name, previousName)
+            }
+            override fun connectionClosed(connection: Any?, name: String?) = sink.connectionClosed(connection, name)
             override fun startSucceeded() {
                 val load = Runnable {
                     try {
@@ -269,6 +359,7 @@ internal class Official115EngineRuntime(
                 val ai = player != null && aiPlayerClass.isInstance(player)
                 val remoteHuman = connected && player != null && !ai
                 probeConnection(connection)
+                connectionShutdown.track(connection)
                 if (player != null) probePlayerName(connection, player, slot)
                 result += Official115Connection(
                     connection = connection,
@@ -283,10 +374,80 @@ internal class Official115EngineRuntime(
                     spectator = player?.let { playerSpectatorMethod.invoke(it) == true } ?: false,
                 )
             }
-            appendAiSlots(result)
+            if (inMatch) {
+                sampleMatchRoster(result)
+            } else {
+                matchRosterCache = emptyList()
+                matchRulesCache = null
+                lastMatchRosterSampleNanos = 0L
+                appendAiSlots(result)
+            }
             sampleRoomRules(net)
             result
         }
+    }
+
+    /**
+     * 对局中每秒通过官方全玩家列表采样一次。把无连接但仍在玩家表中的对象
+     * 保留为断线参赛者；玩家对象只留在 headless 内部，不进入上层快照。
+     */
+    private fun sampleMatchRoster(connections: MutableList<Official115Connection>) {
+        val now = System.nanoTime()
+        if (matchRosterCache.isEmpty() || now - lastMatchRosterSampleNanos >= MATCH_ROSTER_SAMPLE_NANOS) {
+            // 当前实现对局内禁止换槽；官方 quick resync 会替换 Player 对象，但保留槽位。
+            val previous = matchRosterCache.associateBy { it.slot }
+            val currentByPlayer = java.util.IdentityHashMap<Any, Official115Connection>()
+            connections.forEach { record -> record.player?.let { currentByPlayer[it] = record } }
+            val sampled = ArrayList<Official115Connection>()
+            val sampledTick = tick
+            matchRulesCache = network?.let(roomField::get)?.let {
+                tserver.game.MatchRules(sharedControlField.getBoolean(it))
+            }
+            matchOutcomes.players().forEach { player ->
+                val raw = currentByPlayer[player]
+                val isAi = aiPlayerClass.isInstance(player)
+                val spectator = playerSpectatorMethod.invoke(player) == true
+                val state = matchOutcomes.read(player, sampledTick)
+                val record = raw?.copy(matchState = state) ?: Official115Connection(
+                    connection = player,
+                    player = player,
+                    slot = slotField.getInt(player),
+                    connected = false,
+                    remoteHuman = !isAi && !spectator,
+                    name = playerNameField.get(player) as? String,
+                    teamIndex = (playerTeamField.get(player) as? Number)?.toInt(),
+                    pingMillis = null,
+                    ai = isAi,
+                    spectator = spectator,
+                    matchState = state,
+                )
+                sampled += record
+            }
+            // 官方全玩家表偶尔会先移除槽位；保留上次已识别参赛者及最后采样结果。
+            val currentSlots = sampled.map { it.slot }.toSet()
+            previous.forEach { (slot, record) ->
+                if (slot !in currentSlots) sampled += record.copy(
+                    connection = record.player ?: record.connection, connected = false, remoteHuman = !record.ai && !record.spectator,
+                    pingMillis = null,
+                )
+            }
+            matchRosterCache = sampled
+            lastMatchRosterSampleNanos = now
+        }
+
+        // 新连接状态每次刷新；结果字段沿用最近一次完整游戏线程采样。
+        val currentByPlayer = java.util.IdentityHashMap<Any, Official115Connection>()
+        connections.forEach { record -> record.player?.let { currentByPlayer[it] = record } }
+        val merged = matchRosterCache.map { cached ->
+            val player = cached.player ?: return@map cached
+            val live = currentByPlayer[player] ?: return@map cached.copy(
+                connection = player, connected = false, remoteHuman = !cached.ai && !cached.spectator,
+                pingMillis = null,
+            )
+            live.copy(matchState = cached.matchState)
+        }
+        connections.clear()
+        connections.addAll(merged)
     }
 
     /**
@@ -344,6 +505,10 @@ internal class Official115EngineRuntime(
                 spectator = playerSpectatorMethod.invoke(player) == true,
             )
         }
+    }
+
+    private companion object {
+        const val MATCH_ROSTER_SAMPLE_NANOS = 1_000_000_000L
     }
 
     override fun startMatch(): Boolean = withLoader {
@@ -425,6 +590,12 @@ internal class Official115EngineRuntime(
         return live.any { it === connection }
     }
 
+    /** 游戏线程上把官方连接表 aM 的全部现存连接登记到关房收尾器。 */
+    private fun trackLiveConnections(net: Any) = onGameThread {
+        val raw = connectionsField.get(net)
+        if (raw is Iterable<*>) for (connection in raw) connectionShutdown.track(connection)
+    }
+
     /** 加一个 AI：只在已开房、未在开局中、且引擎是服务端时执行；结果用槽位差集确认。 */
     override fun addAi(): Boolean = withLoader {
         onGameThread {
@@ -461,6 +632,50 @@ internal class Official115EngineRuntime(
             }
             lobbyMembers.apply(requireNotNull(network), target, actor, assignedController, position, team)
         }
+    }
+
+    override fun kickPlayer(target: Any, actor: Any?, reason: String): tserver.game.OperationResult = try {
+        withLoader {
+            onGameThread {
+                if (!tserver.game.validKickReason(reason)) {
+                    return@onGameThread tserver.game.OperationResult.Rejected(tserver.game.RejectReason.INVALID_ARGUMENT)
+                }
+                val net = network ?: return@onGameThread tserver.game.OperationResult.Rejected(
+                    tserver.game.RejectReason.INVALID_STATE,
+                )
+                if (!serverFlagField.getBoolean(net)) {
+                    return@onGameThread tserver.game.OperationResult.Rejected(tserver.game.RejectReason.INVALID_STATE)
+                }
+                val match = inMatch
+                if (!lobbyOpen && !match) {
+                    return@onGameThread tserver.game.OperationResult.Rejected(tserver.game.RejectReason.INVALID_STATE)
+                }
+                if (!connectionType.isInstance(target) || !isInNetworkConnections(net, target)) {
+                    return@onGameThread tserver.game.OperationResult.Rejected(tserver.game.RejectReason.INVALID_ARGUMENT)
+                }
+                if (!isOnline(target)) {
+                    return@onGameThread tserver.game.OperationResult.Rejected(tserver.game.RejectReason.INVALID_STATE)
+                }
+                if (actor != null) {
+                    if (!connectionType.isInstance(actor) || !isInNetworkConnections(net, actor) || !isOnline(actor) ||
+                        !isControllerActor(actor, match)) {
+                        return@onGameThread tserver.game.OperationResult.Rejected(tserver.game.RejectReason.NOT_AUTHORIZED)
+                    }
+                    if (actor === target || playerField.get(actor) === playerField.get(target)) {
+                        return@onGameThread tserver.game.OperationResult.Rejected(tserver.game.RejectReason.INVALID_ARGUMENT)
+                    }
+                }
+                // 只排队官方 150 与 111；客户端收件、菜单切换及连接回收由官方流程继续完成。
+                playerModeration.kick(net, target, reason)
+                tserver.game.OperationResult.Accepted
+            }
+        }
+    } catch (error: Exception) {
+        // 不输出异常消息、连接对象或踢出理由；反射异常链仍可定位绑定／发送失败类型。
+        val failureTypes = generateSequence<Throwable>(error) { it.cause }
+            .take(8).joinToString(" -> ") { it.javaClass.name }
+        System.err.println("官方踢人校验或 150→111 调用失败：$failureTypes")
+        tserver.game.OperationResult.Rejected(tserver.game.RejectReason.INVALID_STATE)
     }
 
     /** 选图只改战役室状态；自定义地图发送及实际加载仍由官方开局流程完成。 */
@@ -694,6 +909,20 @@ internal class Official115EngineRuntime(
             !disconnectingField.getBoolean(connection) &&
             playerField.get(connection)?.let { !aiPlayerClass.isInstance(it) } == true
 
+    /**
+     * 大厅只认 controller 当前连接；局内允许同一槽位的新连接接替旧 controller。
+     * 槽位取自两侧官方 Player 对象，认证不依赖昵称或客户端提交值。
+     */
+    private fun isControllerActor(actor: Any, match: Boolean): Boolean {
+        val controller = assignedController ?: return false
+        if (actor === controller) return true
+        if (!match) return false
+        val actorPlayer = playerField.get(actor) ?: return false
+        val controllerPlayer = playerField.get(controller) ?: return false
+        val controllerSlot = slotField.getInt(controllerPlayer)
+        return controllerSlot >= 0 && slotField.getInt(actorPlayer) == controllerSlot
+    }
+
     /** Official ac.b() success callback: perform the dedicated map/simulation load on the
      * official game thread, then publish the same readiness fields as the stock path. */
     private fun loadSimulationOnGameThread(): Boolean = onGameThread {
@@ -724,6 +953,8 @@ internal class Official115EngineRuntime(
             gameThread = gameThread ?: threadField.get(instance) as? Thread
             if (hostingAttempted) {
                 val net = requireNotNull(network)
+                // 官方 disconnect 之前先登记连接表里全部现存连接，保证没有经过名册采样/注册回调的连接也被覆盖。
+                trackLiveConnections(net)
                 // 游戏线程已退出时排队调用会立刻抛错，监听就永远无法回收；官方 ad.b(String)
                 // 是 public synchronized 且只 join TCP/UDP accept 线程，可直接在调用线程执行。
                 runShutdownDisconnect(
@@ -731,9 +962,15 @@ internal class Official115EngineRuntime(
                     onThread = { onGameThread { disconnectMethod.invoke(net, "TServer shutdown") } },
                     direct = { disconnectMethod.invoke(net, "TServer shutdown") },
                 )
+                // 官方 disconnect 只发 111 并清表，不关闭 socket、不等接收线程；这里按官方收尾语义
+                // 有界关闭本引擎见过的连接。失败会抛错并保留追踪记录，下次 close 可重试。
+                connectionShutdown.closeAll("TServer shutdown")
                 check(listener?.isClosed != false) { "官方监听尚未关闭" }
                 listener = null
                 hostingAttempted = false
+            } else {
+                // 未进入官方断开流程时没有可安全补完的 111 连接；登记记录保留到真正的重试。
+                check(!hostingAttempted) { "官方连接断开状态不确定，不能强制收尾" }
             }
             stopMethod.invoke(instance)
             if (gameThread?.isAlive == true) throw IOException("官方游戏线程仍在运行")

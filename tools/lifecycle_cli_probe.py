@@ -127,9 +127,10 @@ def main():
                     wait_for(expected)
                     wait_for("↑")
                     run_info["diagnostics"].append(text)
+                # 2026-10-25 契约：控制台裸 room 归一化为 room help，显示房间命令帮助与宿主状态。
                 send("room")
-                wait_for("缺少子命令：room")
-                wait_for("↑")
+                wait_for("[命令] 房间命令帮助")
+                wait_for("宿主状态：房间运行中")
                 run_info["diagnostics"].append("room")
                 for text in ("room help", "/room help close"):
                     send(text)

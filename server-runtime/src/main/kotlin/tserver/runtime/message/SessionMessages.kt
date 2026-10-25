@@ -1,5 +1,7 @@
 package tserver.runtime.message
 
+import tserver.api.MessageScope
+import tserver.api.RoomPhase
 import tserver.game.ChatFrame
 import tserver.game.ChatSendFailure
 import tserver.game.ChatSendResult
@@ -88,6 +90,9 @@ class SessionMessages(
                     return MessageSubmission.Rejected(MessageFailure.OWNER_CLOSED)
                 }
                 if (!authorized(token, request.audience)) return MessageSubmission.Rejected(MessageFailure.DENIED)
+                // 阶段作用域在入队时就做结构性检查，避免无效请求占用配额；活引擎快照只在
+                // 编排线程的 prepare/drain 中采样，submit 不会读取游戏状态。
+                lifetimeProblem(request)?.let { return MessageSubmission.Rejected(it) }
                 // Count stale requests from a prior registration too; closing/re-registering
                 // cannot be used to bypass the configured per-owner queue quota.
                 val ownerPending = queue.count { it.token.owner == token.owner }
@@ -127,6 +132,21 @@ class SessionMessages(
     private fun authorized(token: OwnerToken, audience: MessageAudience): Boolean = when (audience) {
         MessageAudience.Broadcast -> token.grants.broadcast
         is MessageAudience.Direct -> token.grants.direct
+    }
+
+    /** 纯数据校验；真正的会话、实例、代次和阶段比对在每次快照/帧发送前完成。 */
+    private fun lifetimeProblem(request: MessageRequest): MessageFailure? {
+        val scope = (request.lifetime as? MessageLifetime.Stage)?.scope ?: return null
+        if (scope.sessionId.isBlank() || scope.instanceId.isBlank() || scope.generation < 0) {
+            return MessageFailure.STALE_MATCH
+        }
+        val target = (request.audience as? MessageAudience.Direct)?.target
+        if (target != null &&
+            (target.sessionId.value != scope.sessionId || target.instanceId != scope.instanceId)
+        ) {
+            return MessageFailure.STALE_TARGET
+        }
+        return null
     }
 
     /** Performs all text validation and segmentation before the request becomes visible. */
@@ -305,11 +325,18 @@ class SessionMessages(
         if (lifetime is MessageLifetime.Match && lifetime.generation != snapshot.generation) {
             return Prepared.Done(rejectedReport(pending, MessageFailure.STALE_MATCH))
         }
+        if (lifetime is MessageLifetime.Stage && !stageMatches(snapshot, lifetime.scope)) {
+            return Prepared.Done(rejectedReport(pending, MessageFailure.STALE_MATCH))
+        }
         val frozen = when (val audience = pending.audience) {
             MessageAudience.Broadcast -> snapshot.recipients.toList().distinct()
             is MessageAudience.Direct -> {
                 val target = audience.target
-                if (!sameSessionInstance(snapshot, target) || target !in snapshot.recipients) {
+                if (!sameSessionInstance(snapshot, target) || target !in snapshot.recipients ||
+                    (lifetime is MessageLifetime.Stage &&
+                        (target.sessionId.value != lifetime.scope.sessionId ||
+                            target.instanceId != lifetime.scope.instanceId))
+                ) {
                     return Prepared.Done(report(pending, MessageDispatchStatus.REJECTED,
                         listOf(MessageTargetResult(target, 0, pending.frames.size, MessageFailure.STALE_TARGET)),
                         MessageFailure.STALE_TARGET))
@@ -350,11 +377,24 @@ class SessionMessages(
         if (lifetime is MessageLifetime.Match && snapshot.generation != lifetime.generation) {
             return FrameValidity.Invalid(MessageFailure.STALE_MATCH)
         }
+        if (lifetime is MessageLifetime.Stage && !stageMatches(snapshot, lifetime.scope)) {
+            return FrameValidity.Invalid(MessageFailure.STALE_MATCH)
+        }
         return FrameValidity.Valid
     }
 
     private fun sameSessionInstance(snapshot: MessageRoomSnapshot, target: MessageConnectionRef): Boolean =
         target.sessionId == snapshot.sessionId && target.instanceId == snapshot.instanceId
+
+    /** 会话、实例、代次和阶段必须同时匹配；阶段回到 LOBBY 或代次推进后旧作用域永久失效。 */
+    private fun stageMatches(snapshot: MessageRoomSnapshot, scope: MessageScope): Boolean =
+        scope.sessionId == snapshot.sessionId.value &&
+            scope.instanceId == snapshot.instanceId &&
+            scope.generation == snapshot.generation.value &&
+            when (scope.phase) {
+                RoomPhase.LOBBY -> snapshot.phase == EnginePhase.LOBBY
+                RoomPhase.IN_MATCH -> snapshot.phase == EnginePhase.IN_MATCH
+            }
 
     private fun ownerIsActive(token: OwnerToken): Boolean = synchronized(lock) {
         !closed && token.active && owners[token.owner] === token

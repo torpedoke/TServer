@@ -10,6 +10,10 @@ internal interface Official115CallbackSink {
     fun controller(connection: Any?): Boolean
     fun chat(connection: Any?, first: String?, second: String?): Boolean
     fun startSucceeded()
+    /** 官方注册完成；previousName 只用于提示，不能据此认领旧连接。 */
+    fun playerRegistered(connection: Any?, name: String?, previousName: String?) {}
+    /** 官方连接已关闭；名字可能已经不存在，身份必须由连接对象解析。 */
+    fun connectionClosed(connection: Any?, name: String?) {}
 }
 
 /**
@@ -37,6 +41,8 @@ internal object Official115NetworkCallbacks {
         require(check("b", connection).returnType == Boolean::class.javaPrimitiveType)
         require(check("a", connection, String::class.java, String::class.java).returnType == Boolean::class.javaPrimitiveType)
         require(check("b").returnType == Void.TYPE)
+        require(check("c", connection, String::class.java, String::class.java).returnType == Void.TYPE)
+        require(check("b", connection, String::class.java).returnType == Void.TYPE)
         val generatedLoader = GeneratedLoader(loader)
         val bytes = bytecode(callbacksType)
         val generated = generatedLoader.define(GENERATED_NAME, bytes)
@@ -88,6 +94,23 @@ internal object Official115NetworkCallbacks {
             aload(0)
             getfield(generatedName, SINK_FIELD, "L$sinkName;")
             invokeinterface(sinkName, "startSucceeded", "()V")
+            vreturn()
+        }
+        method(writer, "c", "($connectionDescriptor${Type.getDescriptor(String::class.java)}${Type.getDescriptor(String::class.java)})V") {
+            aload(0)
+            getfield(generatedName, SINK_FIELD, "L$sinkName;")
+            aload(1)
+            aload(2)
+            aload(3)
+            invokeinterface(sinkName, "playerRegistered", "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;)V")
+            vreturn()
+        }
+        method(writer, "b", "($connectionDescriptor${Type.getDescriptor(String::class.java)})V") {
+            aload(0)
+            getfield(generatedName, SINK_FIELD, "L$sinkName;")
+            aload(1)
+            aload(2)
+            invokeinterface(sinkName, "connectionClosed", "(Ljava/lang/Object;Ljava/lang/String;)V")
             vreturn()
         }
         writer.visitEnd()

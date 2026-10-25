@@ -26,6 +26,8 @@ import tserver.game.MessageConnectionRef
 import tserver.game.MessageRoomSnapshot
 import tserver.game.OperationResult
 import tserver.game.PlayerId
+import tserver.game.PlayerKickRequest
+import tserver.game.validKickReason
 import tserver.game.RejectReason
 import tserver.game.RoomControl
 import tserver.game.RoomControllerAssignment
@@ -88,7 +90,16 @@ class Official115Adapter internal constructor(
     private var ready = false
     private val startRequests = ArrayBlockingQueue<ControllerStartRequest>(32)
     private val lobbyRequests = ArrayBlockingQueue<LobbyRequest>(32)
+    private val kickRequests = ArrayBlockingQueue<PlayerKickRequest>(32)
     private val textCommands = ArrayBlockingQueue<tserver.game.PlayerTextCommand>(64)
+    private data class PendingConnectionEvent(
+        val kind: tserver.game.ConnectionEvent.Kind,
+        val connection: Any,
+        val previousName: String? = null,
+        val generation: MatchGeneration,
+    )
+    private val connectionEvents = ArrayBlockingQueue<PendingConnectionEvent>(256)
+    private val droppedConnectionEvents = java.util.concurrent.atomic.AtomicLong()
     private val chatPrefixes = commandPrefixes.distinct().sortedByDescending { it.length }.also { prefixes ->
         require(prefixes.all { prefix -> prefix.isNotBlank() && prefix.length <= 8 &&
             prefix.first() !in "-[" && prefix.none { it.isWhitespace() || it.isISOControl() } }) {
@@ -98,15 +109,37 @@ class Official115Adapter internal constructor(
     @Volatile
     private var mapEntries: List<Official115MapEntry> = emptyList()
     private val identities = IdentityHashMap<Any, PlayerIdentity>()
+    /** 关闭事实先于下一次 drain 到达时，阻止采样把同一连接误认成新连接。 */
+    private val callbackClosed = java.util.Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+    /** 本代次参赛玩家缓存；网络连接消失后仍保留最后的官方状态采样。 */
+    // 对局内不允许换槽：以官方槽位关联本代参赛身份，跨 quick resync 对象重建。
+    // 连接 PlayerId 仍随重连退役，避免旧消息目标被投递给新连接。
+    private val matchParticipants = linkedMapOf<Int, tserver.game.PlayerView>()
     private val instanceId = UUID.randomUUID().toString()
+    /** 每个适配器唯一；关房重建后的旧连接引用不会命中新会话。 */
     private val sessionId = SessionId("official-115-$instanceId")
     private var nextJoinSequence = 0L
-    private var controllerConnection: Any? = null
+    @Volatile private var controllerConnection: Any? = null
     private var controller: PlayerId? = null
-    private var generation = MatchGeneration(0)
+    /** 官方对局内槽位固定；用于重连后恢复控制角色和回调快速准入，不用作操作目标。 */
+    @Volatile private var matchControllerSlot: Int? = null
+    @Volatile private var generation = MatchGeneration(0)
     private var pendingStart = false
+    @Volatile private var returning = false
+    private var returnDelaySeconds = 0
+    /** 默认 false：保留官方英文返厅通知，供提示插件启停失败时回退。 */
+    @Volatile private var returnAnnouncementsManaged = false
 
-    private data class PlayerIdentity(val id: PlayerId, val joinSequence: Long, val generation: MatchGeneration, val slot: Int)
+    private data class PlayerIdentity(
+        val id: PlayerId,
+        val joinSequence: Long,
+        val generation: MatchGeneration,
+        val slot: Int,
+        // 仅由名册采样更新；注册事件尚未采样时不能据此透传原版踢人。
+        val connected: Boolean = false,
+        val remoteHuman: Boolean = false,
+        val ai: Boolean = false,
+    )
 
     fun ports(): GamePorts = GamePorts(this, this, this, this)
 
@@ -114,6 +147,7 @@ class Official115Adapter internal constructor(
     override fun report(): EngineReport = EngineReport(
         phase = when {
             destroyed -> EnginePhase.DESTROYED
+            returning -> EnginePhase.IN_MATCH
             engine?.inMatch == true -> EnginePhase.IN_MATCH
             engine?.lobbyOpen == true -> EnginePhase.LOBBY
             ready -> EnginePhase.READY
@@ -135,6 +169,7 @@ class Official115Adapter internal constructor(
             return OperationResult.Rejected(RejectReason.DESTROYED) }
         // 已准备好时重复调用不创建另一份加载器。
         if (ready) return OperationResult.Accepted
+        synchronized(identities) { kickRequests.clear() }
         val dir = gameDir?.toAbsolutePath()?.normalize()
         // 检查路径：游戏 JAR、资源目录、依赖目录缺一不可。
         if (dir == null || !Files.isDirectory(dir) ||
@@ -154,6 +189,7 @@ class Official115Adapter internal constructor(
             initialization = worker
             val runtime = createEngine(loader, checked)
             engine = runtime
+            runtime.setReturnAnnouncementsManaged(returnAnnouncementsManaged)
             worker.call { runtime.start() }
             mapEntries = Official115MapCatalog.scanDirectories(dir, customMapsDir)
             runtime.installCallbacks(object : Official115CallbackSink {
@@ -178,6 +214,32 @@ class Official115Adapter internal constructor(
                     if (command.isEmpty()) return true
                     val argument = Official115CommandText.argument(second)
                     when {
+                        command.takeWhile { !it.isWhitespace() } == "kick" -> {
+                            // 原版按钮使用 1 基槽位；这里只绑定当下连接身份，不等待游戏线程。
+                            val position = argument.takeIf { it.isNotEmpty() && it.all { char -> char in '0'..'9' } }
+                                ?.toIntOrNull()?.takeIf { it > 0 } ?: return false
+                            synchronized(identities) {
+                                if (destroyed || !ready || returning) return false
+                                val actor = identities[connection]?.takeIf {
+                                    it.connected && it.remoteHuman && !it.ai && it.generation == generation
+                                } ?: return false
+                                // 入口只读缓存挡住普通玩家灌队列；最终权限仍由会话与游戏线程复查。
+                                val matchSlot = matchControllerSlot
+                                val admitted = if (matchSlot != null) matchSlot >= 0 && actor.slot == matchSlot
+                                    else connection === controllerConnection
+                                if (!admitted) return false
+                                val target = identities.values.singleOrNull {
+                                    it.slot == position - 1 && it.connected && it.generation == actor.generation
+                                } ?: return false
+                                // 已采样的 AI 保留原版 removeAI；未知类型绝不能落入真人踢人旁路。
+                                if (target.ai && !target.remoteHuman) return true
+                                if (!target.remoteHuman || target.ai) return false
+                                kickRequests.offer(PlayerKickRequest(
+                                    RoomActor.Player(actor.id), sessionId, actor.generation, target.id,
+                                ))
+                            }
+                            return false
+                        }
                         command == "start" -> {
                             if (argument.isNotEmpty()) {
                                 LOG.info("开局命令不接受参数，已忽略：[$second]")
@@ -266,6 +328,12 @@ class Official115Adapter internal constructor(
                     }
                 }
                 override fun startSucceeded() { pendingStart = true }
+                override fun playerRegistered(connection: Any?, name: String?, previousName: String?) {
+                    offerConnectionEvent(connection, tserver.game.ConnectionEvent.Kind.REGISTERED, previousName)
+                }
+                override fun connectionClosed(connection: Any?, name: String?) {
+                    offerConnectionEvent(connection, tserver.game.ConnectionEvent.Kind.CLOSED)
+                }
             })
             engineDir = dir
             ready = true
@@ -314,13 +382,66 @@ class Official115Adapter internal constructor(
     /** 本切片不开局。 */
     override fun startMatch(): OperationResult = unavailable()
 
-    /** 本切片不回战役室。 */
-    override fun returnToLobby(): OperationResult = unavailable()
+    /**
+     * 控制本适配器调用官方 {@code d(float)} 时是否隐藏那一条英文返厅倒计时通知。
+     *
+     * 默认 false，官方通知照常广播；切换只影响本适配器自己的那次同步调用，
+     * 不改变计时、返厅包和清理逻辑，也不影响其他系统消息或玩家聊天。
+     */
+    @Synchronized
+    fun setReturnAnnouncementsManaged(enabled: Boolean) {
+        returnAnnouncementsManaged = enabled
+        engine?.setReturnAnnouncementsManaged(enabled)
+    }
+
+    /** 只请求官方返厅；完成由 pollLifecycle 核对并推进代次。 */
+    @Synchronized
+    override fun returnToLobby(delaySeconds: Int): OperationResult {
+        if (destroyed) return OperationResult.Rejected(RejectReason.DESTROYED)
+        if (delaySeconds !in 0..3600) return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+        if (returning) return if (delaySeconds == returnDelaySeconds) OperationResult.Accepted
+            else OperationResult.Rejected(RejectReason.INVALID_STATE)
+        if (report().phase != EnginePhase.IN_MATCH) return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        returning = true
+        returnDelaySeconds = delaySeconds
+        if (engine?.returnToLobby(delaySeconds) != true) {
+            returning = false
+            return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        }
+        return OperationResult.Accepted
+    }
+
+    @Synchronized
+    override fun pollLifecycle() {
+        if (!returning || destroyed) return
+        if (engine?.pollReturnToLobby() != true) return
+        discardConnectionEventsForGenerationChange()
+        synchronized(matchParticipants) { matchParticipants.clear() }
+        synchronized(identities) {
+            generation = MatchGeneration(generation.value + 1)
+            kickRequests.clear()
+            identities.replaceAll { _, identity -> identity.copy(generation = generation) }
+        }
+        startRequests.clear()
+        lobbyRequests.clear()
+        textCommands.clear()
+        connectionEvents.clear()
+        synchronized(identities) {
+            identities.keys.toList().forEach { key -> if (key in callbackClosed) identities.remove(key) }
+            callbackClosed.clear()
+        }
+        controller = null
+        controllerConnection = null
+        matchControllerSlot = null
+        pendingStart = false
+        returning = false
+    }
 
     /** 停止官方线程，再释放初始化线程和加载器。失败时保留引用供再次清理。 */
     @Synchronized
     override fun destroy(): OperationResult {
         destroyed = true
+        synchronized(matchParticipants) { matchParticipants.clear() }
         return try {
             releaseResources()
             OperationResult.Accepted
@@ -335,6 +456,7 @@ class Official115Adapter internal constructor(
 
     private fun releaseResources() {
         ready = false
+        synchronized(identities) { kickRequests.clear() }
         startRequests.clear()
         lobbyRequests.clear()
         textCommands.clear()
@@ -363,21 +485,7 @@ class Official115Adapter internal constructor(
         val report = report()
         // 未就绪或已销毁时不向引擎要连接：那会走游戏线程队列并超时。
         val records = if (ready && !destroyed) engine?.connections().orEmpty() else emptyList()
-        synchronized(identities) {
-            // 引擎不再持有的连接对象直接退役，避免身份表随长时间运行无限增长。
-            val live = java.util.Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
-            records.filter { it.connected && (it.remoteHuman || it.ai) }.forEach { record -> live.add(record.connection) }
-            identities.keys.removeAll { it !in live }
-            records.forEach { record ->
-                if (record.connected && (record.remoteHuman || record.ai)) {
-                    identities.getOrPut(record.connection) {
-                        nextJoinSequence += 1
-                        PlayerIdentity(PlayerId("official-115-$nextJoinSequence"), nextJoinSequence, generation, record.slot)
-                    }
-                    identities[record.connection] = identities.getValue(record.connection).copy(slot = record.slot)
-                }
-            }
-        }
+        reconcileIdentities(records)
         val players = synchronized(identities) {
             records.mapNotNull { record ->
                 val identity = identities[record.connection] ?: return@mapNotNull null
@@ -394,15 +502,60 @@ class Official115Adapter internal constructor(
                     pingMillis = record.pingMillis,
                     ai = record.ai,
                     spectator = record.spectator,
+                    matchState = record.matchState,
                 )
+            }
+        }
+        val participants = synchronized(matchParticipants) {
+            if (report.phase != EnginePhase.IN_MATCH) {
+                matchParticipants.clear()
+                players
+            } else {
+                matchParticipants.replaceAll { _, player -> player.copy(connected = false, pingMillis = null) }
+                records.forEach { record ->
+                    if (record.player == null || record.slot < 0) return@forEach
+                    val state = record.matchState ?: return@forEach
+                    val identity = synchronized(identities) { identities[record.connection] }
+                        ?: matchParticipants[record.slot]?.let {
+                            PlayerIdentity(it.id, it.joinSequence, generation, record.slot)
+                        }
+                        ?: PlayerIdentity(PlayerId("offline-${generation.value}-slot-${record.slot}"), 0L,
+                            generation, record.slot)
+                    val participantId = matchParticipants[record.slot]?.participantId
+                        ?: tserver.game.MatchParticipantId("official-115-${generation.value}-slot-${record.slot}")
+                    matchParticipants[record.slot] = tserver.game.PlayerView(
+                        id = identity.id,
+                        generation = generation,
+                        slot = record.slot,
+                        connected = record.connected,
+                        remoteHuman = record.remoteHuman,
+                        joinSequence = identity.joinSequence,
+                        name = record.name,
+                        team = record.teamIndex?.let {
+                            if (it == -3) null else if (it < 0) LobbyTeam.Auto else LobbyTeam.Fixed(it)
+                        },
+                        pingMillis = record.pingMillis,
+                        ai = record.ai,
+                        spectator = record.spectator,
+                        matchState = state,
+                        participantId = participantId,
+                    )
+                }
+                matchParticipants.values.toList()
             }
         }
         return MatchSnapshot(
             sessionId = report.sessionId,
             generation = report.generation,
             tick = report.tick,
-            players = players,
-            controller = controller?.takeIf { id -> players.any { it.id == id && it.connected && it.remoteHuman } },
+            players = players.map { player -> player.copy(
+                participantId = participants.firstOrNull { it.slot == player.slot }?.participantId,
+            ) },
+            participants = participants,
+            controller = if (report.phase == EnginePhase.IN_MATCH) {
+                players.firstOrNull { it.slot == matchControllerSlot && it.connected && it.remoteHuman }?.id
+            } else controller?.takeIf { id -> players.any { it.id == id && it.connected && it.remoteHuman } },
+            matchRules = engine?.matchRules,
         )
     }
 
@@ -412,17 +565,8 @@ class Official115Adapter internal constructor(
         val report = report()
         if (report.phase != EnginePhase.LOBBY && report.phase != EnginePhase.IN_MATCH) return null
         val records = try { engine?.connections().orEmpty() } catch (_: Exception) { return null }
+        reconcileIdentities(records)
         synchronized(identities) {
-            val live = java.util.Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
-            records.filter { it.connected && (it.remoteHuman || it.ai) }.forEach { live.add(it.connection) }
-            identities.keys.removeAll { it !in live }
-            records.filter { it.connected && (it.remoteHuman || it.ai) }.forEach { record ->
-                identities.getOrPut(record.connection) {
-                    nextJoinSequence += 1
-                    PlayerIdentity(PlayerId("official-115-$nextJoinSequence"), nextJoinSequence, generation, record.slot)
-                }
-                identities[record.connection] = identities.getValue(record.connection).copy(slot = record.slot)
-            }
             val recipients = records.asSequence()
                 .filter { it.connected && it.remoteHuman }
                 .mapNotNull { record ->
@@ -466,6 +610,37 @@ class Official115Adapter internal constructor(
     override fun drainTextCommands(): List<tserver.game.PlayerTextCommand> =
         ArrayList<tserver.game.PlayerTextCommand>().also { textCommands.drainTo(it) }
 
+    override fun drainConnectionEvents(): List<tserver.game.ConnectionEvent> {
+        val pending = ArrayList<PendingConnectionEvent>(connectionEvents.size)
+        connectionEvents.drainTo(pending)
+        val dropped = droppedConnectionEvents.getAndSet(0L)
+        if (dropped != 0L) LOG.warning("官方连接事件队列溢出，丢失 $dropped 条；后续由名册采样对账")
+        return pending.mapNotNull { event ->
+            // 先结算关闭，再判断代次；过期事件只不发布，不能让旧连接在采样中复活。
+            val closedIdentity = if (event.kind == tserver.game.ConnectionEvent.Kind.CLOSED)
+                retireConnection(event.connection) else null
+            if (event.generation != generation) {
+                return@mapNotNull null
+            }
+            when (event.kind) {
+                tserver.game.ConnectionEvent.Kind.REGISTERED -> {
+                    val identity = synchronized(identities) {
+                        if (event.connection in callbackClosed) null
+                        else identities[event.connection] ?: allocateIdentity(event.connection, -1)
+                    }
+                    identity?.let {
+                        tserver.game.ConnectionEvent(sessionId, instanceId, it.id, event.kind,
+                            it.generation, event.previousName)
+                    }
+                }
+                tserver.game.ConnectionEvent.Kind.CLOSED -> closedIdentity?.let { identity ->
+                    tserver.game.ConnectionEvent(sessionId, instanceId, identity.id, event.kind,
+                        identity.generation)
+                }
+            }
+        }
+    }
+
     override fun sendPrivateChat(player: PlayerId, generation: MatchGeneration, text: String): OperationResult {
         if (destroyed) return OperationResult.Rejected(RejectReason.DESTROYED)
         if (generation != this.generation) return OperationResult.Rejected(RejectReason.STALE_GENERATION)
@@ -499,9 +674,17 @@ class Official115Adapter internal constructor(
         }
         val connection = assignment.player?.let { id -> synchronized(identities) { identities.entries.firstOrNull { it.value.id == id }?.key } }
         if (assignment.player != null && connection == null) return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+        val runtime = engine ?: return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        val assigned = try {
+            runtime.assignController(connection)
+        } catch (error: Exception) {
+            if (error is InterruptedException) Thread.currentThread().interrupt()
+            LOG.warning("官方控制角色分配失败：${error.javaClass.name}")
+            return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        }
+        if (!assigned) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         controller = assignment.player
         controllerConnection = connection
-        engine?.assignController(connection)
         return OperationResult.Accepted
     }
 
@@ -517,10 +700,17 @@ class Official115Adapter internal constructor(
         if (report().phase != EnginePhase.LOBBY || request.generation != generation || request.actor != controller) {
             return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
         }
+        val controllerSlot = synchronized(identities) { identities[controllerConnection]?.slot }
+            ?: return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
         if (engine?.startMatch() != true) return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        matchControllerSlot = controllerSlot
         // 新对局即新代次：旧代次的玩家身份与未完成请求立即失效，不重放到新对局。
-        generation = MatchGeneration(generation.value + 1)
+        synchronized(matchParticipants) { matchParticipants.clear() }
+        discardConnectionEventsForGenerationChange()
         synchronized(identities) {
+            generation = MatchGeneration(generation.value + 1)
+            kickRequests.clear()
+            callbackClosed.clear()
             identities.replaceAll { _, identity -> identity.copy(generation = generation) }
         }
         pendingStart = true
@@ -528,6 +718,60 @@ class Official115Adapter internal constructor(
     }
 
     override fun disconnect(player: PlayerId, generation: MatchGeneration): OperationResult = unavailable()
+
+    /** 先采样授权，再短锁解析精确连接；绝不持 identities 锁等待游戏线程。 */
+    @Synchronized
+    override fun kickPlayer(request: PlayerKickRequest): OperationResult {
+        if (destroyed) return OperationResult.Rejected(RejectReason.DESTROYED)
+        if (returning) return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        if (request.sessionId != sessionId || request.generation != generation) {
+            return OperationResult.Rejected(RejectReason.STALE_GENERATION)
+        }
+        if (!validKickReason(request.reason)) return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+        return try {
+            val phase = report().phase
+            if (phase != EnginePhase.LOBBY && phase != EnginePhase.IN_MATCH) {
+                return OperationResult.Rejected(RejectReason.INVALID_STATE)
+            }
+            val roster = snapshot()
+            if (roster.sessionId != request.sessionId || roster.generation != request.generation ||
+                generation != request.generation) {
+                return OperationResult.Rejected(RejectReason.STALE_GENERATION)
+            }
+            val actor = request.actor
+            if (actor is RoomActor.Player) {
+                if (actor.id != roster.controller || roster.players.none {
+                        it.id == actor.id && it.generation == request.generation && it.connected && it.remoteHuman && it.ai != true
+                    }) return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+                if (actor.id == request.target) return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+            }
+            if (roster.players.none {
+                    it.id == request.target && it.generation == request.generation && it.connected && it.remoteHuman && it.ai != true
+                }) return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+            val connections = synchronized(identities) {
+                fun find(id: PlayerId): Any? = identities.entries.singleOrNull {
+                    it.value.id == id && it.value.generation == request.generation &&
+                        it.value.connected && it.value.remoteHuman && !it.value.ai && it.key !in callbackClosed
+                }?.key
+                find(request.target) to if (actor is RoomActor.Player) find(actor.id) else null
+            }
+            val targetConnection = connections.first
+                ?: return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+            if (actor is RoomActor.Player && connections.second == null) {
+                return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+            }
+            val runtime = engine ?: return OperationResult.Rejected(RejectReason.INVALID_STATE)
+            // 游戏线程再检查实际 membership、在线状态及当前权限；身份只由真实关闭回调退役。
+            runtime.kickPlayer(targetConnection, connections.second, request.reason)
+        } catch (error: Exception) {
+            if (error is InterruptedException) Thread.currentThread().interrupt()
+            LOG.warning("官方踢人采样或调用失败：${error.javaClass.name}")
+            OperationResult.Rejected(RejectReason.INVALID_STATE)
+        }
+    }
+
+    override fun drainKickRequests(): List<PlayerKickRequest> =
+        ArrayList<PlayerKickRequest>(kickRequests.size).also { kickRequests.drainTo(it) }
 
     override fun assignLobbyTeam(assignment: LobbyAssignment): OperationResult = unavailable()
 
@@ -610,6 +854,67 @@ class Official115Adapter internal constructor(
         enqueue(identity)
     }
 
+    /** 官方锁内只做非阻塞入队；身份表、插件、名册采样和跨线程等待一律不进入回调。 */
+    private fun offerConnectionEvent(
+        connection: Any?,
+        kind: tserver.game.ConnectionEvent.Kind,
+        previousName: String? = null,
+    ) {
+        if (connection == null || destroyed) return
+        if (!connectionEvents.offer(PendingConnectionEvent(kind, connection, previousName, generation))) {
+            droppedConnectionEvents.incrementAndGet()
+        }
+    }
+
+    /** 采样可补充基线或遗漏注册，但不能把 p/player 的瞬态变化当作连接关闭。 */
+    private fun reconcileIdentities(records: List<Official115Connection>) {
+        synchronized(identities) {
+            // 缺席连接保留身份直至真实关闭，但不能用旧在线/AI 缓存匹配当前槽位。
+            identities.replaceAll { _, identity -> identity.copy(connected = false) }
+            records.forEach { record ->
+                if (record.connected && (record.remoteHuman || record.ai) && record.connection !in callbackClosed) {
+                    if (identities[record.connection] == null) allocateIdentity(record.connection, record.slot)
+                }
+                identities[record.connection]?.let { identity ->
+                    identities[record.connection] = identity.copy(slot = record.slot, connected = record.connected,
+                        remoteHuman = record.remoteHuman, ai = record.ai)
+                }
+            }
+            // 只限制异常长期积压；常规断开以官方事实退役，不凭单次不就绪销毁身份。
+            if (identities.size > MAX_TRACKED_IDENTITIES) {
+                val present = java.util.Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+                records.forEach { present += it.connection }
+                identities.keys.removeAll { it !in present }
+            }
+        }
+    }
+
+    /** 代次边界不发布旧事件，但必须结算已收到的关闭，不能遗留强引用身份。 */
+    private fun discardConnectionEventsForGenerationChange() {
+        val stale = ArrayList<PendingConnectionEvent>(connectionEvents.size)
+        connectionEvents.drainTo(stale)
+        stale.filter { it.kind == tserver.game.ConnectionEvent.Kind.CLOSED }
+            .forEach { retireConnection(it.connection) }
+    }
+
+    private fun retireConnection(connection: Any): PlayerIdentity? = synchronized(identities) {
+        callbackClosed += connection
+        // 大厅可长期不换代次；退役标记有界，避免长期持有旧连接的 socket／Player。
+        while (callbackClosed.size > MAX_TRACKED_IDENTITIES) callbackClosed.remove(callbackClosed.first())
+        if (controllerConnection === connection) {
+            controller = null
+            controllerConnection = null
+        }
+        identities.remove(connection)
+    }
+
+    /** 必须在 identities 锁内调用；Java synchronized 可重入，序号只有这一处分配。 */
+    private fun allocateIdentity(connection: Any, slot: Int): PlayerIdentity {
+        nextJoinSequence += 1
+        return PlayerIdentity(PlayerId("official-115-$nextJoinSequence"), nextJoinSequence, generation, slot)
+            .also { identities[connection] = it }
+    }
+
     override fun drainLobbyRequests(): List<LobbyRequest> {
         val drained = ArrayList<LobbyRequest>(lobbyRequests.size)
         lobbyRequests.drainTo(drained)
@@ -654,6 +959,7 @@ class Official115Adapter internal constructor(
     }
 
     private companion object {
+        private const val MAX_TRACKED_IDENTITIES = 4096
         val LOG: Logger = Logger.getLogger(Official115Adapter::class.java.name)
 
         /** 诊断采样开关；默认关闭，不进入正常运行输出。 */

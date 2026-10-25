@@ -20,11 +20,15 @@ interface HostLifecycle {
     fun startMatch(): OperationResult
 
     /**
-     * 请求返回战役室。Accepted 只表示请求被接收，完成须以 report 为准。
+     * 请求在 delaySeconds 秒后返回战役室（0–3600）；0 表示下一次官方更新立即处理。
+     * Accepted 只表示请求被接收，完成须以 report 为准。
      * 完成时报告 LOBBY，并推进 generation，使上局引用及排队请求失效。
      * 不支持时明确拒绝；适配器负责官方线程调度、清理和客户端返厅。
      */
-    fun returnToLobby(): OperationResult
+    fun returnToLobby(delaySeconds: Int = 0): OperationResult
+
+    /** 会话循环驱动已接收的异步结束操作；不重发请求，异常代表结果不确定。 */
+    fun pollLifecycle() {}
 
     /**
      * 断开连接并释放引擎。可以重复调用。

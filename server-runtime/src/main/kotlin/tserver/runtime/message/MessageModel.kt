@@ -1,5 +1,6 @@
 package tserver.runtime.message
 
+import tserver.api.MessageScope
 import java.util.concurrent.CompletionStage
 import tserver.game.*
 
@@ -11,6 +12,12 @@ sealed interface MessageAudience {
 sealed interface MessageLifetime {
     data object Connection : MessageLifetime
     data class Match(val generation: MatchGeneration) : MessageLifetime
+
+    /**
+     * 由宿主绑定的精确阶段上下文：会话、适配器实例、代次与阶段同时匹配才有效。
+     * 入队时与宿主当前上下文比较，发送时每帧复查；阶段循环回来或代次推进都不会复活旧消息。
+     */
+    data class Stage(val scope: MessageScope) : MessageLifetime
 }
 
 data class MessageRequest(

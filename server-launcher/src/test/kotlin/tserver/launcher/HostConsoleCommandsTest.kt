@@ -25,7 +25,7 @@ class HostConsoleCommandsTest {
                 invocation(CommandSource.Player(PlayerId("someone")))).status)
             assertEquals(HostState.OPEN, host.state)
             controls.dispatcher.submit("room close", invocation(CommandSource.Console))
-            controls.dispatcher.submit("room open", invocation(CommandSource.Console))
+            controls.dispatcher.submit("room restart", invocation(CommandSource.Console))
             controls.dispatcher.drain(1)
             assertEquals(HostState.CLOSED, host.state)
             scope = CommandScope(SessionId("host-2"), MatchGeneration(0))
@@ -59,15 +59,14 @@ class HostConsoleCommandsTest {
         val host = RoomHost { Room() }.apply { open() }
         val scope = CommandScope(SessionId("host-1"), MatchGeneration(0))
         val replies = mutableListOf<CommandMessage>()
+        var restarts = 0
         val console = CommandInvocation(CommandSource.Console, scope, CommandReply { replies += it })
         HostConsoleCommands(host) { scope }.use { controls ->
-            controls.dispatcher.submit("server restart", console)
+            assertEquals(CommandStatus.DENIED, controls.dispatcher.submit("server restart", console).status)
             controls.dispatcher.drain()
-            assertEquals(CommandStatus.FAILED, replies.last().status)
-            assertTrue("没有 launcher" in replies.last().text)
+            assertTrue(replies.all { it.status == CommandStatus.DENIED })
             assertEquals(HostState.OPEN, host.state)
         }
-        var restarts = 0
         HostConsoleCommands(host, { host.shutdown().also { if (it == OperationResult.Accepted) restarts++ } }) { scope }.use { controls ->
             controls.dispatcher.submit("server restart", console.copy(source = CommandSource.Player(PlayerId("guest"))))
             controls.dispatcher.drain()
@@ -110,12 +109,14 @@ class HostConsoleCommandsTest {
             var created = 0
             val host = RoomHost { created++; Room() }.apply { if (opened) open() }
             val scope = CommandScope(SessionId("host"), MatchGeneration(0))
-            for (raw in listOf(".room help", "/room help", "room help", "room help close", " /ROOM HELP CLOSE")) {
+            for (raw in listOf(".room", ".room help", "/room help", "room help",
+                "room help close", " /ROOM HELP CLOSE")) {
                 val replies = mutableListOf<CommandMessage>()
+                val text = consoleCommandText(raw)
                 HostConsoleCommands(host) { scope }.use { controls ->
-                    val text = consoleCommandText(raw)
-                    assertTrue(controls.handles(text))
-                    controls.dispatcher.submit(text, CommandInvocation(CommandSource.Console, scope,
+                    val normalized = controls.normalize(text)
+                    assertTrue(controls.handles(normalized))
+                    controls.dispatcher.submit(normalized, CommandInvocation(CommandSource.Console, scope,
                         CommandReply { replies += it }))
                     controls.dispatcher.drain()
                     assertEquals(CommandStatus.SUCCESS, replies.last().status, raw)
@@ -129,13 +130,11 @@ class HostConsoleCommandsTest {
     }
 
     @Test
-    fun `empty room group and malformed help are diagnosed without changing the room`() {
+    fun `malformed room commands are diagnosed without changing the room`() {
         val host = RoomHost { Room() }.apply { open() }
         val revision = host.revision
         val scope = CommandScope(SessionId("host"), MatchGeneration(0))
         val cases = listOf(
-            Triple("room", CommandStatus.INVALID_ARGUMENT, "缺少子命令：room"),
-            Triple(".room", CommandStatus.INVALID_ARGUMENT, "缺少子命令：room"),
             Triple(".room ?", CommandStatus.UNKNOWN_COMMAND, "未知子命令"),
             Triple(".room help unknown", CommandStatus.INVALID_ARGUMENT, "可选值"),
             Triple(".room help close extra", CommandStatus.INVALID_ARGUMENT, "参数过多"),
@@ -164,11 +163,9 @@ class HostConsoleCommandsTest {
         val replies = mutableListOf<CommandMessage>()
         HostConsoleCommands(host) { scope }.use { controls ->
             val invocation = CommandInvocation(CommandSource.Console, scope, CommandReply { replies += it })
-            controls.dispatcher.submit("room open", invocation)
+            assertEquals(CommandStatus.DENIED, controls.dispatcher.submit("room open", invocation).status)
             controls.dispatcher.drain()
-            assertEquals(CommandStatus.FAILED, replies.last().status)
-            assertTrue("当前已有房间" in replies.last().text)
-            assertTrue("room restart" in replies.last().text)
+            assertTrue(replies.all { it.status == CommandStatus.DENIED })
             host.close()
             controls.dispatcher.submit("room close", invocation)
             controls.dispatcher.drain()
@@ -205,9 +202,57 @@ class HostConsoleCommandsTest {
             )) {
                 assertTrue(controls.handles(text), text)
             }
-            for (text in listOf("help", "status", "TSERVER:HELP", "tserver:status", "map list")) {
+            for (text in listOf("help", "status", "TSERVER:HELP", "tserver:status", "map list", "players", "kick 2")) {
                 assertFalse(controls.handles(text), text)
             }
+        }
+    }
+
+    @Test
+    fun `availability hides and guards room open and unsupported server restart`() {
+        var openCalls = 0
+        val room = object : HostedRoom {
+            private var opened = false
+            override fun open(): OperationResult {
+                openCalls++
+                if (opened) return OperationResult.Rejected(RejectReason.INVALID_STATE)
+                opened = true
+                return OperationResult.Accepted
+            }
+            override fun close(): OperationResult { opened = false; return OperationResult.Accepted }
+            override fun isCloseConfirmed() = !opened
+        }
+        val host = RoomHost { room }.apply { open() }
+        val scope = CommandScope(SessionId("host"), MatchGeneration(0))
+        val replies = mutableListOf<CommandMessage>()
+        HostConsoleCommands(host) { scope }.use { controls ->
+            val invocation = CommandInvocation(CommandSource.Console, scope, CommandReply { replies += it })
+            assertEquals(CommandStatus.ACCEPTED, controls.dispatcher.submit("help", invocation).status)
+            controls.dispatcher.drain()
+            assertEquals(CommandStatus.SUCCESS, replies.last().status)
+            assertFalse("room open" in replies.last().text)
+            assertFalse("server restart" in replies.last().text)
+            controls.dispatcher.submit("room open", invocation)
+            controls.dispatcher.drain()
+            assertEquals(CommandStatus.DENIED, replies.last().status)
+            assertEquals(1, openCalls)
+            controls.dispatcher.submit("server restart", invocation)
+            controls.dispatcher.drain()
+            assertEquals(CommandStatus.DENIED, replies.last().status)
+            assertEquals(1, openCalls)
+            assertTrue(replies.none { "重启服务端" in it.text })
+        }
+    }
+
+    @Test
+    fun `standalone room input normalizes only the complete group`() {
+        val host = RoomHost { Room() }.apply { open() }
+        val scope = CommandScope(SessionId("host"), MatchGeneration(0))
+        HostConsoleCommands(host) { scope }.use { controls ->
+            assertEquals("room help", controls.normalize("ROOM"))
+            assertEquals("room help", controls.normalize(consoleCommandText(".room")))
+            assertEquals("room help", controls.normalize(consoleCommandText(".ROOM")))
+            assertEquals("room unknown", controls.normalize("room unknown"))
         }
     }
 

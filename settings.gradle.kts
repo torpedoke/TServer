@@ -25,4 +25,8 @@ include(
     "server-api",
     "server-runtime",
     "server-launcher",
+    "plugin-room-commands",
+    "plugin-room-messages",
 )
+project(":plugin-room-commands").projectDir = file("plugins/room-commands")
+project(":plugin-room-messages").projectDir = file("plugins/room-messages")

@@ -2,11 +2,12 @@ package tserver.headless.official115
 
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
-import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import tserver.game.ControllerStartRequest
+import tserver.game.ConnectionEvent
 import tserver.game.ChatColor
 import tserver.game.ChatFrame
 import tserver.game.ChatSendFailure
@@ -23,6 +24,7 @@ import tserver.game.RoomControllerAssignment
 import tserver.game.LobbyTeam
 import tserver.game.LockstepCommand
 import tserver.game.PlayerId
+import tserver.game.PlayerKickRequest
 import tserver.game.MatchGeneration
 import tserver.game.MessageAppearance
 import tserver.game.OperationResult
@@ -34,6 +36,621 @@ import java.util.jar.JarOutputStream
 import java.util.jar.JarEntry
 
 class Official115AdapterTest {
+    @Test
+    fun `kick rejects ordinary actors stale sessions invalid reasons and nonhuman targets`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        try {
+            val roster = adapter.snapshot()
+            val host = roster.players.single { it.slot == 0 }.id
+            val guest = roster.players.single { it.slot == 1 }.id
+            val ai = roster.players.single { it.ai == true }.id
+            val request = PlayerKickRequest(RoomActor.Player(host), roster.sessionId, roster.generation, guest)
+            assertEquals(OperationResult.Rejected(RejectReason.NOT_AUTHORIZED),
+                adapter.kickPlayer(request.copy(actor = RoomActor.Player(guest), target = host)))
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT), adapter.kickPlayer(request.copy(target = host)))
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT), adapter.kickPlayer(request.copy(target = ai)))
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT),
+                adapter.kickPlayer(request.copy(target = PlayerId("unknown"))))
+            val samples = engine.samples
+            assertEquals(OperationResult.Rejected(RejectReason.STALE_GENERATION),
+                adapter.kickPlayer(request.copy(sessionId = tserver.game.SessionId("old-session"))))
+            assertEquals(OperationResult.Rejected(RejectReason.STALE_GENERATION),
+                adapter.kickPlayer(request.copy(generation = MatchGeneration(99))))
+            listOf("", " ", "bad\nreason", "x".repeat(257)).forEach { reason ->
+                assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT), adapter.kickPlayer(request.copy(reason = reason)))
+            }
+            assertEquals(samples, engine.samples)
+            engine.records = engine.records.map { if (it.connection === engine.guest) it.copy(connected = false) else it }
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT), adapter.kickPlayer(request))
+            engine.records = engine.records.map { if (it.connection === engine.host) it.copy(connected = false) else it }
+            assertEquals(OperationResult.Rejected(RejectReason.NOT_AUTHORIZED), adapter.kickPlayer(request))
+            assertTrue(engine.kicks.isEmpty())
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `native kick binds identities and only enqueues while sampled ai uses original removal`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        try {
+            val roster = adapter.snapshot()
+            val host = roster.players.single { it.slot == 0 }.id
+            val guest = roster.players.single { it.slot == 1 }.id
+            val samples = engine.samples
+            engine.rejectSampling = true
+            assertEquals(false, engine.callbacks.chat(engine.host, "guest nickname", "-qc -kick 2"))
+            val queued = adapter.drainKickRequests().single()
+            assertEquals(PlayerKickRequest(RoomActor.Player(host), roster.sessionId, roster.generation, guest), queued)
+            repeat(40) { assertEquals(false, engine.callbacks.chat(engine.guest, "host nickname", "-kick 1")) }
+            assertEquals(false, engine.callbacks.chat(engine.guest, "host nickname", "-kick 3"))
+            assertTrue(adapter.drainKickRequests().isEmpty())
+            assertTrue(engine.callbacks.chat(engine.host, "ignored", "-kick 3"))
+            listOf("-kick", "-kick 0", "-kick -1", "-kick nope", "-kick\t2", "-kick 2 extra", "-kick 2147483648", "-kick 9").forEach {
+                assertEquals(false, engine.callbacks.chat(engine.host, "ignored", it))
+            }
+            assertEquals(false, engine.callbacks.chat(Any(), "host nickname", "-kick 2"))
+            val unsampled = Any()
+            engine.callbacks.playerRegistered(unsampled, "new", null)
+            adapter.drainConnectionEvents()
+            assertEquals(false, engine.callbacks.chat(engine.host, "ignored", "-kick 4"))
+            assertTrue(adapter.drainKickRequests().isEmpty())
+            assertEquals(samples, engine.samples)
+            assertTrue(engine.kicks.isEmpty())
+            engine.rejectSampling = false
+            assertEquals(OperationResult.Accepted, adapter.kickPlayer(queued))
+            assertTrue(engine.kicks.single().first === engine.guest)
+            assertTrue(engine.kicks.single().second === engine.host)
+            assertEquals(queued.reason, engine.kicks.single().third)
+            // 采样确认 AI 已离开后，旧缓存不能继续让同槽命令落入原版路径。
+            engine.records = engine.records.filterNot { it.ai }
+            adapter.snapshot()
+            assertEquals(false, engine.callbacks.chat(engine.host, "ignored", "-kick 3"))
+            val unknownType = Any()
+            engine.callbacks.playerRegistered(unknownType, "unknown type", null)
+            adapter.drainConnectionEvents()
+            engine.records = engine.records + Official115Connection(unknownType, Any(), 2, true, false)
+            adapter.snapshot()
+            assertEquals(false, engine.callbacks.chat(engine.host, "ignored", "-kick 3"))
+            assertTrue(adapter.drainKickRequests().isEmpty())
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `kick follows bound player across slot moves but never a replacement in the old slot`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        try {
+            val roster = adapter.snapshot()
+            engine.callbacks.chat(engine.host, "ignored", "-kick 2")
+            val request = adapter.drainKickRequests().single()
+            engine.records = engine.records.map { if (it.connection === engine.guest) it.copy(slot = 4) else it }
+            assertEquals(OperationResult.Accepted, adapter.kickPlayer(request))
+            assertTrue(engine.kicks.single().first === engine.guest)
+            // 原身份离线、同槽新人上线；即使尚未 drain 关闭事件也不能误踢新人。
+            val replacement = Any()
+            engine.records = engine.records.filterNot { it.connection === engine.guest } +
+                Official115Connection(replacement, Any(), 1, true, true, name = "same name")
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT), adapter.kickPlayer(request))
+            assertEquals(1, engine.kicks.size)
+            engine.callbacks.connectionClosed(engine.guest, "same name")
+            assertEquals(request.target, adapter.drainConnectionEvents().single().player)
+            val current = adapter.snapshot().players.single { it.slot == 1 }
+            assertTrue(current.id != request.target)
+            assertEquals(OperationResult.Accepted, adapter.kickPlayer(request.copy(target = current.id)))
+            assertTrue(engine.kicks.last().first === replacement)
+            assertEquals(roster.generation, current.generation)
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `kick rechecks current controller and restores match controller by slot after reconnect`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        try {
+            val roster = adapter.snapshot()
+            val host = roster.players.single { it.slot == 0 }.id
+            val guest = roster.players.single { it.slot == 1 }.id
+            val request = PlayerKickRequest(RoomActor.Player(host), roster.sessionId, roster.generation, guest, "测试原因")
+            assertEquals(OperationResult.Accepted, adapter.kickPlayer(request))
+            adapter.assignController(RoomControllerAssignment(guest, roster.generation))
+            assertEquals(OperationResult.Rejected(RejectReason.NOT_AUTHORIZED), adapter.kickPlayer(request))
+            assertEquals(false, engine.callbacks.chat(engine.host, "host", "-kick 2"))
+            assertTrue(adapter.drainKickRequests().isEmpty())
+            assertEquals(false, engine.callbacks.chat(engine.guest, "host", "-kick 1"))
+            assertEquals(RoomActor.Player(guest), adapter.drainKickRequests().single().actor)
+            adapter.assignController(RoomControllerAssignment(host, roster.generation))
+            assertEquals(OperationResult.Accepted,
+                adapter.startMatchAsController(ControllerStartRequest(host, roster.generation)))
+            assertEquals(EnginePhase.IN_MATCH, adapter.report().phase)
+            assertEquals(OperationResult.Rejected(RejectReason.STALE_GENERATION), adapter.kickPlayer(request))
+            val inMatch = request.copy(generation = adapter.report().generation)
+            assertEquals(OperationResult.Accepted, adapter.kickPlayer(inMatch))
+            engine.callbacks.connectionClosed(engine.host, "host")
+            adapter.drainConnectionEvents()
+            val reconnectedHost = Any()
+            engine.records = engine.records.filterNot { it.connection === engine.host } +
+                Official115Connection(reconnectedHost, Any(), 0, true, true, name = "renamed host")
+            val current = adapter.snapshot()
+            val newHost = current.players.single { it.slot == 0 }.id
+            assertEquals(newHost, current.controller)
+            assertEquals(OperationResult.Rejected(RejectReason.NOT_AUTHORIZED), adapter.kickPlayer(inMatch))
+            val samples = engine.samples
+            engine.rejectSampling = true
+            assertEquals(false, engine.callbacks.chat(engine.guest, "host", "-kick 1"))
+            assertTrue(adapter.drainKickRequests().isEmpty())
+            assertEquals(false, engine.callbacks.chat(reconnectedHost, "renamed host", "-kick 2"))
+            val nativeRequest = adapter.drainKickRequests().single()
+            assertEquals(RoomActor.Player(newHost), nativeRequest.actor)
+            assertEquals(guest, nativeRequest.target)
+            assertEquals(samples, engine.samples)
+            engine.rejectSampling = false
+            assertEquals(OperationResult.Accepted, adapter.kickPlayer(nativeRequest.copy(reason = inMatch.reason)))
+            assertTrue(engine.kicks.last().first === engine.guest)
+            assertTrue(engine.kicks.last().second === reconnectedHost)
+            assertEquals("测试原因", engine.kicks.last().third)
+            assertTrue(adapter.drainConnectionEvents().isEmpty())
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `kick failures are rejected and identities retire only on actual close callbacks`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        try {
+            val roster = adapter.snapshot()
+            val host = roster.players.single { it.slot == 0 }.id
+            val guest = roster.players.single { it.slot == 1 }.id
+            val request = PlayerKickRequest(RoomActor.Player(host), roster.sessionId, roster.generation, guest)
+            engine.kickError = IllegalStateException("fake engine failure")
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), adapter.kickPlayer(request))
+            assertEquals(guest, adapter.snapshot().players.single { it.slot == 1 }.id)
+            assertTrue(adapter.drainConnectionEvents().isEmpty())
+            engine.kickError = null
+            engine.rejectSampling = true
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), adapter.kickPlayer(request))
+            engine.rejectSampling = false
+            engine.kickResult = OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+            assertEquals(engine.kickResult, adapter.kickPlayer(request))
+            engine.kickResult = OperationResult.Accepted
+            // 引擎等待期间另一网络回调仍能取得 identities 锁并只入队。
+            engine.onKick = {
+                val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+                try {
+                    val callback = executor.submit<Boolean> { engine.callbacks.chat(engine.host, "ignored", "-kick 2") }
+                    assertEquals(false, callback.get(2, java.util.concurrent.TimeUnit.SECONDS))
+                } finally { executor.shutdownNow() }
+            }
+            assertEquals(OperationResult.Accepted, adapter.kickPlayer(request))
+            assertEquals(guest, adapter.snapshot().players.single { it.slot == 1 }.id)
+            assertEquals(guest, adapter.drainKickRequests().single().target)
+            assertTrue(adapter.drainConnectionEvents().isEmpty())
+            engine.callbacks.connectionClosed(engine.guest, "guest")
+            val closed = adapter.drainConnectionEvents().single()
+            assertEquals(ConnectionEvent.Kind.CLOSED, closed.kind)
+            assertEquals(guest, closed.player)
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT), adapter.kickPlayer(request))
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `kick queue is bounded and cleared on match return and destruction boundaries`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        try {
+            val roster = adapter.snapshot()
+            val host = roster.players.single { it.slot == 0 }.id
+            val guest = roster.players.single { it.slot == 1 }.id
+            val request = PlayerKickRequest(RoomActor.Player(host), roster.sessionId, roster.generation, guest)
+            repeat(40) { assertEquals(false, engine.callbacks.chat(engine.host, "ignored", "-kick 2")) }
+            assertEquals(32, adapter.drainKickRequests().size)
+            engine.callbacks.chat(engine.host, "ignored", "-kick 2")
+            adapter.startMatchAsController(ControllerStartRequest(host, roster.generation))
+            assertTrue(adapter.drainKickRequests().isEmpty())
+            engine.callbacks.chat(engine.host, "ignored", "-kick 2")
+            assertEquals(OperationResult.Accepted, adapter.returnToLobby())
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE),
+                adapter.kickPlayer(request.copy(generation = adapter.report().generation)))
+            assertEquals(false, engine.callbacks.chat(engine.host, "ignored", "-kick 2"))
+            engine.returnComplete = true
+            adapter.pollLifecycle()
+            assertTrue(adapter.drainKickRequests().isEmpty())
+            assertEquals(EnginePhase.LOBBY, adapter.report().phase)
+            adapter.assignController(RoomControllerAssignment(host, adapter.report().generation))
+            engine.callbacks.chat(engine.host, "ignored", "-kick 2")
+            adapter.destroy()
+            assertTrue(adapter.drainKickRequests().isEmpty())
+            assertEquals(false, engine.callbacks.chat(engine.host, "ignored", "-kick 2"))
+            assertTrue(adapter.drainKickRequests().isEmpty())
+            assertEquals(OperationResult.Rejected(RejectReason.DESTROYED), adapter.kickPlayer(request))
+            assertTrue(engine.kicks.isEmpty())
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `server kick requires an online human and unopened adapter rejects kick`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        try {
+            val roster = adapter.snapshot()
+            val guest = roster.players.single { it.slot == 1 }.id
+            val request = PlayerKickRequest(RoomActor.Server, roster.sessionId, roster.generation, guest)
+            assertEquals(OperationResult.Accepted, adapter.kickPlayer(request))
+            assertTrue(engine.kicks.single().first === engine.guest)
+            assertNull(engine.kicks.single().second)
+            val unloaded = Official115Adapter()
+            try {
+                assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE),
+                    unloaded.kickPlayer(request.copy(sessionId = unloaded.report().sessionId)))
+            } finally { unloaded.destroy() }
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `rejected controller assignment keeps previous state and native admission`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        try {
+            val roster = adapter.snapshot()
+            val host = roster.players.single { it.slot == 0 }.id
+            val guest = roster.players.single { it.slot == 1 }.id
+            engine.assignControllerResult = false
+
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE),
+                adapter.assignController(RoomControllerAssignment(guest, roster.generation)))
+            assertEquals(host, adapter.snapshot().controller)
+            assertCandidateRejectedAndHostAdmitted(engine, adapter, host, guest)
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `throwing controller assignment keeps previous state and native admission`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        try {
+            val roster = adapter.snapshot()
+            val host = roster.players.single { it.slot == 0 }.id
+            val guest = roster.players.single { it.slot == 1 }.id
+            engine.assignControllerError = IllegalStateException("fake assignment failure")
+
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE),
+                adapter.assignController(RoomControllerAssignment(guest, roster.generation)))
+            assertEquals(host, adapter.snapshot().controller)
+            assertCandidateRejectedAndHostAdmitted(engine, adapter, host, guest)
+        } finally { adapter.destroy() }
+    }
+
+    private fun assertCandidateRejectedAndHostAdmitted(
+        engine: KickEngine,
+        adapter: Official115Adapter,
+        host: PlayerId,
+        guest: PlayerId,
+    ) {
+        assertEquals(false, engine.callbacks.chat(engine.guest, "guest", "-kick 1"))
+        assertTrue(adapter.drainKickRequests().isEmpty())
+        assertEquals(false, engine.callbacks.chat(engine.host, "host", "-kick 2"))
+        val admitted = adapter.drainKickRequests().single()
+        assertEquals(RoomActor.Player(host), admitted.actor)
+        assertEquals(guest, admitted.target)
+    }
+
+    private fun kickAdapter(dir: Path, engine: KickEngine): Official115Adapter {
+        prepareDirectory(dir)
+        val adapter = Official115Adapter(dir) { _, _ -> engine }
+        try {
+            assertEquals(OperationResult.Accepted, adapter.load())
+            assertEquals(OperationResult.Accepted, adapter.openLobby())
+            val roster = adapter.snapshot()
+            val host = roster.players.single { it.slot == 0 }.id
+            assertEquals(OperationResult.Accepted, adapter.assignController(RoomControllerAssignment(host, roster.generation)))
+            return adapter
+        } catch (failure: Throwable) {
+            adapter.destroy()
+            throw failure
+        }
+    }
+
+    private class KickEngine : Official115Engine {
+        val host = Any()
+        val guest = Any()
+        private val ai = Any()
+        var records = listOf(
+            Official115Connection(host, Any(), 0, true, true, name = "host"),
+            Official115Connection(guest, Any(), 1, true, true, name = "guest"),
+            Official115Connection(ai, Any(), 2, true, false, ai = true),
+        )
+        lateinit var callbacks: Official115CallbackSink
+        var samples = 0
+        var rejectSampling = false
+        var kickError: Exception? = null
+        var kickResult: OperationResult = OperationResult.Accepted
+        var assignControllerResult = true
+        var assignControllerError: Exception? = null
+        var onKick: (() -> Unit)? = null
+        val kicks = mutableListOf<Triple<Any, Any?, String>>()
+        var returnComplete = false
+        private var hosting = false
+        private var matching = false
+        override val lobbyOpen get() = hosting
+        override val inMatch get() = matching
+        override fun start() {}
+        override fun openLobby(): Boolean { hosting = true; return true }
+        override fun installCallbacks(sink: Official115CallbackSink) { callbacks = sink }
+        override fun assignController(connection: Any?): Boolean {
+            assignControllerError?.let { throw it }
+            return assignControllerResult
+        }
+        override fun connections(): List<Official115Connection> {
+            check(!rejectSampling) { "network callback must not sample engine" }
+            samples++
+            return records
+        }
+        override fun startMatch(): Boolean { matching = true; return true }
+        override fun returnToLobby(delaySeconds: Int) = true
+        override fun pollReturnToLobby(): Boolean { if (returnComplete) matching = false; return returnComplete }
+        override fun kickPlayer(target: Any, actor: Any?, reason: String): OperationResult {
+            kickError?.let { throw it }
+            onKick?.invoke()
+            kicks += Triple(target, actor, reason)
+            return kickResult
+        }
+        override fun close() { hosting = false; matching = false }
+    }
+
+    @Test
+    fun `stale close retires identity without reviving across match generation`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        val connection = Any()
+        var matching = false
+        lateinit var callbacks: Official115CallbackSink
+        val adapter = Official115Adapter(dir) { _, _ -> object : Official115Engine {
+            private var hosting = false
+            override val lobbyOpen get() = hosting
+            override val inMatch get() = matching
+            override fun start() {}
+            override fun openLobby(): Boolean { hosting = true; return true }
+            override fun startMatch(): Boolean { matching = true; return true }
+            override fun installCallbacks(sink: Official115CallbackSink) { callbacks = sink }
+            override fun connections() = listOf(Official115Connection(connection, Any(), 0, true, true))
+            override fun close() { hosting = false }
+        } }
+        try {
+            adapter.load(); adapter.openLobby()
+            val player = adapter.snapshot().players.single().id
+            adapter.assignController(RoomControllerAssignment(player, adapter.report().generation))
+            adapter.startMatchAsController(ControllerStartRequest(player, adapter.report().generation))
+            callbacks.connectionClosed(connection, "Alice")
+            // 注册回调在开局前未消费：过期注册不重建身份，当前代次的关闭仍可发布。
+            val closed = adapter.drainConnectionEvents().single()
+            assertEquals(ConnectionEvent.Kind.CLOSED, closed.kind)
+            assertEquals(player, closed.player)
+            assertEquals(adapter.report().generation, closed.generationAtCallback)
+            // 对局内参赛者可离线保留，但连接身份和私信目标必须退役。
+            assertTrue(adapter.messageSnapshot()!!.recipients.isEmpty())
+            assertEquals(ChatSendResult.Rejected(ChatSendFailure.STALE_TARGET),
+                adapter.sendMessage(tserver.game.MessageConnectionRef(
+                    adapter.report().sessionId, adapter.messageSnapshot()!!.instanceId, player), ChatFrame("old")))
+            callbacks.connectionClosed(connection, "Alice")
+            assertTrue(adapter.drainConnectionEvents().isEmpty())
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `official registration and close own connection identity without polling side effects`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        val connection = Any()
+        lateinit var callbacks: Official115CallbackSink
+        var records = emptyList<Official115Connection>()
+        val adapter = Official115Adapter(dir) { _, _ -> object : Official115Engine {
+            private var hosting = false
+            override val lobbyOpen get() = hosting
+            override fun start() {}
+            override fun openLobby(): Boolean { hosting = true; return true }
+            override fun installCallbacks(sink: Official115CallbackSink) { callbacks = sink }
+            override fun connections() = records
+            override fun close() { hosting = false }
+        } }
+        try {
+            adapter.load(); adapter.openLobby()
+            callbacks.playerRegistered(connection, "Alice", null)
+            val joined = adapter.drainConnectionEvents().single()
+            assertEquals(ConnectionEvent.Kind.REGISTERED, joined.kind)
+            records = listOf(Official115Connection(connection, Any(), 0, true, true, name = "Alice"))
+            assertEquals(joined.player, adapter.snapshot().players.single().id)
+            assertTrue(adapter.drainConnectionEvents().isEmpty())
+
+            callbacks.connectionClosed(connection, "Alice")
+            records = emptyList()
+            assertEquals(ConnectionEvent.Kind.CLOSED, adapter.drainConnectionEvents().single().kind)
+            assertTrue(adapter.drainConnectionEvents().isEmpty())
+            // 已确认关闭的连接不能因后续陈旧采样重新获得身份。
+            records = listOf(Official115Connection(connection, Any(), 0, false, false))
+            assertTrue(adapter.snapshot().players.isEmpty())
+
+            val reconnected = Any()
+            callbacks.playerRegistered(reconnected, "Alice", "Alice")
+            val reconnect = adapter.drainConnectionEvents().single()
+            assertTrue(reconnect.previousName != null)
+            assertTrue(reconnect.player != joined.player)
+            records = listOf(Official115Connection(reconnected, Any(), 0, true, true, name = "Alice"))
+            assertEquals(reconnect.player, adapter.messageSnapshot()!!.recipients.single().player)
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `session id is unique per adapter and stable before loading`() {
+        val first = Official115Adapter()
+        val second = Official115Adapter()
+        try {
+            val sessionId = first.report().sessionId
+            // 未加载的适配器也要有稳定且互不相同的会话标识。
+            assertEquals(EnginePhase.ABSENT, first.report().phase)
+            assertEquals(sessionId, first.report().sessionId)
+            assertEquals(sessionId, first.snapshot().sessionId)
+            assertTrue(sessionId.value.startsWith("official-115-"))
+            assertTrue(sessionId.value != "official-115")
+            assertTrue(sessionId != second.report().sessionId)
+            assertTrue(sessionId != second.snapshot().sessionId)
+        } finally {
+            first.destroy()
+            second.destroy()
+        }
+    }
+
+    @Test
+    fun `connection reference from a previous adapter is rejected after room rebuild`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        fun newAdapter() = Official115Adapter(dir) { _, _ ->
+            object : Official115Engine {
+                private var hosting = false
+                override val lobbyOpen get() = hosting
+                override fun start() {}
+                override fun openLobby(): Boolean { hosting = true; return true }
+                override fun connections() = listOf(Official115Connection(Any(), null, 0, true, true, name = "Alice"))
+                override fun close() { hosting = false }
+            }
+        }
+        val previous = newAdapter()
+        val reference = try {
+            assertEquals(OperationResult.Accepted, previous.load())
+            assertEquals(OperationResult.Accepted, previous.openLobby())
+            previous.messageSnapshot()!!.recipients.single()
+        } finally {
+            previous.destroy()
+        }
+        // 关房重建（新适配器）后，旧会话的连接引用仍然必须被拒绝。
+        val rebuilt = newAdapter()
+        try {
+            assertEquals(OperationResult.Accepted, rebuilt.load())
+            assertEquals(OperationResult.Accepted, rebuilt.openLobby())
+            assertEquals(
+                ChatSendResult.Rejected(ChatSendFailure.STALE_TARGET),
+                rebuilt.sendMessage(reference, ChatFrame("old room")),
+            )
+        } finally {
+            rebuilt.destroy()
+        }
+    }
+
+    @Test
+    fun `listen port outside the valid range is rejected before loading`() {
+        assertThrows(IllegalArgumentException::class.java) { Official115Adapter(listenPort = 0) }
+        assertThrows(IllegalArgumentException::class.java) { Official115Adapter(listenPort = -1) }
+        assertThrows(IllegalArgumentException::class.java) { Official115Adapter(listenPort = 65536) }
+        // 合法边界与常用值都可以构造；不加载即不触碰真实引擎。
+        assertEquals(OperationResult.Accepted, Official115Adapter(listenPort = 1).destroy())
+        assertEquals(OperationResult.Accepted, Official115Adapter(listenPort = 5124).destroy())
+        assertEquals(OperationResult.Accepted, Official115Adapter(listenPort = 65535).destroy())
+    }
+
+    @Test
+    fun `return waits for official completion advances generation and preserves connections`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        var matching = false
+        var complete = false
+        var requests = 0
+        var requestedDelay: Int? = null
+        val connection = Any()
+        val adapter = Official115Adapter(dir) { _, _ -> object : Official115Engine {
+            private var hosting = false
+            override val lobbyOpen get() = hosting
+            override val inMatch get() = matching
+            override fun start() {}
+            override fun openLobby(): Boolean { hosting = true; return true }
+            override fun startMatch(): Boolean { matching = true; return true }
+            override fun returnToLobby(delaySeconds: Int): Boolean { requests++; requestedDelay = delaySeconds; return true }
+            override fun pollReturnToLobby(): Boolean { if (complete) matching = false; return complete }
+            // 适配器只在官方 assignController 返回 true 时提交控制者，桩必须实现这段真实语义。
+            override fun assignController(connection: Any?): Boolean = connection != null
+            override fun connections() = listOf(Official115Connection(connection, Any(), 0, true, true))
+            override fun close() { hosting = false }
+        } }
+        try {
+            adapter.load(); adapter.openLobby()
+            val controller = adapter.snapshot().players.single().id
+            adapter.assignController(RoomControllerAssignment(controller, adapter.report().generation))
+            adapter.startMatchAsController(ControllerStartRequest(controller, adapter.report().generation))
+            val inGame = adapter.report().generation
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT), adapter.returnToLobby(-1))
+            assertEquals(OperationResult.Accepted, adapter.returnToLobby(5))
+            assertEquals(OperationResult.Accepted, adapter.returnToLobby(5))
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), adapter.returnToLobby(0))
+            assertEquals(1, requests)
+            assertEquals(5, requestedDelay)
+            adapter.pollLifecycle()
+            assertEquals(EnginePhase.IN_MATCH, adapter.report().phase)
+            assertEquals(inGame, adapter.report().generation)
+            complete = true
+            adapter.pollLifecycle()
+            assertEquals(EnginePhase.LOBBY, adapter.report().phase)
+            assertEquals(inGame.value + 1, adapter.report().generation.value)
+            val lobby = adapter.snapshot()
+            assertEquals(1, lobby.players.size)
+            assertEquals(lobby.generation, lobby.players.single().generation)
+            adapter.pollLifecycle()
+            assertEquals(lobby.generation, adapter.report().generation)
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `match participants survive reconnect and player replacement while connection targets expire`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        var matching = false
+        var records = listOf(
+            Official115Connection(Any(), Any(), 0, true, true, name = "Alice", teamIndex = 0),
+            Official115Connection(Any(), Any(), 1, true, true, name = "Bob", teamIndex = 1),
+        )
+        val adapter = Official115Adapter(dir) { _, _ ->
+            object : Official115Engine {
+                private var hosting = false
+                override val lobbyOpen get() = hosting
+                override val inMatch get() = matching
+                override val matchRules get() = tserver.game.MatchRules(false)
+                override fun start() {}
+                override fun openLobby(): Boolean { hosting = true; return true }
+                override fun startMatch(): Boolean { matching = true; return true }
+                // 真实引擎在连接仍在线时返回 true；桩不实现就成了默认 false，控制者永远设不上。
+                override fun assignController(connection: Any?): Boolean = connection != null
+                override fun connections() = records
+                override fun close() { hosting = false; matching = false }
+            }
+        }
+        try {
+            assertEquals(OperationResult.Accepted, adapter.load())
+            assertEquals(OperationResult.Accepted, adapter.openLobby())
+            val controller = adapter.snapshot().players.first().id
+            adapter.assignController(RoomControllerAssignment(controller, adapter.report().generation))
+            assertEquals(OperationResult.Accepted, adapter.startMatchAsController(ControllerStartRequest(controller, adapter.report().generation)))
+            records = records.map { it.copy(matchState = tserver.game.PlayerMatchState(false, false, false, sampledTick = 0)) }
+            val initial = adapter.snapshot()
+            val targets = adapter.messageSnapshot()!!.recipients
+            val participants = initial.participants.associate { it.slot to it.participantId }
+            assertTrue(participants.values.all { it != null })
+            records = records.map { it.copy(connected = false, remoteHuman = false) }
+            assertEquals(2, adapter.snapshot().participants.size)
+            repeat(3) { attempt ->
+                // quick resync 会重建两个 Player，只有 Bob 重连；Alice 保持离线。
+                records = records.map { it.copy(
+                    connection = Any(), player = Any(), connected = it.slot == 1, remoteHuman = it.slot == 1,
+                    matchState = tserver.game.PlayerMatchState(false, false, it.slot == 0,
+                        surrendered = it.slot == 0, sampledTick = (attempt + 1) * 10L),
+                ) }
+                val reloaded = adapter.snapshot()
+                assertEquals(2, reloaded.participants.size)
+                assertEquals(participants, reloaded.participants.associate { it.slot to it.participantId })
+                assertTrue(reloaded.players.single().id != initial.players.single { it.slot == 1 }.id)
+                assertEquals(participants[1], reloaded.players.single().participantId)
+                assertEquals(false, reloaded.participants.single { it.slot == 0 }.connected)
+                assertTrue(reloaded.participants.single { it.slot == 0 }.matchState!!.wipedOut)
+                assertEquals(tserver.game.MatchRules(false), reloaded.matchRules)
+                targets.forEach { target -> assertEquals(ChatSendResult.Rejected(ChatSendFailure.STALE_TARGET), adapter.sendMessage(target, ChatFrame("old"))) }
+            }
+            records = records.map { it.copy(connected = true, remoteHuman = true) }
+            val restoredHost = adapter.snapshot()
+            assertEquals(restoredHost.players.single { it.slot == 0 }.id, restoredHost.controller)
+        } finally { adapter.destroy() }
+    }
+
     @Test
     fun `member management captures targets checks controller and rejects moved or reconnected targets`(@TempDir dir: Path) {
         prepareDirectory(dir)
@@ -474,6 +1091,7 @@ class Official115AdapterTest {
     fun `snapshot maps sampled roster fields and retires disconnected identities`(@TempDir dir: Path) {
         prepareDirectory(dir)
         var records: List<Official115Connection> = emptyList()
+        lateinit var callbacks: Official115CallbackSink
         val adapter = Official115Adapter(dir) { _, _ ->
             object : Official115Engine {
                 private var hosting = false
@@ -483,6 +1101,7 @@ class Official115AdapterTest {
                     hosting = true
                     return true
                 }
+                override fun installCallbacks(sink: Official115CallbackSink) { callbacks = sink }
                 override fun connections(): List<Official115Connection> = records
                 override fun close() { hosting = false }
             }
@@ -508,10 +1127,15 @@ class Official115AdapterTest {
         assertEquals(LobbyTeam.Auto, bob.team)
         assertNull(bob.pingMillis)
 
-        // 断开即退役身份；重连是一个新身份，序号继续递增而不是复用。
+        // 采样缺失只是待对账，不销毁身份；官方关闭事实才退役当前连接。
         records = emptyList()
         assertTrue(adapter.snapshot().players.isEmpty())
-        records = listOf(Official115Connection(first, null, 1, true, true, name = "Alice"))
+        callbacks.playerRegistered(first, "Alice", null)
+        assertEquals(alice.id, adapter.drainConnectionEvents().single().player)
+        callbacks.connectionClosed(first, "Alice")
+        assertEquals(ConnectionEvent.Kind.CLOSED, adapter.drainConnectionEvents().single().kind)
+        // 已关闭连接对象不能被晚到的名册复活；重连使用新的官方连接实例。
+        records = listOf(Official115Connection(Any(), null, 1, true, true, name = "Alice"))
         val reconnected = adapter.snapshot().players.single()
         assertEquals(PlayerId("official-115-3"), reconnected.id)
         assertEquals(3L, reconnected.joinSequence)
@@ -565,6 +1189,7 @@ class Official115AdapterTest {
                     return true
                 }
                 override fun connections(): List<Official115Connection> = records
+                override fun assignController(connection: Any?): Boolean = connection != null
                 override fun addAi(): Boolean {
                     records = records + Official115Connection(
                         Any(), null, 1, true, false, name = "AI - Hard", teamIndex = 1, pingMillis = -1, ai = true,
@@ -618,6 +1243,7 @@ class Official115AdapterTest {
                 }
                 override fun connections(): List<Official115Connection> =
                     listOf(Official115Connection(human, null, 0, true, true, name = "Alice"))
+                override fun assignController(connection: Any?): Boolean = connection != null
                 override fun startMatch(): Boolean = true
                 override fun close() { hosting = false }
             }
@@ -668,6 +1294,7 @@ class Official115AdapterTest {
                 }
                 override fun connections(): List<Official115Connection> =
                     listOf(Official115Connection(human, null, 0, true, true, name = "Alice"))
+                override fun assignController(connection: Any?): Boolean = connection != null
                 override fun applyRoomRules(rules: Map<String, String>): Boolean {
                     applied += rules
                     return true
@@ -783,70 +1410,45 @@ class Official115AdapterTest {
     }
 
     @Test
-    fun `session id is unique per adapter and stable before loading`() {
-        val first = Official115Adapter()
-        val second = Official115Adapter()
-        try {
-            val sessionId = first.report().sessionId
-            // 未加载的适配器也要有稳定且互不相同的会话标识。
-            assertEquals(EnginePhase.ABSENT, first.report().phase)
-            assertEquals(sessionId, first.report().sessionId)
-            assertEquals(sessionId, first.snapshot().sessionId)
-            assertTrue(sessionId.value.startsWith("official-115-"))
-            assertTrue(sessionId.value != "official-115")
-            assertTrue(sessionId != second.report().sessionId)
-            assertTrue(sessionId != second.snapshot().sessionId)
-        } finally {
-            first.destroy()
-            second.destroy()
-        }
-    }
-
-    @Test
-    fun `connection reference from a previous adapter is rejected after room rebuild`(@TempDir dir: Path) {
+    fun `return announcement management defaults off and bridges to one official call`(@TempDir dir: Path) {
         prepareDirectory(dir)
-        fun newAdapter() = Official115Adapter(dir) { _, _ ->
+        var matching = false
+        var requests = 0
+        val managedChanges = mutableListOf<Boolean>()
+        val human = Any()
+        val adapter = Official115Adapter(dir) { _, _ ->
             object : Official115Engine {
                 private var hosting = false
                 override val lobbyOpen get() = hosting
+                override val inMatch get() = matching
                 override fun start() {}
                 override fun openLobby(): Boolean { hosting = true; return true }
-                override fun connections() = listOf(Official115Connection(Any(), null, 0, true, true, name = "Alice"))
+                override fun startMatch(): Boolean { matching = true; return true }
+                override fun returnToLobby(delaySeconds: Int): Boolean { requests++; return true }
+                override fun assignController(connection: Any?): Boolean = connection != null
+                override fun setReturnAnnouncementsManaged(enabled: Boolean) { managedChanges += enabled }
+                override fun connections() = listOf(Official115Connection(human, Any(), 0, true, true))
                 override fun close() { hosting = false }
             }
         }
-        val previous = newAdapter()
-        val reference = try {
-            assertEquals(OperationResult.Accepted, previous.load())
-            assertEquals(OperationResult.Accepted, previous.openLobby())
-            previous.messageSnapshot()!!.recipients.single()
-        } finally {
-            previous.destroy()
-        }
-        // 关房重建（新适配器）后，旧会话的连接引用仍然必须被拒绝。
-        val rebuilt = newAdapter()
         try {
-            assertEquals(OperationResult.Accepted, rebuilt.load())
-            assertEquals(OperationResult.Accepted, rebuilt.openLobby())
-            assertEquals(
-                ChatSendResult.Rejected(ChatSendFailure.STALE_TARGET),
-                rebuilt.sendMessage(reference, ChatFrame("old room")),
-            )
+            assertEquals(OperationResult.Accepted, adapter.load())
+            // 默认 false：加载时也把原版通知的透传状态交给引擎。
+            assertEquals(listOf(false), managedChanges)
+            adapter.setReturnAnnouncementsManaged(true)
+            assertEquals(listOf(false, true), managedChanges)
+            assertEquals(OperationResult.Accepted, adapter.openLobby())
+            val controller = adapter.snapshot().players.single().id
+            adapter.assignController(RoomControllerAssignment(controller, adapter.report().generation))
+            adapter.startMatchAsController(ControllerStartRequest(controller, adapter.report().generation))
+            assertEquals(OperationResult.Accepted, adapter.returnToLobby(3))
+            assertEquals(OperationResult.Accepted, adapter.returnToLobby(3))
+            // 重复返厅请求不能重复调用官方 d(float)。
+            assertEquals(1, requests)
+            adapter.setReturnAnnouncementsManaged(false)
+            assertEquals(listOf(false, true, false), managedChanges)
         } finally {
-            rebuilt.destroy()
+            adapter.destroy()
         }
     }
-
-    @Test
-    fun `listen port outside the valid range is rejected before loading`() {
-        assertThrows(IllegalArgumentException::class.java) { Official115Adapter(listenPort = 0) }
-        assertThrows(IllegalArgumentException::class.java) { Official115Adapter(listenPort = -1) }
-        assertThrows(IllegalArgumentException::class.java) { Official115Adapter(listenPort = 65536) }
-        // 合法边界与常用值都可以构造；不加载即不触碰真实引擎。
-        assertEquals(OperationResult.Accepted, Official115Adapter(listenPort = 1).destroy())
-        assertEquals(OperationResult.Accepted, Official115Adapter(listenPort = 5124).destroy())
-        assertEquals(OperationResult.Accepted, Official115Adapter(listenPort = 65535).destroy())
-    }
-
-
 }
