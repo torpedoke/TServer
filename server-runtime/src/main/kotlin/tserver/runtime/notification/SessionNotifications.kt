@@ -1,0 +1,447 @@
+package tserver.runtime.notification
+
+import tserver.api.MessageScope
+import tserver.api.MessageTarget
+import tserver.api.PluginEvents
+import tserver.api.PluginMessages
+import tserver.api.Registration
+import tserver.api.ResultParticipant
+import tserver.api.RoomEvent
+import tserver.api.RoomEventListener
+import tserver.api.RoomMember
+import tserver.api.RoomEventOrigin
+import tserver.api.RoomPhase
+import tserver.game.ConnectionEvent
+import tserver.game.EnginePhase
+import tserver.game.LobbyTeam
+import tserver.game.MatchGeneration
+import tserver.game.MatchSnapshot
+import tserver.game.MessageConnectionRef
+import tserver.game.PlayerView
+import tserver.runtime.GameSession
+import tserver.runtime.MatchEvent
+import tserver.runtime.MatchParticipant
+import tserver.runtime.MatchResultSource
+import tserver.runtime.SessionEndOperation
+import tserver.runtime.SessionEndState
+import tserver.runtime.SessionEndTarget
+import tserver.runtime.message.MessageGrants
+import tserver.runtime.message.MessageSender
+import tserver.runtime.message.PluginMessageBridge
+import tserver.runtime.message.SessionMessages
+import tserver.runtime.plugin.rethrowFatalPluginError
+import java.util.Collections
+import java.util.LinkedHashMap
+import java.util.LinkedHashSet
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.logging.Level
+import java.util.logging.Logger
+
+/**
+ * 每会话一个实例的只读事实发布器。由 launcher 在 `pollMatchEvents` 之后、会话线程上调用
+ * [observe]；它只把已确认的事实转换成不可变 [RoomEvent]，不生成文案、不触发返厅、不推断胜负。
+ *
+ * 收件人事实取自已认证的消息接收快照：AI、离线参赛缓存和稳定连接都不会被当成新加入。
+ * 订阅注册、订阅撤销与回调都在宿主构造线程执行；事件本身是多轮去重的，不提供历史回放。
+ */
+class SessionNotifications(
+    private val session: GameSession,
+    private val messages: SessionMessages,
+    private val maxSubscriptions: Int = DEFAULT_MAX_SUBSCRIPTIONS,
+) : AutoCloseable {
+    private class Subscription(val owner: String, val listener: RoomEventListener, val active: () -> Boolean) {
+        @Volatile var closed = false
+    }
+
+    private data class Connected(val ref: MessageConnectionRef, val member: RoomMember)
+
+    private val logger = Logger.getLogger(SessionNotifications::class.java.name)
+    private val ownerThread = Thread.currentThread()
+    private val lock = Any()
+    private val subscriptions = LinkedHashSet<Subscription>()
+    private val services = LinkedHashSet<PluginServices>()
+    private val closed = AtomicBoolean(false)
+
+    /** 最近一次 observe 的宿主上下文；插件消息只能声明与之相同的阶段作用域。 */
+    @Volatile
+    private var currentScope: MessageScope? = null
+
+    private var observedSessionId: String? = null
+    private var observedInstanceId: String? = null
+    private var observedGeneration: MatchGeneration? = null
+    private val online = LinkedHashMap<String, Connected>()
+    private val missedSamples = HashMap<String, Int>()
+    private val pendingRegistrations = LinkedHashMap<String, ConnectionEvent>()
+    private val callbackClosed = LinkedHashSet<String>()
+    private var matchNumber = 0L
+    private var startedGeneration: MatchGeneration? = null
+    private val finishedGenerations = LinkedHashSet<Long>()
+    private val returnStarted = LinkedHashSet<Long>()
+    private val returnedToLobby = LinkedHashSet<Long>()
+    private val returnFailed = LinkedHashSet<Long>()
+
+    init {
+        // 宿主在会话线程构造本服务；若当前已处于战役室或对局，先把这次上下文绑定为
+        // 插件消息的初始作用域，避免插件在 onEnable 中发送时被误判为未就绪。
+        currentScope = initialScope()
+    }
+
+    private fun initialScope(): MessageScope? = try {
+        val room = session.messageSnapshot()
+        val report = session.report()
+        if (room == null || room.sessionId != report.sessionId) null
+        else when (room.phase) {
+            EnginePhase.LOBBY -> MessageScope(room.sessionId.value, room.instanceId,
+                room.generation.value, RoomPhase.LOBBY)
+            EnginePhase.IN_MATCH -> MessageScope(room.sessionId.value, room.instanceId,
+                room.generation.value, RoomPhase.IN_MATCH)
+            else -> null
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    /**
+     * 发布本轮新增事实。[matchEvents] 只消费当前会话与代次的 [MatchEvent.Finished]，
+     * 相同事实不会在后续轮次或后续对局重播。[lifecycle] 默认取当前结束操作状态。
+     */
+    fun observe(
+        snapshot: MatchSnapshot,
+        matchEvents: List<MatchEvent>,
+        lifecycle: SessionEndOperation? = session.lifecycleStatus(),
+    ) {
+        check(Thread.currentThread() === ownerThread) { "房间事件必须在宿主线程观察" }
+        if (closed.get()) return
+        val declared = Collections.unmodifiableList(ArrayList(matchEvents))
+        val report = try { session.report() } catch (error: Exception) {
+            logger.log(Level.WARNING, "读取会话阶段失败，跳过本轮通知", error); return
+        }
+        if (report.sessionId.value != snapshot.sessionId.value ||
+            report.generation != snapshot.generation
+        ) return
+        val room = try { session.messageSnapshot() } catch (error: Exception) {
+            logger.log(Level.WARNING, "读取消息接收快照失败，跳过本轮通知", error); return
+        } ?: run { currentScope = null; return }
+        if (room.sessionId != snapshot.sessionId || room.generation != snapshot.generation) return
+        val scope = when (room.phase) {
+            EnginePhase.LOBBY -> MessageScope(snapshot.sessionId.value, room.instanceId,
+                snapshot.generation.value, RoomPhase.LOBBY)
+            EnginePhase.IN_MATCH -> MessageScope(snapshot.sessionId.value, room.instanceId,
+                snapshot.generation.value, RoomPhase.IN_MATCH)
+            else -> null
+        } ?: run { currentScope = null; return }
+        currentScope = scope
+
+        if (observedSessionId != scope.sessionId) {
+            observedSessionId = scope.sessionId
+            observedInstanceId = null
+            matchNumber = 0L
+            startedGeneration = null
+            finishedGenerations.clear()
+            returnStarted.clear()
+            returnedToLobby.clear()
+            returnFailed.clear()
+        }
+        // 适配器实例变化说明消息连接引用整体换代，旧连接不再在线。
+        if (observedInstanceId != scope.instanceId) {
+            observedInstanceId = scope.instanceId
+            online.clear()
+            pendingRegistrations.clear()
+            missedSamples.clear()
+            callbackClosed.clear()
+        }
+        if (observedGeneration != snapshot.generation) {
+            observedGeneration = snapshot.generation
+            // 旧代次未完成资料补全的注册不得在新阶段重放；在线连接身份仍跨代次保留。
+            pendingRegistrations.clear()
+        }
+
+        val pending = ArrayList<RoomEvent>()
+        observeConnections(snapshot, room.recipients, scope, pending)
+        if (scope.phase == RoomPhase.IN_MATCH && startedGeneration != snapshot.generation) {
+            startedGeneration = snapshot.generation
+            matchNumber += 1
+            pending += RoomEvent.MatchStarted(scope, matchNumber)
+        }
+        declared.forEach { event ->
+            if (event is MatchEvent.Finished) observeFinished(event, snapshot, scope, pending)
+        }
+        lifecycle?.let { observeLifecycle(it, snapshot, scope, pending) }
+        if (pending.isNotEmpty()) dispatch(pending)
+    }
+
+    private fun observeConnections(
+        snapshot: MatchSnapshot,
+        recipients: List<MessageConnectionRef>,
+        scope: MessageScope,
+        pending: MutableList<RoomEvent>,
+    ) {
+        val real = recipients
+            .filter { it.sessionId.value == scope.sessionId && it.instanceId == scope.instanceId }
+            .distinct()
+            .associateBy(::connectionKey)
+        // 新加入只认接收快照与在线真人名册的交集；观战真人同样是被认证的在线连接。
+        val resolved = real.mapNotNull { (key, ref) ->
+            val player = snapshot.players.firstOrNull {
+                it.id == ref.player && it.generation == snapshot.generation && it.connected && it.remoteHuman
+            } ?: return@mapNotNull null
+            key to Connected(ref, member(ref, player, snapshot))
+        }.toMap()
+        val connectionEvents = session.drainConnectionEvents()
+        // 保持同一批官方事实的顺序；成员资料只从本轮快照补全。
+        connectionEvents.forEach { fact ->
+            if (fact.sessionId != snapshot.sessionId || fact.instanceId != scope.instanceId ||
+                fact.generationAtCallback != snapshot.generation
+            ) return@forEach
+            val key = "${fact.sessionId.value}\u0000${fact.instanceId}\u0000${fact.player.value}"
+            when (fact.kind) {
+                ConnectionEvent.Kind.REGISTERED -> {
+                    if (key !in online && key !in callbackClosed) {
+                        resolved[key]?.let { current ->
+                            online[key] = current
+                            pending += RoomEvent.PlayerJoined(scope, current.member, RoomEventOrigin.OFFICIAL_CALLBACK,
+                                reconnected = fact.previousName != null)
+                        } ?: run { pendingRegistrations[key] = fact }
+                    }
+                    missedSamples.remove(key)
+                }
+                ConnectionEvent.Kind.CLOSED -> {
+                    callbackClosed += key
+                    while (callbackClosed.size > MAX_REMEMBERED * 16) callbackClosed.remove(callbackClosed.first())
+                    pendingRegistrations.remove(key)
+                    online.remove(key)?.let { previous ->
+                        pending += RoomEvent.PlayerLeft(scope, previous.member, RoomEventOrigin.OFFICIAL_CALLBACK)
+                    }
+                    missedSamples.remove(key)
+                }
+            }
+        }
+        resolved.filterKeys { it !in online && it !in callbackClosed }.forEach { (key, connected) ->
+            online[key] = connected
+            val registered = pendingRegistrations.remove(key)
+                ?.takeIf { it.generationAtCallback == snapshot.generation }
+            pending += RoomEvent.PlayerJoined(scope, connected.member,
+                if (registered == null) RoomEventOrigin.SNAPSHOT_DIFF else RoomEventOrigin.OFFICIAL_CALLBACK,
+                reconnected = registered?.previousName != null)
+        }
+        online.keys.forEach { key ->
+            if (key in real.keys) missedSamples.remove(key)
+            else missedSamples[key] = (missedSamples[key] ?: 0) + 1
+        }
+        // 只有连续成功采样缺失才对账；单次 p/player 抖动不产生离开，采样异常不走这里。
+        missedSamples.filterValues { it >= RECONCILE_AFTER_SAMPLES }.keys.forEach { key ->
+            online.remove(key)?.let { previous ->
+                pending += RoomEvent.PlayerLeft(scope, previous.member, RoomEventOrigin.RECONCILED_SNAPSHOT)
+            }
+            missedSamples.remove(key)
+        }
+    }
+
+    /** 只转发当前会话、当前代次的整局结果；同一代次最多一次，旧代次事件永久忽略。 */
+    private fun observeFinished(
+        event: MatchEvent.Finished,
+        snapshot: MatchSnapshot,
+        scope: MessageScope,
+        pending: MutableList<RoomEvent>,
+    ) {
+        if (scope.phase != RoomPhase.IN_MATCH) return
+        if (event.context.sessionId.value != scope.sessionId ||
+            event.context.generation != snapshot.generation
+        ) return
+        if (!remember(finishedGenerations, snapshot.generation.value)) return
+        val result = event.result
+        val number = if (startedGeneration == snapshot.generation) matchNumber else matchNumber.coerceAtLeast(1L)
+        pending += RoomEvent.MatchFinished(
+            scope = scope,
+            number = number,
+            source = when (result.source) {
+                MatchResultSource.OFFICIAL_VICTORY_ANNOUNCEMENT -> tserver.api.RoomResultSource.OFFICIAL_VICTORY_ANNOUNCEMENT
+                MatchResultSource.INFERRED_STANDARD_ELIMINATION -> tserver.api.RoomResultSource.INFERRED_STANDARD_ELIMINATION
+            },
+            winners = immutableParticipants(result.winners),
+            losers = immutableParticipants(result.losers),
+        )
+    }
+
+    private fun observeLifecycle(
+        lifecycle: SessionEndOperation,
+        snapshot: MatchSnapshot,
+        scope: MessageScope,
+        pending: MutableList<RoomEvent>,
+    ) {
+        // 关房不是返厅：CLOSE 的进行中/失败不能伪装成返厅倒计时或返厅失败。
+        if (lifecycle.request.target != SessionEndTarget.RETURN_TO_LOBBY) return
+        if (lifecycle.request.sessionId.value != scope.sessionId) return
+        val id = lifecycle.id
+        when (lifecycle.state) {
+            // 只有仍停留在本次返厅请求的对局上下文才算倒计时，过期上下文不再发布。
+            SessionEndState.PENDING -> if (scope.phase == RoomPhase.IN_MATCH &&
+                scope.generation == lifecycle.request.generation.value &&
+                remember(returnStarted, id)
+            ) {
+                pending += RoomEvent.ReturnStarted(scope, id, lifecycle.request.returnDelaySeconds)
+            }
+            // 只有确认已回到新代次 LOBBY 才算完成；即时完成时本轮不会补发倒计时事件。
+            SessionEndState.COMPLETED -> if (scope.phase == RoomPhase.LOBBY &&
+                snapshot.generation.value > lifecycle.request.generation.value &&
+                remember(returnedToLobby, id)
+            ) {
+                pending += RoomEvent.ReturnedToLobby(scope, id)
+            }
+            SessionEndState.FAILED -> if (remember(returnFailed, id)) {
+                val reason = when (lifecycle.failure) {
+                    tserver.runtime.SessionEndFailure.REJECTED -> tserver.api.RoomReturnFailure.REJECTED
+                    tserver.runtime.SessionEndFailure.TIMED_OUT -> tserver.api.RoomReturnFailure.TIMED_OUT
+                    tserver.runtime.SessionEndFailure.CONTEXT_CHANGED -> tserver.api.RoomReturnFailure.CONTEXT_CHANGED
+                    tserver.runtime.SessionEndFailure.EXECUTION_FAILED -> tserver.api.RoomReturnFailure.EXECUTION_FAILED
+                    null -> tserver.api.RoomReturnFailure.UNKNOWN
+                }
+                pending += RoomEvent.ReturnFailed(scope, id, reason)
+            }
+        }
+    }
+
+    private fun member(target: MessageConnectionRef, player: PlayerView, snapshot: MatchSnapshot): RoomMember =
+        RoomMember(
+            target = MessageTarget(target.sessionId.value, target.instanceId, target.player.value),
+            name = player.name.orEmpty(),
+            slot = player.slot,
+            team = (player.team as? LobbyTeam.Fixed)?.index,
+            controller = snapshot.controller == player.id,
+        )
+
+    private fun connectionKey(ref: MessageConnectionRef): String =
+        "${ref.sessionId.value}\u0000${ref.instanceId}\u0000${ref.player.value}"
+
+    private fun immutableParticipants(participants: List<MatchParticipant>): List<ResultParticipant> =
+        Collections.unmodifiableList(participants.map {
+            ResultParticipant(
+                participantId = it.id.value,
+                name = it.name.orEmpty(),
+                slot = it.slot,
+                team = (it.team as? LobbyTeam.Fixed)?.index,
+            )
+        })
+
+    /** 有界去重集合；返回 true 表示首次记录。 */
+    private fun remember(seen: LinkedHashSet<Long>, value: Long): Boolean {
+        if (!seen.add(value)) return false
+        while (seen.size > MAX_REMEMBERED) seen.remove(seen.first())
+        return true
+    }
+
+    /** 宿主线程串行回调；单个监听器异常不能阻止其他插件，事件值在分发前已不可变。 */
+    private fun dispatch(events: List<RoomEvent>) {
+        val recipients = synchronized(lock) { subscriptions.toList() }
+        if (recipients.isEmpty()) return
+        events.forEach { event ->
+            recipients.forEach { subscription ->
+                if (subscription.closed) return@forEach
+                if (!isActive(subscription)) return@forEach
+                try {
+                    subscription.listener.onEvent(event)
+                } catch (error: Throwable) {
+                    rethrowFatalPluginError(error)
+                    logger.log(Level.WARNING, "插件事件监听异常：${subscription.owner}", error)
+                }
+            }
+        }
+    }
+
+    private fun isActive(subscription: Subscription): Boolean = try {
+        subscription.active()
+    } catch (_: Exception) {
+        false
+    }
+
+    /** 由 [PluginServices] 转发；注册必须在宿主线程，容量有界，关闭后不再接收。 */
+    private fun subscribe(owner: String, listener: RoomEventListener, active: () -> Boolean): Registration {
+        check(Thread.currentThread() === ownerThread) { "事件订阅必须在宿主线程执行" }
+        check(active()) { "插件已停用" }
+        val subscription = Subscription(owner, listener, active)
+        synchronized(lock) {
+            check(!closed.get()) { "通知服务已关闭" }
+            check(subscriptions.size < maxSubscriptions) { "事件订阅数已达上限" }
+            subscriptions += subscription
+        }
+        return Registration {
+            subscription.closed = true
+            synchronized(lock) { subscriptions.remove(subscription) }
+        }
+    }
+
+    private fun revokeOwner(owner: String) {
+        synchronized(lock) {
+            subscriptions.filter { it.owner == owner }.forEach { it.closed = true }
+            subscriptions.removeAll { it.owner == owner }
+        }
+    }
+
+    /**
+     * 供 [tserver.runtime.plugin.PluginHost] 按 owner 借出消息与事件能力；关闭时撤销该插件
+     * 的全部订阅并关闭 sender，排队中及尚未完成的分段随之失效。
+     */
+    internal fun pluginServices(owner: String, grants: MessageGrants, active: () -> Boolean): PluginServices {
+        require(owner.isNotBlank()) { "插件 owner 不能为空" }
+        check(!closed.get()) { "通知服务已关闭" }
+        val sender = messages.sender(owner, grants)
+        val created = PluginServices(owner, sender, grants, active)
+        synchronized(lock) {
+            if (closed.get()) {
+                sender.close()
+                error("通知服务已关闭")
+            }
+            services += created
+        }
+        return created
+    }
+
+    internal inner class PluginServices internal constructor(
+        private val owner: String,
+        private val sender: MessageSender,
+        grants: MessageGrants,
+        private val active: () -> Boolean,
+    ) : AutoCloseable {
+        private val serviceClosed = AtomicBoolean(false)
+
+        val messages: PluginMessages = PluginMessageBridge(sender, grants, ::currentScope, active)
+
+        val events: PluginEvents = object : PluginEvents {
+            override fun subscribe(listener: RoomEventListener): Registration =
+                this@SessionNotifications.subscribe(owner, listener, active)
+        }
+
+        override fun close() {
+            if (!serviceClosed.compareAndSet(false, true)) return
+            revokeOwner(owner)
+            synchronized(lock) { services.remove(this) }
+            sender.close()
+        }
+    }
+
+    /** 关闭后不再注册或分发；已提交网络的内容不会被撤回。 */
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        val open = synchronized(lock) {
+            subscriptions.forEach { it.closed = true }
+            subscriptions.clear()
+            services.toList().also { services.clear() }
+        }
+        open.forEach {
+            try { it.close() } catch (error: Exception) {
+                logger.log(Level.WARNING, "关闭插件通知能力失败", error)
+            }
+        }
+        currentScope = null
+        online.clear()
+        pendingRegistrations.clear()
+        missedSamples.clear()
+        callbackClosed.clear()
+    }
+
+    private companion object {
+        const val RECONCILE_AFTER_SAMPLES = 3
+        const val DEFAULT_MAX_SUBSCRIPTIONS = 64
+        const val MAX_REMEMBERED = 128
+    }
+}

@@ -4,13 +4,22 @@ import tserver.game.*
 import tserver.runtime.GameSession
 
 internal fun registerMapCommands(registry: CommandRegistry, session: GameSession) {
-    val types = CommandTypes.choices(mapOf("skirmish" to LobbyMapType.SKIRMISH, "custom" to LobbyMapType.CUSTOM))
+    val types = CommandTypes.choices(
+        mapOf("skirmish" to LobbyMapType.SKIRMISH, "custom" to LobbyMapType.CUSTOM), ignoreCase = true)
     registry.register("tserver", command("map list") {
+        domain = CommandDomain.ROOM
+        sources = setOf(CommandSourceKind.CONSOLE, CommandSourceKind.PLAYER)
+        phases = setOf(EnginePhase.LOBBY, EnginePhase.IN_MATCH)
         text = "服务端地图目录"
         description = "按类型列出服务端地图，每页 5 项"
         permission = "tserver.room.map.list"
-        val type = optional("类型", types, default = LobbyMapType.CUSTOM)
-        val page = optional("页码", CommandTypes.integer(1), default = 1)
+        examples("map list custom 2", "map list skirmish", "map list")
+        val type = optional("类型", types, default = LobbyMapType.CUSTOM,
+            purpose = "地图类型：skirmish 为官方地图，custom 为服务端自定义地图",
+            example = "custom")
+        val page = optional("页码", CommandTypes.integer(1), default = 1,
+            purpose = "目录页码，从 1 开始，每页 5 项",
+            example = "2")
         execute { context ->
             val catalog = session.lobbyCatalog()
             val scope = context.invocation.scope
@@ -32,11 +41,19 @@ internal fun registerMapCommands(registry: CommandRegistry, session: GameSession
         }
     })
     registry.register("tserver", command("map set") {
+        domain = CommandDomain.ROOM
+        sources = setOf(CommandSourceKind.CONSOLE, CommandSourceKind.PLAYER)
+        phases = setOf(EnginePhase.LOBBY)
         text = "选择服务端地图"
         description = "明确指定类型与目录内相对路径或完整标题"
         permission = "tserver.room.map.set"
-        val type = required("类型", types)
-        val map = required("地图", CommandTypes.text, remaining = true)
+        examples("map set custom \"目录内相对路径.tmx\"", "map set skirmish \"官方地图标题\"")
+        val type = required("类型", types,
+            purpose = "地图类型：skirmish 为官方地图，custom 为服务端自定义地图",
+            example = "custom")
+        val map = required("地图", CommandTypes.text, remaining = true,
+            purpose = "目录内相对路径或完整标题，含空格时用引号包住",
+            example = "\"目录内相对路径.tmx\"")
         execute { context ->
             val catalog = session.lobbyCatalog()
             val scope = context.invocation.scope

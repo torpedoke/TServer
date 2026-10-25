@@ -1,3 +1,6 @@
+import java.io.ByteArrayOutputStream
+import java.nio.charset.StandardCharsets
+
 plugins {
     id("tserver.kotlin-library")
     application
@@ -18,9 +21,36 @@ val engineDir = engineDirProperty
     .orElse(workspaceEngineDir)
     .map { layout.projectDirectory.dir(it) }
 
+val bundledPlugins = configurations.create("bundledPlugins") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+    isTransitive = false
+}
+dependencies {
+    add(bundledPlugins.name, project(":plugin-room-commands"))
+    add(bundledPlugins.name, project(":plugin-room-messages"))
+}
+
+// 每个内置插件按项目名映射到发行包内的固定文件名。
+// 不能对所有 jar 统一 rename 成一个名字，否则多插件时后一个会覆盖前一个。
+val bundledPluginFileNames = mapOf(
+    "plugin-room-commands" to "tserver-room-commands.jar",
+    "plugin-room-messages" to "tserver-room-messages.jar",
+)
+
 distributions {
     main {
         contents {
+            from(bundledPlugins) {
+                into("plugins")
+                rename { originalName ->
+                    val projectName = bundledPluginFileNames.keys.firstOrNull { key ->
+                        originalName == "$key.jar" || (originalName.startsWith("$key-") && originalName.endsWith(".jar"))
+                    }
+                    projectName?.let(bundledPluginFileNames::getValue)
+                        ?: throw GradleException("内置插件 jar 没有配置发行文件名：$originalName")
+                }
+            }
             // 官方运行资源以普通文件放进 engine/official115/，libs/ 原样保留。
             // 拷贝是文件拷贝；源码仓库不保存这些二进制，构建脚本里也不写本机路径。
             if (engineDir.isPresent) {
@@ -62,12 +92,72 @@ tasks.register("dev") {
 }
 
 // 和发行包使用同一份布局，直接生成可运行目录，不压缩。
-tasks.register<Sync>("devDistribution") {
+val devDistributionTask = tasks.register<Sync>("devDistribution") {
     group = "distribution"
     description = "Build a runnable development directory at dist/dev/tserver."
     with(distributions.named("main").get().contents)
     into(rootProject.layout.projectDirectory.dir("dist/dev/tserver"))
-    preserve { include("maps/**", "mods/**", "plugins/**") }
+    preserve { include("maps/**", "mods/**", "plugins/**", "config/**") }
+}
+
+// 优先使用 PowerShell 7；旧环境可用 TSERVER_POWERSHELL 指定 powershell.exe。
+val powerShellExecutable = providers.environmentVariable("TSERVER_POWERSHELL").orElse("pwsh.exe")
+
+// Git Bash 下 Gradle 的 native.encoding 可能仍是 GBK；按 UTF-8 解码子进程输出后再交给 Gradle 日志。
+fun Exec.captureUtf8Output() {
+    val output = ByteArrayOutputStream()
+    standardOutput = output
+    errorOutput = output
+    isIgnoreExitValue = true
+    doLast {
+        val text = String(output.toByteArray(), StandardCharsets.UTF_8).trimEnd()
+        if (text.isNotEmpty()) {
+            text.lineSequence().forEach(logger::lifecycle)
+        }
+        executionResult.get().assertNormalExitValue()
+    }
+}
+
+// 停掉旧的 TServer 后再生成并启动 dist/dev/tserver。
+// 内置 run 仍然保留为 Application 插件提供的源码运行任务。
+val stopDevTask = tasks.register<Exec>("stopDev") {
+    group = "application"
+    description = "Stop a running TServer development instance."
+    commandLine(
+        powerShellExecutable.get(),
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        rootProject.file("scripts/tserver-dev.ps1").absolutePath,
+        "-StopOnly",
+    )
+    captureUtf8Output()
+}
+
+devDistributionTask.configure { mustRunAfter(stopDevTask) }
+
+val startDevTask = tasks.register<Exec>("startDev") {
+    group = "application"
+    description = "Start the built dist/dev/tserver in a visible window."
+    commandLine(
+        powerShellExecutable.get(),
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        rootProject.file("scripts/tserver-dev.ps1").absolutePath,
+        "-StartOnly",
+    )
+    captureUtf8Output()
+}
+
+startDevTask.configure { mustRunAfter(devDistributionTask) }
+
+tasks.register("runDev") {
+    group = "application"
+    description = "Stop the old server, build dist/dev/tserver, and start it in a visible window."
+    dependsOn(stopDevTask, devDistributionTask, startDevTask)
 }
 
 tasks.named<Sync>("installDist") {

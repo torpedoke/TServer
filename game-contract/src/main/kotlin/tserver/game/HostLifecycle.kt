@@ -16,15 +16,25 @@ interface HostLifecycle {
      */
     fun openLobby(): OperationResult
 
-    /** 从战役室开始对局。当前切片不实现，调用应拒绝。 */
+    /** 从战役室开始对局；不支持的实现明确拒绝。 */
     fun startMatch(): OperationResult
 
-    /** 对局结束后回到战役室。当前切片不实现，调用应拒绝。 */
-    fun returnToLobby(): OperationResult
+    /**
+     * 请求在 delaySeconds 秒后返回战役室（0–3600）；0 表示下一次官方更新立即处理。
+     * Accepted 只表示请求被接收，完成须以 report 为准。
+     * 完成时报告 LOBBY，并推进 generation，使上局引用及排队请求失效。
+     * 不支持时明确拒绝；适配器负责官方线程调度、清理和客户端返厅。
+     */
+    fun returnToLobby(delaySeconds: Int = 0): OperationResult
+
+    /** 会话循环驱动已接收的异步结束操作；不重发请求，异常代表结果不确定。 */
+    fun pollLifecycle() {}
 
     /**
      * 断开连接并释放引擎。可以重复调用。
      * 完成后阶段为 [EnginePhase.DESTROYED]，未完成的操作必须得到明确结果。
+     * Accepted 必须表示资源已释放；Rejected 后允许重复调用继续清理。
+     * DESTROYED 本身只说明不可继续使用，不足以证明资源释放成功。
      */
     fun destroy(): OperationResult
 }

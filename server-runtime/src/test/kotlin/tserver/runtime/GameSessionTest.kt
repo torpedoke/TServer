@@ -7,6 +7,8 @@ import tserver.game.EnginePhase
 import tserver.game.LobbyAction
 import tserver.game.LobbyAssignment
 import tserver.game.LobbyRequest
+import tserver.game.LobbyPosition
+import tserver.game.LobbyTeam
 import tserver.game.RoomActor
 import tserver.game.LockstepCommand
 import tserver.game.MatchGeneration
@@ -17,6 +19,33 @@ import tserver.game.RejectReason
 import tserver.game.Submission
 
 class GameSessionTest {
+    @Test
+    fun `member operations allow self management but reject other targets stale positions and offline members`() {
+        val host = PlayerId("host")
+        val guest = PlayerId("guest")
+        val fake = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            controller = host
+            players = listOf(player(host, 0, 1), player(guest, 1, 2))
+        }
+        val session = GameSession(fake.ports())
+        fun request(actor: PlayerId, action: LobbyAction) = LobbyRequest(RoomActor.Player(actor), fake.generation, action)
+        assertEquals(OperationResult.Accepted, session.applyLobbyAction(request(guest,
+            LobbyAction.SetTeam(guest, LobbyTeam.Fixed(2), expectedSlot = 1))))
+        assertEquals(OperationResult.Accepted, session.applyLobbyAction(request(host,
+            LobbyAction.MovePlayer(guest, LobbyPosition.Slot(2), LobbyTeam.Auto, 1))))
+        assertEquals(OperationResult.Rejected(RejectReason.NOT_AUTHORIZED), session.applyLobbyAction(request(guest,
+            LobbyAction.SetTeam(host, LobbyTeam.Auto))))
+        assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), session.applyLobbyAction(request(host,
+            LobbyAction.SetTeam(guest, LobbyTeam.Auto, expectedSlot = 0))))
+        assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT), session.applyLobbyAction(request(host,
+            LobbyAction.MovePlayer(guest, LobbyPosition.Slot(2), LobbyTeam.Fixed(100)))))
+        fake.players = fake.players.map { if (it.id == guest) it.copy(connected = false) else it }
+        assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT), session.applyLobbyAction(request(host,
+            LobbyAction.SetTeam(guest, LobbyTeam.Auto))))
+        assertEquals(2, fake.lobbyActions.size)
+    }
+
     @Test
     fun `lobby and match follow the engine report`() {
         val fake = FakeGame()

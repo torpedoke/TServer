@@ -49,9 +49,39 @@ class CommandRegistry {
         }
     }
 
-    fun visible(invocation: CommandInvocation, policy: CommandPermissionPolicy): List<CommandDefinition> {
-        val snapshot = synchronized(this) { entries.toList() }
-        return snapshot.filter { it.active.get() && policy.allows(invocation, it.definition.permission) }
-            .map { it.definition }
+    /** 已声明但当前不可用的同名命令；只用于给出准确诊断，不暴露其他来源的命令。 */
+    @Synchronized
+    internal fun resolveUnavailable(
+        tokens: List<String>,
+        invocation: CommandInvocation,
+        policy: CommandPermissionPolicy,
+    ): CommandDefinition? {
+        val lowered = tokens.map { it.lowercase(Locale.ROOT) }
+        return entries.firstNotNullOfOrNull { entry ->
+            if (!entry.active.get() || !entry.definition.accepts(invocation.source) ||
+                !policy.allows(invocation, entry.definition.permission)) null
+            else entry.takeIf { candidate -> candidate.paths.any { lowered.take(it.size) == it } }
+                ?.definition?.takeUnless { it.isAvailable() }
+        }
     }
+
+    fun visible(invocation: CommandInvocation, policy: CommandPermissionPolicy): List<CommandDefinition> {
+        return visibleEntries(invocation, policy).map { it.definition }
+    }
+
+    /** 权限过滤后的注册快照；供诊断列出允许的子命令，不得用于执行。 */
+    internal fun visibleEntries(
+        invocation: CommandInvocation,
+        policy: CommandPermissionPolicy,
+    ): List<RegisteredCommand> {
+        val snapshot = synchronized(this) { entries.toList() }
+        val permitted = snapshot.filter {
+            it.active.get() &&
+                it.definition.accepts(invocation.source) &&
+                policy.allows(invocation, it.definition.permission)
+        }
+        // 可见性谓词可能读取宿主状态；过滤在锁外完成，异常由定义层收敛为不可用。
+        return permitted.filter { it.definition.isAvailable() }
+    }
+
 }

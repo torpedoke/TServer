@@ -6,6 +6,14 @@ import tserver.runtime.command.CommandScope
 
 internal data class ConsoleLine(val text: String, val scope: CommandScope?)
 
+/** 控制台标准输入不带前缀；可选兼容前缀可替换或禁用，参数原文留给统一解析器校验。 */
+internal fun consoleCommandText(text: String, prefixes: List<String> = listOf(".", "/")): String {
+    require(prefixes.all { it.isNotBlank() && it.none { c -> c.isWhitespace() || c.isISOControl() } })
+    val input = text.trimStart(' ', '\t')
+    val prefix = prefixes.sortedByDescending { it.length }.firstOrNull { input.startsWith(it) }
+    return if (prefix == null) input else input.substring(prefix.length)
+}
+
 /** 仅收集输入；stdin 在引擎子进程中继承，父进程不竞争读取。 */
 internal class ConsoleCommandInput(
     private val reader: Reader,

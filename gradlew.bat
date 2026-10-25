@@ -8,7 +8,7 @@ set APP_HOME=%DIRNAME%
 
 for %%i in ("%APP_HOME%") do set APP_HOME=%%~fi
 
-set DEFAULT_JVM_OPTS=-Dfile.encoding=UTF-8
+set DEFAULT_JVM_OPTS=-Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 -Dsun.stdout.encoding=UTF-8 -Dsun.stderr.encoding=UTF-8
 
 if defined JAVA_HOME goto findJavaFromJavaHome
 

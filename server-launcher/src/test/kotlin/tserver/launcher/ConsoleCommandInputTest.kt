@@ -9,6 +9,20 @@ import tserver.runtime.command.CommandScope
 
 class ConsoleCommandInputTest {
     @Test
+    fun `console accepts one optional prefix without rewriting arguments`() {
+        assertEquals("room", consoleCommandText(".room"))
+        assertEquals("room help ", consoleCommandText(" \t/room help "))
+        assertEquals("room open", consoleCommandText("room open"))
+        assertEquals("", consoleCommandText("."))
+        assertEquals(".room", consoleCommandText("..room"))
+        assertEquals("map set custom \"/a.tmx\"", consoleCommandText(".map set custom \"/a.tmx\""))
+        assertEquals("room help\u0007", consoleCommandText(".room help\u0007"))
+        assertEquals(".room", consoleCommandText(".room", emptyList()))
+        assertEquals("room help", consoleCommandText("!room help", listOf("!")))
+        assertEquals("room help", consoleCommandText("!!room help", listOf("!", "!!")))
+    }
+
+    @Test
     fun `bounded reader discards long lines and preserves next utf8 command and captured scope`() {
         val scope = CommandScope(SessionId("test"), MatchGeneration(1))
         val warnings = mutableListOf<String>()

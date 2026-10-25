@@ -1,0 +1,62 @@
+package tserver.api
+
+data class RoomMember(
+    val target: MessageTarget,
+    val name: String,
+    val slot: Int,
+    val team: Int?,
+    val controller: Boolean,
+)
+
+enum class RoomEventOrigin { OFFICIAL_CALLBACK, SNAPSHOT_DIFF, RECONCILED_SNAPSHOT }
+
+enum class RoomResultSource { OFFICIAL_VICTORY_ANNOUNCEMENT, INFERRED_STANDARD_ELIMINATION }
+enum class RoomReturnFailure { REJECTED, TIMED_OUT, CONTEXT_CHANGED, EXECUTION_FAILED, UNKNOWN }
+
+/** 结果参赛者可能已离线；它不是消息接收目标。 */
+data class ResultParticipant(val participantId: String, val name: String, val slot: Int, val team: Int?)
+
+/** 宿主串行发布事实，不提供官方对象；订阅注册与回调均在宿主会话线程执行。 */
+sealed interface RoomEvent {
+    val scope: MessageScope
+
+    /** 已认证的新连接；IN_MATCH 只表示局内接入，不凭昵称判断它是重连。 */
+    data class PlayerJoined(
+        override val scope: MessageScope,
+        val player: RoomMember,
+        val origin: RoomEventOrigin = RoomEventOrigin.SNAPSHOT_DIFF,
+        val reconnected: Boolean = false,
+    ) : RoomEvent
+    data class PlayerLeft(
+        override val scope: MessageScope,
+        val player: RoomMember,
+        val origin: RoomEventOrigin = RoomEventOrigin.SNAPSHOT_DIFF,
+    ) : RoomEvent
+    /** number 是本会话成功开局序号，不是内部代次。 */
+    data class MatchStarted(override val scope: MessageScope, val number: Long) : RoomEvent
+    data class MatchFinished(
+        override val scope: MessageScope,
+        val number: Long,
+        val source: RoomResultSource,
+        val winners: List<ResultParticipant>,
+        val losers: List<ResultParticipant>,
+    ) : RoomEvent
+    data class ReturnStarted(
+        override val scope: MessageScope,
+        val operationId: Long,
+        val delaySeconds: Int,
+    ) : RoomEvent
+    data class ReturnedToLobby(override val scope: MessageScope, val operationId: Long) : RoomEvent
+    data class ReturnFailed(
+        override val scope: MessageScope,
+        val operationId: Long,
+        val reason: RoomReturnFailure,
+    ) : RoomEvent
+}
+
+fun interface RoomEventListener { fun onEvent(event: RoomEvent) }
+
+interface PluginEvents {
+    /** 不回放旧事件；关闭注册、插件停用或启用失败会撤销订阅。 */
+    fun subscribe(listener: RoomEventListener): Registration
+}

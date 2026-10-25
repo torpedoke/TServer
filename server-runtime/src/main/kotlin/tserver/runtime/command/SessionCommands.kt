@@ -1,61 +1,126 @@
 package tserver.runtime.command
 
 import tserver.game.EnginePhase
+import tserver.game.MessageAppearance
+import tserver.game.MessageConnectionRef
+import tserver.runtime.message.MessageGrants
+import tserver.runtime.message.MessageLane
+import tserver.runtime.message.MessageSender
+import tserver.runtime.message.SessionMessageTransport
+import tserver.runtime.message.SessionMessages
+import java.util.logging.Logger
 import tserver.runtime.GameSession
 
 /** 每会话一个实例。submit/drain 由会话编排器调用，不从网络回调查询引擎。 */
-class SessionCommands(private val session: GameSession) : AutoCloseable {
+class SessionCommands private constructor(
+    private val session: GameSession,
+    private val messages: SessionMessages,
+    private val ownsMessages: Boolean,
+) : AutoCloseable {
+    constructor(session: GameSession) : this(session, SessionMessages(SessionMessageTransport(session)), true)
+    constructor(session: GameSession, messages: SessionMessages) : this(session, messages, false)
+
+    private val replies: MessageSender = messages.sender("core-commands", MessageGrants(direct = true), MessageLane.CORE)
+    private val connectionReplies = mutableMapOf<MessageConnectionRef, MessageSender>()
     val registry = CommandRegistry()
+    private val pluginPermissions = mutableMapOf<String, tserver.api.CommandAccess>()
     private val permissions = CommandPermissionPolicy { invocation, permission ->
         when (val source = invocation.source) {
             CommandSource.Console -> true
             is CommandSource.Player -> {
                 val snapshot = session.snapshot()
-                val online = snapshot.players.any { it.id == source.id && it.remoteHuman && it.connected }
+                val online = snapshot.players.any {
+                    it.id == source.id && it.remoteHuman && it.connected && it.ai != true &&
+                        it.generation == snapshot.generation
+                }
                 online && when (permission) {
-                    "tserver.command.help", "tserver.room.view" -> true
-                    "tserver.room.map.list", "tserver.room.map.set" -> snapshot.controller == source.id
-                    else -> false
+                    "tserver.command.help", "tserver.room.view", "tserver.room.map.list",
+                    "tserver.room.players.view" -> true
+                    "tserver.room.map.set", "tserver.room.kick" -> snapshot.controller == source.id
+                    else -> when (pluginPermissions[permission]) {
+                        tserver.api.CommandAccess.EVERYONE -> true
+                        tserver.api.CommandAccess.ROOM_CONTROLLER -> snapshot.controller == source.id
+                        else -> false
+                    }
                 }
             }
         }
     }
-    private val guard = CommandExecutionGuard { invocation ->
-        val report = session.report()
-        when {
+    private val guard = object : CommandExecutionGuard {
+        override fun rejection(invocation: CommandInvocation): CommandMessage? {
+            val report = session.report()
+            return when {
             report.phase == EnginePhase.DESTROYED -> CommandMessage(CommandStatus.STALE, "服务端已关闭")
             invocation.scope == null || invocation.scope != CommandScope(report.sessionId, report.generation) ->
                 CommandMessage(CommandStatus.STALE, "会话或对局代次已过期，请重新输入")
             else -> null
+            }
+        }
+        override fun rejection(invocation: CommandInvocation, definition: CommandDefinition): CommandMessage? {
+            rejection(invocation)?.let { return it }
+            if (definition.phases.isEmpty() || session.phase() in definition.phases) return null
+            val where = definition.phases.joinToString("或") {
+                if (it == EnginePhase.IN_MATCH) "对局内" else "战役室内"
+            }
+            return CommandMessage(CommandStatus.DENIED, "${definition.name}不可用：该命令只能在${where}使用。")
         }
     }
     val dispatcher = CommandDispatcher(registry, permissions, guard, CommandRateLimit())
 
-    fun submitPlayer(input: tserver.game.PlayerTextCommand): CommandMessage = dispatcher.submit(input.text,
-        CommandInvocation(CommandSource.Player(input.player), CommandScope(input.sessionId, input.generation),
-            CommandReply { message ->
-                // 限制回执总量并按官方聊天长度分段。目标失效即停止，不转广播。
-                val lines = message.text.lineSequence().take(8).flatMap { line ->
-                    line.codePoints().toArray().toList().chunked(180).asSequence().map {
-                        String(it.toIntArray(), 0, it.size)
-                    }
-                }.take(12)
-                for (line in lines) {
-                    if (line.isNotBlank() && session.sendPrivateChat(input.player, input.generation, line)
-                            is tserver.game.OperationResult.Rejected) break
+    fun submitPlayer(input: tserver.game.PlayerTextCommand): CommandMessage {
+        // Capture the currently authenticated connection at acceptance time. A reply may cross
+        // match generations, but can never be redirected to a later reconnect.
+        val recipients = session.messageSnapshot()?.recipients.orEmpty()
+        connectionReplies.keys.filter { it !in recipients }.forEach {
+            connectionReplies.remove(it)?.takeIf { sender -> sender !== replies }?.close()
+        }
+        val target = recipients.firstOrNull { it.player == input.player }
+        val sender = target?.let { connection ->
+            connectionReplies.getOrPut(connection) {
+                try {
+                    messages.sender("core-commands:${connection.instanceId}:${connection.player.value}",
+                        MessageGrants(direct = true), MessageLane.CORE)
+                } catch (_: IllegalStateException) {
+                    // 达到全局发送者上限时使用保留的有界回执通道；不改为公开广播。
+                    replies
                 }
-            },
-        ))
+            }
+        }
+        return dispatcher.submit(input.text,
+            CommandInvocation(CommandSource.Player(input.player), CommandScope(input.sessionId, input.generation),
+                CommandReply { message -> if (target != null && sender != null) enqueueReply(sender, target, message.text) },
+            ))
+    }
+
+    /** Compatibility-constructor tests can explicitly drive the private message queue. */
+    fun flushMessages(maxFrames: Int = 24): Int = if (ownsMessages) messages.drain(maxFrames) else 0
+
+    private fun enqueueReply(sender: MessageSender, target: MessageConnectionRef, text: String) {
+        when (val submission = sender.send(target, text, MessageAppearance.ServerLabel())) {
+            is tserver.runtime.message.MessageSubmission.Rejected -> logger.warning("命令回执入队失败：${submission.reason}")
+            is tserver.runtime.message.MessageSubmission.Accepted -> submission.completion.whenComplete { report, error ->
+                if (error != null) logger.warning("命令回执发送失败：${error.javaClass.simpleName}")
+                else if (report.failure != null) logger.warning("命令回执发送失败：${report.failure}")
+            }
+        }
+    }
 
     init {
         registry.register("tserver", command("help") {
+            domain = CommandDomain.ROOM
+            sources = setOf(CommandSourceKind.CONSOLE, CommandSourceKind.PLAYER)
             text = "命令帮助"
             description = "查看当前来源可用的命令"
             aliases("帮助")
             permission = "tserver.command.help"
-            val page = optional("页码", CommandTypes.integer(1), default = 1)
+            examples("help 2", "help")
+            val page = optional("页码", CommandTypes.integer(1), default = 1,
+                purpose = "帮助页码，从 1 开始，每页 5 项",
+                example = "2")
             execute { context ->
-                val commands = registry.visible(context.invocation, permissions)
+                val commands = registry.visible(context.invocation, permissions).filter {
+                    it.phases.isEmpty() || session.phase() in it.phases
+                }
                 val pages = maxOf(1, (commands.size + 4) / 5)
                 val number = context[page]
                 if (number > pages) CommandMessage(CommandStatus.INVALID_ARGUMENT, "页码超出范围：1 到 $pages")
@@ -68,10 +133,13 @@ class SessionCommands(private val session: GameSession) : AutoCloseable {
             }
         })
         registry.register("tserver", command("status") {
+            domain = CommandDomain.ROOM
+            sources = setOf(CommandSourceKind.CONSOLE, CommandSourceKind.PLAYER)
             text = "房间状态"
             description = "查看阶段、人数和对局 tick"
             aliases("状态")
             permission = "tserver.room.view"
+            examples("status")
             execute {
                 val report = session.report()
                 val snapshot = session.snapshot()
@@ -88,10 +156,113 @@ class SessionCommands(private val session: GameSession) : AutoCloseable {
             }
         })
         registerMapCommands(registry, session)
+        registerPlayerModerationCommands(registry, session)
     }
+
+    /** 归属由加载器绑定；插件无法选择其他插件或核心的命名空间。 */
+    internal fun pluginCommands(owner: String, active: () -> Boolean): tserver.api.PluginCommands =
+        object : tserver.api.PluginCommands {
+            override fun register(command: tserver.api.PluginCommand, handler: tserver.api.PluginCommandHandler): tserver.api.Registration {
+                val spec = command
+                check(active()) { "插件已停用" }
+                require(spec.phases.isNotEmpty()) { "插件命令必须声明有效阶段" }
+                val permissionKey = "plugin:$owner:${spec.name}"
+                val definition = tserver.runtime.command.command(spec.name) {
+                    // 当前插件命令随房间存活；CONSOLE 访问只限制来源，不授予宿主能力。
+                    domain = CommandDomain.ROOM
+                    sources = when (spec.access) {
+                        tserver.api.CommandAccess.CONSOLE -> setOf(CommandSourceKind.CONSOLE)
+                        else -> setOf(CommandSourceKind.CONSOLE, CommandSourceKind.PLAYER)
+                    }
+                    description = spec.description
+                    permission = permissionKey
+                    phases = spec.phases.map {
+                        when (it) {
+                            tserver.api.RoomPhase.LOBBY -> EnginePhase.LOBBY
+                            tserver.api.RoomPhase.IN_MATCH -> EnginePhase.IN_MATCH
+                        }
+                    }.toSet()
+                    aliases(*spec.aliases.toTypedArray())
+                    if (spec.examples.isNotEmpty()) examples(*spec.examples.toTypedArray())
+                    val validation = CommandInvocation(CommandSource.Console, null, CommandReply { })
+                    val arguments = spec.arguments.associate { argument ->
+                        require(argument.optional || argument.defaultValue == null)
+                        require(argument.type == tserver.api.TextArgumentType.TEXT || argument.choices.isEmpty()) {
+                            "插件参数不能同时声明选项与类型"
+                        }
+                        val baseType = when {
+                            argument.choices.isNotEmpty() -> CommandTypes.choices(argument.choices.associateWith { it })
+                            argument.type == tserver.api.TextArgumentType.INTEGER_SECONDS -> CommandTypes.integerSeconds()
+                            else -> CommandTypes.text
+                        }
+                        val type = baseType.validatedRawText()
+                        fun validate(value: String, what: String) {
+                            require(type.parse(value, validation) is ArgumentResult.Value) {
+                                "插件参数「${argument.name}」的$what 无效"
+                            }
+                        }
+                        argument.defaultValue?.let { validate(it, "默认值") }
+                        argument.example?.let { validate(it, "示例") }
+                        argument.name to if (argument.optional) optional(argument.name, type,
+                            purpose = argument.purpose, example = argument.example ?: type.example)
+                        else required(argument.name, type,
+                            purpose = argument.purpose, example = argument.example ?: type.example)
+                    }
+                    execute { context ->
+                        check(active()) { "插件已停用" }
+                        val executionThread = Thread.currentThread()
+                        var callActive = true
+                        val call = object : tserver.api.CommandCall {
+                            override fun argument(name: String): String? = arguments[name]?.let { context[it] }
+                                ?: spec.arguments.firstOrNull { it.name == name }?.defaultValue
+                            override val room = object : tserver.api.RoomActions {
+                                override fun requestReturnToLobby(delaySeconds: Int): tserver.api.RoomReturnResult {
+                                    if (!callActive || !active() || Thread.currentThread() !== executionThread) return tserver.api.RoomReturnResult.STALE
+                                    val scope = context.invocation.scope ?: return tserver.api.RoomReturnResult.STALE
+                                    if (scope.sessionId != session.report().sessionId) return tserver.api.RoomReturnResult.STALE
+                                    val actor = when (val source = context.invocation.source) {
+                                        CommandSource.Console -> tserver.game.RoomActor.Server
+                                        is CommandSource.Player -> tserver.game.RoomActor.Player(source.id)
+                                    }
+                                    return when (val result = session.requestReturnToLobby(actor, scope.generation, delaySeconds)) {
+                                        tserver.game.OperationResult.Accepted -> tserver.api.RoomReturnResult.ACCEPTED
+                                        is tserver.game.OperationResult.Rejected -> when (result.reason) {
+                                            tserver.game.RejectReason.NOT_AUTHORIZED -> tserver.api.RoomReturnResult.NOT_ALLOWED
+                                            tserver.game.RejectReason.STALE_GENERATION -> tserver.api.RoomReturnResult.STALE
+                                            tserver.game.RejectReason.UNSUPPORTED -> tserver.api.RoomReturnResult.UNAVAILABLE
+                                            tserver.game.RejectReason.INVALID_ARGUMENT -> tserver.api.RoomReturnResult.INVALID_ARGUMENT
+                                            tserver.game.RejectReason.INVALID_STATE, tserver.game.RejectReason.DESTROYED -> tserver.api.RoomReturnResult.WRONG_PHASE
+                                            else -> tserver.api.RoomReturnResult.FAILED
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        val response = try { handler.execute(call) } finally { callActive = false }
+                        CommandMessage(when (response.status) {
+                            tserver.api.ReplyStatus.SUCCESS -> CommandStatus.SUCCESS
+                            tserver.api.ReplyStatus.ACCEPTED -> CommandStatus.ACCEPTED
+                            tserver.api.ReplyStatus.REJECTED -> CommandStatus.DENIED
+                        }, response.text)
+                    }
+                }
+                val registration = registry.register(owner, definition)
+                pluginPermissions[permissionKey] = spec.access
+                val closed = java.util.concurrent.atomic.AtomicBoolean()
+                return tserver.api.Registration {
+                    if (closed.compareAndSet(false, true)) { registration.close(); pluginPermissions.remove(permissionKey) }
+                }
+            }
+        }
 
     override fun close() {
         dispatcher.close()
         registry.unregisterOwner("tserver")
+        connectionReplies.values.filter { it !== replies }.distinct().forEach { it.close() }
+        connectionReplies.clear()
+        replies.close()
+        if (ownsMessages) messages.close()
     }
+
+    private companion object { val logger = Logger.getLogger(SessionCommands::class.java.name) }
 }

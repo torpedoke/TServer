@@ -8,7 +8,8 @@ import java.util.jar.JarFile
 
 /**
  * 官方 PC 1.15 的类加载器。官方类和 Android 兼容类由本加载器定义，
- * 其余类沿用父加载器优先的规则。本步骤只加载类，不初始化引擎，也不修改字节码。
+ * 其余类沿用父加载器优先的规则。加载时仅对已验证的返厅通知调用点做内存字节码适配，
+ * 不初始化引擎、不改磁盘 JAR。
  *
  * 使用方负责 close() 释放 JAR 文件句柄；关闭加载器不等于停止引擎线程或卸载类。
  */
@@ -16,6 +17,16 @@ internal class Official115ClassLoader private constructor(
     urls: Array<URL>,
     parent: ClassLoader,
 ) : URLClassLoader(urls, parent) {
+
+    override fun findClass(name: String): Class<*> {
+        if (name != Official115NetworkEnginePatch.TARGET) return super.findClass(name)
+        val resource = findResource(name.replace('.', '/') + ".class") ?: throw ClassNotFoundException(name)
+        // jar: URL 默认缓存的 JarFile 不归 URLClassLoader.close 管理，Windows 会因此无法替换 JAR。
+        val connection = resource.openConnection().apply { useCaches = false }
+        val original = connection.getInputStream().use { it.readBytes() }
+        val patched = Official115NetworkEnginePatch.patch(original)
+        return defineClass(name, patched, 0, patched.size)
+    }
 
     override fun loadClass(name: String, resolve: Boolean): Class<*> =
         synchronized(getClassLoadingLock(name)) {

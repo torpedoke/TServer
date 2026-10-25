@@ -2,6 +2,9 @@ package tserver.runtime
 
 import tserver.game.EnginePhase
 import tserver.game.EngineReport
+import tserver.game.ChatFrame
+import tserver.game.ChatSendFailure
+import tserver.game.ChatSendResult
 import tserver.game.GamePorts
 import tserver.game.HostLifecycle
 import tserver.game.LobbyAssignment
@@ -11,6 +14,8 @@ import tserver.game.LockstepSubmitter
 import tserver.game.MatchGeneration
 import tserver.game.MatchObservation
 import tserver.game.MatchSnapshot
+import tserver.game.MessageConnectionRef
+import tserver.game.MessageRoomSnapshot
 import tserver.game.OperationResult
 import tserver.game.PlayerId
 import tserver.game.RejectReason
@@ -24,6 +29,7 @@ import tserver.game.ControllerStartRequest
 internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, RoomControl {
     var phase: EnginePhase = EnginePhase.ABSENT
     var generation: MatchGeneration = MatchGeneration(1)
+    var lastReturnDelay: Int? = null
     var rejectOpen: Boolean = false
     var startCalls: Int = 0
     var submitCalls: Int = 0
@@ -34,10 +40,35 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
     var rejectController: Boolean = false
     val pendingStartRequests: MutableList<ControllerStartRequest> = mutableListOf()
     val pendingLobbyRequests: MutableList<LobbyRequest> = mutableListOf()
+    val pendingConnectionEvents: MutableList<tserver.game.ConnectionEvent> = mutableListOf()
     val lobbyActions: MutableList<LobbyRequest> = mutableListOf()
     val submitted: MutableList<LockstepCommand> = mutableListOf()
     val chats: MutableList<String> = mutableListOf()
     val privateChats: MutableList<Pair<PlayerId, String>> = mutableListOf()
+    val messageFrames: MutableList<Pair<MessageConnectionRef, ChatFrame>> = mutableListOf()
+    var messageInstanceId: String = "fake-instance"
+    var rejectMessageTargets: Boolean = false
+    /** 为 true 时返厅请求保持 PENDING，直到测试显式调用 completeDeferredReturn()。 */
+    var deferReturn: Boolean = false
+    var rejectReturn: Boolean = false
+    var deferDestroy: Boolean = false
+    var rejectDestroy: Boolean = false
+    override fun messageSnapshot(): MessageRoomSnapshot? {
+        if (phase != EnginePhase.LOBBY && phase != EnginePhase.IN_MATCH) return null
+        val sessionId = SessionId("fake")
+        return MessageRoomSnapshot(
+            sessionId, messageInstanceId, generation, phase,
+            players.filter { it.connected && it.remoteHuman }.map { player ->
+                MessageConnectionRef(sessionId, messageInstanceId, player.id)
+            },
+        )
+    }
+    override fun sendMessage(target: MessageConnectionRef, frame: ChatFrame): ChatSendResult {
+        val snapshot = messageSnapshot() ?: return ChatSendResult.Rejected(ChatSendFailure.NOT_READY)
+        if (rejectMessageTargets || target !in snapshot.recipients) return ChatSendResult.Rejected(ChatSendFailure.STALE_TARGET)
+        messageFrames += target to frame
+        return ChatSendResult.Submitted
+    }
     override fun sendPrivateChat(player: PlayerId, generation: MatchGeneration, text: String): OperationResult {
         if (generation != this.generation || players.none { it.id == player && it.connected }) {
             return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
@@ -77,23 +108,45 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
         return OperationResult.Accepted
     }
 
-    override fun returnToLobby(): OperationResult {
+    override fun returnToLobby(delaySeconds: Int): OperationResult {
         if (phase != EnginePhase.IN_MATCH) {
             return OperationResult.Rejected(RejectReason.INVALID_STATE)
         }
+        if (rejectReturn) return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        lastReturnDelay = delaySeconds
+        if (deferReturn) return OperationResult.Accepted
+        return completeReturn()
+    }
+
+    /** 模拟官方延迟后完成返厅：推进代次并确认新 LOBBY。 */
+    fun completeDeferredReturn(): OperationResult {
+        if (phase != EnginePhase.IN_MATCH) return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        return completeReturn()
+    }
+
+    private fun completeReturn(): OperationResult {
         generation = MatchGeneration(generation.value + 1)
         phase = EnginePhase.LOBBY
         return OperationResult.Accepted
     }
 
     override fun destroy(): OperationResult {
+        if (rejectDestroy) return OperationResult.Rejected(RejectReason.RELEASE_FAILED)
+        if (deferDestroy) return OperationResult.Accepted
+        return completeDestroy()
+    }
+
+    /** 模拟官方延迟后完成关房确认。 */
+    fun completeDeferredDestroy(): OperationResult = completeDestroy()
+
+    private fun completeDestroy(): OperationResult {
         phase = EnginePhase.DESTROYED
         return OperationResult.Accepted
     }
 
     override fun snapshot(): MatchSnapshot {
         val report = report()
-        return MatchSnapshot(report.sessionId, report.generation, report.tick, players, controller)
+        return MatchSnapshot(report.sessionId, report.generation, report.tick, players, controller = controller)
     }
 
     override fun submit(command: LockstepCommand): Submission {
@@ -128,6 +181,9 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
 
     override fun drainLobbyRequests(): List<LobbyRequest> =
         pendingLobbyRequests.toList().also { pendingLobbyRequests.clear() }
+
+    override fun drainConnectionEvents(): List<tserver.game.ConnectionEvent> =
+        pendingConnectionEvents.toList().also { pendingConnectionEvents.clear() }
 
     override fun applyLobbyAction(request: LobbyRequest): OperationResult {
         lobbyActions += request
