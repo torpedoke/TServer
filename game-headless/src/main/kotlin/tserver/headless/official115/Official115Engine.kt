@@ -590,10 +590,17 @@ internal class Official115EngineRuntime(
         return live.any { it === connection }
     }
 
-    /** 游戏线程上把官方连接表 aM 的全部现存连接登记到关房收尾器。 */
-    private fun trackLiveConnections(net: Any) = onGameThread {
-        val raw = connectionsField.get(net)
-        if (raw is Iterable<*>) for (connection in raw) connectionShutdown.track(connection)
+    /** 把官方连接表 aM 的全部现存连接登记到关房收尾器；游戏线程退出后直接读取并发队列表。 */
+    private fun trackLiveConnections(net: Any) {
+        val track = {
+            val raw = connectionsField.get(net)
+            if (raw is Iterable<*>) for (connection in raw) connectionShutdown.track(connection)
+        }
+        runShutdownDisconnect(
+            alive = gameThread?.isAlive == true,
+            onThread = { onGameThread(track) },
+            direct = track,
+        )
     }
 
     /** 加一个 AI：只在已开房、未在开局中、且引擎是服务端时执行；结果用槽位差集确认。 */
