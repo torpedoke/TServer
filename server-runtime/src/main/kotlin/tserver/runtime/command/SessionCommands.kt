@@ -98,6 +98,8 @@ class SessionCommands private constructor(
 
     init {
         registry.register("tserver", command("help") {
+            domain = CommandDomain.ROOM
+            sources = setOf(CommandSourceKind.CONSOLE, CommandSourceKind.PLAYER)
             text = "命令帮助"
             description = "查看当前来源可用的命令"
             aliases("帮助")
@@ -122,6 +124,8 @@ class SessionCommands private constructor(
             }
         })
         registry.register("tserver", command("status") {
+            domain = CommandDomain.ROOM
+            sources = setOf(CommandSourceKind.CONSOLE, CommandSourceKind.PLAYER)
             text = "房间状态"
             description = "查看阶段、人数和对局 tick"
             aliases("状态")

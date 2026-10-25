@@ -7,6 +7,9 @@ internal fun registerMapCommands(registry: CommandRegistry, session: GameSession
     val types = CommandTypes.choices(
         mapOf("skirmish" to LobbyMapType.SKIRMISH, "custom" to LobbyMapType.CUSTOM), ignoreCase = true)
     registry.register("tserver", command("map list") {
+        domain = CommandDomain.ROOM
+        sources = setOf(CommandSourceKind.CONSOLE, CommandSourceKind.PLAYER)
+        phases = setOf(EnginePhase.LOBBY, EnginePhase.IN_MATCH)
         text = "服务端地图目录"
         description = "按类型列出服务端地图，每页 5 项"
         permission = "tserver.room.map.list"
@@ -38,6 +41,9 @@ internal fun registerMapCommands(registry: CommandRegistry, session: GameSession
         }
     })
     registry.register("tserver", command("map set") {
+        domain = CommandDomain.ROOM
+        sources = setOf(CommandSourceKind.CONSOLE, CommandSourceKind.PLAYER)
+        phases = setOf(EnginePhase.LOBBY)
         text = "选择服务端地图"
         description = "明确指定类型与目录内相对路径或完整标题"
         permission = "tserver.room.map.set"

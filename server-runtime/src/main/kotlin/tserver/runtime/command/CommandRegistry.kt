@@ -59,7 +59,11 @@ class CommandRegistry {
         policy: CommandPermissionPolicy,
     ): List<RegisteredCommand> {
         val snapshot = synchronized(this) { entries.toList() }
-        return snapshot.filter { it.active.get() && policy.allows(invocation, it.definition.permission) }
+        return snapshot.filter {
+            it.active.get() &&
+                it.definition.accepts(invocation.source) &&
+                policy.allows(invocation, it.definition.permission)
+        }
     }
 
 }

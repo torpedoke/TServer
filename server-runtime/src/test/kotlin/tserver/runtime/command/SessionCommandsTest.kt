@@ -64,7 +64,7 @@ class SessionCommandsTest {
         assertEquals(CommandStatus.SUCCESS, execute("map set custom b/Trial.tmx", console.copy(source = CommandSource.Player(host))).status)
         assertEquals(RoomActor.Player(host), game.lobbyActions.last().actor)
         game.phase = EnginePhase.IN_MATCH
-        assertEquals(CommandStatus.FAILED, execute("map set custom a/Trial.tmx").status)
+        assertEquals(CommandStatus.DENIED, execute("map set custom a/Trial.tmx").status)
         assertEquals(2, game.lobbyActions.size)
         commands.close()
     }

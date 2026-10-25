@@ -6,21 +6,67 @@ import tserver.runtime.command.*
 /** 应用级命令只接收本机控制台；玩家和插件仍只有各自的房间能力。 */
 internal class HostConsoleCommands<R : HostedRoom>(
     private val host: RoomHost<R>,
+    private val restartServer: (() -> OperationResult)? = null,
     private val currentScope: () -> CommandScope?,
 ) : AutoCloseable {
     private val registry = CommandRegistry()
-    private val definitions = listOf(
+    private val definitions: List<CommandDefinition> = listOf(
         operation("room open", "创建新房", "旧房已关闭时，创建全新引擎与房间", host::open),
         operation("room close", "关闭当前房间", "断开连接并释放引擎，控制台继续运行", host::close),
         operation("room restart", "重建房间", "确认旧房清理成功后创建新房，玩家需要重新连接", host::restart),
-        operation("shutdown", "关闭服务端", "清理当前房间并退出服务端；清理失败时保留控制台", host::shutdown),
-        command("host status") {
+        hostCommand("room help") {
+            text = "房间命令帮助"
+            description = "查看房间命令列表，或查看一个子命令的用途"
+            permission = "tserver.host.control"
+            examples("room help", "room help close")
+            val child = optional("子命令", CommandTypes.choices(
+                listOf("open", "close", "restart", "help").associateWith { it }, ignoreCase = true))
+            execute { context -> roomHelp(context[child]) }
+        },
+        operation("shutdown", "关闭服务端", "清理当前房间并退出服务端；清理失败时保留控制台", host::shutdown,
+            commandAliases = listOf("server shutdown")),
+        hostCommand("server restart") {
+            text = "重启服务端"
+            description = "清理当前房间后更换服务端进程，由 launcher 启动新进程"
+            permission = "tserver.host.control"
+            execute {
+                when (val result = restartServer?.invoke() ?: OperationResult.Rejected(tserver.game.RejectReason.UNSUPPORTED)) {
+                    OperationResult.Accepted -> CommandMessage(CommandStatus.ACCEPTED,
+                        "已请求重启服务端；当前房间清理完成，等待新进程启动。")
+                    is OperationResult.Rejected -> CommandMessage(CommandStatus.FAILED,
+                        if (result.reason == tserver.game.RejectReason.UNSUPPORTED)
+                            "当前进程没有 launcher 管理，不能自动重启；请使用正常启动入口。"
+                        else "重启服务端未完成（${result.reason}），未启动新进程；可重试清理或关服。")
+                }
+            }
+        },
+        hostCommand("host status") {
             text = "宿主状态"
             description = "查看应用状态和房间重建序号"
             permission = "tserver.host.control"
             execute { status() }
         },
     )
+    private val topLevelDefinitions: List<CommandDefinition> = listOf(
+        hostCommand("help") {
+            description = "无房间时查看控制台命令"
+            permission = "tserver.host.control"
+            execute { CommandMessage(CommandStatus.SUCCESS, definitions.joinToString("\n") { "${it.usage()}：${it.description}" }) }
+        },
+        hostCommand("status") {
+            description = "无房间时查看宿主状态"
+            permission = "tserver.host.control"
+            execute { status() }
+        },
+    )
+    private val routedRoots: Set<String> = buildSet {
+        definitions.forEach { definition ->
+            (listOf(definition.name) + definition.aliases).forEach { path ->
+                add(commandRoot(path))
+            }
+            add("tserver:${commandRoot(definition.name)}")
+        }
+    }
     val dispatcher = CommandDispatcher(registry,
         CommandPermissionPolicy { invocation, _ -> invocation.source == CommandSource.Console },
         CommandExecutionGuard { invocation ->
@@ -30,41 +76,58 @@ internal class HostConsoleCommands<R : HostedRoom>(
 
     init {
         install(registry)
-        registry.register("tserver", command("help") {
-            description = "无房间时查看控制台命令"
-            permission = "tserver.host.control"
-            execute { CommandMessage(CommandStatus.SUCCESS, definitions.joinToString("\n") { "${it.usage()}：${it.description}" }) }
-        })
-        registry.register("tserver", command("status") {
-            description = "无房间时查看宿主状态"
-            permission = "tserver.host.control"
-            execute { status() }
-        })
+        topLevelDefinitions.forEach { registry.register("tserver", it) }
     }
 
     /** 安装到当前房间帮助列表，权限仍限定控制台。 */
     fun install(target: CommandRegistry) { definitions.forEach { target.register("tserver", it) } }
 
-    fun handles(text: String): Boolean = text.trimStart().takeWhile { !it.isWhitespace() }
-        .lowercase(java.util.Locale.ROOT).removePrefix("tserver:") in setOf("room", "shutdown", "host")
+    internal val declaredDefinitions: List<CommandDefinition> get() = definitions + topLevelDefinitions
+    internal val routedDefinitions: List<CommandDefinition> get() = definitions
+
+    fun handles(text: String): Boolean = commandRoot(text) in routedRoots
 
     private fun status() = CommandMessage(CommandStatus.SUCCESS,
         "宿主状态：${host.state.chinese()}；房间序号：${host.revision}。" +
             if (host.state == HostState.CLOSED) "使用 room open 创建新房，shutdown 关服。" else "")
 
-    private fun operation(name: String, title: String, detail: String, action: () -> OperationResult) = command(name) {
+    private fun roomHelp(child: String?): CommandMessage = CommandMessage(CommandStatus.SUCCESS, buildString {
+        append("房间命令帮助（控制台无需前缀）")
+        definitions.filter { it.name.startsWith("room ") && (child == null || it.name == "room $child") }
+            .forEach { append('\n').append(it.usage()).append("：").append(it.description) }
+        append('\n').append(status().text)
+    })
+
+    private fun operation(name: String, title: String, detail: String, action: () -> OperationResult,
+        commandAliases: List<String> = emptyList()) = hostCommand(name) {
         text = title
         description = detail
         permission = "tserver.host.control"
+        aliases(*commandAliases.toTypedArray())
         execute {
+            val previous = host.state
             when (val result = action()) {
-                OperationResult.Accepted -> CommandMessage(CommandStatus.SUCCESS, "$title：已完成；宿主状态：${host.state.chinese()}。")
+                OperationResult.Accepted -> CommandMessage(CommandStatus.SUCCESS,
+                    if (name == "room close" && previous == HostState.CLOSED) "当前没有房间，无需重复关闭；宿主状态：无房间。"
+                    else "$title：已完成；宿主状态：${host.state.chinese()}。")
                 is OperationResult.Rejected -> CommandMessage(CommandStatus.FAILED,
-                    "$title：未完成（${result.reason}）；宿主状态：${host.state.chinese()}。" +
+                    if (name == "room open" && host.state == HostState.OPEN)
+                        "当前已有房间；重建请使用 room restart，或先 room close 再 room open。"
+                    else "$title：未完成（${result.reason}）；宿主状态：${host.state.chinese()}。" +
                         if (host.state == HostState.CLEANUP_FAILED) "旧房资源尚未确认释放，可显式重试 room close 或 shutdown。" else "")
             }
         }
     }
+
+    private fun hostCommand(name: String, definition: CommandBuilder.() -> Unit): CommandDefinition =
+        command(name) {
+            definition()
+            domain = CommandDomain.HOST
+            sources = setOf(CommandSourceKind.CONSOLE)
+        }
+
+    private fun commandRoot(path: String): String =
+        path.trim().split(Regex("\\s+"), limit = 2).first().lowercase(java.util.Locale.ROOT)
 
     override fun close() { dispatcher.close(); registry.unregisterOwner("tserver") }
 }

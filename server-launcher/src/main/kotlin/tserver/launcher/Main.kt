@@ -64,7 +64,11 @@ private fun runServer(): Int {
             tserver.game.SessionId("$hostId:${host.revision}:${report?.sessionId?.value.orEmpty()}"),
             report?.generation ?: MatchGeneration(0)))
     }
-    controls = HostConsoleCommands(host) { currentScope.get() }
+    var restartRequested = false
+    val restartServer: (() -> OperationResult)? = if (EngineProcess.isSupervisedWorker()) {
+        { host.shutdown().also { if (it == Accepted) restartRequested = true } }
+    } else null
+    controls = HostConsoleCommands(host, restartServer) { currentScope.get() }
     val console = ConsoleCommandInput(System.`in`.reader(Charsets.UTF_8), { currentScope.get() })
     val shutdown = Thread({ synchronized(lock) { println("TServer 关闭：${host.shutdown().toChinese()}") } }, "tserver-shutdown")
     Runtime.getRuntime().addShutdownHook(shutdown)
@@ -74,7 +78,7 @@ private fun runServer(): Int {
         synchronized(lock) { updateScope() }
         if (System.getenv("TSERVER_ONCE") != "1") {
             console.start()
-            println("控制台：help、status；room close 关房、room open 开新房、room restart 重建、shutdown 关服。")
+            println("控制台：help、status、room help；room close 关房、room open 开新房、room restart 重建、shutdown 关服、server restart 重启服（无需前缀）。")
             val idle = CountDownLatch(1)
             while (host.state != HostState.STOPPED) {
                 synchronized(lock) {
@@ -85,14 +89,15 @@ private fun runServer(): Int {
                             println("[命令] 房间或对局已改变，请重新输入命令")
                             return@repeat
                         }
+                        val text = consoleCommandText(line.text)
                         val reply = tserver.runtime.command.CommandReply { println("[命令] ${it.text}") }
-                        if (controls.handles(line.text) || host.state != HostState.OPEN) {
-                            controls.dispatcher.submit(line.text, tserver.runtime.command.CommandInvocation(
+                        if (controls.handles(text) || host.state != HostState.OPEN) {
+                            controls.dispatcher.submit(text, tserver.runtime.command.CommandInvocation(
                                 tserver.runtime.command.CommandSource.Console, line.scope, reply))
                         } else {
                             val room = requireNotNull(host.room)
                             val report = room.session.report()
-                            room.commands.dispatcher.submit(line.text, tserver.runtime.command.CommandInvocation(
+                            room.commands.dispatcher.submit(text, tserver.runtime.command.CommandInvocation(
                                 tserver.runtime.command.CommandSource.Console,
                                 tserver.runtime.command.CommandScope(report.sessionId, report.generation), reply))
                         }
@@ -123,7 +128,7 @@ private fun runServer(): Int {
         if (cleanup is Rejected) exitCode = 1
         try { Runtime.getRuntime().removeShutdownHook(shutdown) } catch (_: IllegalStateException) { }
     }
-    return exitCode
+    return if (restartRequested && exitCode == 0) EngineProcess.RESTART_EXIT_CODE else exitCode
 }
 
 /** 每个房间都重新组装所有会话服务，旧插件、消息目标和命令队列不迁入新房。 */

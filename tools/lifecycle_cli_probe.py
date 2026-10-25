@@ -44,7 +44,7 @@ def main():
     for jar in (args.installation.resolve() / "plugins").glob("*.jar"):
         shutil.copy2(jar, home / "plugins" / jar.name)
     env = os.environ.copy()
-    for name in ("TSERVER_ENGINE_WORKER", "TSERVER_ONCE", "TSERVER_LOG_FILE", "TSERVER_COMMAND_PREFIXES", "TSERVER_SAMPLE"):
+    for name in ("TSERVER_ENGINE_WORKER", "TSERVER_ENGINE_SUPERVISED", "TSERVER_ONCE", "TSERVER_LOG_FILE", "TSERVER_COMMAND_PREFIXES", "TSERVER_SAMPLE"):
         env.pop(name, None)
     env.update(TSERVER_HOME=str(home), TSERVER_GAME_DIR=str(args.engine_dir.resolve()),
                TSERVER_PUBLIC_INFO_QUERY="false")
@@ -61,7 +61,7 @@ def main():
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, encoding="utf-8", errors="replace", bufsize=1)
         run_info = {"parent_pid": proc.pid, "log": str(log_path), "worker_pid": None,
-                    "bindings": [], "diagnostics": []}
+                    "worker_pids": [], "bindings": [], "diagnostics": []}
         report["runs"].append(run_info)
 
         def read():
@@ -85,6 +85,7 @@ def main():
                     continue
                 if "[宿主] 进程=" in line:
                     run_info["worker_pid"] = int(line.split("[宿主] 进程=", 1)[1])
+                    run_info["worker_pids"].append(run_info["worker_pid"])
                 if "官方监听端口：" in line:
                     assert f"TCP={args.port} UDP={args.port}" in line, "TCP/UDP 实际端口与配置不一致"
                     run_info["bindings"].append(line)
@@ -126,6 +127,15 @@ def main():
                     wait_for(expected)
                     wait_for("↑")
                     run_info["diagnostics"].append(text)
+                send("room")
+                wait_for("缺少子命令：room")
+                wait_for("↑")
+                run_info["diagnostics"].append("room")
+                for text in ("room help", "/room help close"):
+                    send(text)
+                    wait_for("[命令] 房间命令帮助")
+                    wait_for("宿主状态：房间运行中")
+                    run_info["diagnostics"].append(text)
             for _ in range(cycles):
                 send("room close")
                 wait_for("[命令] 关闭当前房间：已完成")
@@ -134,7 +144,7 @@ def main():
                 send("status")
                 wait_for("[命令] 宿主状态：无房间")
                 send("room close")
-                wait_for("[命令] 关闭当前房间：已完成")
+                wait_for("[命令] 当前没有房间，无需重复关闭")
                 send("room open")
                 opened()
                 wait_for("[命令] 创建新房：已完成")
@@ -142,12 +152,21 @@ def main():
                 send("room restart")
                 opened()
                 wait_for("[命令] 重建房间：已完成")
-            send("shutdown")
+                previous_worker = run_info["worker_pid"]
+                send("server restart")
+                wait_for("[命令] 已请求重启服务端")
+                opened()
+                wait_for("控制台：")
+                assert proc.poll() is None, "重启服错误地退出了 launcher"
+                assert run_info["worker_pid"] != previous_worker, "重启服没有更换 worker JVM"
+                send("status")
+                wait_for("[命令] 阶段：战役室")
+            send("server shutdown" if cycles else "shutdown")
             wait_for("[命令] 关闭服务端：已完成")
             assert proc.wait(timeout=20) == 0, "正常关服退出码非零"
             reader.join(timeout=2)
             assert port_free(args.port), "关服后端口仍被占用"
-            assert len(run_info["bindings"]) == cycles + (2 if cycles else 1)
+            assert len(run_info["bindings"]) == cycles + (3 if cycles else 1)
             run_info["exit_code"] = proc.returncode
         finally:
             if proc.poll() is None:

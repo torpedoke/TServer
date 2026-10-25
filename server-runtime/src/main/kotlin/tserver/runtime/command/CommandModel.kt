@@ -4,11 +4,24 @@ import tserver.game.MatchGeneration
 import tserver.game.PlayerId
 import tserver.game.SessionId
 
+enum class CommandDomain { HOST, ROOM }
+
+enum class CommandSourceKind { CONSOLE, PLAYER }
+
 /** 由可信入口建立；这是内部 API，不能直接反序列化客户端提交的角色。 */
 sealed interface CommandSource {
     val key: String
-    data object Console : CommandSource { override val key = "console" }
-    data class Player(val id: PlayerId) : CommandSource { override val key = "player:${id.value}" }
+    val kind: CommandSourceKind
+
+    data object Console : CommandSource {
+        override val key = "console"
+        override val kind = CommandSourceKind.CONSOLE
+    }
+
+    data class Player(val id: PlayerId) : CommandSource {
+        override val key = "player:${id.value}"
+        override val kind = CommandSourceKind.PLAYER
+    }
 }
 
 data class CommandScope(val sessionId: SessionId, val generation: MatchGeneration)

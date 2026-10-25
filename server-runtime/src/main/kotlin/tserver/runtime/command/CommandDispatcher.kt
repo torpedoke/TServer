@@ -67,6 +67,9 @@ class CommandDispatcher(
         val resolved = registry.resolve(tokens)
             ?: return diagnoseUnknown(text, scanned, invocation)
         val (entry, consumed) = resolved
+        if (!entry.definition.accepts(invocation.source)) {
+            return CommandMessage(CommandStatus.DENIED, "当前来源不能执行此命令")
+        }
         if (!permissions.allows(invocation, entry.definition.permission)) {
             return CommandMessage(CommandStatus.DENIED, "没有执行此命令的权限")
         }
@@ -153,6 +156,8 @@ class CommandDispatcher(
                 val result = try {
                     when {
                         !pending.entry.active.get() -> CommandMessage(CommandStatus.STALE, "命令已注销")
+                        !pending.entry.definition.accepts(invocation.source) ->
+                            CommandMessage(CommandStatus.DENIED, "当前来源不能执行此命令")
                         !permissions.allows(invocation, pending.entry.definition.permission) ->
                             CommandMessage(CommandStatus.DENIED, "执行权限已失效")
                         else -> guard.rejection(invocation, pending.entry.definition) ?: pending.entry.definition.execute(pending.context)

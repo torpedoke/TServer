@@ -1,5 +1,6 @@
 package tserver.runtime.command
 
+import java.util.Collections
 import java.util.Locale
 
 internal fun commandPath(raw: String): List<String> {
@@ -17,11 +18,15 @@ class CommandDefinition internal constructor(
     val description: String,
     val aliases: List<String>,
     val permission: String,
+    val domain: CommandDomain,
+    val sources: Set<CommandSourceKind>,
     val arguments: List<CommandArgument<*>>,
     val examples: List<String>,
     val phases: Set<tserver.game.EnginePhase>,
     internal val execute: (CommandContext) -> CommandMessage,
 ) {
+    fun accepts(source: CommandSource): Boolean = source.kind in sources
+
     fun usage(prefix: String = ""): String = buildString {
         append(prefix).append(name)
         arguments.forEach {
@@ -36,6 +41,8 @@ class CommandBuilder internal constructor(private val name: String) {
     var text: String = name
     var description: String = ""
     var permission: String = ""
+    var domain: CommandDomain = CommandDomain.ROOM
+    var sources: Set<CommandSourceKind> = setOf(CommandSourceKind.CONSOLE, CommandSourceKind.PLAYER)
     var phases: Set<tserver.game.EnginePhase> = emptySet()
     private val aliases = mutableListOf<String>()
     private val arguments = mutableListOf<CommandArgument<*>>()
@@ -95,11 +102,24 @@ class CommandBuilder internal constructor(private val name: String) {
 
     internal fun build(): CommandDefinition {
         require(permission.isNotBlank()) { "必须显式声明权限" }
+        val declaredSources = Collections.unmodifiableSet(sources.toSet())
+        require(declaredSources.isNotEmpty()) { "必须至少声明一个命令来源" }
         commandPath(name)
         aliases.forEach(::commandPath)
         require(exampleLines.all { it.isNotBlank() && it.none { ch -> ch.isISOControl() } }) { "命令示例无效" }
-        return CommandDefinition(name, text, description, aliases.toList(), permission, arguments.toList(),
-            exampleLines.toList(), phases.toSet(), requireNotNull(handler) { "缺少执行器" })
+        return CommandDefinition(
+            name,
+            text,
+            description,
+            aliases.toList(),
+            permission,
+            domain,
+            declaredSources,
+            arguments.toList(),
+            exampleLines.toList(),
+            phases.toSet(),
+            requireNotNull(handler) { "缺少执行器" },
+        )
     }
 }
 
