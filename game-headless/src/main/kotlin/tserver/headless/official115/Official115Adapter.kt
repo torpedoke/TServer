@@ -379,8 +379,16 @@ class Official115Adapter internal constructor(
         }
     }
 
-    /** 本切片不开局。 */
-    override fun startMatch(): OperationResult = unavailable()
+    /** 可信服务端入口；玩家必须使用带身份与代次的 startMatchAsController。 */
+    @Synchronized
+    override fun startMatch(): OperationResult {
+        if (destroyed) return OperationResult.Rejected(RejectReason.DESTROYED)
+        if (report().phase != EnginePhase.LOBBY) return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        val controllerSlot = synchronized(identities) {
+            identities[controllerConnection]?.takeIf { it.connected && it.remoteHuman && !it.ai }?.slot
+        }
+        return beginMatch(controllerSlot)
+    }
 
     /**
      * 控制本适配器调用官方 {@code d(float)} 时是否隐藏那一条英文返厅倒计时通知。
@@ -675,16 +683,23 @@ class Official115Adapter internal constructor(
         val connection = assignment.player?.let { id -> synchronized(identities) { identities.entries.firstOrNull { it.value.id == id }?.key } }
         if (assignment.player != null && connection == null) return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
         val runtime = engine ?: return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        // runtime.assignController 会同步广播 SERVER_INFO，其间回调必须看到候选连接。
+        // runtime 仍会独立校验 assignedController + 在线状态；观察快照只在成功后提交。
+        val previousConnection = controllerConnection
+        controllerConnection = connection
         val assigned = try {
             runtime.assignController(connection)
         } catch (error: Exception) {
+            controllerConnection = previousConnection
             if (error is InterruptedException) Thread.currentThread().interrupt()
             LOG.warning("官方控制角色分配失败：${error.javaClass.name}")
             return OperationResult.Rejected(RejectReason.INVALID_STATE)
         }
-        if (!assigned) return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        if (!assigned) {
+            controllerConnection = previousConnection
+            return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        }
         controller = assignment.player
-        controllerConnection = connection
         return OperationResult.Accepted
     }
 
@@ -702,7 +717,17 @@ class Official115Adapter internal constructor(
         }
         val controllerSlot = synchronized(identities) { identities[controllerConnection]?.slot }
             ?: return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
-        if (engine?.startMatch() != true) return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        return beginMatch(controllerSlot, asController = true)
+    }
+
+    /** 两种入口共用代次推进和上局身份清理，不将请求受理当作地图加载完成。 */
+    private fun beginMatch(controllerSlot: Int?, asController: Boolean = false): OperationResult {
+        if (pendingStart || returning) return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        val connection = if (asController) controllerConnection else null
+        val runtime = engine ?: return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        // 控制台无需玩家房主；玩家入口仍须由官方游戏线程复查当前连接和在线身份。
+        val accepted = if (asController) runtime.startMatchAsController(connection) else runtime.startMatch()
+        if (!accepted) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         matchControllerSlot = controllerSlot
         // 新对局即新代次：旧代次的玩家身份与未完成请求立即失效，不重放到新对局。
         synchronized(matchParticipants) { matchParticipants.clear() }

@@ -1,6 +1,7 @@
 package tserver.runtime
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
 import tserver.game.EnginePhase
 import tserver.game.MatchGeneration
@@ -13,6 +14,38 @@ import tserver.game.ControllerStartRequest
 class RoomHostPolicyTest {
     private fun player(id: String, order: Long, slot: Int = 0, human: Boolean = true, connected: Boolean = true) =
         PlayerView(PlayerId(id), MatchGeneration(1), slot, connected, human, order)
+
+    @Test
+    fun `no host mode revokes an existing controller and rejects player start`() {
+        val fake = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            players = listOf(player("first", 1), player("second", 2))
+        }
+        GameSession(fake.ports()).refreshRoomController()
+        assertEquals(PlayerId("first"), fake.controller)
+        val session = GameSession(fake.ports(), hostPolicy = RoomHostPolicyMode.NONE.createPolicy())
+        assertEquals(OperationResult.Accepted, session.refreshRoomController())
+        assertEquals(null, fake.controller)
+        assertEquals(OperationResult.Rejected(RejectReason.NOT_AUTHORIZED),
+            session.requestStartMatch(PlayerId("first"), fake.generation))
+        assertEquals(0, fake.startCalls)
+    }
+
+    @Test
+    fun `specified uid mode remains explicitly unsupported`() {
+        assertThrows(IllegalArgumentException::class.java) { RoomHostPolicyMode.SPECIFIED_UID.createPolicy() }
+    }
+
+    @Test
+    fun `first mode ignores stale generation and disconnected players`() {
+        val fake = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            players = listOf(player("stale", 0).copy(generation = MatchGeneration(0)),
+                player("offline", 1, connected = false), player("current", 2))
+        }
+        GameSession(fake.ports(), hostPolicy = RoomHostPolicyMode.FIRST_PLAYER.createPolicy()).refreshRoomController()
+        assertEquals(PlayerId("current"), fake.controller)
+    }
 
     @Test
     fun `session loop grants control then consumes requests exactly once`() {

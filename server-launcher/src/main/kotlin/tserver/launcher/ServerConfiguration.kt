@@ -4,6 +4,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.util.Properties
+import tserver.runtime.RoomHostPolicyMode
 
 internal data class ServerConfiguration(
     val allowControllerReturn: Boolean = true,
@@ -15,6 +16,7 @@ internal data class ServerConfiguration(
      * 由管理面显式开房；旧配置缺少 `room.auto_open` 时保持自动开房。
      */
     val autoOpen: Boolean = true,
+    val hostPolicy: RoomHostPolicyMode = RoomHostPolicyMode.FIRST_PLAYER,
 ) {
     companion object {
         /** 官方 PC 1.15 的默认端口；旧配置缺少 server.port 时沿用它。 */
@@ -26,7 +28,9 @@ internal data class ServerConfiguration(
             Files.createDirectories(file.parent)
             if (!Files.exists(file)) Files.writeString(file,
                 "# UTF-8；修改后重启生效\nroom.allow_controller_return=true\nroom.auto_open=true\n" +
-                    "plugins.disabled=\nserver.port=5123\n",
+                    "plugins.disabled=\nserver.port=5123\n" +
+                    "# 房主规则：none / first_player；specified_uid 尚未实现（TODO）\n" +
+                    "room.host_policy=first_player\n",
                 Charsets.UTF_8, StandardOpenOption.CREATE_NEW)
             val properties = Properties().apply { Files.newBufferedReader(file, Charsets.UTF_8).use(::load) }
             // 非法配置统一以 IllegalArgumentException 明确失败，与 server.port/plugins.disabled 一致。
@@ -43,7 +47,13 @@ internal data class ServerConfiguration(
             }
             val disabled = properties.getProperty("plugins.disabled", "").split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
             require(disabled.all { it.matches(Regex("[a-z][a-z0-9_-]{0,63}")) }) { "plugins.disabled 包含无效插件 ID" }
-            return ServerConfiguration(allow, disabled, listenPort(properties), autoOpen)
+            val hostPolicy = when (val value = properties.getProperty("room.host_policy", "first_player").trim()) {
+                "none" -> RoomHostPolicyMode.NONE
+                "first_player" -> RoomHostPolicyMode.FIRST_PLAYER
+                "specified_uid" -> throw IllegalArgumentException("room.host_policy=specified_uid 尚未实现（TODO）")
+                else -> throw IllegalArgumentException("room.host_policy 必须是 none 或 first_player，实际为：$value")
+            }
+            return ServerConfiguration(allow, disabled, listenPort(properties), autoOpen, hostPolicy)
         }
 
         /** 缺值沿用 5123；显式值必须是 1..65535 的十进制整数。 */
