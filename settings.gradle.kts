@@ -24,6 +24,7 @@ include(
     "game-headless",
     "server-api",
     "server-runtime",
+    "server-web",
     "server-launcher",
     "plugin-room-commands",
     "plugin-room-messages",
