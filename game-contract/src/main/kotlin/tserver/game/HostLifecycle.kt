@@ -16,7 +16,11 @@ interface HostLifecycle {
      */
     fun openLobby(): OperationResult
 
-    /** 从战役室开始对局；不支持的实现明确拒绝。 */
+    /**
+     * 可信服务端从战役室请求开局；玩家使用 RoomControl.startMatchAsController 鉴权入口。
+     * Accepted 表示请求受理，实际地图加载及 IN_MATCH 阶段以 report 为准。
+     * 不支持的实现明确拒绝。
+     */
     fun startMatch(): OperationResult
 
     /**
