@@ -228,7 +228,8 @@ private class HostedGameRoom(
     private val applicationCatalog: PluginCatalog?,
     private val configureCommands: (tserver.runtime.command.SessionCommands) -> Unit,
 ) : ApplicationHostedRoom {
-    val session = GameSession(adapter.ports(), outcomePolicy = tserver.runtime.MatchOutcomePolicy.STANDARD_ELIMINATION,
+    val session = GameSession(adapter.ports(), hostPolicy = configuration.hostPolicy.createPolicy(),
+        outcomePolicy = tserver.runtime.MatchOutcomePolicy.STANDARD_ELIMINATION,
         allowControllerReturn = configuration.allowControllerReturn)
     private val cleanup = mutableListOf<AutoCloseable>()
     private lateinit var messages: SessionMessages

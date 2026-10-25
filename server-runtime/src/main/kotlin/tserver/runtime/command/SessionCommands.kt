@@ -155,6 +155,7 @@ class SessionCommands private constructor(
                         "代次：${report.generation.value}；tick：${report.tick ?: "-"}")
             }
         })
+        registerRoomStartCommands(registry, session)
         registerMapCommands(registry, session)
         registerPlayerModerationCommands(registry, session)
     }
