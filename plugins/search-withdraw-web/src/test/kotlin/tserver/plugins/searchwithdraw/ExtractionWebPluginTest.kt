@@ -1,0 +1,200 @@
+package tserver.plugins.searchwithdraw
+
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import tserver.api.Registration
+import tserver.api.application.ApplicationPluginContext
+import tserver.api.application.ApplicationSnapshot
+import tserver.api.application.OperationId
+import tserver.api.application.OperationLookup
+import tserver.api.application.OperationSubmission
+import tserver.api.application.PluginResources
+import tserver.api.application.ServerAction
+import tserver.api.application.ServerRequestAccess
+import tserver.api.application.ServerView
+import tserver.api.web.PluginWeb
+import tserver.api.web.WebAccess
+import tserver.api.web.WebBody
+import tserver.api.web.WebCall
+import tserver.api.web.WebHandler
+import tserver.api.web.WebJson
+import tserver.api.web.WebMethod
+import tserver.api.web.WebRequestBody
+import tserver.api.web.WebRequest
+import tserver.api.web.WebResponse
+import tserver.api.web.WebRoute
+import tserver.plugins.extraction.web.ExtractionWebPlugin
+import java.math.BigDecimal
+import java.nio.file.Path
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionStage
+import java.util.logging.Logger
+
+class ExtractionWebPluginTest {
+    @TempDir
+    lateinit var directory: Path
+
+    @Test
+    fun `web register login spend binding and logout follow the plugin session contract`() {
+        val web = FakeWeb()
+        val plugin = ExtractionWebPlugin()
+        plugin.onEnable(context(web))
+        try {
+            val registered = web.call(WebMethod.POST, "/register", body(
+                "username" to WebJson.String("webplayer"),
+                "password" to WebJson.String("password1"),
+            ))
+            assertEquals(201, registered.status)
+            val registeredBody = json(registered)
+            val token = string(registeredBody, "token")
+            assertTrue(token.length > 20)
+            val bindingCode = string(registeredBody, "bindingCode")
+            assertTrue(bindingCode.matches(Regex("[A-Z2-9]{10}")))
+
+            val state = json(web.call(
+                WebMethod.GET,
+                "/state",
+                headers = mapOf("X-Search-Withdraw-Session" to listOf(token)),
+            ))
+            assertEquals("webplayer", string(objectField(state, "account"), "username"))
+            assertEquals(10L, number(objectField(state, "account"), "coins"))
+
+            val spent = json(web.call(
+                WebMethod.POST,
+                "/spend",
+                body("coins" to WebJson.Number(BigDecimal("4"))),
+                mapOf("X-Search-Withdraw-Session" to listOf(token)),
+            ))
+            assertEquals(4L, number(objectField(spent, "account"), "matchSpend"))
+
+            val code = json(web.call(
+                WebMethod.POST,
+                "/binding-code",
+                WebJson.Object(emptyMap()),
+                mapOf("X-Search-Withdraw-Session" to listOf(token)),
+            ))
+            assertTrue(string(code, "bindingCode").matches(Regex("[A-Z2-9]{10}")))
+            assertEquals(600L, number(code, "expiresInSeconds"))
+
+            val wrong = web.call(WebMethod.POST, "/login", body(
+                "username" to WebJson.String("webplayer"),
+                "password" to WebJson.String("wrong-password"),
+            ))
+            assertEquals(401, wrong.status)
+            val invalid = web.call(WebMethod.POST, "/register", body(
+                "username" to WebJson.String("x"),
+                "password" to WebJson.String("short"),
+            ))
+            assertEquals(400, invalid.status)
+
+            assertEquals(200, web.call(
+                WebMethod.POST,
+                "/logout",
+                WebJson.Object(emptyMap()),
+                mapOf("X-Search-Withdraw-Session" to listOf(token)),
+            ).status)
+            assertEquals(401, web.call(
+                WebMethod.GET,
+                "/state",
+                headers = mapOf("X-Search-Withdraw-Session" to listOf(token)),
+            ).status)
+            assertEquals(listOf("/" to "panel/"), web.assets)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    private fun context(web: FakeWeb): ApplicationPluginContext = object : ApplicationPluginContext {
+        override val pluginId = "tserver-search-withdraw-web"
+        override val dataDirectory: Path = directory.resolve("plugins").resolve(pluginId)
+        override val logger: Logger = Logger.getLogger("test.searchwithdraw.web")
+        override val web: PluginWeb = web
+        override val server: ServerView = object : ServerView {
+            override fun snapshot(): ApplicationSnapshot = error("not used")
+        }
+        override val resources: PluginResources = object : PluginResources {
+            override fun own(resource: AutoCloseable): Registration = Registration { resource.close() }
+        }
+    }
+
+    private fun body(vararg fields: Pair<String, WebJson>): WebJson.Object =
+        WebJson.Object(linkedMapOf(*fields))
+
+    private fun json(response: WebResponse): WebJson.Object =
+        (response.body as? WebBody.Json)?.value as? WebJson.Object
+            ?: error("expected JSON object response")
+
+    private fun objectField(root: WebJson.Object, name: String): WebJson.Object =
+        root.fields[name] as? WebJson.Object ?: error("missing object $name")
+
+    private fun string(root: WebJson.Object, name: String): String =
+        (root.fields[name] as? WebJson.String)?.value ?: error("missing string $name")
+
+    private fun number(root: WebJson.Object, name: String): Long =
+        (root.fields[name] as? WebJson.Number)?.value?.longValueExact() ?: error("missing number $name")
+
+    private class FakeWeb : PluginWeb {
+        private val routes = LinkedHashMap<Pair<WebMethod, String>, WebHandler>()
+        val assets = mutableListOf<Pair<String, String>>()
+
+        override fun register(route: WebRoute, handler: WebHandler): Registration {
+            val key = route.method to route.path
+            check(routes.put(key, handler) == null) { "duplicate route $key" }
+            return Registration { routes.remove(key) }
+        }
+
+        override fun assets(path: String, resourceRoot: String, access: WebAccess): Registration {
+            assets += path to resourceRoot
+            return Registration { }
+        }
+
+        fun call(
+            method: WebMethod,
+            path: String,
+            body: WebJson? = null,
+            headers: Map<String, List<String>> = emptyMap(),
+        ): WebResponse {
+            val handler = requireNotNull(routes[method to path]) { "no route $method $path" }
+            return handler.handle(object : WebCall {
+                override val request: WebRequest = object : WebRequest {
+                    override val requestId = "request-1"
+                    override val method = method
+                    override val path = path
+                    override val pathParameters: Map<String, String> = emptyMap()
+                    override val query: Map<String, List<String>> = emptyMap()
+                    override val headers = headers
+                    override val body: WebRequestBody = object : WebRequestBody {
+                        private val bytes = body?.let(::encodeJson)?.toByteArray(Charsets.UTF_8)
+                            ?: ByteArray(0)
+                        override val size: Long get() = bytes.size.toLong()
+                        override fun bytes(): ByteArray = bytes.copyOf()
+                        override fun text(): String = String(bytes, Charsets.UTF_8)
+                        override fun json(): WebJson = body ?: error("empty body")
+                    }
+                }
+                override val principal = null
+                override val access: WebAccess = WebAccess.Public
+                override val server: ServerRequestAccess = object : ServerRequestAccess {
+                    override fun snapshot(): ApplicationSnapshot = error("not used")
+                    override fun submit(requestKey: String, action: ServerAction): OperationSubmission =
+                        error("not used")
+                    override fun operation(id: OperationId): OperationLookup = OperationLookup.Denied
+                }
+            }).toCompletableFuture().get()
+        }
+
+        private fun encodeJson(value: WebJson): String = when (value) {
+            is WebJson.Object -> value.fields.entries.joinToString(",", "{", "}") {
+                "\"${it.key}\":${encodeJson(it.value)}"
+            }
+            is WebJson.Array -> value.values.joinToString(",", "[", "]", transform = ::encodeJson)
+            is WebJson.String -> "\"${value.value.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+            is WebJson.Number -> value.value.toPlainString()
+            is WebJson.Boolean -> value.value.toString()
+            WebJson.Null -> "null"
+        }
+    }
+}
