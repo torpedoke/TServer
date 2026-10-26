@@ -122,7 +122,7 @@ data class ExtractionConfig(
                 sessionMinutes=720
                 maxAccounts=5000
                 passwordIterations=210000
-                ranks=游民:3:3,士兵:10:5,队长:15:8,排长:20:12,营长:30:16,连长:40:20,旅长:50:26,师长:64:32,将军:100:40,铁锈元帅:200:0
+                ranks=游民:3:3,士兵:10:5,队长:15:7,排长:20:10,营长:30:13,连长:40:17,旅长:50:22,师长:64:28,将军:100:35,铁锈元帅:200:0
                 pendingCap=0
             """.trimIndent() + "\n"
             val temporary = file.resolveSibling("${file.fileName}.tmp-${System.nanoTime()}")
