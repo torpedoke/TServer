@@ -150,7 +150,7 @@ TaskSnapshot 只能由本插件启用租约的非阻塞状态入口读取，不�
 
 ### 4.1 目标与权限
 
-CallbackTarget 由宿主发放且只能在所属编排线程捕获，插件不可拼接字符串制造有效目标；捕获失败区分无房间/无对局、错线程、租约过期和未授权。CompletionSink 只能由捕获成功返回的 opaque CallbackTarget.sink(handler) 创建；不能把原始字符串、失败结果或插件自行构造的目标交给 submit。CallbackTarget 没有公开字段/公开构造器。应用生命周期插件可在 onEnable 捕获应用目标，供后续 HTTP/IO 线程提交时复用。房间插件的 target 都保留本房间租约，不提供跨房存活的应用目标。投递可以从后台线程进行，但目标不能跨插件租约借用。
+CallbackTarget 由宿主发放且只能在所属编排线程捕获；sink 创建不预留容量，submit 时才检查其归属并预留全部额度，插件不可拼接字符串制造有效目标；捕获失败区分无房间/无对局、错线程、租约过期和未授权。CompletionSink 只能由捕获成功返回的 opaque CallbackTarget.sink(handler) 创建；不能把原始字符串、失败结果或插件自行构造的目标交给 submit。CallbackTarget 没有公开字段/公开构造器。应用生命周期插件可在 onEnable 捕获应用目标，供后续 HTTP/IO 线程提交时复用。房间插件的 target 都保留本房间租约，不提供跨房存活的应用目标。投递可以从后台线程进行，但目标不能跨插件租约借用。
 
 | 目标 | 有效性 |
 | --- | --- |
@@ -182,7 +182,7 @@ advanceRuntimeLifecycle 只读后台已发布的准备/关闭状态，不做阻�
 
 ### 4.3 现有 Web Future 的边界
 
-本 API 不再增加 CompletionStage 完成链，故不需要旧方案的专用“完成通知 worker”。现有 `WebHandler.handle(): CompletionStage<WebResponse>` 只是旧入口的兼容边界，PluginHttpServer 会在其线程 future.get 并在超时时 cancel(true)，不能假装它已经满足 IO 生命周期。Web 兼容入口不阻塞 I1/I2 的 IO 框架交付。后续数据库 HTTP 切片若沿用旧入口，必须新增仅宿主调用的 transport completion 内部 SPI：宿主在交付状态落定后 complete，隐藏原 handler 返回的任意 dependent；future 仍是内部兼容形状，不公开给 IO API。每次挂接、超时和完成都登记到同一 request lease，关闭只撤销 requestActive/响应权并等待 HTTP 线程终止；在途工作、结果与 handler 继续由插件任务 lease 跟踪，直到可以安全释放类加载器。
+本 API 不再增加 CompletionStage 完成链，故不需要旧方案的专用“完成通知 worker”。现有 `WebHandler.handle(): CompletionStage<WebResponse>` 只是旧入口的兼容边界，既有 `PluginMessageSubmission` 同样保留旧 CompletionStage，不纳入 I1/I2 的任意 dependent 跟踪或强制卸载保证；PluginHttpServer 会在其线程 future.get 并在超时时 cancel(true)，不能假装它已经满足 IO 生命周期。Web 兼容入口不阻塞 I1/I2 的 IO 框架交付。后续数据库 HTTP 切片若沿用旧入口，必须新增仅宿主调用的 transport completion 内部 SPI：宿主在交付状态落定后 complete，隐藏原 handler 返回的任意 dependent；future 仍是内部兼容形状，不公开给 IO API。每次挂接、超时和完成都登记到同一 request lease，关闭只撤销 requestActive/响应权并等待 HTTP 线程终止；在途工作、结果与 handler 继续由插件任务 lease 跟踪，直到可以安全释放类加载器。
 
 若旧入口不能满足这些不变量，就在该切片增加新的 WebAsyncHandler 与宿主响应认领 API，旧 handler 仅用于即时短响应。I1–I4 不依赖 Web 异步响应，也不得把旧 HTTP future 当作新的任务完成机制。
 
@@ -262,6 +262,8 @@ DbTransaction 仅在一次 DB worker 回调中可借用；离开回调、跨线�
 
 全部玩家/请求输入经 `?` 绑定值。标识符/排序方向只能取固定代码或宿主验证枚举。适配器限制多语句、事务控制、DDL、ATTACH、连接 PRAGMA/SET 和数据源切换；schema 只由迁移入口维护。普通 query 与 TransactionWork 一律禁止读写 `storage_commits`、`schema_history`、feed_state/迁移锁等宿主保留表；保留表使用 `__tserver_host_` 前缀，业务表不能使用该前缀。普通 SQL 按解析后的对象引用校验而不是只靠字符串包含。插件迁移只声明自己的业务 schema，不能改写宿主回执、其他插件表或宿主迁移表。负向测试必须尝试插入/修改/删除回执、篡改 schema_history、声明保留前缀业务表和用别名/子查询绕过。SQL 分类限制用于守住托管连接约定，不是恶意插件隔离措施。
 
+SQLite 的 queryTimeout 主要约束 busy timeout，不能宣称通用执行期限；取消由独立有界控制调度器请求，候选驱动验证 `Statement.cancel()` 跨线程安全性。取消监视与 DB lane 不互相等待，未确认终止前连接和任务继续占用预算。
+
 query 使用实际只读连接/事务：SQLite 使用只读模式打开的独立 query connection 和独立 write connection，连接不由任务线程共享；两种连接仍由同一文件 lane 串行调度。不能在同一写连接上临时改设置或 SQL 前缀检查代替真实只读约束；PostgreSQL 必须验证真实只读事务并在归还池时恢复状态。仅设置 isReadOnly 或检查 SELECT 前缀不足以证明只读。后端资格测试须覆盖 CTE/RETURNING、控制语句、存储函数及只读设置差异；可信插件不得经函数制造框架无法约束的外部副作用。
 
 ### 6.1 结果类型
@@ -320,7 +322,7 @@ DISCOVERED → PREPARING → MIGRATING → READY → onEnable → ENABLED
 
 ### 7.4 备份与恢复
 
-采用经驱动验收的在线备份 API，或数据库完全关闭后的受控完整备份；运行中不能只复制 .db 丢掉 WAL。备份有大小/数量/时间保留策略和独立恢复演练，恢复先验证库完整性、schema、数据源身份与 feed incarnation，再开放消费者。worker 锁关闭前须确认数据库连接及所有文件操作结束。
+采用经所选驱动验收的受控 backup API（仅在 adapter 内暴露），或数据库完全关闭后的受控完整备份；运行中不能只复制 .db 丢掉 WAL。备份有大小/数量/时间保留策略和独立恢复演练，恢复先验证库完整性、schema、数据源身份与 feed incarnation，再开放消费者。worker 锁关闭前须确认数据库连接及所有文件操作结束。
 
 核心库与多个插件库各自备份不构成跨库同一时刻快照。整体清单记录各库版本、核心 feed 高水位与消费者 cursor；需要一致恢复点时协调停写与消费。恢复旧核心事实库须更新 feed incarnation 或显式重建消费者，旧 cursor 不可跨过已回退数据。数据已丢失时明确报告 GAP，不把重建统计称为恢复不存在的事实。
 
