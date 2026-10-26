@@ -83,28 +83,30 @@ function ConvertFrom-Base64Url([string]$value) {
 function Show-Report {
     $stateFile = Join-Path $homePath 'plugins/.tserver-search-withdraw/accounts.state'
     if (!(Test-Path -LiteralPath $stateFile)) { Write-Warning "还没有账号状态：$stateFile"; return }
-    # TSW2 列序：0 uuid,1 别名,2 显示名,3 军衔索引,4 金币,5 滞纳,6 投入,
-    # 7 salt,8 密码摘要,9 绑定码摘要,10 绑定码过期,11 会话,12 playerId,13 绑定名,14 槽位,
-    # 15 最近扣款 key,16 扣款金额,17 扣款状态,18 最近结算 key
+    # TSW3 列序：0 uuid,1 别名,2 显示名,3 军衔索引,4 资金,5 待结算,6 当前档胜场,7 投入,
+    # 8 salt,9 密码摘要,10 绑定码摘要,11 绑定码过期,12 会话,13 playerId,14 绑定名,15 槽位,
+    # 16 最近扣款 key,17 扣款金额,18 扣款状态,19 最近结算 key,20 最近胜场 key
     $rankNames = @('游民','士兵','队长','排长','营长','连长','旅长','师长','将军','铁锈元帅')
     $found = $false
     foreach ($line in Get-Content -LiteralPath $stateFile -Encoding UTF8) {
         $fields = $line -split "`t"
-        if ($fields.Count -lt 19) { continue }
+        if ($fields.Count -lt 21) { continue }
         if ((ConvertFrom-Base64Url $fields[1]) -ne $Username) { continue }
         $found = $true
         $rankIndex = [int]$fields[3]
         $rank = if ($rankIndex -ge 0 -and $rankIndex -lt $rankNames.Count) { $rankNames[$rankIndex] } else { "index=$rankIndex" }
-        $bound = if ($fields[14] -ne '-1') { "slot=$($fields[14]) name=$(ConvertFrom-Base64Url $fields[13])" } else { '未绑定' }
+        $bound = if ($fields[15] -ne '-1') { "slot=$($fields[15]) name=$(ConvertFrom-Base64Url $fields[14])" } else { '未绑定' }
         Write-Host ("账号      : {0}" -f $Username)
         Write-Host ("客户端身份: {0}" -f (ConvertFrom-Base64Url $fields[0]))
         Write-Host ("军衔      : {0}" -f $rank)
-        Write-Host ("金币      : {0}" -f $fields[4])
-        Write-Host ("滞纳      : {0}" -f $fields[5])
-        Write-Host ("下一局投入: {0}" -f $fields[6])
+        Write-Host ("资金      : {0}" -f $fields[4])
+        Write-Host ("待结算    : {0}" -f $fields[5])
+        Write-Host ("当前档胜场: {0}" -f $fields[6])
+        Write-Host ("下一局投入: {0}" -f $fields[7])
         Write-Host ("绑定      : {0}" -f $bound)
-        Write-Host ("最近扣款  : 金额={0} 状态={1} key={2}" -f $fields[16], (ConvertFrom-Base64Url $fields[17]), (ConvertFrom-Base64Url $fields[15]))
-        Write-Host ("最近结算  : key={0}" -f (ConvertFrom-Base64Url $fields[18]))
+        Write-Host ("最近扣款  : 金额={0} 状态={1} key={2}" -f $fields[17], (ConvertFrom-Base64Url $fields[18]), (ConvertFrom-Base64Url $fields[16]))
+        Write-Host ("最近结算  : key={0}" -f (ConvertFrom-Base64Url $fields[19]))
+        Write-Host ("最近胜场  : key={0}" -f (ConvertFrom-Base64Url $fields[20]))
     }
     if (-not $found) { Write-Warning "状态文件里没有账号 $Username" }
 }
@@ -214,13 +216,13 @@ if ($response) { $response.token | Set-Content -LiteralPath $tokenFile -Encoding
 Write-Host ''
 Write-Host '================ 客户端验收步骤 ================'
 Write-Host ("1. 原版客户端连接 127.0.0.1:{0}（两端的 mods/units 里都要有 tserver-search-withdraw）" -f $GamePort)
-Write-Host '2. 进服应先看到欢迎语：欢迎 游民 <名字> 介入战局!'
-Write-Host '3. 大厅里输入：sw register <密码>   （至少 8 位、不含空格；成功后晋升士兵）'
-Write-Host ("   若该账号已注册，改为：sw login {0}" -f $Password)
-Write-Host '4. 输入：sw status 确认军衔/余额，再输入：sw spend 3（每 1 金币 = 1 辆坦克，最多 10）'
+Write-Host '2. 进服应看到：欢迎 游民 <名字> 介入战局! 以及 资金/待结算/胜场 三行明细'
+Write-Host '3. 输入：.register <密码>   （6 位以上、不含空格；只设凭证，晋级仍看胜场）'
+Write-Host ("   若该账号已设置过密码，改为：.login {0}" -f $Password)
+Write-Host '4. 输入：.status 确认军衔/资金/待结算，再输入：.spend 3（每 1 金币 = 1 辆坦克，最多 10）'
 Write-Host '5. 房主开局，观察自己基地的「搜打撤部署台」旁是否出现 3 辆小坦克'
 Write-Host '6. 造 0/1/2 个采矿建筑，结束对局，核对结算消息里的矿井数与金币'
-Write-Host '7. 回到大厅输入：sw status 查看余额与滞纳'
+Write-Host '7. 回到大厅输入：.status 查看资金与待结算；.login <密码> 把待结算入账'
 Write-Host ("8. 收尾核对：powershell -NoProfile -File {0} -Report" -f $PSCommandPath)
 Write-Host ("             powershell -NoProfile -File {0} -Stop   （关服并读回金币）" -f $PSCommandPath)
 Write-Host '==============================================='

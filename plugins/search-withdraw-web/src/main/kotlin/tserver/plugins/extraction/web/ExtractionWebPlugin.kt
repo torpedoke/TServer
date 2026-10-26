@@ -270,7 +270,10 @@ internal object SearchWithdrawJson {
         "rank" to WebJson.String(account.rank),
         "capacity" to number(account.capacity),
         "coins" to number(account.coins),
-        "overflow" to number(account.overflow),
+        "pending" to number(account.pending),
+        "winsInRank" to number(account.winsInRank.toLong()),
+        "winsNeeded" to number(account.winsNeeded.toLong()),
+        "nextRank" to WebJson.String(account.nextRank),
         "matchSpend" to number(account.matchSpend.toLong()),
         "bound" to (account.boundPlayer?.let {
             obj(

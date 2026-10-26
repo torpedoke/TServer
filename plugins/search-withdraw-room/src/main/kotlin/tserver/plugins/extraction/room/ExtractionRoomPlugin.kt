@@ -40,6 +40,7 @@ import tserver.plugins.extraction.shared.LoginResult
 import tserver.plugins.extraction.shared.PromoteResult
 import tserver.plugins.extraction.shared.RefundResult
 import tserver.plugins.extraction.shared.RegisterResult
+import tserver.plugins.extraction.shared.SettleResult
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
@@ -48,9 +49,10 @@ import java.util.logging.Level
 /**
  * 搜打撤房间测试插件。
  *
- * 身份链：玩家进服 → 客户端指纹（packet 110 的 networkClientId）定位账号 → 没有就自动建「游民」。
- * 指纹只是标识不是凭据，所以花金币前必须 `sw register <密码>` 设密码，之后每次进服用 `sw login <密码>`。
- * 铁锈战争没有固定等待房，注册只能这样由玩家在游戏内自己完成。
+ * 铁锈战争没有固定等待房，一局可能最后几个人进服 10 秒内就开，所以**进服不拦注册**：
+ * 服务器按客户端指纹（packet 110 的 networkClientId）认人，进服即建档、随时能打。
+ * 指纹只是标识不是凭据，因此密码只负责两件事——把「待结算」入账、以及晋级；
+ * 收入一律先进待结算，登录后才变成可花的资金。
  *
  * 开局扣款、部署 action 与结束奖励均使用稳定 matchKey 幂等，事件重放不会重复记账。
  */
@@ -88,6 +90,7 @@ class ExtractionRoomPlugin : Plugin {
     private val roundParticipants = LinkedHashMap<String, String>()
     private val settled = LinkedHashSet<String>()
     private val loginAttempts = LinkedHashMap<String, Attempts>()
+    private val authenticated = LinkedHashSet<String>()
 
     override fun onEnable(context: PluginContext) {
         val loaded = ExtractionConfig.load(context.dataDirectory, context.logger)
@@ -104,7 +107,7 @@ class ExtractionRoomPlugin : Plugin {
             registerCommands(context.commands, accountStore, loaded)
             context.logger.info(
                 "搜打撤房间插件已启用；Deploy=${loaded.deployTypeKey}，Action=${loaded.actionPrefix + "{1..10}"}，" +
-                    "军衔档位=" + loaded.ranks.joinToString("/") { "${it.name}:${it.capacity}" },
+                    "军衔档位=" + loaded.ranks.joinToString("/") { "${it.name}:${it.capacity}(${it.wins}胜)" },
             )
         } catch (error: Throwable) {
             active = false
@@ -139,6 +142,7 @@ class ExtractionRoomPlugin : Plugin {
         roundParticipants.clear()
         settled.clear()
         loginAttempts.clear()
+        authenticated.clear()
         messages = null
         gameplay = PluginGameplay.Unsupported
         store = null
@@ -147,96 +151,105 @@ class ExtractionRoomPlugin : Plugin {
 
     private fun registerCommands(commands: PluginCommands, store: AccountStore, config: ExtractionConfig) {
         registrations += commands.register(PluginCommand(
-            name = "sw register",
-            description = "注册搜打撤账号：给当前客户端身份设置密码并晋升为${config.memberRank.name}",
+            name = "register",
+            description = "设置搜打撤密码（≥6 位，不限制上限）：解锁待结算入账与晋级",
             access = CommandAccess.EVERYONE,
             phases = setOf(RoomPhase.LOBBY, RoomPhase.IN_MATCH),
-            aliases = listOf("搜打撤注册", "搜打撤 注册"),
+            aliases = listOf("搜打撤注册", "sw register", "sw 注册"),
             arguments = listOf(TextArgument(
                 name = "密码",
-                purpose = "8–128 位、不含空格；换机后凭它取回账号",
-                example = "myPassword123",
+                purpose = "6 位以上、不含空格；换机后凭它取回账号",
+                example = "abc123",
             )),
-            examples = listOf("sw register myPassword123"),
-        )) { call -> register(store, config, call) }
+            examples = listOf(".register abc123"),
+        )) { call -> register(store, call) }
 
         registrations += commands.register(PluginCommand(
-            name = "sw login",
-            description = "用密码登录当前客户端身份对应的搜打撤账号",
+            name = "login",
+            description = "验证密码：结算待结算入账，并在胜场足够时晋级",
             access = CommandAccess.EVERYONE,
             phases = setOf(RoomPhase.LOBBY, RoomPhase.IN_MATCH),
-            aliases = listOf("搜打撤登录", "搜打撤 登录"),
+            aliases = listOf("搜打撤登录", "sw login", "sw 登录"),
             arguments = listOf(TextArgument(
                 name = "密码",
                 purpose = "注册时设置的密码",
-                example = "myPassword123",
+                example = "abc123",
             )),
-            examples = listOf("sw login myPassword123"),
+            examples = listOf(".login abc123"),
         )) { call -> login(store, call) }
 
         registrations += commands.register(PluginCommand(
-            name = "sw logout",
+            name = "logout",
             description = "退出当前连接的搜打撤登录状态",
             access = CommandAccess.EVERYONE,
             phases = setOf(RoomPhase.LOBBY, RoomPhase.IN_MATCH),
-            aliases = listOf("搜打撤登出", "搜打撤 登出"),
-            examples = listOf("sw logout"),
+            aliases = listOf("搜打撤登出", "sw logout", "sw 登出"),
+            examples = listOf(".logout"),
         )) { call -> logout(call) }
 
         registrations += commands.register(PluginCommand(
-            name = "sw bind",
+            name = "spend",
+            description = "设置下一局投入金币；每个金币部署一辆小坦克，最多 ${config.maxSpend}",
+            access = CommandAccess.EVERYONE,
+            phases = setOf(RoomPhase.LOBBY),
+            aliases = listOf("搜打撤投入", "sw spend", "sw 投入"),
+            arguments = listOf(TextArgument(
+                name = "金币",
+                type = TextArgumentType.NON_NEGATIVE_INTEGER,
+                purpose = "0..${config.maxSpend}，下一局开局时从资金扣除",
+                example = "3",
+            )),
+            examples = listOf(".spend 3"),
+        )) { call -> spend(store, config, call) }
+
+        registrations += commands.register(PluginCommand(
+            name = "status",
+            description = "查看军衔、胜场进度、资金、待结算与本局部署状态",
+            access = CommandAccess.EVERYONE,
+            phases = setOf(RoomPhase.LOBBY, RoomPhase.IN_MATCH),
+            aliases = listOf("搜打撤状态", "sw status", "sw 状态"),
+            examples = listOf(".status"),
+        )) { call -> status(store, config, call) }
+
+        registrations += commands.register(PluginCommand(
+            name = "collect",
+            description = "登录后把待结算汇总入账（.login 已经会自动结算）",
+            access = CommandAccess.EVERYONE,
+            phases = setOf(RoomPhase.LOBBY, RoomPhase.IN_MATCH),
+            aliases = listOf("搜打撤结算", "sw collect"),
+            examples = listOf(".collect"),
+        )) { call -> collect(store, call) }
+
+        registrations += commands.register(PluginCommand(
+            name = "bind",
             description = "换机后可用一次性绑定码把当前游戏连接指向已有账号",
             access = CommandAccess.EVERYONE,
             phases = setOf(RoomPhase.LOBBY),
-            aliases = listOf("搜打撤绑定", "搜打撤 绑定"),
+            aliases = listOf("搜打撤绑定", "sw bind", "sw 绑定"),
             arguments = listOf(TextArgument(
                 name = "绑定码",
                 purpose = "网页登录后显示的 10 位绑定码",
                 example = "ABCD234567",
             )),
-            examples = listOf("sw bind ABCD234567"),
+            examples = listOf(".bind ABCD234567"),
         )) { call -> bind(store, call) }
 
         registrations += commands.register(PluginCommand(
-            name = "sw spend",
-            description = "设置下一局投入金币；每个金币部署一辆小坦克，最多 ${config.maxSpend}",
-            access = CommandAccess.EVERYONE,
-            phases = setOf(RoomPhase.LOBBY),
-            aliases = listOf("搜打撤投入", "搜打撤 投入"),
-            arguments = listOf(TextArgument(
-                name = "金币",
-                type = TextArgumentType.NON_NEGATIVE_INTEGER,
-                purpose = "0..${config.maxSpend}，下一局开局时扣除",
-                example = "3",
-            )),
-            examples = listOf("sw spend 3"),
-        )) { call -> spend(store, config, call) }
-
-        registrations += commands.register(PluginCommand(
-            name = "sw status",
-            description = "查看搜打撤账号、军衔、金币、滞纳、投入与本局部署状态",
-            access = CommandAccess.EVERYONE,
-            phases = setOf(RoomPhase.LOBBY, RoomPhase.IN_MATCH),
-            aliases = listOf("搜打撤状态", "搜打撤 状态"),
-            examples = listOf("sw status"),
-        )) { call -> status(store, config, call) }
-
-        registrations += commands.register(PluginCommand(
-            name = "sw unlink",
+            name = "unlink",
             description = "解除当前游戏连接与已有账号的绑定",
             access = CommandAccess.EVERYONE,
             phases = setOf(RoomPhase.LOBBY),
-            aliases = listOf("搜打撤解绑", "搜打撤 解绑"),
-            examples = listOf("sw unlink"),
+            aliases = listOf("搜打撤解绑", "sw unlink", "sw 解绑"),
+            examples = listOf(".unlink"),
         )) { call -> unlink(store, call) }
 
         registrations += commands.register(PluginCommand(
-            name = "sw grant",
+            name = "grant",
             description = "测试服控制台：给已有账号发放金币",
             access = CommandAccess.CONSOLE,
             phases = setOf(RoomPhase.LOBBY, RoomPhase.IN_MATCH),
             arguments = listOf(
-                TextArgument(name = "用户名", purpose = "账号别名，sw status 里可见", example = "tester"),
+                TextArgument(name = "用户名", purpose = "账号别名，.status 里可见", example = "tester"),
                 TextArgument(
                     name = "金币",
                     type = TextArgumentType.NON_NEGATIVE_INTEGER,
@@ -244,12 +257,12 @@ class ExtractionRoomPlugin : Plugin {
                     example = "20",
                 ),
             ),
-            examples = listOf("sw grant tester 20"),
+            examples = listOf("grant tester 20"),
         )) { call -> grant(store, call) }
 
         registrations += commands.register(PluginCommand(
-            name = "sw rank",
-            description = "测试服控制台：设置账号军衔（余额容量随军衔变化）",
+            name = "rank",
+            description = "测试服控制台：设置账号军衔（余额容量随之变化）",
             access = CommandAccess.CONSOLE,
             phases = setOf(RoomPhase.LOBBY, RoomPhase.IN_MATCH),
             arguments = listOf(
@@ -260,31 +273,34 @@ class ExtractionRoomPlugin : Plugin {
                     example = "队长",
                 ),
             ),
-            examples = listOf("sw rank tester 队长"),
+            examples = listOf("rank tester 队长"),
         )) { call -> rank(store, call) }
     }
 
-    private fun register(store: AccountStore, config: ExtractionConfig, call: CommandCall): CommandResponse {
+    private fun register(store: AccountStore, call: CommandCall): CommandResponse {
         val player = livePlayer(call) ?: return rejected("注册只能在游戏内由真实玩家执行。")
         val uuid = player.uuid
-            ?: return rejected("服务器没有收到你的客户端身份，暂时不能注册；请更换客户端或稍后重试。")
+            ?: return rejected("服务器没有收到你的客户端身份，暂时不能设置密码；请更换客户端或稍后重试。")
         if (checkConflict(uuid, player.id)) {
             return rejected("检测到同一客户端身份同时在线，请关闭另一个客户端后重新进入房间。")
         }
         val password = call.argument("密码")?.trim().orEmpty()
-        if (password.isEmpty()) return rejected("请输入密码：sw register <密码>")
+        if (password.isEmpty()) return rejected("请输入密码：.register <密码>")
         return when (val result = store.register(uuid, player.name, password)) {
             is RegisterResult.Created -> {
                 player.authenticated = true
                 player.username = result.account.username
-                accepted(
-                    "注册成功：${result.account.rank}，账号 ${result.account.username}，" +
-                        "余额 ${result.account.coins}/${result.account.capacity}。" +
-                        "下次进服用 sw login <密码> 登录。",
-                )
+                authenticated += result.account.username
+                val settle = store.settle(result.account.username)
+                accepted(buildString {
+                    append("已设置密码：账号 ").append(result.account.username)
+                    append("（").append(result.account.rank).append("，容量 ").append(result.account.capacity).append("）")
+                    appendSettle(settle)
+                    append("。下次进服用 .login <密码> 登录。")
+                })
             }
-            RegisterResult.AlreadyExists -> rejected("该客户端已注册过账号，请使用 sw login <密码> 登录。")
-            RegisterResult.Full -> rejected("测试服账号数量已达上限 ${config.maxAccounts}。")
+            RegisterResult.AlreadyExists -> rejected("该客户端已设置过密码，请使用 .login <密码> 登录。")
+            RegisterResult.Full -> rejected("测试服账号数量已达上限。")
             is RegisterResult.Invalid -> rejected(result.message)
         }
     }
@@ -297,7 +313,7 @@ class ExtractionRoomPlugin : Plugin {
             return rejected("检测到同一客户端身份同时在线，请关闭另一个客户端后重新进入房间。")
         }
         val password = call.argument("密码")?.trim().orEmpty()
-        if (password.isEmpty()) return rejected("请输入密码：sw login <密码>")
+        if (password.isEmpty()) return rejected("请输入密码：.login <密码>")
         val attempts = loginAttempts.getOrPut(uuid) { Attempts() }
         val now = System.nanoTime()
         if (now < attempts.blockedUntil) {
@@ -309,10 +325,12 @@ class ExtractionRoomPlugin : Plugin {
                 loginAttempts.remove(uuid)
                 player.authenticated = true
                 player.username = result.account.username
-                accepted(
-                    "登录成功：${result.account.rank} ${result.account.displayName}，" +
-                        "账号 ${result.account.username}，余额 ${result.account.coins}/${result.account.capacity}。",
-                )
+                authenticated += result.account.username
+                val settle = store.settle(result.account.username)
+                accepted(buildString {
+                    append("验证通过：").append(result.account.rank).append(' ').append(result.account.displayName)
+                    appendSettle(settle)
+                })
             }
             LoginResult.Invalid -> {
                 attempts.failures += 1
@@ -320,19 +338,30 @@ class ExtractionRoomPlugin : Plugin {
                     attempts.failures = 0
                     attempts.blockedUntil = now + TimeUnit.SECONDS.toNanos(LOGIN_BLOCK_SECONDS)
                 }
-                rejected("登录失败：密码错误，或该客户端还没有设置密码（先用 sw register）。")
+                rejected("登录失败：密码错误，或该客户端还没有设置密码（先用 .register）。")
             }
         }
     }
 
     private fun logout(call: CommandCall): CommandResponse {
         val player = livePlayer(call) ?: return rejected("登出只能在游戏内由真实玩家执行。")
-        val hasPassword = store?.hasPassword(player.uuid.orEmpty()) == true
-        player.authenticated = !hasPassword
-        return success(
-            if (hasPassword) "已登出。重新投入金币前请先 sw login <密码>。"
-            else "当前是未设密码的游民账号，无需登出；使用 sw register <密码> 提升余额上限。",
-        )
+        val username = player.username
+        player.authenticated = false
+        if (username != null) authenticated.remove(username)
+        return success("已退出登录。资金与待结算都会保留，下次 .login 再入账。")
+    }
+
+    private fun collect(store: AccountStore, call: CommandCall): CommandResponse {
+        val player = livePlayer(call) ?: return rejected("结算只能在游戏内由真实玩家执行。")
+        val account = currentAccount(store, player) ?: return rejected("当前连接还没有账号。")
+        if (!player.authenticated) return rejected("请先 .login <密码> 验证后再结算入账。")
+        return when (val result = store.settle(account.username)) {
+            is SettleResult.Settled -> success(buildString {
+                append("结算完成")
+                appendSettle(result)
+            })
+            SettleResult.Missing -> rejected("账号已不存在。")
+        }
     }
 
     private fun bind(store: AccountStore, call: CommandCall): CommandResponse {
@@ -347,11 +376,10 @@ class ExtractionRoomPlugin : Plugin {
             is BindResult.Bound -> {
                 player.username = result.account.username
                 player.authenticated = true
-                accepted(
-                    "绑定成功：账号 ${result.account.username}（${result.account.rank}），" +
-                        "余额 ${result.account.coins}/${result.account.capacity}。" +
-                        "使用 sw spend <0..${config?.maxSpend ?: 10}> 设置下一局投入。",
-                )
+                authenticated += result.account.username
+                accepted("绑定成功：账号 ${result.account.username}（${result.account.rank}），" +
+                    "资金 ${result.account.coins}/${result.account.capacity}，" +
+                    "待结算 ${result.account.pending}。")
             }
             BindResult.ExpiredCode -> rejected("绑定码已过期，请在网页重新生成。")
             BindResult.InvalidCode -> rejected("绑定码无效，或已经被使用。")
@@ -361,16 +389,14 @@ class ExtractionRoomPlugin : Plugin {
     private fun spend(store: AccountStore, config: ExtractionConfig, call: CommandCall): CommandResponse {
         val player = livePlayer(call) ?: return rejected("投入设置只能在游戏内由真实玩家执行。")
         val account = currentAccount(store, player)
-            ?: return rejected("当前连接还没有账号；请先 sw register <密码>。")
-        if (!player.authenticated) {
-            return rejected("请先 sw login <密码> 登录后再设置投入。")
-        }
+            ?: return rejected("服务器还没有建立你的账号，请重新进入房间后再试。")
         val coins = call.argument("金币")?.toIntOrNull()
             ?: return rejected("金币数必须是整数。")
         if (coins !in 0..config.maxSpend) return rejected("金币数必须在 0..${config.maxSpend}。")
         if (coins > account.coins) {
             return rejected(
-                "余额不足：当前 ${account.coins} 金币（${account.rank} 上限 ${account.capacity}）。",
+                "资金不足：当前 ${account.coins} 金币（${account.rank} 上限 ${account.capacity}）" +
+                    if (account.pending > 0) "，另有待结算 ${account.pending} 需要 .login 入账。" else "。",
             )
         }
         val updated = store.setSpend(account.username, coins)
@@ -382,7 +408,7 @@ class ExtractionRoomPlugin : Plugin {
         val player = call.actor?.let { players[it.playerId] }
         if (player == null) {
             return success(
-                "搜打撤测试模式：初始金币=${config.startingCoins}，单局最多投入=${config.maxSpend}，" +
+                "搜打撤测试模式：初始资金=${config.startingCoins}，单局最多投入=${config.maxSpend}，" +
                     "每个采矿建筑结算 ${config.mineRewardCoins} 金币。",
             )
         }
@@ -395,15 +421,17 @@ class ExtractionRoomPlugin : Plugin {
         }
         val round = rounds[account.username]
         return success(buildString {
-            append("账号 ").append(account.username).append("（").append(account.rank).append("）")
-            append("：金币 ").append(account.coins).append("/").append(account.capacity)
-            if (account.overflow > 0) {
-                append("，滞纳 ").append(account.overflow).append("/").append(config.overflowCap)
-                append("（晋升后回流）")
+            append(account.displayName).append("（").append(account.rank).append("）账号 ").append(account.username)
+            append("\n| 资金: ").append(account.coins).append('/').append(account.capacity)
+            append(", 待结算: ").append(account.pending)
+            if (account.winsNeeded > 0) {
+                append("\n| 晋升: ").append(account.winsInRank).append('/').append(account.winsNeeded)
+                    .append(" 胜 → ").append(account.nextRank)
+                if (account.canPromote) append("（胜场已够，登录即可升级）")
             }
-            append("，下一局投入 ").append(account.matchSpend).append(" 金币")
-            append(if (account.hasPassword) "，已设密码" else "，未设密码（sw register）")
-            append(if (player.authenticated) "，已登录" else "，未登录（sw login）")
+            append("\n| 下一局投入: ").append(account.matchSpend).append(" 金币")
+            append(if (account.hasPassword) "，已设密码" else "，未设密码（.register）")
+            append(if (player.authenticated) "，已登录" else "，未登录（.login）")
             if (round != null) {
                 append("；本局投入 ").append(round.coins).append(" 金币（").append(round.status).append("）")
             }
@@ -415,7 +443,8 @@ class ExtractionRoomPlugin : Plugin {
         val account = currentAccount(store, player)
             ?: return rejected("当前连接没有已绑定账号。")
         store.unlink(account.username)
-        player.authenticated = !account.hasPassword
+        player.authenticated = false
+        authenticated.remove(account.username)
         return success("已解除账号 ${account.username} 的绑定。")
     }
 
@@ -425,7 +454,9 @@ class ExtractionRoomPlugin : Plugin {
             ?: return rejected("金币数必须是非负整数。")
         val account = store.grant(username, coins)
             ?: return rejected("找不到账号 $username。")
-        return success("已给 ${account.username} 发放 $coins 金币；当前 ${account.coins}/${account.capacity}。")
+        return success(
+            "已给 ${account.username} 发放 $coins 金币；资金 ${account.coins}/${account.capacity}，待结算 ${account.pending}。",
+        )
     }
 
     private fun rank(store: AccountStore, call: CommandCall): CommandResponse {
@@ -434,9 +465,9 @@ class ExtractionRoomPlugin : Plugin {
         return when (val result = store.promote(username, rankName)) {
             is PromoteResult.Promoted -> success(
                 "${result.account.username}：${result.previousRank} → ${result.account.rank}，" +
-                    "余额 ${result.account.coins}/${result.account.capacity}" +
-                    if (result.account.overflow > 0) "，滞纳 ${result.account.overflow}" else "",
+                    "资金 ${result.account.coins}/${result.account.capacity}，待结算 ${result.account.pending}",
             )
+            PromoteResult.NotEligible -> rejected("该账号胜场不足，暂时不能晋升。")
             PromoteResult.UnknownRank -> rejected(
                 "没有军衔 $rankName；可选：" + (config?.ranks?.joinToString("、") { it.name } ?: ""),
             )
@@ -449,7 +480,7 @@ class ExtractionRoomPlugin : Plugin {
         try {
             when (event) {
                 is RoomEvent.PlayerJoined -> playerJoined(event.player, event.scope)
-                is RoomEvent.PlayerLeft -> players.remove(event.player.target.playerId)
+                is RoomEvent.PlayerLeft -> playerLeft(event.player)
                 is RoomEvent.MatchStarted -> matchStarted(event)
                 is RoomEvent.MatchFinished -> matchFinished(event)
                 else -> Unit
@@ -483,6 +514,7 @@ class ExtractionRoomPlugin : Plugin {
                 target = member.target
                 this.scope = scope
                 this.uuid = uuid
+                authenticated = false
             }
         }
         players[playerId] = player
@@ -499,7 +531,6 @@ class ExtractionRoomPlugin : Plugin {
         }
 
         if (checkConflict(uuid, playerId)) {
-            player.authenticated = false
             direct(player.target, scope, "欢迎 游民 ${member.name} 介入战局!", MessageColor.CYAN)
             direct(
                 player.target,
@@ -517,29 +548,40 @@ class ExtractionRoomPlugin : Plugin {
             return
         }
         player.username = account.username
-        player.authenticated = !account.hasPassword
+        player.authenticated = false
+        authenticated.remove(account.username)
+        direct(player.target, scope, welcomeBlock(account, config), MessageColor.CYAN)
+    }
 
-        direct(player.target, scope, "欢迎 ${account.rank} ${member.name} 介入战局!", MessageColor.CYAN)
-        when {
-            !account.hasPassword -> direct(
-                player.target,
-                scope,
-                "提示：使用 sw register <密码> 注册为${config.memberRank.name}，" +
-                    "余额上限 ${account.capacity} → ${config.memberRank.capacity}。",
-                MessageColor.GREEN,
-            )
-            !player.authenticated -> direct(
-                player.target,
-                scope,
-                "提示：账号 ${account.username} 已注册，请使用 sw login <密码> 登录后才会扣款出兵。",
-                MessageColor.GREEN,
-            )
+    private fun playerLeft(member: RoomMember) {
+        val player = players.remove(member.target.playerId) ?: return
+        player.username?.let(authenticated::remove)
+    }
+
+    /** 进服提示：一行欢迎、少量账目、下一句能做什么。 */
+    private fun welcomeBlock(account: AccountView, config: ExtractionConfig): String = buildString {
+        append("欢迎 ").append(account.rank).append(' ').append(account.displayName).append(" 介入战局!")
+        append('\n').append("| 资金: ").append(account.coins).append('/').append(account.capacity)
+            .append(", 待结算: ").append(account.pending)
+        if (account.winsNeeded > 0) {
+            append('\n').append("| 你还有 (").append(account.winsInRank).append('/').append(account.winsNeeded)
+                .append(") 胜")
+            if (account.canPromote) append("，处于登录态即可升级")
+        }
+        if (!account.hasPassword) {
+            append('\n').append("| .register <密码> 设置凭证（≥6 位），容量 ")
+                .append(account.capacity).append(" → ").append(config.memberRank.capacity)
+        } else if (account.canPromote) {
+            append('\n').append("| .login <密码> 验证 以晋升到").append(account.nextRank)
+                .append("（容量 ").append(account.capacity).append(" → ")
+                .append(config.rankAt(account.rankIndex + 1).capacity).append("）")
+        } else {
+            append('\n').append("| .login <密码> 验证 以结算入账")
         }
     }
 
     private fun matchStarted(event: RoomEvent.MatchStarted) {
         val store = store ?: return
-        val config = config ?: return
         val matchKey = matchKey(event.scope, event.number)
         rounds.clear()
         roundParticipants.clear()
@@ -552,40 +594,17 @@ class ExtractionRoomPlugin : Plugin {
             }
             roundParticipants[account.username] = participantId
             val target = member.target
-            val live = players[member.target.playerId]
-            val authByBinding = account.boundPlayer?.let {
-                it.sessionId == event.scope.sessionId && it.playerId == member.target.playerId
-            } == true
-            val authenticated = when {
-                authByBinding -> true
-                live == null -> !account.hasPassword
-                member.clientFingerprint != null && live.uuid != null ->
-                    live.authenticated && live.uuid == member.clientFingerprint
-                else -> live.authenticated
-            }
-            if (!authenticated) {
-                rounds[account.username] = RoundDeployment(account.username, 0, "未登录，按 0 投入")
-                direct(
-                    target,
-                    event.scope,
-                    "搜打撤：账号 ${account.username} 未登录，本局按 0 投入。请使用 sw login <密码> 登录。",
-                    MessageColor.RED,
-                )
-                return@forEach
-            }
             if (account.matchSpend <= 0) {
                 rounds[account.username] = RoundDeployment(account.username, 0, "未投入")
                 return@forEach
             }
             when (val charge = store.charge(account.username, matchKey, account.matchSpend)) {
                 is ChargeResult.Insufficient -> {
-                    rounds[account.username] = RoundDeployment(account.username, 0, "金币不足，按 0 投入")
-                    direct(
-                        target,
-                        event.scope,
-                        "搜打撤：金币不足（余额 ${charge.account.coins}，需要 ${account.matchSpend}），本局按 0 投入开战。",
-                        MessageColor.RED,
-                    )
+                    rounds[account.username] = RoundDeployment(account.username, 0, "资金不足，按 0 投入")
+                    direct(target, event.scope,
+                        "搜打撤：资金不足（${charge.account.coins}/${charge.account.capacity}，" +
+                            "另有待结算 ${charge.account.pending}），本局按 0 投入开战。",
+                        MessageColor.RED)
                 }
                 is ChargeResult.AlreadyCharged, is ChargeResult.AlreadyRefunded -> Unit
                 ChargeResult.Missing -> Unit
@@ -593,26 +612,6 @@ class ExtractionRoomPlugin : Plugin {
                     deploy(event.scope, target, member.slot, charge.account, charge.amount, matchKey)
             }
         }
-        if (config.ranks.isEmpty()) logger?.warning("搜打撤军衔配置为空")
-    }
-
-    /**
-     * 开局名单到账号的解析顺序：先按客户端指纹（主路径），再退回一次性绑定码建立的关系。
-     * 绑定码路径留在换机（指纹变化）时使用。
-     */
-    private fun resolveMemberAccount(
-        store: AccountStore,
-        scope: MessageScope,
-        member: RoomMember,
-    ): AccountView? {
-        member.clientFingerprint?.let { uuid -> store.accountByUuid(uuid)?.let { return it } }
-        val bound = store.boundAccounts(scope.sessionId).firstOrNull {
-            it.boundPlayer?.playerId == member.target.playerId
-        }
-        if (bound == null) {
-            logger?.warning("搜打撤跳过没有账号的开局成员：${member.name} slot=${member.slot}")
-        }
-        return bound
     }
 
     private fun deploy(
@@ -705,17 +704,30 @@ class ExtractionRoomPlugin : Plugin {
             }
         }
         val counts = countMines(snapshot.units, config.extractorTypes)
+        val winners = event.winners.map { it.participantId }.toSet()
         val participants = (event.winners + event.losers).distinctBy { it.participantId }
         val report = mutableListOf<String>()
         participants.forEach { participant ->
             val account = accountForParticipant(store, participant) ?: return@forEach
+            val matchKey = matchKey(event.scope, event.number)
+            if (participant.participantId in winners) {
+                store.recordWin(account.username, matchKey)
+            }
             val mineCount = counts[participant.slot] ?: 0
             val reward = mineCount.toLong() * config.mineRewardCoins
-            when (val result = store.award(account.username, matchKey(event.scope, event.number), reward)) {
+            when (val result = store.award(account.username, matchKey, reward)) {
                 is AwardResult.Awarded -> {
-                    report += "${participant.name}：占据 $mineCount 个矿井，获得 $reward 金币" +
-                        "（${result.account.rank} 余额 ${result.account.coins}/${result.account.capacity}" +
-                        (if (result.account.overflow > 0) "，滞纳 ${result.account.overflow}" else "") + "）"
+                    // 已登录的玩家当场入账，未登录的先攒在待结算。
+                    val settledNow = if (account.username in authenticated) {
+                        store.settle(account.username)
+                    } else {
+                        null
+                    }
+                    val after = (settledNow as? SettleResult.Settled)?.account ?: result.account
+                    report += "${participant.name}：" + (if (account.username in winners) "胜利，" else "") +
+                        "占据 $mineCount 个矿井，获得 $reward 金币" +
+                        "（${after.rank} 资金 ${after.coins}/${after.capacity}，待结算 ${after.pending}" +
+                        (if (after.canPromote) "，胜场已够可 .login 升级" else "") + "）"
                 }
                 is AwardResult.AlreadySettled -> Unit
                 AwardResult.Missing -> Unit
@@ -743,6 +755,25 @@ class ExtractionRoomPlugin : Plugin {
         val username = roundParticipants.entries.firstOrNull { it.value == participant.participantId }?.key
             ?: return null
         return store.account(username)
+    }
+
+    /**
+     * 开局名单到账号的解析顺序：先按客户端指纹（主路径），再退回一次性绑定码建立的关系。
+     * 绑定码路径留在换机（指纹变化）时使用。
+     */
+    private fun resolveMemberAccount(
+        store: AccountStore,
+        scope: MessageScope,
+        member: RoomMember,
+    ): AccountView? {
+        member.clientFingerprint?.let { uuid -> store.accountByUuid(uuid)?.let { return it } }
+        val bound = store.boundAccounts(scope.sessionId).firstOrNull {
+            it.boundPlayer?.playerId == member.target.playerId
+        }
+        if (bound == null) {
+            logger?.warning("搜打撤跳过没有账号的开局成员：${member.name} slot=${member.slot}")
+        }
+        return bound
     }
 
     private fun livePlayer(call: CommandCall): LivePlayer? {
@@ -805,6 +836,20 @@ class ExtractionRoomPlugin : Plugin {
                 logger?.warning("搜打撤房间消息被拒绝：${result.reason}")
             is PluginMessageSubmission.Accepted -> Unit
         }
+    }
+
+    private fun StringBuilder.appendSettle(result: SettleResult): StringBuilder {
+        if (result is SettleResult.Settled) {
+            append("，已入账 ").append(result.amount).append(" 金币")
+            append("（资金 ").append(result.account.coins).append('/').append(result.account.capacity)
+            append("，待结算 ").append(result.account.pending).append("）")
+            if (result.promotions.isNotEmpty()) {
+                append("；晋升 ").append(result.promotions.joinToString(" → ")).append(" → ")
+                    .append(result.account.rank)
+                append("，容量 ").append(result.account.capacity)
+            }
+        }
+        return this
     }
 
     private fun safeText(text: String): String =

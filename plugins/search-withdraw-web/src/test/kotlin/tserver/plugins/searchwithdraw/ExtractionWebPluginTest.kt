@@ -71,8 +71,10 @@ class ExtractionWebPluginTest {
             assertTrue(token.length > 20)
             val bindingCode = string(loginBody, "bindingCode")
             assertTrue(bindingCode.matches(Regex("[A-Z2-9]{10}")))
-            assertEquals("士兵", string(objectField(loginBody, "account"), "rank"))
-            assertEquals(10L, number(objectField(loginBody, "account"), "capacity"))
+            // 设密码只建立凭证；晋级要看胜场，所以新账号仍是游民。
+            assertEquals("游民", string(objectField(loginBody, "account"), "rank"))
+            assertEquals(3L, number(objectField(loginBody, "account"), "capacity"))
+            assertEquals(0L, number(objectField(loginBody, "account"), "pending"))
 
             val state = json(web.call(
                 WebMethod.GET,

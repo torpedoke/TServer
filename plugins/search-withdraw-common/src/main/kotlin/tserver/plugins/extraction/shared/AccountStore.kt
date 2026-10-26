@@ -38,13 +38,22 @@ data class AccountView(
     val rank: String,
     val rankIndex: Int,
     val capacity: Long,
+    /** 可消费的资金。 */
     val coins: Long,
-    /** 超出军衔容量后寄存的金币，不可直接消费，只在晋升时回流余额。 */
-    val overflow: Long,
+    /** 已结算但未入账的资金：只有登录态才能结算入账。 */
+    val pending: Long,
+    /** 当前军衔内累计的胜场。 */
+    val winsInRank: Int,
+    /** 晋升到下一军衔还需要多少胜场；已经是最高档时为 0。 */
+    val winsNeeded: Int,
+    /** 下一档军衔名；已是最高档时等于当前军衔。 */
+    val nextRank: String,
     val matchSpend: Int,
     val hasPassword: Boolean,
     val boundPlayer: BoundPlayer?,
-)
+) {
+    val canPromote: Boolean get() = winsNeeded > 0 && winsInRank >= winsNeeded
+}
 
 sealed interface RegisterResult {
     data class Created(val account: AccountView) : RegisterResult
@@ -60,8 +69,18 @@ sealed interface LoginResult {
 
 sealed interface PromoteResult {
     data class Promoted(val account: AccountView, val previousRank: String) : PromoteResult
+    data object NotEligible : PromoteResult
     data object UnknownRank : PromoteResult
     data object Missing : PromoteResult
+}
+
+sealed interface SettleResult {
+    data class Settled(
+        val account: AccountView,
+        val amount: Long,
+        val promotions: List<String>,
+    ) : SettleResult
+    data object Missing : SettleResult
 }
 
 sealed interface ChargeResult {
@@ -92,8 +111,9 @@ sealed interface BindResult {
 /**
  * 两个插件进程内实例共享的小型账号文件。
  *
- * 账号主键是客户端指纹（packet 110 的 networkClientId），它只用来定位账号，不是凭据：
- * 同机重装会变、改过的客户端也能伪造，所以消费金币必须通过密码登录。
+ * 账号主键是客户端指纹（packet 110 的 networkClientId）：服务器「按 uuid 记住玩家」，
+ * 进服即建档、随时可玩，不需要先注册。指纹只用来定位账号，不是凭据；
+ * 密码只用来解锁两件事——把「待结算」入账，以及晋级。
  *
  * 每次事务都在 `.lock` 上加 OS 文件锁，重新读取完整状态并以临时文件 + 原子替换提交。
  * 这样 Web 线程和房间事件线程即使来自不同类加载器，也不会互相覆盖金币。
@@ -118,8 +138,8 @@ class AccountStore(
     /**
      * 玩家进服时按客户端指纹取账号；没有就建一个「游民」匿名账号。
      *
-     * 这是唯一会自动创建账号的入口：铁锈战争没有固定等待房，注册只能由玩家在游戏内主动完成，
-     * 因此先用匿名档接住第一次进服，再提示 `sw register <密码>` 升为士兵。
+     * 这是唯一会自动创建账号的入口。服务器按 uuid 记住玩家：一局可能最后几个人进服 10 秒内就开，
+     * 所以进服不能拦着玩家去注册，先记账、后认证。
      */
     fun ensurePlayer(uuid: String, displayName: String): AccountView? {
         val identity = normalizeUuid(uuid) ?: return null
@@ -146,10 +166,10 @@ class AccountStore(
         }
     }
 
-    /** `sw register <密码>`：给当前客户端指纹设密码并晋升为士兵；重复注册返回 [RegisterResult.AlreadyExists]。 */
+    /** 设置密码。这里只建档，不晋级也不入账——晋级要胜场，入账要登录。 */
     fun register(uuid: String, displayName: String, password: String): RegisterResult {
         val identity = normalizeUuid(uuid)
-            ?: return RegisterResult.Invalid("服务器无法识别该客户端身份，暂时不能注册。")
+            ?: return RegisterResult.Invalid("服务器无法识别该客户端身份，暂时不能设置密码。")
         try {
             validatePassword(password)
         } catch (error: IllegalArgumentException) {
@@ -174,36 +194,19 @@ class AccountStore(
             account.salt = salt
             account.passwordHash = passwordHash(password, salt, config.passwordIterations)
             account.displayName = name
-            if (account.rankIndex < Ranks.MEMBER_INDEX) account.rankIndex = Ranks.MEMBER_INDEX
-            absorbOverflow(account)
             RegisterResult.Created(account.view(config))
         }
     }
 
     fun login(uuid: String, password: String): LoginResult {
         val identity = normalizeUuid(uuid) ?: return LoginResult.Invalid
-        val digest = read { accounts ->
-            accounts[identity]?.takeIf { it.passwordHash.isNotEmpty() }
-                ?.let { it.salt.copyOf() to it.passwordHash.copyOf() }
-        } ?: return LoginResult.Invalid
-        val candidate = passwordHash(password, digest.first, config.passwordIterations)
-        if (!MessageDigest.isEqual(candidate, digest.second)) return LoginResult.Invalid
-        val view = read { accounts ->
-            accounts[identity]?.takeIf { it.passwordHash.isNotEmpty() }?.view(config)
-        } ?: return LoginResult.Invalid
-        return LoginResult.Success(view)
+        return verify(identity, password)
     }
 
     /** 网页只能拿到玩家自己记下的账号别名，没有客户端指纹，所以按别名登录。 */
     fun loginByUsername(username: String, password: String): LoginResult {
         val normalized = normalizeUsername(username) ?: return LoginResult.Invalid
-        val digest = read { accounts ->
-            accounts.values.firstOrNull { it.username == normalized && it.passwordHash.isNotEmpty() }
-                ?.let { it.salt.copyOf() to it.passwordHash.copyOf() }
-        } ?: return LoginResult.Invalid
-        val candidate = passwordHash(password, digest.first, config.passwordIterations)
-        if (!MessageDigest.isEqual(candidate, digest.second)) return LoginResult.Invalid
-        return account(normalized)?.let { LoginResult.Success(it) } ?: LoginResult.Invalid
+        return verify(normalized, password)
     }
 
     fun hasPassword(uuid: String): Boolean {
@@ -211,7 +214,42 @@ class AccountStore(
         return read { accounts -> accounts[identity]?.passwordHash?.isNotEmpty() == true }
     }
 
-    /** 管理员改军衔；晋升时把滞纳回流到余额。 */
+    /**
+     * 登录后才允许的「结算入账」：先按当前容量把待结算搬进资金，
+     * 再按胜场晋级（容量变大）后继续搬，直到搬不动为止。
+     */
+    fun settle(username: String): SettleResult {
+        val normalized = normalizeUsername(username) ?: return SettleResult.Missing
+        return update { accounts ->
+            val account = accounts.values.firstOrNull { it.username == normalized }
+                ?: return@update SettleResult.Missing
+            var amount = 0L
+            val promotions = mutableListOf<String>()
+            while (true) {
+                amount += absorbPending(account)
+                val current = config.rankAt(account.rankIndex)
+                if (current.wins <= 0 || account.winsInRank < current.wins) break
+                account.rankIndex = (account.rankIndex + 1).coerceAtMost(config.ranks.lastIndex)
+                account.winsInRank = 0
+                promotions += current.name
+            }
+            SettleResult.Settled(account.view(config), amount, promotions)
+        }
+    }
+
+    /** 记录一场胜利；同一 matchKey 只记一次。 */
+    fun recordWin(username: String, matchKey: String): AccountView? {
+        val normalized = normalizeUsername(username) ?: return null
+        return update { accounts ->
+            val account = accounts.values.firstOrNull { it.username == normalized } ?: return@update null
+            if (account.lastWinMatch == matchKey) return@update account.view(config)
+            account.lastWinMatch = matchKey
+            account.winsInRank += 1
+            account.view(config)
+        }
+    }
+
+    /** 控制台强制改军衔。 */
     fun promote(username: String, rankName: String): PromoteResult {
         val rank = config.rankNamed(rankName) ?: return PromoteResult.UnknownRank
         val index = config.indexOf(rank)
@@ -221,7 +259,8 @@ class AccountStore(
                 ?: return@update PromoteResult.Missing
             val previous = config.rankAt(account.rankIndex).name
             account.rankIndex = index
-            absorbOverflow(account)
+            account.winsInRank = 0
+            absorbPending(account)
             PromoteResult.Promoted(account.view(config), previous)
         }
     }
@@ -233,7 +272,9 @@ class AccountStore(
 
     fun account(username: String): AccountView? {
         val normalized = normalizeUsername(username) ?: return null
-        return read { accounts -> accounts.values.firstOrNull { it.username == normalized }?.view(config) }
+        return read { accounts ->
+            accounts.values.firstOrNull { it.username == normalized }?.view(config)
+        }
     }
 
     fun accountForPlayer(sessionId: String, playerId: String): AccountView? =
@@ -263,12 +304,13 @@ class AccountStore(
         }
     }
 
+    /** 控制台补币：先进资金，超过容量进待结算。 */
     fun grant(username: String, coins: Long): AccountView? {
         require(coins in 0..ExtractionConfig.MAX_COINS) { "发放金币越界" }
         val normalized = normalizeUsername(username) ?: return null
         return update { accounts ->
             accounts.values.firstOrNull { it.username == normalized }?.let {
-                credit(it, coins)
+                creditBalance(it, coins)
                 it.view(config)
             }
         }
@@ -327,7 +369,7 @@ class AccountStore(
         }
     }
 
-    /** 同一 matchKey 只扣一次；不足、已扣和已退款各有明确结果。只扣余额，不动滞纳。 */
+    /** 同一 matchKey 只扣一次；不足、已扣和已退款各有明确结果。只扣资金，不动待结算。 */
     fun charge(username: String, matchKey: String, amount: Int): ChargeResult {
         require(amount in 0..config.maxSpend) { "扣款金额越界" }
         val normalized = normalizeUsername(username) ?: return ChargeResult.Missing
@@ -362,13 +404,13 @@ class AccountStore(
                 return@update RefundResult.NotRefundable(account.view(config))
             }
             val amount = account.lastChargeAmount
-            credit(account, amount.toLong())
+            account.coins += amount
             account.lastChargeState = CHARGE_REFUNDED
             RefundResult.Refunded(account.view(config), amount)
         }
     }
 
-    /** 同一 matchKey 只发放一次；与扣款状态相互独立。 */
+    /** 结算奖励一律进「待结算」，登录后才入账；同一 matchKey 只记一次。 */
     fun award(username: String, matchKey: String, amount: Long): AwardResult {
         require(amount in 0..ExtractionConfig.MAX_COINS) { "奖励金额越界" }
         val normalized = normalizeUsername(username) ?: return AwardResult.Missing
@@ -378,14 +420,14 @@ class AccountStore(
             if (account.lastSettledMatch == matchKey) {
                 return@update AwardResult.AlreadySettled(account.view(config))
             }
-            credit(account, amount)
+            creditPending(account, amount)
             account.lastSettledMatch = matchKey
             AwardResult.Awarded(account.view(config), amount)
         }
     }
 
-    /** 入账：超出军衔容量的部分转入滞纳，滞纳本身有上限，再超出的直接丢弃。 */
-    private fun credit(account: StoredAccount, amount: Long) {
+    /** 资金入账：超出军衔容量的部分转入待结算。 */
+    private fun creditBalance(account: StoredAccount, amount: Long) {
         val capacity = config.capacityOf(account.rankIndex)
         val total = account.coins + amount
         if (total <= capacity) {
@@ -393,17 +435,40 @@ class AccountStore(
             return
         }
         account.coins = capacity
-        account.overflow = minOf(config.overflowCap, account.overflow + (total - capacity))
+        creditPending(account, total - capacity)
     }
 
-    /** 只在晋升（容量变大）时把滞纳回流到余额，因此滞纳不能当钱包用。 */
-    private fun absorbOverflow(account: StoredAccount) {
-        if (account.overflow <= 0) return
+    private fun creditPending(account: StoredAccount, amount: Long) {
+        if (amount <= 0) return
+        account.pending += amount
+        if (config.pendingCap > 0) account.pending = account.pending.coerceAtMost(config.pendingCap)
+    }
+
+    /** 把待结算搬进资金，返回实际入账数量。 */
+    private fun absorbPending(account: StoredAccount): Long {
+        if (account.pending <= 0) return 0
         val capacity = config.capacityOf(account.rankIndex)
-        if (account.coins >= capacity) return
-        val moved = minOf(account.overflow, capacity - account.coins)
+        if (account.coins >= capacity) return 0
+        val moved = minOf(account.pending, capacity - account.coins)
         account.coins += moved
-        account.overflow -= moved
+        account.pending -= moved
+        return moved
+    }
+
+    private fun verify(key: String, password: String): LoginResult {
+        val digest = read { accounts ->
+            accounts[key]?.takeIf { it.passwordHash.isNotEmpty() }
+                ?.let { it.salt.copyOf() to it.passwordHash.copyOf() }
+                ?: accounts.values.firstOrNull { it.username == key && it.passwordHash.isNotEmpty() }
+                    ?.let { it.salt.copyOf() to it.passwordHash.copyOf() }
+        } ?: return LoginResult.Invalid
+        val candidate = passwordHash(password, digest.first, config.passwordIterations)
+        if (!MessageDigest.isEqual(candidate, digest.second)) return LoginResult.Invalid
+        val view = read { accounts ->
+            (accounts[key] ?: accounts.values.firstOrNull { it.username == key })
+                ?.takeIf { it.passwordHash.isNotEmpty() }?.view(config)
+        } ?: return LoginResult.Invalid
+        return LoginResult.Success(view)
     }
 
     private fun <T> read(block: (Map<String, StoredAccount>) -> T): T = locked(false, block)
@@ -459,6 +524,13 @@ class AccountStore(
                 val account = StoredAccount.restore(fields, ::decode)
                 require(account.username.matches(USERNAME_PATTERN)) { "账号文件含无效用户名" }
                 require(account.rankIndex in config.ranks.indices) { "账号文件含无效军衔" }
+                require(accounts.put(account.uuid, account) == null) { "账号文件含重复客户端身份" }
+            }
+            OLD_HEADER -> lines.drop(1).forEach { line ->
+                val fields = line.split('\t')
+                require(fields.size == OLD_FIELD_COUNT) { "旧账号文件列数无效" }
+                val account = StoredAccount.restoreOld(fields, ::decode)
+                require(account.username.matches(USERNAME_PATTERN)) { "账号文件含无效用户名" }
                 require(accounts.put(account.uuid, account) == null) { "账号文件含重复客户端身份" }
             }
             LEGACY_HEADER -> lines.drop(1).forEach { line ->
@@ -519,7 +591,9 @@ class AccountStore(
         repeat(BIND_CODE_LENGTH) { append(BIND_CODE_ALPHABET[random.nextInt(BIND_CODE_ALPHABET.length)]) }
     }
 
-    private fun encode(value: String?): String = value?.let { encoder.encodeToString(it.toByteArray(StandardCharsets.UTF_8)) } ?: ""
+    private fun encode(value: String?): String =
+        value?.let { encoder.encodeToString(it.toByteArray(StandardCharsets.UTF_8)) } ?: ""
+
     private fun decode(value: String): String = String(decoder.decode(value), StandardCharsets.UTF_8)
 
     private fun uniqueSlug(accounts: Map<String, StoredAccount>, displayName: String, uuid: String): String {
@@ -556,9 +630,11 @@ class AccountStore(
     }
 
     private companion object {
-        const val STATE_HEADER = "TSW2"
+        const val STATE_HEADER = "TSW3"
+        const val OLD_HEADER = "TSW2"
         const val LEGACY_HEADER = "TSW1"
-        const val FIELD_COUNT = 19
+        const val FIELD_COUNT = 21
+        const val OLD_FIELD_COUNT = 19
         const val LEGACY_FIELD_COUNT = 15
         const val MAX_STATE_BYTES = 16 * 1024 * 1024
         const val SALT_BYTES = 16
@@ -568,7 +644,8 @@ class AccountStore(
         const val USERNAME_MIN_LENGTH = 3
         const val USERNAME_MAX_LENGTH = 24
         const val DISPLAY_NAME_MAX_LENGTH = 32
-        const val LEGACY_UUID_PREFIX = "legacy:"
+        const val PASSWORD_MIN_LENGTH = 6
+        const val PASSWORD_MAX_LENGTH = 256
         val BIND_CODE_PATTERN = Regex("[A-Z2-9]{10}")
         val USERNAME_PATTERN = Regex("[a-z0-9_]{$USERNAME_MIN_LENGTH,$USERNAME_MAX_LENGTH}")
         const val CHARGE_CHARGED = "CHARGED"
@@ -588,9 +665,11 @@ class AccountStore(
         }
 
         fun validatePassword(password: String) {
-            require(password.length in 8..128) { "密码长度必须为 8..128" }
+            require(password.length in PASSWORD_MIN_LENGTH..PASSWORD_MAX_LENGTH) {
+                "密码长度必须为 $PASSWORD_MIN_LENGTH..$PASSWORD_MAX_LENGTH"
+            }
             require(password.none { Character.isISOControl(it) }) { "密码不能包含控制字符" }
-            // 游戏内命令按空白切分参数，带空格的密码无法在 `sw register` 中输入。
+            // 游戏内命令按空白切分参数，带空格的密码无法在 `.register` 输入。
             require(password.none { it.isWhitespace() }) { "密码不能包含空格" }
         }
     }
@@ -602,7 +681,8 @@ private class StoredAccount(
     var displayName: String,
     var rankIndex: Int,
     var coins: Long,
-    var overflow: Long = 0,
+    var pending: Long = 0,
+    var winsInRank: Int = 0,
     var matchSpend: Int = 0,
     var salt: ByteArray,
     var passwordHash: ByteArray,
@@ -616,6 +696,7 @@ private class StoredAccount(
     var lastChargeAmount: Int = 0,
     var lastChargeState: String? = null,
     var lastSettledMatch: String? = null,
+    var lastWinMatch: String? = null,
 ) {
     fun clearBinding() {
         boundSessionId = null
@@ -624,20 +705,31 @@ private class StoredAccount(
         boundSlot = null
     }
 
-    fun view(config: ExtractionConfig): AccountView = AccountView(
-        username = username,
-        displayName = displayName,
-        rank = config.rankAt(rankIndex).name,
-        rankIndex = rankIndex,
-        capacity = config.rankAt(rankIndex).capacity,
-        coins = coins,
-        overflow = overflow,
-        matchSpend = matchSpend,
-        hasPassword = passwordHash.isNotEmpty(),
-        boundPlayer = if (boundSessionId != null && boundPlayerId != null && boundPlayerName != null && boundSlot != null) {
-            BoundPlayer(boundSessionId!!, boundPlayerId!!, boundPlayerName!!, boundSlot!!)
-        } else null,
-    )
+    fun view(config: ExtractionConfig): AccountView {
+        val rank = config.rankAt(rankIndex)
+        val next = config.rankAt(rankIndex + 1)
+        return AccountView(
+            username = username,
+            displayName = displayName,
+            rank = rank.name,
+            rankIndex = rankIndex,
+            capacity = rank.capacity,
+            coins = coins,
+            pending = pending,
+            winsInRank = winsInRank,
+            winsNeeded = rank.wins,
+            nextRank = next.name,
+            matchSpend = matchSpend,
+            hasPassword = passwordHash.isNotEmpty(),
+            boundPlayer = if (
+                boundSessionId != null && boundPlayerId != null && boundPlayerName != null && boundSlot != null
+            ) {
+                BoundPlayer(boundSessionId!!, boundPlayerId!!, boundPlayerName!!, boundSlot!!)
+            } else {
+                null
+            },
+        )
+    }
 
     fun serialize(encode: (String?) -> String): List<String> = listOf(
         encode(uuid),
@@ -645,7 +737,8 @@ private class StoredAccount(
         encode(displayName),
         rankIndex.toString(),
         coins.toString(),
-        overflow.toString(),
+        pending.toString(),
+        winsInRank.toString(),
         matchSpend.toString(),
         Base64.getUrlEncoder().withoutPadding().encodeToString(salt),
         Base64.getUrlEncoder().withoutPadding().encodeToString(passwordHash),
@@ -659,41 +752,66 @@ private class StoredAccount(
         lastChargeAmount.toString(),
         encode(lastChargeState),
         encode(lastSettledMatch),
+        encode(lastWinMatch),
     )
 
     companion object {
-        fun restore(fields: List<String>, decode: (String) -> String): StoredAccount {
-            fun bytes(position: Int): ByteArray? = fields[position].takeIf(String::isNotEmpty)
-                ?.let { Base64.getUrlDecoder().decode(it) }
-            fun optional(position: Int): String? = fields[position].takeIf(String::isNotEmpty)?.let(decode)
-            return StoredAccount(
-                uuid = decode(fields[0]),
-                username = decode(fields[1]),
-                displayName = decode(fields[2]),
-                rankIndex = fields[3].toInt(),
-                coins = fields[4].toLong(),
-                overflow = fields[5].toLong(),
-                matchSpend = fields[6].toInt(),
-                salt = bytes(7) ?: ByteArray(0),
-                passwordHash = bytes(8) ?: ByteArray(0),
-                bindingCodeHash = bytes(9),
-                bindingExpiresEpochSecond = fields[10].takeIf(String::isNotEmpty)?.toLong(),
-                boundSessionId = optional(11),
-                boundPlayerId = optional(12),
-                boundPlayerName = optional(13),
-                boundSlot = fields[14].toInt().takeIf { it >= 0 },
-                lastChargeMatch = optional(15),
-                lastChargeAmount = fields[16].toInt(),
-                lastChargeState = optional(17),
-                lastSettledMatch = optional(18),
-            )
-        }
+        private fun bytes(fields: List<String>, position: Int): ByteArray? =
+            fields[position].takeIf(String::isNotEmpty)?.let { Base64.getUrlDecoder().decode(it) }
 
-        /** TSW1 没有客户端身份，用 `legacy:用户名` 当占位主键；这些账号仍只能靠绑定码/网页登录。 */
+        private fun optional(fields: List<String>, position: Int, decode: (String) -> String): String? =
+            fields[position].takeIf(String::isNotEmpty)?.let(decode)
+
+        fun restore(fields: List<String>, decode: (String) -> String): StoredAccount = StoredAccount(
+            uuid = decode(fields[0]),
+            username = decode(fields[1]),
+            displayName = decode(fields[2]),
+            rankIndex = fields[3].toInt(),
+            coins = fields[4].toLong(),
+            pending = fields[5].toLong(),
+            winsInRank = fields[6].toInt(),
+            matchSpend = fields[7].toInt(),
+            salt = bytes(fields, 8) ?: ByteArray(0),
+            passwordHash = bytes(fields, 9) ?: ByteArray(0),
+            bindingCodeHash = bytes(fields, 10),
+            bindingExpiresEpochSecond = fields[11].takeIf(String::isNotEmpty)?.toLong(),
+            boundSessionId = optional(fields, 12, decode),
+            boundPlayerId = optional(fields, 13, decode),
+            boundPlayerName = optional(fields, 14, decode),
+            boundSlot = fields[15].toInt().takeIf { it >= 0 },
+            lastChargeMatch = optional(fields, 16, decode),
+            lastChargeAmount = fields[17].toInt(),
+            lastChargeState = optional(fields, 18, decode),
+            lastSettledMatch = optional(fields, 19, decode),
+            lastWinMatch = optional(fields, 20, decode),
+        )
+
+        /** TSW2：待结算列当时叫 overflow（不可消费），升级后直接当作待结算。 */
+        fun restoreOld(fields: List<String>, decode: (String) -> String): StoredAccount = StoredAccount(
+            uuid = decode(fields[0]),
+            username = decode(fields[1]),
+            displayName = decode(fields[2]),
+            rankIndex = fields[3].toInt(),
+            coins = fields[4].toLong(),
+            pending = fields[5].toLong(),
+            winsInRank = 0,
+            matchSpend = fields[6].toInt(),
+            salt = bytes(fields, 7) ?: ByteArray(0),
+            passwordHash = bytes(fields, 8) ?: ByteArray(0),
+            bindingCodeHash = bytes(fields, 9),
+            bindingExpiresEpochSecond = fields[10].takeIf(String::isNotEmpty)?.toLong(),
+            boundSessionId = optional(fields, 11, decode),
+            boundPlayerId = optional(fields, 12, decode),
+            boundPlayerName = optional(fields, 13, decode),
+            boundSlot = fields[14].toInt().takeIf { it >= 0 },
+            lastChargeMatch = optional(fields, 15, decode),
+            lastChargeAmount = fields[16].toInt(),
+            lastChargeState = optional(fields, 17, decode),
+            lastSettledMatch = optional(fields, 18, decode),
+        )
+
+        /** TSW1 没有客户端身份，用 `legacy:用户名` 当占位主键。 */
         fun restoreLegacy(fields: List<String>, decode: (String) -> String): StoredAccount {
-            fun bytes(position: Int): ByteArray? = fields[position].takeIf(String::isNotEmpty)
-                ?.let { Base64.getUrlDecoder().decode(it) }
-            fun optional(position: Int): String? = fields[position].takeIf(String::isNotEmpty)?.let(decode)
             val username = decode(fields[0])
             return StoredAccount(
                 uuid = "legacy:$username",
@@ -701,20 +819,19 @@ private class StoredAccount(
                 displayName = username,
                 rankIndex = Ranks.MEMBER_INDEX,
                 coins = fields[1].toLong(),
-                overflow = 0,
                 matchSpend = fields[2].toInt(),
-                salt = bytes(5) ?: ByteArray(0),
-                passwordHash = bytes(6) ?: ByteArray(0),
-                bindingCodeHash = bytes(7),
+                salt = bytes(fields, 5) ?: ByteArray(0),
+                passwordHash = bytes(fields, 6) ?: ByteArray(0),
+                bindingCodeHash = bytes(fields, 7),
                 bindingExpiresEpochSecond = fields[8].takeIf(String::isNotEmpty)?.toLong(),
-                boundSessionId = optional(9),
-                boundPlayerId = optional(10),
-                boundPlayerName = optional(11),
+                boundSessionId = optional(fields, 9, decode),
+                boundPlayerId = optional(fields, 10, decode),
+                boundPlayerName = optional(fields, 11, decode),
                 boundSlot = fields[12].toInt().takeIf { it >= 0 },
-                lastChargeMatch = optional(3),
+                lastChargeMatch = optional(fields, 3, decode),
                 lastChargeAmount = fields[13].toInt(),
-                lastChargeState = optional(14),
-                lastSettledMatch = optional(4),
+                lastChargeState = optional(fields, 14, decode),
+                lastSettledMatch = optional(fields, 4, decode),
             )
         }
     }

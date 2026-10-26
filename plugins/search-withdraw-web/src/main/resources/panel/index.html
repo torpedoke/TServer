@@ -33,7 +33,7 @@
 <body>
 <main>
   <h1>搜打撤测试账号</h1>
-  <p>账号只能在游戏内注册：进服后输入 <code>sw register &lt;密码&gt;</code>，之后每次进服用 <code>sw login &lt;密码&gt;</code>。本页用于查看军衔与余额、设置每局投入，以及换机时生成一次性绑定码。</p>
+  <p>服务器按客户端身份（uuid）自动记人，进服就能打。游戏内输入 <code>.register &lt;密码&gt;</code> 设置凭证后，每次进服用 <code>.login &lt;密码&gt;</code> 把「待结算」入账并在胜场够时晋级。本页用于查看军衔与账目、设置每局投入，以及换机时生成一次性绑定码。</p>
   <p id="notice" role="status"></p>
 
   <section id="auth">
@@ -53,7 +53,8 @@
     <div class="stats">
       <div class="stat">军衔<b id="rankView">-</b></div>
       <div class="stat">金币<b id="coins">0</b></div>
-      <div class="stat">滞纳<b id="overflowView">0</b></div>
+      <div class="stat">待结算<b id="pendingView">0</b></div>
+      <div class="stat">晋升<b id="winsView">-</b></div>
       <div class="stat">每局投入<b id="spendView">0</b></div>
       <div class="stat">绑定玩家<b id="boundPlayer">未绑定</b></div>
       <div class="stat">玩家槽位<b id="boundSlot">-</b></div>
@@ -129,7 +130,10 @@
     $('accountName').textContent = account.username;
     $('coins').textContent = String(account.coins);
     $('rankView').textContent = account.rank + '（上限 ' + account.capacity + '）';
-    $('overflowView').textContent = String(account.overflow);
+    $('pendingView').textContent = String(account.pending);
+    $('winsView').textContent = account.winsNeeded > 0
+      ? (account.winsInRank + '/' + account.winsNeeded + ' → ' + account.nextRank)
+      : '已满级';
     $('spendView').textContent = String(account.matchSpend);
     $('spend').value = String(account.matchSpend);
     $('boundPlayer').textContent = account.bound ? account.bound.name : '未绑定';

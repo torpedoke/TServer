@@ -26,8 +26,8 @@ data class ExtractionConfig(
     val passwordIterations: Int,
     /** 军衔档位，索引即晋升顺序；容量是余额上限。 */
     val ranks: List<Rank> = Ranks.defaults,
-    /** 超出军衔容量后转入「滞纳」的上限；滞纳不能被消费，只在晋升时回流余额。 */
-    val overflowCap: Long = 10,
+    /** 「待结算」上限；0 表示不设上限。待结算只能通过登录结算入账。 */
+    val pendingCap: Long = 0,
 ) {
     init {
         require(startingCoins in 0..MAX_COINS) { "startingCoins 越界" }
@@ -42,7 +42,7 @@ data class ExtractionConfig(
         require(maxAccounts in 1..50_000) { "maxAccounts 必须在 1..50000" }
         require(passwordIterations in 1_000..2_000_000) { "passwordIterations 必须在 1000..2000000" }
         require(ranks.size in 2..16) { "军衔档位数量必须在 2..16" }
-        require(overflowCap in 0..MAX_COINS) { "overflowCap 越界" }
+        require(pendingCap in 0..MAX_COINS) { "pendingCap 越界" }
     }
 
     val guestRank: Rank get() = ranks[Ranks.GUEST_INDEX]
@@ -100,11 +100,11 @@ data class ExtractionConfig(
                 maxAccounts = int("maxAccounts", 5_000),
                 passwordIterations = int("passwordIterations", 210_000),
                 ranks = Ranks.parse(text("ranks", Ranks.format(Ranks.defaults))),
-                overflowCap = long("overflowCap", 10),
+                pendingCap = long("pendingCap", 0),
             )
             logger.info(
                 "搜打撤配置：共享目录=$directory，初始金币=${config.startingCoins}，单局上限=${config.maxSpend}" +
-                    "，军衔档位=${config.ranks.size}，滞纳上限=${config.overflowCap}",
+                    "，军衔档位=${config.ranks.size}，待结算上限=${config.pendingCap}",
             )
             return config
         }
@@ -122,8 +122,8 @@ data class ExtractionConfig(
                 sessionMinutes=720
                 maxAccounts=5000
                 passwordIterations=210000
-                ranks=游民:3,士兵:10,队长:15,排长:20,营长:30,连长:40,旅长:50,师长:64,将军:100,铁锈元帅:200
-                overflowCap=10
+                ranks=游民:3:3,士兵:10:5,队长:15:8,排长:20:12,营长:30:16,连长:40:20,旅长:50:26,师长:64:32,将军:100:40,铁锈元帅:200:0
+                pendingCap=0
             """.trimIndent() + "\n"
             val temporary = file.resolveSibling("${file.fileName}.tmp-${System.nanoTime()}")
             Files.writeString(temporary, defaults, StandardCharsets.UTF_8)
