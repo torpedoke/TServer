@@ -224,6 +224,36 @@ class SessionCommands private constructor(
                         val call = object : tserver.api.CommandCall {
                             override fun argument(name: String): String? = arguments[name]?.let { context[it] }
                                 ?: spec.arguments.firstOrNull { it.name == name }?.defaultValue
+                            override val actor: tserver.api.CommandActor? = when (val source = context.invocation.source) {
+                                CommandSource.Console -> null
+                                is CommandSource.Player -> {
+                                    val snapshot = session.snapshot()
+                                    val player = snapshot.players.firstOrNull {
+                                        it.id == source.id && it.generation == snapshot.generation &&
+                                            it.connected && it.remoteHuman
+                                    }
+                                    val target = session.messageSnapshot()?.recipients
+                                        ?.firstOrNull { it.player == source.id }
+                                        ?.let { connection ->
+                                            tserver.api.MessageTarget(
+                                                connection.sessionId.value,
+                                                connection.instanceId,
+                                                connection.player.value,
+                                            )
+                                        }
+                                    player?.let {
+                                        tserver.api.CommandActor(
+                                            playerId = it.id.value,
+                                            name = it.name.orEmpty(),
+                                            slot = it.slot,
+                                            team = (it.team as? tserver.game.LobbyTeam.Fixed)?.index,
+                                            controller = snapshot.controller == it.id,
+                                            target = target,
+                                            participantId = it.participantId?.value,
+                                        )
+                                    }
+                                }
+                            }
                             override val room = object : tserver.api.RoomActions {
                                 override fun requestReturnToLobby(delaySeconds: Int): tserver.api.RoomReturnResult {
                                     if (!callActive || !active() || Thread.currentThread() !== executionThread) return tserver.api.RoomReturnResult.STALE

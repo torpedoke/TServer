@@ -6,7 +6,18 @@ data class RoomMember(
     val slot: Int,
     val team: Int?,
     val controller: Boolean,
-)
+    /** 本代次参赛身份；大厅尚未分配时为 null。跨重连是否稳定由宿主身份策略决定。 */
+    val participantId: String? = null,
+) {
+    /** 保持旧插件按 5 参数构造的二进制兼容（新增默认参数会改变 JVM 构造签名）。 */
+    constructor(
+        target: MessageTarget,
+        name: String,
+        slot: Int,
+        team: Int?,
+        controller: Boolean,
+    ) : this(target, name, slot, team, controller, null)
+}
 
 enum class RoomEventOrigin { OFFICIAL_CALLBACK, SNAPSHOT_DIFF, RECONCILED_SNAPSHOT }
 
@@ -33,7 +44,15 @@ sealed interface RoomEvent {
         val origin: RoomEventOrigin = RoomEventOrigin.SNAPSHOT_DIFF,
     ) : RoomEvent
     /** number 是本会话成功开局序号，不是内部代次。 */
-    data class MatchStarted(override val scope: MessageScope, val number: Long) : RoomEvent
+    data class MatchStarted(
+        override val scope: MessageScope,
+        val number: Long,
+        /** 开局时已确认的真人参赛者快照，供插件建立业务身份映射。 */
+        val players: List<RoomMember> = emptyList(),
+    ) : RoomEvent {
+        /** 保持旧插件按 2 参数构造的二进制兼容。 */
+        constructor(scope: MessageScope, number: Long) : this(scope, number, emptyList())
+    }
     data class MatchFinished(
         override val scope: MessageScope,
         val number: Long,

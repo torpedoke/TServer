@@ -76,6 +76,21 @@ data class PluginCommand(
 enum class ReplyStatus { SUCCESS, ACCEPTED, REJECTED }
 data class CommandResponse(val status: ReplyStatus, val text: String)
 
+/**
+ * 本次玩家命令的真实来源快照。由宿主根据当前已认证连接建立，插件不能提交或伪造。
+ * [target] 只用于给当前连接定向回执/私信，重连后旧目标失效。
+ * 控制台命令没有此对象（[CommandCall.actor] 为 null）。
+ */
+data class CommandActor(
+    val playerId: String,
+    val name: String,
+    val slot: Int,
+    val team: Int?,
+    val controller: Boolean,
+    val target: MessageTarget?,
+    val participantId: String?,
+)
+
 /** 宿主线程短回调，不在 execute 中等待数据库、文件或网络；写操作仍由宿主重新校验。 */
 fun interface PluginCommandHandler { fun execute(call: CommandCall): CommandResponse }
 
@@ -87,6 +102,9 @@ interface PluginCommands {
 interface CommandCall {
     fun argument(name: String): String?
     val room: RoomActions
+
+    /** 玩家来源快照；控制台或旧宿主为 null。仅供展示与当前连接定向回复。 */
+    val actor: CommandActor? get() = null
 }
 
 enum class RoomReturnResult { ACCEPTED, WRONG_PHASE, NOT_ALLOWED, STALE, INVALID_ARGUMENT, UNAVAILABLE, FAILED }
