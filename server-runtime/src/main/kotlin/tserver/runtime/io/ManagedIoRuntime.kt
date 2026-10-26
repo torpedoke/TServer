@@ -165,8 +165,9 @@ class ManagedIoRuntime(
         lock.withLock { publishExpiredLocked() }
         val started = clock()
         var count = 0
+        val served = mutableMapOf<OwnerState, Int>()
         while (count < maxCallbacks && clock() - started < maxNanos) {
-            val entry = takeCallback() ?: break
+            val entry = takeCallback(served) ?: break
             dispatchCallback(entry)
             count++
         }
@@ -335,31 +336,37 @@ class ManagedIoRuntime(
         if (callbackOwners.none { it === owner }) callbackOwners.addLast(owner)
     }
 
-    private fun takeCallback(): CallbackEntry? = lock.withLock {
+    private fun takeCallback(served: MutableMap<OwnerState, Int>): CallbackEntry? = lock.withLock {
+        val deferred = mutableListOf<OwnerState>()
         while (callbackOwners.isNotEmpty()) {
             val owner = callbackOwners.removeFirst()
-            val entry = owner.callbacks.removeFirstOrNull()
-            if (entry == null) {
-                owner.served = 0
+            if ((served[owner] ?: 0) >= config.maxCallbacksPerOwnerPerTurn) {
+                if (owner.callbacks.isNotEmpty()) deferred += owner
                 continue
             }
-            owner.served++
-            if (owner.callbacks.isEmpty()) {
-                owner.served = 0
-            } else {
-                if (owner.served >= config.maxCallbacksPerOwnerPerTurn) owner.served = 0
-                callbackOwners.addLast(owner)
-            }
+            val entry = owner.callbacks.removeFirstOrNull()
+            if (entry == null) continue
+            served[owner] = (served[owner] ?: 0) + 1
+            if (owner.callbacks.isNotEmpty()) callbackOwners.addLast(owner)
+            callbackOwners.addAll(deferred)
             return@withLock entry
         }
+        callbackOwners.addAll(deferred)
         null
     }
 
     private fun dispatchCallback(entry: CallbackEntry) {
         val owner = entry.target.owner
         val routable = lock.withLock {
-            owners[owner.ownerId] === owner && !owner.revoked && entry.target.valid
+            if (owners[owner.ownerId] !== owner || owner.revoked || !entry.target.valid) {
+                false
+            } else {
+                owner.inFlightCallbacks += entry
+                true
+            }
         }
+        // 若撤约在登记之后发生，revokeLocked 已按一次结算原子地丢弃该条目；
+        // 此后的 finishCallback 会因 entry.settled 直接返回，不会二次释放额度。
         if (!routable || !owner.isActive()) {
             finishCallback(entry, TaskDeliveryState.DROPPED)
             return
@@ -377,25 +384,30 @@ class ManagedIoRuntime(
     /** 一次性结算：回投槽、字节预算和任务登记都只在这里释放。 */
     private fun finishCallback(entry: CallbackEntry, delivery: TaskDeliveryState) {
         lock.withLock {
-            releaseCallbackSlotLocked(entry.target.owner, entry.bytes)
-            entry.task?.let { task ->
-                task.delivery = delivery
-                task.result = null
-                task.owner.tasks.remove(task.id)
-            }
-            if (delivery == TaskDeliveryState.DROPPED) droppedCallbackCount++
-            if (delivery == TaskDeliveryState.FAILED) failedCallbackCount++
-            workAvailable.signalAll()
+            entry.target.owner.inFlightCallbacks.remove(entry)
+            finishCallbackLocked(entry, delivery)
         }
+    }
+
+    private fun finishCallbackLocked(entry: CallbackEntry, delivery: TaskDeliveryState) {
+        if (entry.settled) return
+        entry.settled = true
+        releaseCallbackSlotLocked(entry.target.owner, entry.bytes)
+        entry.task?.let { task ->
+            task.delivery = delivery
+            task.result = null
+            task.owner.tasks.remove(task.id)
+        }
+        if (delivery == TaskDeliveryState.DROPPED) droppedCallbackCount++
+        if (delivery == TaskDeliveryState.FAILED) failedCallbackCount++
+        workAvailable.signalAll()
     }
 
     private fun workerLoop() {
         while (true) {
             val task = takeTask() ?: return
-            val signal = CancellationSignalImpl()
-            task.cancellation = signal
             val result = try {
-                val value = task.work.run(signal)
+                val value = task.work.run(task.cancellation)
                 when (val validation = IoValue.validate(value, maxBytes = task.options.maxResultBytes)) {
                     is IoValueValidation.Valid -> IoResult.Completed(value)
                     is IoValueValidation.Rejected -> IoResult.Failed(validation.reason, task.id)
@@ -405,10 +417,10 @@ class ManagedIoRuntime(
                 IoResult.Failed(IoFailure.INTERRUPTED, task.id)
             } catch (error: VirtualMachineError) {
                 abortTask(task, error)
-                continue
+                throw error
             } catch (error: ThreadDeath) {
                 abortTask(task, error)
-                continue
+                throw error
             } catch (error: Throwable) {
                 logger.log(Level.WARNING, "IO 任务失败：${task.label}", error)
                 IoResult.Failed(IoFailure.EXECUTION_FAILED, task.id)
@@ -509,7 +521,7 @@ class ManagedIoRuntime(
                 CancellationRequest.REQUESTED
             }
             TaskExecutionState.RUNNING -> {
-                task.cancellation?.requested = true
+                task.cancellation.requested = true
                 CancellationRequest.REQUESTED
             }
             TaskExecutionState.FINISHED -> CancellationRequest.ALREADY_TERMINAL
@@ -546,7 +558,12 @@ class ManagedIoRuntime(
         owner.revoked = true
         owner.targets.values.forEach { it.valid = false }
         owner.targets.clear()
+        owner.inFlightCallbacks.toList().forEach { entry ->
+            finishCallbackLocked(entry, TaskDeliveryState.DROPPED)
+        }
+        owner.inFlightCallbacks.clear()
         readyOwners.remove(owner)
+        owner.tasks.values.forEach { task -> task.cancellation.requested = true }
         while (owner.queue.isNotEmpty()) {
             val task = owner.queue.removeFirst()
             owner.queued--
@@ -567,7 +584,6 @@ class ManagedIoRuntime(
             droppedCallbackCount++
         }
         callbackOwners.remove(owner)
-        owner.served = 0
     }
 
     private fun closeStateLocked(): IoRuntimeState {
@@ -590,7 +606,9 @@ class ManagedIoRuntime(
         val bytes: Long,
         val label: String,
         val deliver: () -> Unit,
-    )
+    ) {
+        var settled = false
+    }
 
     internal class ManagedTask(
         override val id: String,
@@ -607,7 +625,7 @@ class ManagedIoRuntime(
         @Volatile var execution: TaskExecutionState = TaskExecutionState.QUEUED
         @Volatile var delivery: TaskDeliveryState = TaskDeliveryState.RESERVED
         @Volatile var result: IoResult? = null
-        @Volatile var cancellation: CancellationSignalImpl? = null
+        val cancellation: CancellationSignalImpl = CancellationSignalImpl()
 
         override fun snapshot(): TaskSnapshot = TaskSnapshot(id, label, execution, delivery)
 
@@ -628,13 +646,13 @@ class ManagedIoRuntime(
         val targets = LinkedHashMap<String, ManagedTarget>()
         val queue = ArrayDeque<ManagedTask>()
         val callbacks = ArrayDeque<CallbackEntry>()
+        val inFlightCallbacks = mutableSetOf<CallbackEntry>()
         @Volatile var revoked = false
         var queued = 0
         var running = 0
         var callbackSlots = 0
         var callbacksOutstanding = 0
         var reservedBytes = 0L
-        var served = 0
 
         /** 宿主回调，锁外调用；抛异常视为租约失效。 */
         fun isActive(): Boolean = try { activeCheck() } catch (_: Exception) { false }

@@ -51,8 +51,34 @@ class ManagedIoRuntimeTest {
                 TaskDeliveryState.EXECUTED,
                 (submission as IoSubmission.Accepted).ticket.snapshot().delivery,
             )
+            assertEquals(0, it.stats().running)
             assertEquals(0, it.stats().callbackSlots)
             assertEquals(0, it.stats().reservedBytes)
+        }
+    }
+
+    @Test
+    fun `reentrant lease revocation settles an in-flight callback exactly once`() {
+        val runtime = ManagedIoRuntime(IoRuntimeConfig(workerCount = 1))
+        runtime.use {
+            lateinit var owner: ManagedIoOwner
+            owner = it.owner("plugin-a") {
+                if (owner.state.inFlightCallbacks.isNotEmpty()) {
+                    owner.beginClose()
+                    false
+                } else {
+                    true
+                }
+            }
+            val delivered = CopyOnWriteArrayList<IoResult>()
+            owner.submit(options(), collectingSink(targetOf(owner.callbacks), delivered)) { IoValue.Text("late") }
+
+            drainUntil(it) { it.stats().callbackSlots == 0 && it.stats().droppedCallbacks == 1L }
+            assertTrue(delivered.isEmpty())
+            assertEquals(0, it.stats().callbackSlots)
+            assertEquals(0L, it.stats().reservedBytes)
+            assertEquals(0, it.stats().running)
+            assertEquals(IoOwnerState.CLOSED, owner.pollClose())
         }
     }
 
@@ -106,6 +132,7 @@ class ManagedIoRuntimeTest {
             assertEquals(CancellationRequest.REQUESTED, submission.ticket.requestCancellation())
             drainUntil(it) { delivered.size >= 1 }
             assertEquals(IoResult.Completed(IoValue.Text("stopped")), delivered.single())
+            assertEquals(TaskDeliveryState.EXECUTED, submission.ticket.snapshot().delivery)
         }
     }
 
@@ -446,7 +473,7 @@ class ManagedIoRuntimeTest {
     ) = IoOptions(label, timeoutMillis, maxResultBytes)
 
     @Test
-    fun `fatal worker error settles the task and keeps the pool alive`() {
+    fun `fatal worker error settles internal state before propagating`() {
         val runtime = ManagedIoRuntime(IoRuntimeConfig(workerCount = 1))
         runtime.use {
             val owner = it.owner("plugin-a") { true }
@@ -460,13 +487,53 @@ class ManagedIoRuntimeTest {
             assertEquals(IoFailure.INTERNAL, failed.reason)
             assertEquals(0, it.stats().running)
             assertEquals(0, it.stats().callbackSlots)
+        }
+    }
 
-            val after = CopyOnWriteArrayList<IoResult>()
-            owner.submit(options("after"), collectingSink(targetOf(owner.callbacks), after)) {
-                IoValue.Text("ok")
+    @Test
+    fun `lease revocation signals running work before dropping its result`() {
+        val runtime = ManagedIoRuntime(IoRuntimeConfig(workerCount = 1))
+        runtime.use {
+            val owner = it.owner("plugin-a") { true }
+            val started = CountDownLatch(1)
+            val stopped = CountDownLatch(1)
+            val handled = CopyOnWriteArrayList<IoResult>()
+            val submission = owner.submit(options("cooperative-close"), collectingSink(targetOf(owner.callbacks), handled)) { signal ->
+                started.countDown()
+                while (!signal.requested) Thread.onSpinWait()
+                stopped.countDown()
+                IoValue.Text("must not be delivered")
+            } as IoSubmission.Accepted
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+
+            assertEquals(IoOwnerState.DRAINING, owner.beginClose())
+            assertTrue(stopped.await(5, TimeUnit.SECONDS))
+            awaitStats(it) { stats -> stats.running == 0 }
+            assertEquals(IoOwnerState.CLOSED, owner.pollClose())
+            assertEquals(TaskExecutionState.FINISHED, submission.ticket.snapshot().execution)
+            assertEquals(TaskDeliveryState.DROPPED, submission.ticket.snapshot().delivery)
+            assertTrue(handled.isEmpty())
+            assertEquals(0, it.stats().reservedBytes)
+        }
+    }
+
+    @Test
+    fun `a lease cannot exceed its callback share in one drain`() {
+        val runtime = ManagedIoRuntime(IoRuntimeConfig(maxCallbacksPerOwnerPerTurn = 2))
+        runtime.use {
+            val owner = it.owner("plugin-a") { true }
+            val target = targetOf(owner.callbacks)
+            val handled = CopyOnWriteArrayList<IoValue>()
+            repeat(3) { index ->
+                owner.post(target, IoValue.Int64(index.toLong())) { handled += it }
             }
-            drainUntil(it) { after.size >= 1 }
-            assertEquals(IoResult.Completed(IoValue.Text("ok")), after.single())
+
+            assertEquals(2, it.drainCallbacks(maxCallbacks = 32, maxNanos = 50_000_000))
+            assertEquals(listOf<IoValue>(IoValue.Int64(0), IoValue.Int64(1)), handled.toList())
+            assertEquals(1, it.stats().callbackSlots)
+            assertEquals(1, it.drainCallbacks(maxCallbacks = 32, maxNanos = 50_000_000))
+            assertEquals(3, handled.size)
+            assertEquals(0, it.stats().callbackSlots)
         }
     }
 

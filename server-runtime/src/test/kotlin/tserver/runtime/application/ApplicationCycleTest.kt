@@ -19,13 +19,15 @@ class ApplicationCycleTest {
         assertEquals(
             listOf(
                 "scope",
-                "lifecycle",
                 "operations",
                 "scope",
                 "input",
                 "controls",
                 "scope",
+                "lifecycle",
+                "scope",
                 "io",
+                "scope",
                 "room",
                 "publish",
             ),
@@ -34,7 +36,7 @@ class ApplicationCycleTest {
         val failure = AtomicReference<Throwable>()
         Thread { try { cycle.step() } catch (error: Throwable) { failure.set(error) } }.apply { start(); join(2000) }
         assertTrue(failure.get() is IllegalStateException)
-        assertEquals(10, stages.size)
+        assertEquals(12, stages.size)
     }
 
     @Test
@@ -46,7 +48,10 @@ class ApplicationCycleTest {
             stepRoom = { stages += "room" }, publish = { stages += "publish" },
         )
         cycle.step()
-        assertEquals(listOf("scope", "operations", "scope", "input", "controls", "scope", "room", "publish"), stages)
+        assertEquals(
+            listOf("scope", "operations", "scope", "input", "controls", "scope", "room", "publish"),
+            stages,
+        )
     }
 
     @Test

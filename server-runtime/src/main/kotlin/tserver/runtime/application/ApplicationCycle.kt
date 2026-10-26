@@ -18,8 +18,8 @@ class ApplicationCycle(
     private val drainControls: () -> Unit,
     private val stepRoom: () -> Unit,
     private val publish: () -> Unit,
-    private val advanceRuntimeLifecycle: () -> Unit = {},
-    private val drainIoCallbacks: () -> Unit = {},
+    private val advanceRuntimeLifecycle: (() -> Unit)? = null,
+    private val drainIoCallbacks: (() -> Unit)? = null,
     private val timing: CallbackTiming = CallbackTiming(Logger.getLogger(ApplicationCycle::class.java.name)),
 ) {
     private val ownerThread = Thread.currentThread()
@@ -32,13 +32,19 @@ class ApplicationCycle(
         try {
             timing.measure("application cycle") {
                 updateScope()
-                advanceRuntimeLifecycle()
                 drainOperations()
                 updateScope()
                 acceptInput()
                 drainControls()
                 updateScope()
-                drainIoCallbacks()
+                advanceRuntimeLifecycle?.let {
+                    it()
+                    updateScope()
+                }
+                drainIoCallbacks?.let {
+                    it()
+                    updateScope()
+                }
                 stepRoom()
                 publish()
             }
