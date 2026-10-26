@@ -1,4 +1,5 @@
 gradlew text eol=lf
 dev text eol=lf
+tools/io-review/run.sh text eol=lf
 *.bat text eol=crlf
 *.kts text eol=lf
