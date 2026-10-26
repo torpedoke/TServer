@@ -29,6 +29,7 @@ import java.util.logging.Logger
  */
 class RoomMessagesPlugin : Plugin {
     private var subscription: Registration? = null
+    private var announcements: Registration? = null
 
     @Volatile
     private var active = false
@@ -60,8 +61,10 @@ class RoomMessagesPlugin : Plugin {
                     logger.log(Level.WARNING, "处理房间事件失败：${event.describe()}", error)
                 }
             })
+            announcements = context.announcements.claimReturnAnnouncements()
         } catch (error: Throwable) {
             active = false
+            subscription?.close()
             subscription = null
             throw error
         }
@@ -70,6 +73,8 @@ class RoomMessagesPlugin : Plugin {
     override fun onDisable() {
         // 关闭自身注册；宿主停用或启用失败时也会撤销，两条路径都不依赖对方。
         active = false
+        announcements?.close()
+        announcements = null
         subscription?.close()
         subscription = null
     }

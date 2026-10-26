@@ -410,6 +410,7 @@ class RoomMessagesPluginTest {
         val bus = RecordingEvents()
         override val messages: PluginMessages get() = outbox
         override val events: PluginEvents get() = bus
+        override val announcements = tserver.api.PluginAnnouncements { Registration {} }
     }
 
     private class RecordingMessages : PluginMessages {

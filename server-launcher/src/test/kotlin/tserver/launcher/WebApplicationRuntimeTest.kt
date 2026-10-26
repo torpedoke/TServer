@@ -1,5 +1,9 @@
 package tserver.launcher
 
+import tserver.runtime.application.ApplicationHostedRoom
+import tserver.runtime.application.RoomHost
+import tserver.runtime.application.RoomHostApplicationBackend
+
 import example.launcher.LauncherAppPlugin
 import java.net.InetSocketAddress
 import java.nio.file.Files

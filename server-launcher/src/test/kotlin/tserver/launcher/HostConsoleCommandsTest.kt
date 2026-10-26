@@ -1,5 +1,9 @@
 package tserver.launcher
 
+import tserver.runtime.application.HostedRoom
+import tserver.runtime.application.HostState
+import tserver.runtime.application.RoomHost
+
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import tserver.game.*

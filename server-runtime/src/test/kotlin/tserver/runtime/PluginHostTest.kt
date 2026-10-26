@@ -19,6 +19,65 @@ import java.util.jar.JarEntry
 import java.util.jar.JarOutputStream
 
 class PluginHostTest {
+    @Test
+    fun `announcement claims use leases rather than builtin plugin IDs and rollback failed enable`() {
+        for (fails in listOf(false, true)) {
+            val directory = root.resolve("announcement-$fails")
+            fixtureJar(directory, id = "custom-announcer", main = example.plugin.AnnouncementFixturePlugin::class.java,
+                access = "broadcast")
+            System.setProperty(example.plugin.AnnouncementFixturePlugin.FAIL, fails.toString())
+            val game = game()
+            val session = GameSession(game.ports())
+            val changes = mutableListOf<Boolean>()
+            try {
+                SessionMessages(SessionMessageTransport(session)).use { messages ->
+                    SessionCommands(session, messages).use { commands ->
+                        SessionNotifications(session, messages).use { notifications ->
+                            val host = PluginHost(directory, commands, notifications = notifications,
+                                returnAnnouncementsChanged = {
+                                    changes += it
+                                    System.setProperty(example.plugin.AnnouncementFixturePlugin.MANAGED, it.toString())
+                                })
+                            host.start()
+                            assertEquals(if (fails) emptySet<String>() else setOf("custom-announcer"), host.enabledPluginIds())
+                            assertEquals(if (fails) listOf(true, false) else listOf(true), changes)
+                            host.close()
+                            host.close()
+                            assertEquals(listOf(true, false), changes)
+                            assertEquals("false", System.getProperty(example.plugin.AnnouncementFixturePlugin.DISABLE_STATE))
+                        }
+                    }
+                }
+            } finally {
+                System.clearProperty(example.plugin.AnnouncementFixturePlugin.FAIL)
+                System.clearProperty(example.plugin.AnnouncementFixturePlugin.MANAGED)
+                System.clearProperty(example.plugin.AnnouncementFixturePlugin.DISABLE_STATE)
+            }
+        }
+    }
+
+    @Test
+    fun `announcement takeover requires broadcast permission and event service`() {
+        for (events in listOf(false, true)) {
+            val directory = root.resolve("no-announcement-grant-$events")
+            fixtureJar(directory, main = example.plugin.AnnouncementFixturePlugin::class.java)
+            val session = GameSession(game().ports())
+            val changes = mutableListOf<Boolean>()
+            SessionMessages(SessionMessageTransport(session)).use { messages ->
+                SessionCommands(session, messages).use { commands ->
+                    SessionNotifications(session, messages).use { notifications ->
+                        PluginHost(directory, commands, notifications = notifications.takeIf { events },
+                            returnAnnouncementsChanged = { changes += it }).use { host ->
+                            host.start()
+                            assertTrue(host.enabledPluginIds().isEmpty())
+                            assertTrue(changes.isEmpty())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     @TempDir lateinit var root: Path
     private fun fixtureJar(
         directory: Path,

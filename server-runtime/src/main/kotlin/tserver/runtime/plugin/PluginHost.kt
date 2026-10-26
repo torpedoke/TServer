@@ -22,10 +22,13 @@ class PluginHost(
      * 共享目录已按生命周期与禁用集合过滤，本宿主只加载 room 项。
      */
     private val catalog: PluginCatalog? = null,
+    private val returnAnnouncementsChanged: (Boolean) -> Unit = {},
 ) : AutoCloseable {
     private val logger = Logger.getLogger(PluginHost::class.java.name)
     private val loaded = mutableListOf<Lease>()
     private var started = false
+    private val timing = tserver.runtime.CallbackTiming(logger)
+    private val announcements = tserver.runtime.notification.ReturnAnnouncementRegistry(returnAnnouncementsChanged)
 
     /** 只报告本次实际启用成功的插件 ID；禁用、重复或启用失败的插件不在其中。 */
     fun enabledPluginIds(): Set<String> =
@@ -53,7 +56,7 @@ class PluginHost(
             val plugin = entry.getConstructor().newInstance() as Plugin
             val owned = Lease(descriptor, plugin, loader)
             lease = owned
-            plugin.onEnable(owned.context)
+            timing.measure("plugin ${descriptor.id} onEnable") { plugin.onEnable(owned.context) }
             loaded += owned
             logger.info("插件已启用：${descriptor.name} ${descriptor.version}，作者=${descriptor.author}，ID=${descriptor.id}")
         } catch (error: Throwable) {
@@ -90,6 +93,7 @@ class PluginHost(
         @Volatile var active = true
         val ownerThread = Thread.currentThread()
         private val registrations = PluginResourceScope()
+        private val announcementRegistrations = PluginResourceScope()
         private var disableCalled = false
 
         @Volatile private var fullyClosed = false
@@ -100,6 +104,26 @@ class PluginHost(
             override val logger: Logger = Logger.getLogger("tserver.plugin.${descriptor.id}")
             override val gameplay: tserver.api.gameplay.PluginGameplay =
                 this@PluginHost.commands.pluginGameplay(descriptor.id) { active }
+            override val announcements = PluginAnnouncements {
+                check(active) { "插件已停用" }
+                check(!disableCalled) { "插件已开始停用" }
+                check(Thread.currentThread() === ownerThread) { "插件注册必须在宿主线程执行" }
+                check(notifications != null && descriptor.messageAccess.broadcast) { "接管返厅提示需要房间事件与广播消息能力" }
+                val registration = this@PluginHost.announcements.claim()
+                try {
+                    announcementRegistrations.own(registration)
+                } catch (error: Throwable) {
+                    try { registration.close() } catch (cleanup: Throwable) {
+                        val cause = pluginFailureCause(cleanup)
+                        if (isFatalPluginError(cause)) {
+                            if (cause !== error) cause.addSuppressed(error)
+                            throw cause
+                        }
+                        if (cleanup !== error) error.addSuppressed(cleanup)
+                    }
+                    throw error
+                }
+            }
             override val commands: PluginCommands = object : PluginCommands {
                 private val registrar = this@PluginHost.commands.pluginCommands(descriptor.id) { active }
                 override fun register(command: PluginCommand, handler: PluginCommandHandler): Registration {
@@ -140,21 +164,28 @@ class PluginHost(
             if (fullyClosed) return
             active = false
             var fatal: Throwable? = null
+            var failure: Throwable? = null
+            // 先恢复官方提示，再执行可信插件的 onDisable；失败引用保留到 close 重试。
+            try {
+                announcementRegistrations.close()
+            } catch (error: Throwable) {
+                val cause = pluginFailureCause(error)
+                if (isFatalPluginError(cause)) fatal = cause else failure = error
+            }
             if (!disableCalled) {
                 disableCalled = true
                 try {
-                    plugin.onDisable()
+                    timing.measure("plugin ${descriptor.id} onDisable") { plugin.onDisable() }
                 } catch (error: Throwable) {
                     val cause = pluginFailureCause(error)
                     if (isFatalPluginError(cause)) {
-                        fatal = cause
+                        fatal = combineFatal(fatal, cause)
                     } else {
                         logger.log(Level.WARNING, "插件停用异常：${descriptor.id}", error)
                     }
                 }
             }
 
-            var failure: Throwable? = null
             try {
                 // 逆序关闭注册；单项失败不阻止其余项，失败项保留到下一次 close 重试。
                 registrations.close()
@@ -178,7 +209,7 @@ class PluginHost(
                 }
             }
 
-            if (registrations.isEmpty() && pluginServices == null) {
+            if (registrations.isEmpty() && announcementRegistrations.isEmpty() && pluginServices == null) {
                 try {
                     loader.close()
                     fullyClosed = true

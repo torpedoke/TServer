@@ -10,6 +10,7 @@ import java.util.logging.Logger
  * 应用启动时启用，关房不触发 onDisable；HTTP 是否监听由宿主配置独立控制。
  */
 interface ApplicationPlugin {
+    /** 编排线程短回调；禁止在此等待阻塞 IO 或后台任务完成。 */
     fun onEnable(context: ApplicationPluginContext)
     fun onDisable() {}
 }

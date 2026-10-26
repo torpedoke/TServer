@@ -24,6 +24,7 @@ class SessionCommands private constructor(
     constructor(session: GameSession, messages: SessionMessages, debugPolicy: DebugCommandPolicy = DebugCommandPolicy()) :
         this(session, messages, false, debugPolicy)
 
+    private val callbackTiming = tserver.runtime.CallbackTiming(Logger.getLogger(SessionCommands::class.java.name))
     private val replies: MessageSender = messages.sender("core-commands", MessageGrants(direct = true), MessageLane.CORE)
     private val connectionReplies = mutableMapOf<MessageConnectionRef, MessageSender>()
     val registry = CommandRegistry()
@@ -246,7 +247,7 @@ class SessionCommands private constructor(
                                 }
                             }
                         }
-                        val response = try { handler.execute(call) } finally { callActive = false }
+                        val response = try { callbackTiming.measure("plugin $owner command") { handler.execute(call) } } finally { callActive = false }
                         CommandMessage(when (response.status) {
                             tserver.api.ReplyStatus.SUCCESS -> CommandStatus.SUCCESS
                             tserver.api.ReplyStatus.ACCEPTED -> CommandStatus.ACCEPTED

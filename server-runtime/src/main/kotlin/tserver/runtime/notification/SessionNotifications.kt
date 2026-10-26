@@ -56,6 +56,7 @@ class SessionNotifications(
     private data class Connected(val ref: MessageConnectionRef, val member: RoomMember)
 
     private val logger = Logger.getLogger(SessionNotifications::class.java.name)
+    private val callbackTiming = tserver.runtime.CallbackTiming(logger)
     private val ownerThread = Thread.currentThread()
     private val lock = Any()
     private val subscriptions = LinkedHashSet<Subscription>()
@@ -344,7 +345,7 @@ class SessionNotifications(
                 if (subscription.closed) return@forEach
                 if (!isActive(subscription)) return@forEach
                 try {
-                    subscription.listener.onEvent(event)
+                    callbackTiming.measure("plugin ${subscription.owner} event ${event.javaClass.simpleName}") { subscription.listener.onEvent(event) }
                 } catch (error: Throwable) {
                     rethrowFatalPluginError(error)
                     logger.log(Level.WARNING, "插件事件监听异常：${subscription.owner}", error)

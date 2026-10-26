@@ -54,6 +54,7 @@ sealed interface RoomEvent {
     ) : RoomEvent
 }
 
+/** 宿主线程短回调：不得同步等待 IO/Future；后台结果须经宿主支持的入口重新校验后提交。 */
 fun interface RoomEventListener { fun onEvent(event: RoomEvent) }
 
 interface PluginEvents {

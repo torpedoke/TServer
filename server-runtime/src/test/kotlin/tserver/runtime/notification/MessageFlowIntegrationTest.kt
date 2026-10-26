@@ -67,13 +67,13 @@ class MessageFlowIntegrationTest {
         players = players.map { it.copy(generation = generation) }
     }
 
-    private fun withHost(game: FakeGame, block: (GameSession, SessionNotifications, SessionMessages, PluginHost) -> Unit) {
+    private fun withHost(game: FakeGame, changed: (Boolean) -> Unit = {}, block: (GameSession, SessionNotifications, SessionMessages, PluginHost) -> Unit) {
         val session = GameSession(game.ports())
         // 本测试验证流转/隔离；突发限流由独立队列测试验证，不用墙钟 sleep 降低测试确定性。
         SessionMessages(SessionMessageTransport(session), MessageLimits(requestsPerSecond = 100)).use { messages ->
             SessionCommands(session, messages).use { commands ->
                 SessionNotifications(session, messages).use { notifications ->
-                    PluginHost(directory, commands, notifications = notifications).use { host ->
+                    PluginHost(directory, commands, notifications = notifications, returnAnnouncementsChanged = changed).use { host ->
                         host.start()
                         block(session, notifications, messages, host)
                     }
@@ -86,8 +86,10 @@ class MessageFlowIntegrationTest {
     fun `real plugin separates public and private welcome and preserves connections through three returns`() {
         installPlugin()
         val game = game()
-        withHost(game) { session, notifications, messages, host ->
+        val claims = mutableListOf<Boolean>()
+        withHost(game, { claims += it }) { session, notifications, messages, host ->
             assertTrue("tserver-room-messages" in host.enabledPluginIds())
+            assertEquals(listOf(true), claims)
             notifications.observe(session.snapshot(), emptyList())
             messages.drain(100)
             game.messageFrames.clear()
@@ -123,6 +125,7 @@ class MessageFlowIntegrationTest {
             }
             assertEquals(6, game.generation.value)
         }
+        assertEquals(listOf(true, false), claims)
     }
 
     @Test
@@ -146,8 +149,10 @@ class MessageFlowIntegrationTest {
         Files.writeString(directory.resolve("tserver-room-messages/messages.properties"),
             "return.completed.text=\n", Charsets.UTF_8)
         val game = game()
-        withHost(game) { session, notifications, messages, host ->
+        val claims = mutableListOf<Boolean>()
+        withHost(game, { claims += it }) { session, notifications, messages, host ->
             assertFalse("tserver-room-messages" in host.enabledPluginIds())
+            assertTrue(claims.isEmpty())
             notifications.observe(session.snapshot(), emptyList())
             messages.drain(100)
             assertTrue(game.messageFrames.isEmpty())

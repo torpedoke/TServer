@@ -1,5 +1,8 @@
 package tserver.launcher
 
+import tserver.runtime.application.HostedRoom
+import tserver.runtime.application.RoomHost
+
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue

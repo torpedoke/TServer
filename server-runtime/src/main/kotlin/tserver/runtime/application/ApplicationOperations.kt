@@ -62,6 +62,7 @@ class ApplicationOperations(
 
     /** 创建线程即编排线程；只有它可以访问后端。 */
     private val ownerThread: Thread = Thread.currentThread()
+    private val callbackTiming = tserver.runtime.CallbackTiming(java.util.logging.Logger.getLogger(ApplicationOperations::class.java.name))
     private val stateLock = Any()
     private val retentionNanos: Long = durationToNanosSaturated(retention)
     private val baseTimeoutNanos: Long = durationToNanosSaturated(executionTimeout)
@@ -211,7 +212,7 @@ class ApplicationOperations(
                 null
             } else {
                 try {
-                    poller.poll()
+                    callbackTiming.measure("application operation poll") { poller.poll() }
                 } catch (error: Exception) {
                     BackendResult(
                         OperationState.UNKNOWN,
@@ -313,7 +314,7 @@ class ApplicationOperations(
         if (cancelled) return false
 
         val execution = try {
-            backend.execute(record.action)
+            callbackTiming.measure("application ${record.action.javaClass.simpleName}") { backend.execute(record.action) }
         } catch (error: Exception) {
             // 异常时无法排除执行已生效，只能记为结果未知；不得自动重放。
             synchronized(stateLock) {

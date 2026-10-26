@@ -1,4 +1,4 @@
-package tserver.launcher
+package tserver.runtime.application
 
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotSame
