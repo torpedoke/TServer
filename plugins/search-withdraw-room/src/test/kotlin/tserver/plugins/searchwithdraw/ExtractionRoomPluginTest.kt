@@ -226,6 +226,30 @@ class ExtractionRoomPluginTest {
         }
     }
 
+    @Test
+    fun `match start provisions an account even when the join event never arrived`() {
+        // 人满自动开会让「进服」和「开局」几乎同时发生，这里模拟 PlayerJoined 还没到就 MatchStarted。
+        val data = data()
+        val store = AccountStore(data, ExtractionConfig.load(data, Logger.getLogger("test")))
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        plugin.onEnable(fixture.context)
+        try {
+            fixture.listener.onEvent(RoomEvent.MatchStarted(
+                fixture.scope,
+                1,
+                listOf(member("player-1", "Late", "uuid-late")),
+            ))
+            val account = requireNotNull(store.accountByUuid("uuid-late"))
+            assertEquals("late", account.username)
+            assertEquals("游民", account.rank)
+            // 新账号还没设投入，本局按 0 投入，但账号已经存在，后续结算能记账。
+            assertTrue(fixture.fakeGameplay.submitted.isEmpty())
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
     private fun data(): Path = directory.resolve("plugins").resolve("tserver-search-withdraw").also {
         writeConfig(it, startingCoins = 10)
     }

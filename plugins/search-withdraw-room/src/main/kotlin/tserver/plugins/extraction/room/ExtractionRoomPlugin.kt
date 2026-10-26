@@ -766,7 +766,15 @@ class ExtractionRoomPlugin : Plugin {
         scope: MessageScope,
         member: RoomMember,
     ): AccountView? {
-        member.clientFingerprint?.let { uuid -> store.accountByUuid(uuid)?.let { return it } }
+        member.clientFingerprint?.let { uuid ->
+            store.accountByUuid(uuid)?.let { return it }
+            // 人满自动开可能在最后一个人进服的瞬间就开局，PlayerJoined 未必先到；
+            // 这里按开局名册补建档，避免这名玩家整局不记账、领不到结算。
+            store.ensurePlayer(uuid, member.name)?.let { account ->
+                logger?.info("搜打撤在开局名册里补建账号：${account.username} slot=${member.slot}")
+                return account
+            }
+        }
         val bound = store.boundAccounts(scope.sessionId).firstOrNull {
             it.boundPlayer?.playerId == member.target.playerId
         }
