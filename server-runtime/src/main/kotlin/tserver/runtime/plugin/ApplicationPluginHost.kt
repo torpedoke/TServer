@@ -30,6 +30,7 @@ class ApplicationPluginHost(
     private val serviceFactory: ApplicationPluginServiceFactory,
 ) : AutoCloseable {
     private val logger = Logger.getLogger(ApplicationPluginHost::class.java.name)
+    private val callbackTiming = tserver.runtime.CallbackTiming(logger)
     private val leases = mutableListOf<Lease>()
     private var started = false
 
@@ -66,7 +67,7 @@ class ApplicationPluginHost(
             leases += owned
             owned.attachServices(serviceFactory.create(descriptor, owned.assets) { owned.isActive })
             owned.markEnableStarted()
-            plugin.onEnable(owned.context)
+            callbackTiming.measure("application plugin ${descriptor.id} onEnable") { plugin.onEnable(owned.context) }
             owned.markEnableSucceeded()
             logger.info("应用插件已启用：${descriptor.name} ${descriptor.version}，作者=${descriptor.author}，ID=${descriptor.id}")
         } catch (error: Throwable) {
@@ -192,7 +193,7 @@ class ApplicationPluginHost(
             if (enableStarted && !disableCalled) {
                 disableCalled = true
                 try {
-                    plugin.onDisable()
+                    callbackTiming.measure("application plugin ${descriptor.id} onDisable") { plugin.onDisable() }
                 } catch (error: Throwable) {
                     rethrowFatalPluginError(pluginFailureCause(error))
                     logger.log(Level.WARNING, "应用插件停用异常：${descriptor.id}", error)

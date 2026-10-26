@@ -5,7 +5,11 @@ import tserver.api.application.OperationFailure
 import tserver.api.application.OperationState
 import tserver.api.application.ServerAction
 
-/** 仅由应用编排线程调用；launcher 对接已有 RoomHost/GameSession，不运行插件闭包。 */
+/**
+ * 仅由应用编排线程调用；runtime 对接 RoomHost/GameSession，不运行插件闭包。
+ * execute/poll 是串行入口，超时检查不能抢占正在执行的调用；禁止在这里同步等待数据库或网络 IO。
+ * 需要异步确认时返回 Pending，poll 只检查已发布结果，不阻塞、不重发操作。
+ */
 interface ApplicationBackend {
     fun snapshot(): ApplicationSnapshot
     fun execute(action: ServerAction): BackendExecution

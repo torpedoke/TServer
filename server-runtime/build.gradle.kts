@@ -4,7 +4,7 @@ plugins {
 
 dependencies {
     api(project(":game-contract"))
-    implementation(project(":server-api"))
+    api(project(":server-api"))
     testImplementation(project(":plugin-room-messages"))
     testImplementation(project(":plugin-unit-commands"))
 }

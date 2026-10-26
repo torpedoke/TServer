@@ -5,6 +5,7 @@ import java.nio.file.Path
 import java.util.logging.Logger
 
 interface Plugin {
+    /** 在宿主线程执行；只做有界注册，不在回调中等待文件、网络、数据库或 Future。 */
     fun onEnable(context: PluginContext)
     fun onDisable() {}
 }
@@ -15,6 +16,7 @@ interface PluginContext {
     val commands: PluginCommands
     val messages: PluginMessages get() = error("宿主未提供插件消息服务")
     val events: PluginEvents get() = error("宿主未提供房间事件服务")
+    val announcements: PluginAnnouncements get() = error("宿主未提供返厅提示接管服务")
 
     /**
      * 对局单位读写。宿主未装配该能力时，默认实现只返回 UNSUPPORTED。
@@ -66,6 +68,7 @@ data class PluginCommand(
 enum class ReplyStatus { SUCCESS, ACCEPTED, REJECTED }
 data class CommandResponse(val status: ReplyStatus, val text: String)
 
+/** 宿主线程短回调，不在 execute 中等待数据库、文件或网络；写操作仍由宿主重新校验。 */
 fun interface PluginCommandHandler { fun execute(call: CommandCall): CommandResponse }
 
 interface PluginCommands {

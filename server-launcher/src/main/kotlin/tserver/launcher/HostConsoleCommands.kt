@@ -1,5 +1,9 @@
 package tserver.launcher
 
+import tserver.runtime.application.HostedRoom
+import tserver.runtime.application.HostState
+import tserver.runtime.application.RoomHost
+
 import tserver.game.OperationResult
 import tserver.runtime.command.*
 

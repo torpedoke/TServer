@@ -1,4 +1,4 @@
-package tserver.launcher
+package tserver.runtime.application
 
 import java.util.logging.Level
 import java.util.logging.Logger
@@ -12,7 +12,7 @@ import tserver.game.RejectReason
  *
  * 约定：只在创建它的主线程调用；接口自身不提供并发保护。
  */
-internal interface HostedRoom {
+interface HostedRoom {
     /** 请求开放房间；只有 [Accepted] 表示房间已开放。 */
     fun open(): OperationResult
 
@@ -24,7 +24,7 @@ internal interface HostedRoom {
 }
 
 /** [RoomHost] 持有的房间状态。 */
-internal enum class HostState {
+enum class HostState {
     /** 没有房间实例；初始状态，也是确认释放后的状态。 */
     CLOSED,
 
@@ -41,10 +41,10 @@ internal enum class HostState {
 /**
  * 关房/重建协调器：把「创建—开放—释放」的生命周期收成一条主线程串行路径。
  *
- * 只允许创建房间的主线程调用，内部不加锁；shutdown hook 的同步由 main 自己负责。
+ * 只允许创建房间的主线程调用，内部不加锁；shutdown hook 的同步由组装入口负责。
  * 失败时只清理到确认边界为止：无法确认释放的实例不会被丢弃，也不会被再次 open。
  */
-internal class RoomHost<R : HostedRoom>(private val createRoom: () -> R) {
+class RoomHost<R : HostedRoom>(private val createRoom: () -> R) {
     private var currentRoom: R? = null
     private var currentState: HostState = HostState.CLOSED
     private var currentRevision: Long = 0L

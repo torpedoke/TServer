@@ -1,4 +1,4 @@
-package tserver.launcher
+package tserver.runtime.application
 
 import tserver.api.application.ApplicationProblem
 import tserver.api.application.ApplicationProblemKind
@@ -27,10 +27,10 @@ import tserver.api.application.OperationState
 /**
  * 应用层需要的房间事实与返厅入口。
  *
- * 由 launcher 的私有房间实现，避免把官方 `GameSession` 或引擎对象交给插件；
+ * 由注入的房间实现，避免把官方 `GameSession` 或引擎对象交给插件；
  * 测试可用假房间实现同一接口，不需要启动游戏。
  */
-internal interface ApplicationHostedRoom : HostedRoom {
+interface ApplicationHostedRoom : HostedRoom {
     /** 房间循环最近一次发布的不可变快照；只读缓存，不触发采样。 */
     fun roomSnapshot(): RoomSnapshot?
 
@@ -53,7 +53,7 @@ internal interface ApplicationHostedRoom : HostedRoom {
  * - 返厅额外绑定 [RoomContext]，提交后以 [SessionEndOperation.id] 轮询确认，
  *   编号被其他结束操作替换时记为结果未知，绝不重发。
  */
-internal class RoomHostApplicationBackend<R : ApplicationHostedRoom>(
+class RoomHostApplicationBackend<R : ApplicationHostedRoom>(
     private val applicationId: String,
     private val host: RoomHost<R>,
 ) : ApplicationBackend {
@@ -279,11 +279,11 @@ internal class RoomHostApplicationBackend<R : ApplicationHostedRoom>(
  * 用于房间实例刚创建、开房在加载引擎前失败等情形，保证清理失败时
  * 应用快照仍能显示“有残留房间”，而不是伪装成没有房间。
  */
-internal fun pendingRoomSnapshot(sessionId: String, generation: Long): RoomSnapshot =
+fun pendingRoomSnapshot(sessionId: String, generation: Long): RoomSnapshot =
     RoomSnapshot(RoomContext(sessionId, generation), RoomState.OPENING, emptyList())
 
 /** 官方阶段到应用房间状态的唯一映射。 */
-internal fun roomStateOf(phase: EnginePhase): RoomState = when (phase) {
+fun roomStateOf(phase: EnginePhase): RoomState = when (phase) {
     EnginePhase.LOBBY -> RoomState.LOBBY
     EnginePhase.IN_MATCH -> RoomState.IN_MATCH
     EnginePhase.DESTROYED -> RoomState.CLOSING
@@ -294,7 +294,7 @@ internal fun roomStateOf(phase: EnginePhase): RoomState = when (phase) {
  * 名册采样失败时的兜底快照：上下文仍以生命周期报告为准，
  * 只有同一会话/代次才保留上一次玩家，避免把旧代名册标成新代。
  */
-internal fun fallbackRoomSnapshot(
+fun fallbackRoomSnapshot(
     context: RoomContext,
     phase: EnginePhase,
     previous: RoomSnapshot?,
@@ -311,7 +311,7 @@ internal fun fallbackRoomSnapshot(
  * 应以生命周期报告的 sessionId/generation 为准。
  * 采样与报告不是同一会话/代次时，名册属于旧代次，必须丢弃并等待下一次采样。
  */
-internal fun MatchSnapshot.toRoomSnapshot(context: RoomContext, phase: EnginePhase): RoomSnapshot {
+fun MatchSnapshot.toRoomSnapshot(context: RoomContext, phase: EnginePhase): RoomSnapshot {
     val sameGeneration = context.sessionId == sessionId.value && context.generation == generation.value
     return RoomSnapshot(
         context = context,
