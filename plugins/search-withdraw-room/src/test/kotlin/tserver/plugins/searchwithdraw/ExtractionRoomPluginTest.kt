@@ -154,7 +154,7 @@ class ExtractionRoomPluginTest {
             startingCoins=$startingCoins
             maxSpend=10
             mineRewardCoins=1
-            extractorTypes=extractor,extractorT2
+            extractorTypes=extractor,extractorT1,extractorT2
             deployTypeKey=swDeployPad
             actionPrefix=csw
             bindingCodeMinutes=10
@@ -234,7 +234,8 @@ class ExtractionRoomPluginTest {
                 return UnitQueryResult.Available(UnitSnapshot(context, 200, listOf(deploy.copy(ownerSlot = 1))))
             }
             val mines = listOf(
-                UnitView(UnitRef(context, 20), "extractor", 1, 1, 50.0, 50.0, 20.0, 20.0, false),
+                // 原版基础采矿建筑的 [core] name 是 extractorT1，typeKey 按它上报。
+                UnitView(UnitRef(context, 20), "extractorT1", 1, 1, 50.0, 50.0, 20.0, 20.0, false),
                 UnitView(UnitRef(context, 21), "extractorT2", 1, 1, 50.0, 50.0, 30.0, 30.0, false),
                 UnitView(UnitRef(context, 22), "tank", 0, 1, 10.0, 10.0, 5.0, 5.0, false),
             )

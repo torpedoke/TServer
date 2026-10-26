@@ -61,6 +61,18 @@ python -X utf8 tools/lint_ini.py --mod "<TServer>/test-mods/tserver-search-withd
 
 建议用隔离端口（如 `15300`）和 `.testlab/` 下独立目录跑，参考主工作区 `.testlab/readwrite-lab/run-probe.ps1` 与 `.testlab/unit-api-lab` 的探针写法；不要触碰正式 `5123` 服务。
 
+## 5.1 2026-10-26 真实引擎加载期结论
+
+已用 `.testlab/sw-runtime-lab` 在真实 1.15 引擎上确认：
+
+- `unitTypeOverrides` 中确有 `builder -> swDeployPad`；
+- `swDeployPad` 的运行时动作 id 是 `csw1..csw10`，隐藏动作 `投入1..投入10` 不带 `c` 前缀、不撞名；
+- `custom.l.i()` 返回元数据名，所以被覆盖单位的 `typeKey` 是 `swDeployPad`。
+
+开局期（生成 3 辆 `tank`、checksum、矿井计数）仍缺证据；另发现原版采矿建筑的类型键可能是
+`extractorT1` 而非 `extractor`。详见
+[引擎运行时验证记录](搜打撤测试插件设计-引擎运行时验证-2026-10-26.md)。
+
 ## 6. 服务端配置提醒
 
 `gameplay.unit_actions` 必须登记 `swDeployPad/csw1..csw10`，否则宿主会在提交前判定「不在白名单」并退款。段名改动不影响运行时 id，配置无需修改。

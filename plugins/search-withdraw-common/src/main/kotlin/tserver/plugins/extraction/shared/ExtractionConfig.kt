@@ -69,7 +69,9 @@ data class ExtractionConfig(
                 mineRewardCoins = long("mineRewardCoins", 1),
                 extractorTypes = text(
                     "extractorTypes",
-                    "extractor,extractorT2,extractorT3,extractorT3_overclocked,extractorT3_reinforced",
+                    // 原版基础采矿建筑的 INI 是 units/extractor/extractor.ini，但 [core] name 是 extractorT1，
+                    // 引擎上报的 typeKey 用 [core] name，所以必须列 extractorT1 才数得到最低级矿井。
+                    "extractor,extractorT1,extractorT2,extractorT3,extractorT3_overclocked,extractorT3_reinforced",
                 ).split(',').map(String::trim).filter(String::isNotEmpty).toSet(),
                 deployTypeKey = text("deployTypeKey", "swDeployPad"),
                 actionPrefix = text("actionPrefix", "csw"),
@@ -88,7 +90,7 @@ data class ExtractionConfig(
                 startingCoins=10
                 maxSpend=10
                 mineRewardCoins=1
-                extractorTypes=extractor,extractorT2,extractorT3,extractorT3_overclocked,extractorT3_reinforced
+                extractorTypes=extractor,extractorT1,extractorT2,extractorT3,extractorT3_overclocked,extractorT3_reinforced
                 deployTypeKey=swDeployPad
                 actionPrefix=csw
                 bindingCodeMinutes=10
