@@ -264,6 +264,7 @@ function createHarness(options) {
     setInterval: setIntervalTimer,
     clearInterval: clearTimer
   };
+  if (options && options.insecureOrigin) delete windowObject.crypto.randomUUID;
 
   function fetchImpl(url, options) {
     return new Promise(function (resolve, reject) {
@@ -761,6 +762,49 @@ async function testForgetRemovesSavedToken() {
   assert.strictEqual(harness.el('token').value, '');
 }
 
+async function testRefreshDoesNotRestoreOldOperation() {
+  const harness = createHarness();
+  await connectWithRoom(harness);
+  harness.storage.setItem('tserver-admin-operation', JSON.stringify(operationBody('app-1', 1, 'COMPLETED')));
+  await startReturn(harness, 10, 2);
+  assert.ok(harness.el('operation').textContent.includes('#2'));
+  await harness.advance(800);
+  await harness.respond(isOperation, 200, operationBody('app-1', 2, 'RUNNING', returnAction(10)));
+  harness.el('refresh').click();
+  await harness.settle();
+  await harness.respond(isStatus, 200, snapshot('app-1', [], roomBody([])));
+  assert.ok(harness.el('operation').textContent.includes('#2'));
+  assert.ok(!harness.el('operation').textContent.includes('刷新页面之前'));
+}
+
+async function testRefreshCannotUnlockPendingAction() {
+  const harness = createHarness();
+  await connectWithRoom(harness);
+  harness.el('return').click();
+  await harness.advance(0);
+  assert.strictEqual(harness.pending((request) => isPost(request, '/room/return')).length, 1);
+  harness.el('refresh').click();
+  await harness.settle();
+  await harness.respond(isStatus, 200, snapshot('app-1', [], roomBody([])));
+  assert.strictEqual(harness.el('return').disabled, true);
+  // Invoke the handler even when the fake DOM button is disabled: the state guard must also hold.
+  harness.el('return').click();
+  await harness.advance(0);
+  assert.strictEqual(harness.requests.filter((request) => isPost(request, '/room/return')).length, 1);
+  await harness.respond((request) => isPost(request, '/room/return'), 202,
+    { operationId: { applicationId: 'app-1', sequence: 3 } });
+  await harness.respond(isStatus, 200, snapshot('app-1', [], roomBody([])));
+  assert.strictEqual(harness.el('return').disabled, false);
+}
+
+async function testActionWithoutRandomUUID() {
+  const harness = createHarness({ insecureOrigin: true });
+  await connectWithRoom(harness);
+  await startReturn(harness, 10, 4);
+  const request = harness.requests.find((candidate) => isPost(candidate, '/room/return'));
+  assert.match(request.options.headers.get('Idempotency-Key'), /^[0-9a-f]{32}$/);
+}
+
 async function main() {
   const tests = [
     ['late old connect response is ignored', testLateConnectResponseIsIgnored],
@@ -776,7 +820,10 @@ async function main() {
     ['console replaces login after connect', testConsoleReplacesLoginAfterConnect],
     ['saved token reconnects after reload', testSavedTokenReconnectsAfterReload],
     ['rejected token is forgotten', testRejectedTokenIsForgotten],
-    ['forget removes saved token', testForgetRemovesSavedToken]
+    ['forget removes saved token', testForgetRemovesSavedToken],
+    ['refresh does not restore an old operation', testRefreshDoesNotRestoreOldOperation],
+    ['refresh cannot unlock an in-flight action', testRefreshCannotUnlockPendingAction],
+    ['HTTP LAN origin can submit without randomUUID', testActionWithoutRandomUUID]
   ];
   let failures = 0;
   for (const entry of tests) {

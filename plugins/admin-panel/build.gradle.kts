@@ -38,6 +38,7 @@ val compilePanel by tasks.registering(NpmTask::class) {
     dependsOn(installPanelDependencies)
     inputs.files(fileTree(frontendDirectory) { include("**/*.ts", "**/*.html", "**/*.css") })
     inputs.files("package.json", "package-lock.json", "tsconfig.json", "playwright.config.ts")
+    inputs.file("tools/copy-assets.js")
     inputs.files(fileTree("tests") { include("**/*.ts") })
     outputs.dir(frontendOutput)
     args.set(listOf("run", "build"))

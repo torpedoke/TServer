@@ -33,6 +33,7 @@ interface PanelState {
   epoch: number;
   pollSeq: number;
   pollTimer: number | null;
+  actionPending: boolean;
 }
 
 const OBSERVATION_GRACE_MS = 120000;
@@ -49,6 +50,7 @@ const state: PanelState = {
   epoch: 0,
   pollSeq: 0,
   pollTimer: null,
+  actionPending: false,
 };
 
 function tokenStore(): Storage | null {
@@ -108,11 +110,14 @@ function restoreOperation(): void {
 }
 
 function newIdempotencyKey(): string {
-  return window.crypto.randomUUID();
+  if (typeof window.crypto.randomUUID === "function") return window.crypto.randomUUID();
+  // randomUUID is unavailable on an HTTP LAN origin; getRandomValues remains available.
+  return Array.from(window.crypto.getRandomValues(new Uint8Array(16)),
+    (value) => value.toString(16).padStart(2, "0")).join("");
 }
 
-function updateButtons(busy = false): void {
-  view.updateButtons(state.token, state.status, state.connected, busy);
+function updateButtons(): void {
+  view.updateButtons(state.token, state.status, state.connected, state.actionPending);
 }
 
 function assertCurrent(epoch: number, seq?: number): void {
@@ -134,6 +139,7 @@ function unauthenticate(epoch: number): void {
   state.connected = false;
   state.status = null;
   state.applicationId = null;
+  state.actionPending = false;
   state.epoch += 1;
   stopPolling();
   rememberToken("");
@@ -168,13 +174,17 @@ function report(error: unknown, epoch: number): void {
 
 function applyStatus(snapshot: Snapshot, epoch: number, seq: number): void {
   assertCurrent(epoch, seq);
+  const firstStatus = state.applicationId === null;
   const restarted = Boolean(state.applicationId && snapshot.host.applicationId !== state.applicationId);
   state.applicationId = snapshot.host.applicationId;
   state.status = snapshot;
   view.renderStatus(snapshot);
-  if (!restarted) restoreOperation();
+  if (firstStatus) restoreOperation();
   if (restarted) {
     stopPolling();
+    state.actionPending = false;
+    clearRememberedOperation();
+    view.clearOperation();
     markDisconnected("worker 已重启（applicationId 变化），请重新连接。", epoch);
     state.epoch += 1;
     return;
@@ -222,6 +232,7 @@ async function connect(): Promise<void> {
   state.status = null;
   state.applicationId = null;
   state.connected = false;
+  state.actionPending = false;
   view.clearStatus();
   view.clearOperation();
   updateButtons();
@@ -242,6 +253,7 @@ function forgetToken(): void {
   state.connected = false;
   state.status = null;
   state.applicationId = null;
+  state.actionPending = false;
   rememberToken("");
   clearRememberedOperation();
   view.closeConfirmation();
@@ -289,26 +301,27 @@ function actionBody(kind: "open" | "close" | "restart" | "return"): Record<strin
 }
 
 async function runAction(kind: "open" | "close" | "restart" | "return"): Promise<void> {
-  if (kind !== "open") {
-    const snapshot = state.status;
-    if (!snapshot?.room || !state.connected) return;
-    const delay = kind === "return" ? parseDelay() : 0;
-    if (delay === null) return;
-    const epoch = state.epoch;
-    const revision = snapshot.host.revision;
-    const confirmed = await view.confirmAction(kind, snapshot.room.players.length, delay);
-    if (!confirmed || epoch !== state.epoch) return;
-    if (state.status?.host.revision !== revision) {
-      view.setBanner("房间状态已变化，请确认最新状态后重试。", "warning");
-      return;
-    }
-  }
-  const body = actionBody(kind);
-  if (!body) return;
+  if (state.actionPending || !state.connected) return;
   const epoch = state.epoch;
-  const delaySeconds = kind === "return" && typeof body.delaySeconds === "number" ? body.delaySeconds : 0;
-  updateButtons(true);
+  state.actionPending = true;
+  updateButtons();
   try {
+    if (kind !== "open") {
+      const snapshot = state.status;
+      if (!snapshot?.room || !state.connected) return;
+      const delay = kind === "return" ? parseDelay() : 0;
+      if (delay === null) return;
+      const revision = snapshot.host.revision;
+      const confirmed = await view.confirmAction(kind, snapshot.room.players.length, delay);
+      if (!confirmed || epoch !== state.epoch) return;
+      if (state.status?.host.revision !== revision) {
+        view.setBanner("房间状态已变化，请确认最新状态后重试。", "warning");
+        return;
+      }
+    }
+    const body = actionBody(kind);
+    if (!body) return;
+    const delaySeconds = kind === "return" && typeof body.delaySeconds === "number" ? body.delaySeconds : 0;
     const result = await submitRoomAction(kind, state.token, body, newIdempotencyKey());
     if (epoch !== state.epoch) return;
     view.renderAccepted(result.status, result.body);
@@ -318,7 +331,10 @@ async function runAction(kind: "open" | "close" | "restart" | "return"): Promise
   } catch (error) {
     report(error, epoch);
   } finally {
-    if (epoch === state.epoch) updateButtons();
+    if (epoch === state.epoch) {
+      state.actionPending = false;
+      updateButtons();
+    }
   }
 }
 
