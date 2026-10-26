@@ -28,6 +28,15 @@ class SessionCommands private constructor(
     private val replies: MessageSender = messages.sender("core-commands", MessageGrants(direct = true), MessageLane.CORE)
     private val connectionReplies = mutableMapOf<MessageConnectionRef, MessageSender>()
     val registry = CommandRegistry()
+    private val automation = mutableListOf<tserver.runtime.room.PluginRoomAutomationAdapter>()
+
+    /** 在通知阶段之后使用同轮快照驱动插件，所有回调仍在唯一会话线程。 */
+    fun observePlugins(snapshot: tserver.game.MatchSnapshot) {
+        automation.toList().forEach { it.observe(snapshot) }
+    }
+
+    internal fun pluginRoomAutomation(active: () -> Boolean): tserver.api.PluginRoomAutomation =
+        tserver.runtime.room.PluginRoomAutomationAdapter(session, active).also { automation += it }
     private val pluginPermissions = mutableMapOf<String, tserver.api.CommandAccess>()
     private val permissions = CommandPermissionPolicy { invocation, permission ->
         when (val source = invocation.source) {
@@ -274,6 +283,8 @@ class SessionCommands private constructor(
     }
 
     override fun close() {
+        automation.forEach { it.close() }
+        automation.clear()
         dispatcher.close()
         registry.unregisterOwner("tserver")
         connectionReplies.values.filter { it !== replies }.distinct().forEach { it.close() }

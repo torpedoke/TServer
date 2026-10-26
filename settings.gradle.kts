@@ -11,9 +11,16 @@ plugins {
 }
 
 dependencyResolutionManagement {
-    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
     repositories {
         mavenCentral()
+        ivy {
+            name = "Node.js"
+            url = uri("https://nodejs.org/dist/")
+            patternLayout { artifact("v[revision]/[artifact](-v[revision]-[classifier]).[ext]") }
+            metadataSources { artifact() }
+            content { includeModule("org.nodejs", "node") }
+        }
     }
 }
 
@@ -30,8 +37,10 @@ include(
     "plugin-room-messages",
     "plugin-unit-commands",
     "plugin-admin-panel",
+    "plugin-auto-start",
 )
 project(":plugin-room-commands").projectDir = file("plugins/room-commands")
 project(":plugin-room-messages").projectDir = file("plugins/room-messages")
 project(":plugin-unit-commands").projectDir = file("plugins/unit-commands")
 project(":plugin-admin-panel").projectDir = file("plugins/admin-panel")
+project(":plugin-auto-start").projectDir = file("plugins/auto-start")
