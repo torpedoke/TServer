@@ -55,6 +55,10 @@ internal interface Official115Engine : AutoCloseable {
     val tick: Long? get() = null
     /** 本机官方网络存档重载次数；只在游戏线程读取。 */
     fun observeResyncCount(await: Boolean, observer: (Int) -> Unit) { observer(0) }
+    fun readUnits(query: tserver.game.UnitQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitQueryResult =
+        tserver.game.UnitQueryResult.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
+    fun submitUnitAction(request: tserver.game.UnitActionRequest, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitActionSubmission =
+        tserver.game.UnitActionSubmission.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
     val matchRules: tserver.game.MatchRules? get() = null
 }
 
@@ -89,9 +93,11 @@ internal class Official115EngineRuntime(
     private val customMapsDir: Path? = null,
     private val listenPort: Int = Official115ListenPorts.DEFAULT,
     private val mods: Official115Mods? = null,
+    private val allowedUnitActions: Set<String> = emptySet(),
 ) : Official115Engine {
     init { Official115ListenPorts.requireValid(listenPort) }
     private var engine: Any? = null
+    private val unitGameplay by lazy { Official115UnitGameplay(loader, allowedUnitActions.toSet()) }
     private var gameThread: Thread? = null
     private var factoryAttempted = false
     private var network: Any? = null
@@ -813,6 +819,20 @@ internal class Official115EngineRuntime(
         get() = if (inMatch) (tickField.get(engine) as Number).toLong() else null
 
     private val resyncObservationPending = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    override fun readUnits(query: tserver.game.UnitQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitQueryResult =
+        withLoader { onGameThread {
+            if (!inMatch || returnRequested) return@onGameThread tserver.game.UnitQueryResult.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
+            unitGameplay.read(requireNotNull(engine), context(resyncCountField.getInt(requireNotNull(network))), query)
+        } }
+
+    override fun submitUnitAction(request: tserver.game.UnitActionRequest, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitActionSubmission =
+        withLoader { onGameThread {
+            if (!inMatch || returnRequested) return@onGameThread tserver.game.UnitActionSubmission.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
+            // 最终epoch校验、解析单位、校验白名单、组包和入队都在本次游戏线程任务内。
+            unitGameplay.submit(requireNotNull(engine), requireNotNull(network),
+                context(resyncCountField.getInt(requireNotNull(network))), request)
+        } }
 
     override fun observeResyncCount(await: Boolean, observer: (Int) -> Unit) {
         val sample = { observer(network?.let(resyncCountField::getInt) ?: 0) }

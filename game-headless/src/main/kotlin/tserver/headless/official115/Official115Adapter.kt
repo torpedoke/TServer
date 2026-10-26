@@ -62,15 +62,15 @@ class Official115Adapter internal constructor(
     //主机生命周期    // 观察匹配
     HostLifecycle, MatchObservation,
     // 锁步提交器      // 房间控制
-    LockstepSubmitter, RoomControl {
+    LockstepSubmitter, RoomControl, tserver.game.UnitGameplay {
     /** @param listenPort 官方房主监听端口；TCP 与 UDP 共用，校验后才交给运行时。 */
     constructor(gameDir: Path? = null, publicInfoQueryEnabled: Boolean = false, customMapsDir: Path? = null,
         commandPrefixes: List<String> = listOf(".", "/"), listenPort: Int = 5123,
-        modsDir: Path? = null, enabledMods: Set<String> = emptySet()) : this(
+        modsDir: Path? = null, enabledMods: Set<String> = emptySet(), allowedUnitActions: Set<String> = emptySet()) : this(
         gameDir, customMapsDir, commandPrefixes, modsDir, enabledMods, { loader, checked ->
             Official115EngineRuntime(loader, checked, requireNotNull(gameDir).toAbsolutePath().normalize(),
                 publicInfoQueryEnabled, customMapsDir, listenPort,
-                Official115Mods(loader, checked, modsDir, enabledMods))
+                Official115Mods(loader, checked, modsDir, enabledMods), allowedUnitActions)
         }) {
         Official115ListenPorts.requireValid(listenPort)
     }
@@ -148,7 +148,7 @@ class Official115Adapter internal constructor(
         val ai: Boolean = false,
     )
 
-    fun ports(): GamePorts = GamePorts(this, this, this, this)
+    fun ports(): GamePorts = GamePorts(this, this, this, this, this)
 
     // 报告
     override fun report(): EngineReport {
@@ -584,15 +584,55 @@ class Official115Adapter internal constructor(
     private fun observeSimulationEpoch(await: Boolean = true) {
         if (!ready || destroyed) return
         engine?.observeResyncCount(await) { current ->
-            synchronized(epochLock) {
-                if (observedResyncCount >= 0 && current != observedResyncCount) {
-                    // 官方换房可把计数归零；epoch 自身始终单调，不能复用旧引用。
-                    epoch = tserver.game.SimulationEpoch(epoch.value +
-                        if (current > observedResyncCount) (current - observedResyncCount).toLong() else 1L)
-                }
-                observedResyncCount = current
-            }
+            gameplayContext(current)
         }
+    }
+
+    private fun gameplayContext(current: Int): tserver.game.GameplayContext = synchronized(epochLock) {
+        if (observedResyncCount >= 0 && current != observedResyncCount) {
+            epoch = tserver.game.SimulationEpoch(epoch.value +
+                if (current > observedResyncCount) (current - observedResyncCount).toLong() else 1L)
+        }
+        observedResyncCount = current
+        tserver.game.GameplayContext(sessionId, generation, epoch)
+    }
+
+    override fun readUnits(query: tserver.game.UnitQuery): tserver.game.UnitQueryResult {
+        if (!query.valid()) return tserver.game.UnitQueryResult.Rejected(tserver.game.UnitGameplayFailure.INVALID_ARGUMENT)
+        val runtime = engine
+        if (!ready || destroyed || returning || runtime == null) {
+            return tserver.game.UnitQueryResult.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
+        }
+        return try { runtime.readUnits(query, ::gameplayContext) }
+        catch (error: Exception) {
+            handleUnitFailure(error)
+            tserver.game.UnitQueryResult.Rejected(tserver.game.UnitGameplayFailure.ENGINE_FAILURE)
+        }
+    }
+
+    override fun submitUnitAction(request: tserver.game.UnitActionRequest): tserver.game.UnitActionSubmission {
+        val runtime = engine
+        if (!ready || destroyed || returning || runtime == null) {
+            return tserver.game.UnitActionSubmission.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
+        }
+        return try { runtime.submitUnitAction(request, ::gameplayContext) }
+        // 游戏线程等待超时或官方调用失败可能发生在入队之后，不能报未执行并诱导重试。
+        catch (error: Exception) {
+            handleUnitFailure(error)
+            tserver.game.UnitActionSubmission.Unknown(request.target.context)
+        }
+    }
+
+    private fun handleUnitFailure(error: Exception) {
+        var cause: Throwable = error
+        while (cause is java.lang.reflect.InvocationTargetException || cause is java.util.concurrent.ExecutionException) {
+            val nested = cause.cause ?: break
+            if (nested === cause) break
+            cause = nested
+        }
+        if (cause is Error) throw cause
+        if (cause is InterruptedException) Thread.currentThread().interrupt()
+        LOG.log(Level.WARNING, "官方单位读写调用失败", cause)
     }
 
     /** Snapshot only real connected remote humans in a ready lobby or active match. */

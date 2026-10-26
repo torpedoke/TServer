@@ -71,7 +71,8 @@ private fun runServer(): Int {
     val host = RoomHost {
         HostedGameRoom(Official115Adapter(EngineDirectory.resolve(), publicInfoQueryEnabled,
             serverDir?.resolve("maps"), commandPrefixes, listenPort = configuration.listenPort,
-            modsDir = serverDir?.resolve("mods"), enabledMods = configuration.enabledMods),
+            modsDir = serverDir?.resolve("mods"), enabledMods = configuration.enabledMods,
+            allowedUnitActions = configuration.allowedUnitActions),
             configuration, serverDir, catalog) { controls.install(it.registry) }
     }
     val hostId = java.util.UUID.randomUUID().toString()
@@ -284,7 +285,8 @@ private class HostedGameRoom(
         if (opened is Rejected) return opened
         messages = SessionMessages(SessionMessageTransport(session)).also { cleanup += it }
         replies = messages.sender("core-replies", MessageGrants(direct = true), MessageLane.CORE).also { cleanup += it }
-        commands = tserver.runtime.command.SessionCommands(session, messages).also { cleanup += it }
+        commands = tserver.runtime.command.SessionCommands(session, messages,
+            tserver.runtime.command.DebugCommandPolicy(configuration.debugAllowRoomController)).also { cleanup += it }
         // 先注册宿主命令，再启用插件；插件冲突只使该插件启用失败。
         configureCommands(commands)
         notifications = tserver.runtime.notification.SessionNotifications(session, messages).also { cleanup += it }

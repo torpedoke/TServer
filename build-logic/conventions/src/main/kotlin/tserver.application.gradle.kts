@@ -29,6 +29,7 @@ val bundledPlugins = configurations.create("bundledPlugins") {
 dependencies {
     add(bundledPlugins.name, project(":plugin-room-commands"))
     add(bundledPlugins.name, project(":plugin-room-messages"))
+    add(bundledPlugins.name, project(":plugin-unit-commands"))
     add(bundledPlugins.name, project(":plugin-admin-panel"))
 }
 
@@ -37,6 +38,7 @@ dependencies {
 val bundledPluginFileNames = mapOf(
     "plugin-room-commands" to "tserver-room-commands.jar",
     "plugin-room-messages" to "tserver-room-messages.jar",
+    "plugin-unit-commands" to "tserver-unit-commands.jar",
     "plugin-admin-panel" to "tserver-admin.jar",
 )
 
@@ -165,7 +167,6 @@ tasks.register("runDev") {
 tasks.named<Sync>("installDist") {
     preserve { include("maps/**", "mods/**", "plugins/**") }
 }
-
 // 打发行包必须有官方运行目录，否则直接失败，不打出一个缺引擎的发行包假装成功。
 gradle.taskGraph.whenReady {
     val requested = allTasks.firstOrNull {

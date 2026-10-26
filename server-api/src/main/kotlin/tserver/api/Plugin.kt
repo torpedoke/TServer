@@ -1,5 +1,6 @@
 package tserver.api
 
+import tserver.api.gameplay.PluginGameplay
 import java.nio.file.Path
 import java.util.logging.Logger
 
@@ -14,11 +15,19 @@ interface PluginContext {
     val commands: PluginCommands
     val messages: PluginMessages get() = error("宿主未提供插件消息服务")
     val events: PluginEvents get() = error("宿主未提供房间事件服务")
+
+    /**
+     * 对局单位读写。宿主未装配该能力时，默认实现只返回 UNSUPPORTED。
+     * 宿主已装配但写入白名单为空时仍可读取；actionIds 只列当时可用的白名单 action，
+     * submit 返回 NOT_AUTHORIZED。
+     */
+    val gameplay: PluginGameplay get() = PluginGameplay.Unsupported
 }
 
 fun interface Registration : AutoCloseable { override fun close() }
 
-enum class CommandAccess { EVERYONE, ROOM_CONTROLLER, CONSOLE }
+/** DEBUG 独立于房主权限：默认仅控制台，宿主可显式允许当前房主用于受控调试。 */
+enum class CommandAccess { EVERYONE, ROOM_CONTROLLER, CONSOLE, DEBUG }
 enum class RoomPhase { LOBBY, IN_MATCH }
 
 /**
@@ -29,6 +38,8 @@ enum class RoomPhase { LOBBY, IN_MATCH }
 enum class TextArgumentType(val label: String, val example: String?) {
     TEXT("文本", null),
     INTEGER_SECONDS("0 到 3600 的整数秒（可带 s）", "5s"),
+    NON_NEGATIVE_INTEGER("非负整数", "0"),
+    POSITIVE_INTEGER("正整数", "1"),
 }
 
 /** 当前公共参数能力为字符串、有限选项及少量有界类型；由宿主解析、校验并生成用法。 */

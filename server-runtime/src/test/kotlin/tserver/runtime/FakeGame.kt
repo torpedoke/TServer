@@ -25,8 +25,13 @@ import tserver.game.Submission
 import tserver.game.PlayerView
 import tserver.game.RoomControllerAssignment
 import tserver.game.ControllerStartRequest
+import tserver.game.UnitActionRequest
+import tserver.game.UnitActionSubmission
+import tserver.game.UnitGameplay
+import tserver.game.UnitQuery
+import tserver.game.UnitQueryResult
 
-internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, RoomControl {
+internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, RoomControl, UnitGameplay {
     var phase: EnginePhase = EnginePhase.ABSENT
     var generation: MatchGeneration = MatchGeneration(1)
     var epoch = tserver.game.SimulationEpoch(0)
@@ -44,6 +49,10 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
     val pendingConnectionEvents: MutableList<tserver.game.ConnectionEvent> = mutableListOf()
     val lobbyActions: MutableList<LobbyRequest> = mutableListOf()
     val submitted: MutableList<LockstepCommand> = mutableListOf()
+    val unitQueries: MutableList<UnitQuery> = mutableListOf()
+    val unitActions: MutableList<UnitActionRequest> = mutableListOf()
+    var unitRead: (UnitQuery) -> UnitQueryResult = { unavailableUnits() }
+    var unitWrite: (UnitActionRequest) -> UnitActionSubmission = { unavailableUnitAction() }
     val chats: MutableList<String> = mutableListOf()
     val privateChats: MutableList<Pair<PlayerId, String>> = mutableListOf()
     val messageFrames: MutableList<Pair<MessageConnectionRef, ChatFrame>> = mutableListOf()
@@ -78,7 +87,32 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
         return OperationResult.Accepted
     }
 
-    fun ports(): GamePorts = GamePorts(this, this, this, this)
+    fun ports(): GamePorts = GamePorts(this, this, this, this, this)
+
+    fun availableUnits(): UnitQueryResult.Available {
+        val report = report()
+        return UnitQueryResult.Available(tserver.game.UnitSnapshot(
+            tserver.game.GameplayContext(report.sessionId, report.generation, report.epoch),
+            report.tick ?: 0,
+            emptyList(),
+        ))
+    }
+
+    private fun unavailableUnits(): UnitQueryResult.Rejected =
+        UnitQueryResult.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
+
+    private fun unavailableUnitAction(): UnitActionSubmission.Rejected =
+        UnitActionSubmission.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
+
+    override fun readUnits(query: UnitQuery): UnitQueryResult {
+        unitQueries += query
+        return unitRead(query)
+    }
+
+    override fun submitUnitAction(request: UnitActionRequest): UnitActionSubmission {
+        unitActions += request
+        return unitWrite(request)
+    }
 
     override fun report(): EngineReport = EngineReport(
         phase = phase,

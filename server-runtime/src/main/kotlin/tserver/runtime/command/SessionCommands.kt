@@ -10,15 +10,19 @@ import tserver.runtime.message.SessionMessageTransport
 import tserver.runtime.message.SessionMessages
 import java.util.logging.Logger
 import tserver.runtime.GameSession
+import tserver.runtime.gameplay.PluginGameplayAdapter
 
 /** 每会话一个实例。submit/drain 由会话编排器调用，不从网络回调查询引擎。 */
 class SessionCommands private constructor(
     private val session: GameSession,
     private val messages: SessionMessages,
     private val ownsMessages: Boolean,
+    private val debugPolicy: DebugCommandPolicy,
 ) : AutoCloseable {
-    constructor(session: GameSession) : this(session, SessionMessages(SessionMessageTransport(session)), true)
-    constructor(session: GameSession, messages: SessionMessages) : this(session, messages, false)
+    constructor(session: GameSession, debugPolicy: DebugCommandPolicy = DebugCommandPolicy()) :
+        this(session, SessionMessages(SessionMessageTransport(session)), true, debugPolicy)
+    constructor(session: GameSession, messages: SessionMessages, debugPolicy: DebugCommandPolicy = DebugCommandPolicy()) :
+        this(session, messages, false, debugPolicy)
 
     private val replies: MessageSender = messages.sender("core-commands", MessageGrants(direct = true), MessageLane.CORE)
     private val connectionReplies = mutableMapOf<MessageConnectionRef, MessageSender>()
@@ -40,6 +44,7 @@ class SessionCommands private constructor(
                     else -> when (pluginPermissions[permission]) {
                         tserver.api.CommandAccess.EVERYONE -> true
                         tserver.api.CommandAccess.ROOM_CONTROLLER -> snapshot.controller == source.id
+                        tserver.api.CommandAccess.DEBUG -> debugPolicy.allowRoomController && snapshot.controller == source.id
                         else -> false
                     }
                 }
@@ -194,6 +199,8 @@ class SessionCommands private constructor(
                         val baseType = when {
                             argument.choices.isNotEmpty() -> CommandTypes.choices(argument.choices.associateWith { it })
                             argument.type == tserver.api.TextArgumentType.INTEGER_SECONDS -> CommandTypes.integerSeconds()
+                            argument.type == tserver.api.TextArgumentType.NON_NEGATIVE_INTEGER -> CommandTypes.integer(0)
+                            argument.type == tserver.api.TextArgumentType.POSITIVE_INTEGER -> CommandTypes.integer(1)
                             else -> CommandTypes.text
                         }
                         val type = baseType.validatedRawText()
@@ -255,6 +262,15 @@ class SessionCommands private constructor(
                 }
             }
         }
+
+    /**
+     * 每个插件租约独占一个适配器与 operationId 账本。插件只能看到 api DTO；
+     * [owner] 由加载器传入，调用者无法改用其他插件的上下文。
+     */
+    internal fun pluginGameplay(owner: String, active: () -> Boolean): tserver.api.gameplay.PluginGameplay {
+        require(owner.isNotBlank()) { "插件 owner 不能为空" }
+        return PluginGameplayAdapter(session, active)
+    }
 
     override fun close() {
         dispatcher.close()

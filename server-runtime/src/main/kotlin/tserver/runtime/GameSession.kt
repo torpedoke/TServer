@@ -22,6 +22,13 @@ import tserver.game.LobbyRequest
 import tserver.game.LobbySettingsPatch
 import tserver.game.LobbyTeam
 import tserver.game.StartingCredits
+import tserver.game.GameplayContext
+import tserver.game.UnitActionRequest
+import tserver.game.UnitActionSubmission
+import tserver.game.UnitGameplayFailure
+import tserver.game.UnitQuery
+import tserver.game.UnitQueryResult
+import tserver.game.UnitRef
 import tserver.game.validKickReason
 
 data class RoomRequestOutcome(val request: ControllerStartRequest, val result: OperationResult)
@@ -44,7 +51,10 @@ class GameSession(
     private val hostPolicy: RoomHostPolicy = FirstPlayerHostPolicy,
     outcomePolicy: MatchOutcomePolicy = MatchOutcomePolicy.OBSERVE_ONLY,
     private val allowControllerReturn: Boolean = true,
+    unitQueriesPerSecond: Int = 40,
+    queryClock: () -> Long = System::nanoTime,
 ) {
+    private val unitQueryLimiter = tserver.runtime.gameplay.UnitQueryRateLimiter(unitQueriesPerSecond, queryClock)
     private val lifecycle = SessionLifecycle(ports.lifecycle)
     private val outcomes = SessionMatchOutcomes(outcomePolicy)
 
@@ -70,6 +80,77 @@ class GameSession(
     fun report(): EngineReport = ports.lifecycle.report()
 
     fun snapshot(): MatchSnapshot = ports.observation.snapshot()
+
+    /**
+     * 插件单位读取入口。只在当前对局内同步采样；查询上限由引擎明确拒绝，
+     * 本方法不截断结果，也不把捕获的旧快照当作当前状态。
+     */
+    fun readUnits(query: UnitQuery = UnitQuery()): UnitQueryResult {
+        if (report().phase != EnginePhase.IN_MATCH || lifecycle.blocksMutations()) {
+            return UnitQueryResult.Rejected(UnitGameplayFailure.NOT_READY)
+        }
+        if (!query.valid()) {
+            val reason = if (query.limit !in 1..MAX_UNIT_QUERY_LIMIT) {
+                UnitGameplayFailure.LIMIT_EXCEEDED
+            } else {
+                UnitGameplayFailure.INVALID_ARGUMENT
+            }
+            return UnitQueryResult.Rejected(reason)
+        }
+        if (!unitQueryLimiter.acquire()) return UnitQueryResult.Rejected(UnitGameplayFailure.RATE_LIMITED)
+        val result = try {
+            ports.gameplay.readUnits(query)
+        } catch (_: Exception) {
+            return UnitQueryResult.Rejected(UnitGameplayFailure.ENGINE_FAILURE)
+        }
+        return when (result) {
+            is UnitQueryResult.Rejected -> result
+            is UnitQueryResult.Available -> {
+                // 采样本身可能跨过 resync；以采样完成后的宿主上下文为准，不能拿调用前的
+                // epoch 拒绝刚采样到的第一份新纪元结果。
+                val current = report()
+                if (current.phase != EnginePhase.IN_MATCH || lifecycle.blocksMutations()) {
+                    UnitQueryResult.Rejected(UnitGameplayFailure.NOT_READY)
+                } else if (result.snapshot.context != gameplayContext(current)) {
+                    UnitQueryResult.Rejected(UnitGameplayFailure.STALE_CONTEXT)
+                } else result
+            }
+        }
+    }
+
+    /**
+     * 插件单位写入入口。只表达无参数 Mod action，且只在对局阶段、结束流程空闲时提交。
+     * operationId 的去重由持有插件租约的宿主层负责；这里校验当前上下文并让引擎二次校验引用。
+     */
+    fun submitUnitAction(operationId: String, request: UnitActionRequest): UnitActionSubmission {
+        val report = report()
+        val context = gameplayContext(report)
+        if (report.phase != EnginePhase.IN_MATCH || lifecycle.blocksMutations()) {
+            return UnitActionSubmission.Rejected(UnitGameplayFailure.NOT_READY)
+        }
+        if (!operationId.matches(OPERATION_ID_PATTERN)) {
+            return UnitActionSubmission.Rejected(UnitGameplayFailure.INVALID_ARGUMENT)
+        }
+        if (request.target.context != context) {
+            return UnitActionSubmission.Rejected(UnitGameplayFailure.STALE_CONTEXT)
+        }
+        if (request.target.id < 0 || request.actionId.isBlank() || '\u0000' in request.actionId) {
+            return UnitActionSubmission.Rejected(UnitGameplayFailure.INVALID_ARGUMENT)
+        }
+        val observation = snapshot()
+        if (observation.sessionId != report.sessionId || observation.generation != report.generation) {
+            return UnitActionSubmission.Rejected(UnitGameplayFailure.STALE_CONTEXT)
+        }
+        return try {
+            ports.gameplay.submitUnitAction(request)
+        } catch (_: Exception) {
+            // 异常可能发生在引擎已入队之后；没有可确认的回执时只能报告 Unknown。
+            UnitActionSubmission.Unknown(context)
+        }
+    }
+
+    private fun gameplayContext(report: EngineReport): GameplayContext =
+        GameplayContext(report.sessionId, report.generation, report.epoch)
 
     fun lobbyCatalog(): LobbyCatalog? = ports.observation.lobbyCatalog()
 
@@ -329,5 +410,10 @@ class GameSession(
     private fun phaseReason(phase: EnginePhase): RejectReason = when (phase) {
         EnginePhase.DESTROYED -> RejectReason.DESTROYED
         else -> RejectReason.INVALID_STATE
+    }
+
+    private companion object {
+        const val MAX_UNIT_QUERY_LIMIT = 16384
+        val OPERATION_ID_PATTERN = Regex("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
     }
 }
