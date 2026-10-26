@@ -11,6 +11,32 @@ import tserver.runtime.RoomHostPolicyMode
 
 class ServerConfigurationTest {
     @Test
+    fun `controller debug access is disabled unless explicitly enabled`(@TempDir root: Path) {
+        assertEquals(false, ServerConfiguration.load(root).debugAllowRoomController)
+        write(root, "debug.allow_room_controller=true\n")
+        assertEquals(true, ServerConfiguration.load(root).debugAllowRoomController)
+        write(root, "room.host_policy=first_player\n")
+        assertEquals(false, ServerConfiguration.load(root).debugAllowRoomController)
+        for (value in listOf("yes", "1", "TRUE", "")) {
+            write(root, "debug.allow_room_controller=$value\n")
+            assertThrows(IllegalArgumentException::class.java) { ServerConfiguration.load(root) }
+        }
+    }
+
+    @Test
+    fun `unit action writes are opt in and require explicit mod selection`(@TempDir root: Path) {
+        assertTrue(ServerConfiguration.load(root).allowedUnitActions.isEmpty())
+        write(root, "mods.enabled=tserver-l4-probe\ngameplay.unit_actions=tserverProbe/clab0001,tserverProbe/cburst0001\n")
+        assertEquals(setOf("tserverProbe/clab0001", "tserverProbe/cburst0001"), ServerConfiguration.load(root).allowedUnitActions)
+        for (value in listOf("tserverProbe/lab0001", "tserverProbe/*", "../clab0001", "probe/c")) {
+            write(root, "mods.enabled=tserver-l4-probe\ngameplay.unit_actions=$value\n")
+            assertThrows(IllegalArgumentException::class.java) { ServerConfiguration.load(root) }
+        }
+        write(root, "gameplay.unit_actions=tserverProbe/clab0001\n")
+        assertThrows(IllegalArgumentException::class.java) { ServerConfiguration.load(root) }
+    }
+
+    @Test
     fun `host policy defaults to first player and none can be selected`(@TempDir root: Path) {
         assertEquals(RoomHostPolicyMode.FIRST_PLAYER, ServerConfiguration.load(null).hostPolicy)
         assertEquals(RoomHostPolicyMode.FIRST_PLAYER, ServerConfiguration.load(root).hostPolicy)
@@ -77,6 +103,18 @@ class ServerConfigurationTest {
             write(root, "server.port=$value\n")
             assertThrows(IllegalArgumentException::class.java) { ServerConfiguration.load(root) }
         }
+    }
+
+    @Test
+    fun `mods are disabled by default and explicit ids are parsed strictly`(@TempDir root: Path) {
+        write(root, "server.port=5123\n")
+        assertEquals(emptySet<String>(), ServerConfiguration.load(root).enabledMods)
+
+        write(root, "mods.enabled=alpha, beta-2,alpha\n")
+        assertEquals(setOf("alpha", "beta-2"), ServerConfiguration.load(root).enabledMods)
+
+        write(root, "mods.enabled=../alpha\n")
+        assertThrows(IllegalArgumentException::class.java) { ServerConfiguration.load(root) }
     }
 
     @Test

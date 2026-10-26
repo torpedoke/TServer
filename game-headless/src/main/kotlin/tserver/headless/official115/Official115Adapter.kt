@@ -55,18 +55,22 @@ class Official115Adapter internal constructor(
     private val gameDir: Path?,
     private val customMapsDir: Path? = null,
     commandPrefixes: List<String> = listOf(".", "/"),
+    private val modsDir: Path? = null,
+    private val enabledMods: Set<String> = emptySet(),
     private val createEngine: (Official115ClassLoader, Official115Bindings) -> Official115Engine,
 ) :
     //主机生命周期    // 观察匹配
     HostLifecycle, MatchObservation,
     // 锁步提交器      // 房间控制
-    LockstepSubmitter, RoomControl {
+    LockstepSubmitter, RoomControl, tserver.game.UnitGameplay {
     /** @param listenPort 官方房主监听端口；TCP 与 UDP 共用，校验后才交给运行时。 */
     constructor(gameDir: Path? = null, publicInfoQueryEnabled: Boolean = false, customMapsDir: Path? = null,
-        commandPrefixes: List<String> = listOf(".", "/"), listenPort: Int = 5123) : this(
-        gameDir, customMapsDir, commandPrefixes, { loader, checked ->
+        commandPrefixes: List<String> = listOf(".", "/"), listenPort: Int = 5123,
+        modsDir: Path? = null, enabledMods: Set<String> = emptySet(), allowedUnitActions: Set<String> = emptySet()) : this(
+        gameDir, customMapsDir, commandPrefixes, modsDir, enabledMods, { loader, checked ->
             Official115EngineRuntime(loader, checked, requireNotNull(gameDir).toAbsolutePath().normalize(),
-                publicInfoQueryEnabled, customMapsDir, listenPort)
+                publicInfoQueryEnabled, customMapsDir, listenPort,
+                Official115Mods(loader, checked, modsDir, enabledMods), allowedUnitActions)
         }) {
         Official115ListenPorts.requireValid(listenPort)
     }
@@ -124,6 +128,9 @@ class Official115Adapter internal constructor(
     /** 官方对局内槽位固定；用于重连后恢复控制角色和回调快速准入，不用作操作目标。 */
     @Volatile private var matchControllerSlot: Int? = null
     @Volatile private var generation = MatchGeneration(0)
+    @Volatile private var epoch = tserver.game.SimulationEpoch(0)
+    private val epochLock = Any()
+    private var observedResyncCount = -1
     private var pendingStart = false
     @Volatile private var returning = false
     private var returnDelaySeconds = 0
@@ -141,10 +148,13 @@ class Official115Adapter internal constructor(
         val ai: Boolean = false,
     )
 
-    fun ports(): GamePorts = GamePorts(this, this, this, this)
+    fun ports(): GamePorts = GamePorts(this, this, this, this, this)
 
     // 报告
-    override fun report(): EngineReport = EngineReport(
+    override fun report(): EngineReport {
+        // 只排队刷新；普通状态查询不等待游戏线程。snapshot/submit 在边界同步采样。
+        observeSimulationEpoch(await = false)
+        return EngineReport(
         phase = when {
             destroyed -> EnginePhase.DESTROYED
             returning -> EnginePhase.IN_MATCH
@@ -156,7 +166,9 @@ class Official115Adapter internal constructor(
         sessionId = sessionId,
         generation = generation,
         tick = engine?.tick,
-    )
+        epoch = epoch,
+        )
+    }
 
     /**
      * 校验资源与入口，在专用初始化线程准备环境、创建引擎并启动游戏线程。
@@ -337,6 +349,7 @@ class Official115Adapter internal constructor(
             })
             engineDir = dir
             ready = true
+            observeSimulationEpoch()
             OperationResult.Accepted
         } catch (error: Throwable) {
             // 中断状态待清理完成后恢复，避免 awaitTermination 立刻中断。
@@ -490,6 +503,7 @@ class Official115Adapter internal constructor(
 
     /** 引擎未加载，玩家列表为空。名册字段只在游戏线程采样后映射，不在这里再反射。 */
     override fun snapshot(): MatchSnapshot {
+        observeSimulationEpoch()
         val report = report()
         // 未就绪或已销毁时不向引擎要连接：那会走游戏线程队列并超时。
         val records = if (ready && !destroyed) engine?.connections().orEmpty() else emptyList()
@@ -567,6 +581,60 @@ class Official115Adapter internal constructor(
         )
     }
 
+    private fun observeSimulationEpoch(await: Boolean = true) {
+        if (!ready || destroyed) return
+        engine?.observeResyncCount(await) { current ->
+            gameplayContext(current)
+        }
+    }
+
+    private fun gameplayContext(current: Int): tserver.game.GameplayContext = synchronized(epochLock) {
+        if (observedResyncCount >= 0 && current != observedResyncCount) {
+            epoch = tserver.game.SimulationEpoch(epoch.value +
+                if (current > observedResyncCount) (current - observedResyncCount).toLong() else 1L)
+        }
+        observedResyncCount = current
+        tserver.game.GameplayContext(sessionId, generation, epoch)
+    }
+
+    override fun readUnits(query: tserver.game.UnitQuery): tserver.game.UnitQueryResult {
+        if (!query.valid()) return tserver.game.UnitQueryResult.Rejected(tserver.game.UnitGameplayFailure.INVALID_ARGUMENT)
+        val runtime = engine
+        if (!ready || destroyed || returning || runtime == null) {
+            return tserver.game.UnitQueryResult.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
+        }
+        return try { runtime.readUnits(query, ::gameplayContext) }
+        catch (error: Exception) {
+            handleUnitFailure(error)
+            tserver.game.UnitQueryResult.Rejected(tserver.game.UnitGameplayFailure.ENGINE_FAILURE)
+        }
+    }
+
+    override fun submitUnitAction(request: tserver.game.UnitActionRequest): tserver.game.UnitActionSubmission {
+        val runtime = engine
+        if (!ready || destroyed || returning || runtime == null) {
+            return tserver.game.UnitActionSubmission.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
+        }
+        return try { runtime.submitUnitAction(request, ::gameplayContext) }
+        // 游戏线程等待超时或官方调用失败可能发生在入队之后，不能报未执行并诱导重试。
+        catch (error: Exception) {
+            handleUnitFailure(error)
+            tserver.game.UnitActionSubmission.Unknown(request.target.context)
+        }
+    }
+
+    private fun handleUnitFailure(error: Exception) {
+        var cause: Throwable = error
+        while (cause is java.lang.reflect.InvocationTargetException || cause is java.util.concurrent.ExecutionException) {
+            val nested = cause.cause ?: break
+            if (nested === cause) break
+            cause = nested
+        }
+        if (cause is Error) throw cause
+        if (cause is InterruptedException) Thread.currentThread().interrupt()
+        LOG.log(Level.WARNING, "官方单位读写调用失败", cause)
+    }
+
     /** Snapshot only real connected remote humans in a ready lobby or active match. */
     override fun messageSnapshot(): MessageRoomSnapshot? {
         if (destroyed || !ready) return null
@@ -613,7 +681,17 @@ class Official115Adapter internal constructor(
         else ChatSendResult.Rejected(ChatSendFailure.STALE_TARGET)
     }
 
-    override fun submit(command: LockstepCommand): Submission = Submission.Rejected(reason())
+    override fun submit(command: LockstepCommand): Submission {
+        val lifecycleReason = reason()
+        if (lifecycleReason != RejectReason.UNSUPPORTED || !ready || destroyed || engine?.inMatch != true) {
+            return Submission.Rejected(lifecycleReason)
+        }
+        observeSimulationEpoch()
+        if (command.generation != generation || command.epoch != epoch) {
+            return Submission.Rejected(RejectReason.STALE_GENERATION)
+        }
+        return Submission.Rejected(RejectReason.UNSUPPORTED)
+    }
 
     override fun drainTextCommands(): List<tserver.game.PlayerTextCommand> =
         ArrayList<tserver.game.PlayerTextCommand>().also { textCommands.drainTo(it) }

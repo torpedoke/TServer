@@ -16,7 +16,11 @@ internal data class ServerConfiguration(
      * 由管理面显式开房；旧配置缺少 `room.auto_open` 时保持自动开房。
      */
     val autoOpen: Boolean = true,
+    val enabledMods: Set<String> = emptySet(),
     val hostPolicy: RoomHostPolicyMode = RoomHostPolicyMode.FIRST_PLAYER,
+    /** typeKey/官方真实actionId，默认空集合关闭插件action写入。 */
+    val allowedUnitActions: Set<String> = emptySet(),
+    val debugAllowRoomController: Boolean = false,
 ) {
     companion object {
         /** 官方 PC 1.15 的默认端口；旧配置缺少 server.port 时沿用它。 */
@@ -28,7 +32,7 @@ internal data class ServerConfiguration(
             Files.createDirectories(file.parent)
             if (!Files.exists(file)) Files.writeString(file,
                 "# UTF-8；修改后重启生效\nroom.allow_controller_return=true\nroom.auto_open=true\n" +
-                    "plugins.disabled=\nserver.port=5123\n" +
+                    "plugins.disabled=\nserver.port=5123\nmods.enabled=\ngameplay.unit_actions=\ndebug.allow_room_controller=false\n" +
                     "# 房主规则：none / first_player；specified_uid 尚未实现（TODO）\n" +
                     "room.host_policy=first_player\n",
                 Charsets.UTF_8, StandardOpenOption.CREATE_NEW)
@@ -46,6 +50,13 @@ internal data class ServerConfiguration(
                 else -> throw IllegalArgumentException("room.auto_open 必须是 true 或 false，实际为：$value")
             }
             val disabled = properties.getProperty("plugins.disabled", "").split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+            val mods = properties.getProperty("mods.enabled", "").split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+            require(mods.all { it.matches(Regex("[a-z][a-z0-9_-]{0,63}")) }) { "mods.enabled 包含无效 Mod ID" }
+            val actions = properties.getProperty("gameplay.unit_actions", "").split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+            require(actions.all { it.matches(Regex("[A-Za-z0-9_][A-Za-z0-9_.:-]*/c[A-Za-z0-9_.:-]{1,128}")) }) {
+                "gameplay.unit_actions 必须为 typeKey/cActionId，以逗号分隔"
+            }
+            require(actions.isEmpty() || mods.isNotEmpty()) { "action 写入要求显式启用 Mod" }
             require(disabled.all { it.matches(Regex("[a-z][a-z0-9_-]{0,63}")) }) { "plugins.disabled 包含无效插件 ID" }
             val hostPolicy = when (val value = properties.getProperty("room.host_policy", "first_player").trim()) {
                 "none" -> RoomHostPolicyMode.NONE
@@ -53,7 +64,12 @@ internal data class ServerConfiguration(
                 "specified_uid" -> throw IllegalArgumentException("room.host_policy=specified_uid 尚未实现（TODO）")
                 else -> throw IllegalArgumentException("room.host_policy 必须是 none 或 first_player，实际为：$value")
             }
-            return ServerConfiguration(allow, disabled, listenPort(properties), autoOpen, hostPolicy)
+            val debug = when (val value = properties.getProperty("debug.allow_room_controller", "false").trim()) {
+                "true" -> true
+                "false" -> false
+                else -> throw IllegalArgumentException("debug.allow_room_controller 必须是 true 或 false，实际为：$value")
+            }
+            return ServerConfiguration(allow, disabled, listenPort(properties), autoOpen, mods, hostPolicy, actions, debug)
         }
 
         /** 缺值沿用 5123；显式值必须是 1..65535 的十进制整数。 */

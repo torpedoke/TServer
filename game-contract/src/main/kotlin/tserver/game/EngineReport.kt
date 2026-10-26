@@ -22,4 +22,5 @@ data class EngineReport(
     val sessionId: SessionId,
     val generation: MatchGeneration,
     val tick: Long?,
+    val epoch: SimulationEpoch = SimulationEpoch(0),
 )

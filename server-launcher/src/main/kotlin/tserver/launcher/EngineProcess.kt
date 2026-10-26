@@ -6,6 +6,7 @@ import java.io.UncheckedIOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import tserver.headless.official115.Official115RuntimeHome
 import java.util.Comparator
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -55,15 +56,7 @@ internal object EngineProcess {
         val home = Files.createTempDirectory("tserver-official115-").toAbsolutePath().normalize()
         var process: Process? = null
         try {
-            val assets = gameDir.resolve("assets").toRealPath()
-            try {
-                Files.createSymbolicLink(home.resolve("assets"), assets)
-            } catch (_: IOException) {
-                copyAssets(assets, home.resolve("assets"))
-            } catch (_: UnsupportedOperationException) {
-                copyAssets(assets, home.resolve("assets"))
-            }
-            for (directory in listOf("mods", "maps", "replays")) Files.createDirectory(home.resolve(directory))
+            Official115RuntimeHome.prepare(gameDir, home)
             val executable = Path.of(System.getProperty("java.home"), "bin",
                 if (System.getProperty("os.name").startsWith("Windows")) "java.exe" else "java")
             val classpath = System.getProperty("java.class.path").split(File.pathSeparator)
@@ -116,15 +109,6 @@ internal object EngineProcess {
         }
     }
 
-    private fun copyAssets(source: Path, target: Path) {
-        Files.walk(source).use { paths ->
-            paths.forEach { entry ->
-                val destination = target.resolve(source.relativize(entry))
-                if (Files.isDirectory(entry)) Files.createDirectories(destination)
-                else Files.copy(entry, destination, StandardCopyOption.REPLACE_EXISTING)
-            }
-        }
-    }
 }
 
 /** 非重启退出码直接返回；显式重启失败不进入自动重试循环。 */

@@ -169,6 +169,37 @@ class PluginHostTest {
     }
 
     @Test
+    fun `plugin integer argument types validate before the handler runs`() {
+        val game = game()
+        SessionCommands(GameSession(game.ports())).use { commands ->
+            val executed = mutableListOf<String>()
+            commands.pluginCommands("types") { true }.register(PluginCommand(
+                "count", "count", CommandAccess.EVERYONE, setOf(RoomPhase.IN_MATCH),
+                arguments = listOf(
+                    TextArgument("index", type = TextArgumentType.NON_NEGATIVE_INTEGER),
+                    TextArgument("page", optional = true, defaultValue = "1", type = TextArgumentType.POSITIVE_INTEGER),
+                ),
+            )) { call ->
+                executed += "${call.argument("index")}/${call.argument("page")}"
+                CommandResponse(ReplyStatus.SUCCESS, "ok")
+            }
+            val replies = mutableListOf<CommandMessage>()
+            fun execute(text: String): CommandStatus {
+                replies.clear()
+                commands.dispatcher.submit(text, invocation(game, replies))
+                commands.dispatcher.drain()
+                return replies.single().status
+            }
+            assertEquals(CommandStatus.SUCCESS, execute("count 0"))
+            assertEquals(CommandStatus.SUCCESS, execute("count 7 2"))
+            assertEquals(CommandStatus.INVALID_ARGUMENT, execute("count -1"))
+            assertEquals(CommandStatus.INVALID_ARGUMENT, execute("count 1 0"))
+            assertEquals(CommandStatus.INVALID_ARGUMENT, execute("count x"))
+            assertEquals(listOf("0/1", "7/2"), executed)
+        }
+    }
+
+    @Test
     fun `room action does not inherit console authority from plugin or survive handler lifetime`() {
         val game = game()
         val session = GameSession(game.ports(), allowControllerReturn = false)

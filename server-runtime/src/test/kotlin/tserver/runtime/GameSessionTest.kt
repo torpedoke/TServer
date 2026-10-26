@@ -20,6 +20,17 @@ import tserver.game.Submission
 
 class GameSessionTest {
     @Test
+    fun `pre submission stale epoch is rejected without enqueuing`() {
+        val fake = FakeGame().apply { phase = EnginePhase.IN_MATCH }
+        val session = GameSession(fake.ports())
+        val old = command(fake.generation)
+        fake.epoch = tserver.game.SimulationEpoch(1)
+        assertEquals(Submission.Rejected(RejectReason.STALE_GENERATION), session.submit(old))
+        assertEquals(0, fake.submitCalls)
+        assertTrue(session.submit(old.copy(epoch = fake.epoch)) is Submission.Queued)
+    }
+
+    @Test
     fun `member operations allow self management but reject other targets stale positions and offline members`() {
         val host = PlayerId("host")
         val guest = PlayerId("guest")

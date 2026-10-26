@@ -37,6 +37,94 @@ import java.util.jar.JarEntry
 
 class Official115AdapterTest {
     @Test
+    fun `unit API uses final game thread epoch and returns unknown on uncertain writes`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        try {
+            assertEquals(tserver.game.UnitQueryResult.Rejected(tserver.game.UnitGameplayFailure.NOT_READY), adapter.readUnits())
+            assertEquals(OperationResult.Accepted, adapter.startMatch())
+            val first = (adapter.readUnits() as tserver.game.UnitQueryResult.Available).snapshot
+            val ref = tserver.game.UnitRef(first.context, 211)
+            val request = tserver.game.UnitActionRequest(ref, "clab0001")
+            assertTrue(adapter.submitUnitAction(request) is tserver.game.UnitActionSubmission.Queued)
+            // 模拟排队期间发生resync：report异步刷新尚未执行，最终游戏线程回调仍须拒绝旧ref。
+            engine.deferAsyncResync = true
+            engine.resyncs++
+            assertEquals(tserver.game.UnitActionSubmission.Rejected(tserver.game.UnitGameplayFailure.STALE_CONTEXT),
+                adapter.submitUnitAction(request))
+            val second = (adapter.readUnits() as tserver.game.UnitQueryResult.Available).snapshot
+            assertEquals(first.context.epoch.value + 1, second.context.epoch.value)
+            engine.failUnitSubmit = true
+            assertEquals(tserver.game.UnitActionSubmission.Unknown(second.context),
+                adapter.submitUnitAction(request.copy(target = ref.copy(context = second.context))))
+            engine.failUnitSubmit = false
+            engine.interruptUnitSubmit = true
+            try {
+                assertEquals(tserver.game.UnitActionSubmission.Unknown(second.context),
+                    adapter.submitUnitAction(request.copy(target = ref.copy(context = second.context))))
+                assertTrue(Thread.currentThread().isInterrupted)
+            } finally {
+                Thread.interrupted()
+                engine.interruptUnitSubmit = false
+            }
+            engine.wrappedUnitFailure = java.lang.reflect.InvocationTargetException(AssertionError("test engine error"))
+            assertThrows(AssertionError::class.java) {
+                adapter.submitUnitAction(request.copy(target = ref.copy(context = second.context)))
+            }
+            engine.wrappedUnitFailure = java.lang.reflect.InvocationTargetException(InterruptedException("wrapped cancellation"))
+            try {
+                assertEquals(tserver.game.UnitActionSubmission.Unknown(second.context),
+                    adapter.submitUnitAction(request.copy(target = ref.copy(context = second.context))))
+                assertTrue(Thread.currentThread().isInterrupted)
+            } finally {
+                Thread.interrupted()
+                engine.wrappedUnitFailure = null
+            }
+            assertEquals(tserver.game.UnitQueryResult.Rejected(tserver.game.UnitGameplayFailure.INVALID_ARGUMENT),
+                adapter.readUnits(tserver.game.UnitQuery(limit = 0)))
+            adapter.destroy()
+            assertEquals(tserver.game.UnitQueryResult.Rejected(tserver.game.UnitGameplayFailure.NOT_READY), adapter.readUnits())
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `resync advances epoch rejects stale submissions and retains participant state`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        try {
+            assertEquals(Submission.Rejected(RejectReason.UNSUPPORTED),
+                adapter.submit(LockstepCommand(adapter.report().generation, "probe", emptyMap(), null)))
+            val lobby = adapter.snapshot()
+            assertEquals(OperationResult.Accepted, adapter.startMatchAsController(
+                ControllerStartRequest(requireNotNull(lobby.controller), lobby.generation)))
+            engine.records = engine.records.map {
+                it.copy(matchState = tserver.game.PlayerMatchState(false, true, false, sampledTick = 10))
+            }
+            val before = adapter.snapshot()
+            val old = adapter.report()
+            engine.deferAsyncResync = true
+            engine.resyncs++
+            // 状态查询只排队，尚未执行的异步观察允许暂时保留旧 epoch。
+            assertEquals(old.epoch, adapter.report().epoch)
+            // 提交边界必须同步刷新，即使还没有下一次名册采样也拒绝旧上下文。
+            assertEquals(Submission.Rejected(RejectReason.STALE_GENERATION), adapter.submit(
+                LockstepCommand(old.generation, "probe", emptyMap(), null, old.epoch)))
+            assertEquals(old.epoch.value + 1, adapter.report().epoch.value)
+            engine.deferAsyncResync = false
+            engine.records = emptyList()
+            val after = adapter.snapshot()
+            assertEquals(before.participants.map { it.participantId }, after.participants.map { it.participantId })
+            assertTrue(after.participants.all { it.matchState?.defeatedByTech == true })
+            assertEquals(Submission.Rejected(RejectReason.STALE_GENERATION), adapter.submit(
+                LockstepCommand(old.generation, "probe", emptyMap(), null, old.epoch)))
+            assertEquals(Submission.Rejected(RejectReason.UNSUPPORTED), adapter.submit(
+                LockstepCommand(old.generation, "probe", emptyMap(), null, adapter.report().epoch)))
+            engine.resyncs = 0
+            assertEquals(old.epoch.value + 2, adapter.report().epoch.value)
+        } finally { adapter.destroy() }
+    }
+
+    @Test
     fun `kick rejects ordinary actors stale sessions invalid reasons and nonhuman targets`(@TempDir dir: Path) {
         val engine = KickEngine()
         val adapter = kickAdapter(dir, engine)
@@ -430,6 +518,21 @@ class Official115AdapterTest {
     }
 
     private class KickEngine : Official115Engine {
+        var failUnitSubmit = false
+        var interruptUnitSubmit = false
+        var wrappedUnitFailure: Exception? = null
+        override fun readUnits(query: tserver.game.UnitQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitQueryResult =
+            if (!inMatch) tserver.game.UnitQueryResult.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
+            else tserver.game.UnitQueryResult.Available(tserver.game.UnitSnapshot(context(resyncs), 100, emptyList()))
+        override fun submitUnitAction(request: tserver.game.UnitActionRequest, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitActionSubmission {
+            if (!inMatch) return tserver.game.UnitActionSubmission.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
+            val current = context(resyncs)
+            if (request.target.context != current) return tserver.game.UnitActionSubmission.Rejected(tserver.game.UnitGameplayFailure.STALE_CONTEXT)
+            if (interruptUnitSubmit) throw InterruptedException("test cancellation")
+            wrappedUnitFailure?.let { throw it }
+            check(!failUnitSubmit) { "uncertain result" }
+            return tserver.game.UnitActionSubmission.Queued(current, 101)
+        }
         val host = Any()
         val guest = Any()
         private val ai = Any()
@@ -440,6 +543,11 @@ class Official115AdapterTest {
         )
         lateinit var callbacks: Official115CallbackSink
         var samples = 0
+        var resyncs = 0
+        var deferAsyncResync = false
+        override fun observeResyncCount(await: Boolean, observer: (Int) -> Unit) {
+            if (await || !deferAsyncResync) observer(resyncs)
+        }
         var rejectSampling = false
         var kickError: Exception? = null
         var kickResult: OperationResult = OperationResult.Accepted
@@ -1165,11 +1273,14 @@ class Official115AdapterTest {
             }
         }
         assertEquals(OperationResult.Rejected(RejectReason.LOAD_FAILED), adapter.load())
+        // awaitTermination 发布终止状态后，worker 的 Thread.run 仍可能尚未完全返回。
+        threads.first().join(1000)
         assertTrue(!threads.first().isAlive)
         assertEquals(OperationResult.Accepted, adapter.load())
         assertEquals(OperationResult.Accepted, adapter.load())
         assertEquals(2, attempts)
         assertEquals(OperationResult.Accepted, adapter.destroy())
+        threads.forEach { it.join(1000) }
         assertTrue(threads.none { it.isAlive })
     }
 
