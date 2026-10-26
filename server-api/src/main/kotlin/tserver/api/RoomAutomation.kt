@@ -1,0 +1,27 @@
+package tserver.api
+
+/** 宿主会话线程每轮发布；未知 AI/观战状态保留 null，不能当作参战真人。 */
+data class AutomationPlayer(
+    val id: String,
+    val slot: Int,
+    val connected: Boolean,
+    val remoteHuman: Boolean,
+    val ai: Boolean?,
+    val spectator: Boolean?,
+)
+
+data class AutomationSnapshot(val scope: MessageScope, val players: List<AutomationPlayer>)
+
+fun interface RoomAutomationListener { fun observe(snapshot: AutomationSnapshot) }
+
+enum class RoomStartResult { ACCEPTED, STALE, WRONG_PHASE, UNAVAILABLE, FAILED }
+
+/**
+ * 房间级自动化窄接口。每租约最多一个观察者，由宿主驱动，不创建插件线程。
+ * 开局只允许在观察回调内使用该次快照；宿主重新核对名册、阶段、代次和租约。
+ * ACCEPTED 仅代表已提交，实际开局以之后的阶段事实为准。
+ */
+interface PluginRoomAutomation {
+    fun subscribe(listener: RoomAutomationListener): Registration
+    fun requestStart(snapshot: AutomationSnapshot): RoomStartResult
+}

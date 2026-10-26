@@ -157,6 +157,7 @@ class HostedGameRoom(
         val matchEvents = session.pollMatchEvents(snapshot)
         matchEvents.forEach(::printMatchEvent)
         notifications.observe(snapshot, matchEvents)
+        commands.observePlugins(snapshot)
         outcomes.observe(snapshot)
         roster.observe(snapshot)
         if (snapshot.controller != lastController) {

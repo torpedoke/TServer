@@ -7,6 +7,7 @@ dependencies {
     api(project(":server-api"))
     testImplementation(project(":plugin-room-messages"))
     testImplementation(project(":plugin-unit-commands"))
+    testImplementation(project(":plugin-auto-start"))
 }
 
 // 测试 JVM 的临时目录固定在项目 build 下，避免 %TEMP% 被占用时 JUnit 清理报 AccessDenied。

@@ -1,0 +1,158 @@
+package tserver.runtime.room
+
+import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Test
+import tserver.api.*
+import tserver.game.EnginePhase
+import tserver.game.PlayerId
+import tserver.game.PlayerView
+import tserver.runtime.FakeGame
+import tserver.runtime.GameSession
+import java.util.concurrent.atomic.AtomicReference
+
+class PluginRoomAutomationAdapterTest {
+    private fun game() = FakeGame().apply {
+        phase = EnginePhase.LOBBY
+        players = listOf(PlayerView(PlayerId("one"), generation, 0, true, true, 1, ai = false, spectator = false))
+    }
+
+    @Test
+    fun `only current callback may start and accepted scope cannot submit twice`() {
+        val game = game()
+        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports())) { true }
+        var retained: AutomationSnapshot? = null
+        val results = mutableListOf<RoomStartResult>()
+        adapter.subscribe { snapshot ->
+            retained = snapshot
+            results += adapter.requestStart(snapshot.copy())
+            results += adapter.requestStart(snapshot)
+            results += adapter.requestStart(snapshot)
+        }
+        adapter.observe(game.snapshot())
+        assertEquals(listOf(RoomStartResult.STALE, RoomStartResult.ACCEPTED, RoomStartResult.STALE), results)
+        assertEquals(1, game.startCalls)
+        assertEquals(RoomStartResult.STALE, adapter.requestStart(retained!!))
+    }
+
+    @Test
+    fun `roster change between callback and start rejects stale fact`() {
+        val game = game()
+        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports())) { true }
+        var result: RoomStartResult? = null
+        adapter.subscribe { snapshot ->
+            game.players = emptyList()
+            result = adapter.requestStart(snapshot)
+        }
+        adapter.observe(game.snapshot())
+        assertEquals(RoomStartResult.STALE, result)
+        assertEquals(0, game.startCalls)
+    }
+
+    @Test
+    fun `phase generation and adapter instance changes invalidate the request`() {
+        for (mutation in listOf<(FakeGame) -> Unit>(
+            { it.phase = EnginePhase.IN_MATCH },
+            { it.generation = tserver.game.MatchGeneration(2) },
+            { it.messageInstanceId = "new-instance" },
+        )) {
+            val game = game()
+            val adapter = PluginRoomAutomationAdapter(GameSession(game.ports())) { true }
+            var result: RoomStartResult? = null
+            adapter.subscribe { snapshot ->
+                mutation(game)
+                result = adapter.requestStart(snapshot)
+            }
+            adapter.observe(game.snapshot())
+            assertEquals(RoomStartResult.STALE, result)
+            assertEquals(0, game.startCalls)
+        }
+    }
+
+    @Test
+    fun `wrong thread and revoked lease cannot start or receive observations`() {
+        val game = game()
+        var active = true
+        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports())) { active }
+        var observations = 0
+        val results = mutableListOf<RoomStartResult>()
+        adapter.subscribe { snapshot ->
+            observations++
+            val result = AtomicReference<RoomStartResult>()
+            Thread { result.set(adapter.requestStart(snapshot)) }.apply { start(); join() }
+            results += result.get()
+            active = false
+            results += adapter.requestStart(snapshot)
+        }
+        adapter.observe(game.snapshot())
+        adapter.observe(game.snapshot())
+        assertEquals(1, observations)
+        assertEquals(listOf(RoomStartResult.STALE, RoomStartResult.STALE), results)
+        assertEquals(0, game.startCalls)
+    }
+
+    @Test
+    fun `closed subscriptions and closed services stop callbacks`() {
+        val game = game()
+        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports())) { true }
+        var callbacks = 0
+        val registration = adapter.subscribe { callbacks++ }
+        assertThrows(IllegalStateException::class.java) { adapter.subscribe { } }
+        registration.close()
+        adapter.observe(game.snapshot())
+        adapter.subscribe { callbacks++ }
+        adapter.close()
+        adapter.observe(game.snapshot())
+        assertEquals(0, callbacks)
+        assertThrows(IllegalStateException::class.java) { adapter.subscribe { } }
+    }
+
+    @Test
+    fun `in match callbacks cannot start and old generation observations are skipped`() {
+        val game = game()
+        val stale = game.snapshot()
+        game.generation = tserver.game.MatchGeneration(2)
+        game.phase = EnginePhase.IN_MATCH
+        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports())) { true }
+        var callbacks = 0
+        var result: RoomStartResult? = null
+        adapter.subscribe {
+            callbacks++
+            result = adapter.requestStart(it)
+        }
+        adapter.observe(stale)
+        assertEquals(0, callbacks)
+        adapter.observe(game.snapshot())
+        assertEquals(1, callbacks)
+        assertEquals(RoomStartResult.WRONG_PHASE, result)
+        assertEquals(0, game.startCalls)
+    }
+
+    @Test
+    fun `closing old registration twice cannot revoke a reused listener`() {
+        val game = game()
+        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports())) { true }
+        var callbacks = 0
+        val listener = RoomAutomationListener { callbacks++ }
+        val old = adapter.subscribe(listener)
+        old.close()
+        adapter.subscribe(listener)
+        old.close()
+        adapter.observe(game.snapshot())
+        assertEquals(1, callbacks)
+    }
+
+    @Test
+    fun `closing subscription within callback revokes its start capability`() {
+        val game = game()
+        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports())) { true }
+        var registration: Registration? = null
+        var result: RoomStartResult? = null
+        registration = adapter.subscribe {
+            registration!!.close()
+            result = adapter.requestStart(it)
+        }
+        adapter.observe(game.snapshot())
+        assertEquals(RoomStartResult.STALE, result)
+        assertEquals(0, game.startCalls)
+    }
+}

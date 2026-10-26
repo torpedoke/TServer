@@ -22,6 +22,7 @@
 | 管理员/控制台踢人及协议验收 | [踢人能力与管理员权限](踢人能力与管理员权限设计.md)、[关房与生命周期验收](关房重建与命令诊断验收.md) |
 | 插件加载、默认返厅命令及配置 | [插件框架与返厅插件](插件框架与返厅插件.md) |
 | 默认单位命令插件 `units` / `unit show` / `unit action` | [Unit Commands](../plugins/unit-commands/README.md) |
+| 官方人满自动开插件 `autostart` | [Auto Start](../plugins/auto-start/README.md) |
 | 2026-10-26 API 自动回归与真实引擎插件 smoke | [单位读写 API 验收记录](单位读写API验收记录-2026-10-26.md) |
 | 官方映射的积累与校验 | [官方映射与验证记录](知识库/官方映射与验证记录.md) |
 | 插件查询单位、标签、Memory 和提交 Mod action | [单位读写插件 API](单位读写插件API.md) |

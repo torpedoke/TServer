@@ -1,4 +1,5 @@
 将插件 jar 放在本目录，重启后加载；插件数据位于 plugins/<id>/。
+官方人满自动开：tserver-auto-start.jar；默认关闭。配置 plugins/tserver-auto-start/auto-start.properties 的 enabled、players、countdownSeconds；房主在大厅用 autostart on/off/cancel/status 管理当前房间。
 描述文件 lifecycle 缺省为 room；application 插件常驻应用，关房不会停用。
 内置 tserver-admin.jar 提供管理面板。HTTP 默认关闭，配置 config/web.properties 后重启生效。
 启用 HTTP 必须配置管理员 token（或环境变量 TSERVER_WEB_TOKEN），面板路径为 /plugins/tserver-admin/ui/index.html。
