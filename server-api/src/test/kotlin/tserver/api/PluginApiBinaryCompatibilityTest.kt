@@ -43,6 +43,21 @@ class PluginApiBinaryCompatibilityTest {
     }
 
     @Test
+    fun `RoomMember keeps the six argument constructor`() {
+        val constructor = RoomMember::class.java.getConstructor(
+            MessageTarget::class.java,
+            String::class.java,
+            Int::class.javaPrimitiveType,
+            Int::class.javaObjectType,
+            Boolean::class.javaPrimitiveType,
+            String::class.java,
+        )
+        val member = constructor.newInstance(MessageTarget("s", "i", "p"), "alice", 0, null, false, "participant-1")
+        assertEquals("participant-1", member.participantId)
+        assertNull(member.clientFingerprint)
+    }
+
+    @Test
     fun `new optional fields stay additive`() {
         val scope = MessageScope("s", "i", 3, RoomPhase.IN_MATCH)
         val member = RoomMember(MessageTarget("s", "i", "p"), "alice", 0, null, false, "participant-1")

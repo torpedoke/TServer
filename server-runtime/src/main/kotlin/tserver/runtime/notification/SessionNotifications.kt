@@ -315,6 +315,7 @@ class SessionNotifications(
             team = (player.team as? LobbyTeam.Fixed)?.index,
             controller = snapshot.controller == player.id,
             participantId = player.participantId?.value,
+            clientFingerprint = player.clientFingerprint,
         )
 
     private fun matchMembers(

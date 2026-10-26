@@ -76,6 +76,8 @@ internal data class Official115Connection(
     val remoteHuman: Boolean,
     /** 官方 {@code Player.v}；未采样时为 null，不能补成空串。 */
     val name: String? = null,
+    /** 官方 {@code Player.O}：packet 110 的客户端指纹；AI、内部宿主或旧客户端为 null。 */
+    val fingerprint: String? = null,
     /** 官方 {@code Player.r} 原始值，-3 为观战。 */
     val teamIndex: Int? = null,
     /** 官方 {@code Player.W}；AI 与内部宿主没有可实现测量的连接。 */
@@ -154,6 +156,9 @@ internal class Official115EngineRuntime(
     private val playerNameField = playerType.getField("v")
     private val playerTeamField = playerType.getField("r")
     private val playerPingField = playerType.getField("W")
+    // 官方 Player.O：packet 110 携带的客户端指纹（客户端 preferences 里的 networkClientId）。
+    // 它是**连接标识**，不是凭证；同机重装会变，改过的客户端也能伪造，只能用来认账号，不能用来授权。
+    private val playerFingerprintField = playerType.getField("O")
     // 官方 b() 判断队伍 -3 为观战；w 是另一状态，不能把它当成观战标记。
     private val playerSpectatorMethod = playerType.getMethod("b")
     private val matchOutcomes = Official115MatchOutcomes(playerType)
@@ -380,6 +385,8 @@ internal class Official115EngineRuntime(
                     connected = connected,
                     remoteHuman = remoteHuman,
                     name = player?.let { playerNameField.get(it) as? String },
+                    fingerprint = player?.let { playerFingerprintField.get(it) as? String }
+                        ?.takeIf { it.isNotBlank() },
                     teamIndex = player?.let { (playerTeamField.get(it) as? Number)?.toInt() },
                     pingMillis = player?.let { (playerPingField.get(it) as? Number)?.toInt() },
                     ai = ai,
@@ -427,6 +434,8 @@ internal class Official115EngineRuntime(
                     connected = false,
                     remoteHuman = !isAi && !spectator,
                     name = playerNameField.get(player) as? String,
+                    fingerprint = runCatching { playerFingerprintField.get(player) as? String }
+                        .getOrNull()?.takeIf { it.isNotBlank() },
                     teamIndex = (playerTeamField.get(player) as? Number)?.toInt(),
                     pingMillis = null,
                     ai = isAi,

@@ -81,6 +81,8 @@ data class CommandActor(
     val controller: Boolean,
     val target: MessageTarget?,
     val participantId: String?,
+    /** 客户端指纹（packet 110 的 networkClientId）；控制台、AI 或旧宿主为 null。 */
+    val clientFingerprint: String? = null,
 )
 
 /** 宿主线程短回调，不在 execute 中等待数据库、文件或网络；写操作仍由宿主重新校验。 */

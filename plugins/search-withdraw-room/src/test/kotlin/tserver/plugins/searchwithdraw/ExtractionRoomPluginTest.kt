@@ -56,7 +56,9 @@ class ExtractionRoomPluginTest {
         writeConfig(data, startingCoins = 10)
         val config = ExtractionConfig.load(data, Logger.getLogger("test"))
         val store = AccountStore(data, config)
-        assertTrue(store.register("tester", "password1") is RegisterResult.Created)
+        assertTrue(store.register("uuid-tester", "Tester", "password1") is RegisterResult.Created)
+        store.grant("tester", 7)
+        assertEquals(10L, store.account("tester")?.coins)
         store.setSpend("tester", 3)
         val code = requireNotNull(store.issueBindingCode("tester"))
 
@@ -111,13 +113,12 @@ class ExtractionRoomPluginTest {
     }
 
     @Test
-    fun `insufficient balance sends a message and starts with zero deployment`() {
+    fun `spend above balance is rejected and a stale spend starts with zero deployment`() {
         val data = directory.resolve("plugins").resolve("tserver-search-withdraw")
         writeConfig(data, startingCoins = 0)
         val config = ExtractionConfig.load(data, Logger.getLogger("test"))
         val store = AccountStore(data, config)
-        assertTrue(store.register("poorplayer", "password1") is RegisterResult.Created)
-        store.setSpend("poorplayer", 2)
+        assertTrue(store.register("uuid-poor", "PoorPlayer", "password1") is RegisterResult.Created)
         val code = requireNotNull(store.issueBindingCode("poorplayer"))
 
         val fixture = Fixture(data)
@@ -127,6 +128,14 @@ class ExtractionRoomPluginTest {
             assertTrue(fixture.command("sw bind").execute(
                 call(mapOf("绑定码" to code), actor(fixture.scope)),
             ).status == ReplyStatus.ACCEPTED)
+            val rejectedSpend = fixture.command("sw spend").execute(
+                call(mapOf("金币" to "2"), actor(fixture.scope)),
+            )
+            assertEquals(ReplyStatus.REJECTED, rejectedSpend.status, rejectedSpend.text)
+            assertTrue(rejectedSpend.text.contains("余额不足"), rejectedSpend.text)
+
+            // 余额在「设投入」和「开局」之间被别处花掉时，开局仍要按 0 投入并明确告知。
+            store.setSpend("poorplayer", 2)
             fixture.listener.onEvent(RoomEvent.MatchStarted(
                 fixture.scope,
                 1,
@@ -142,6 +151,78 @@ class ExtractionRoomPluginTest {
             assertTrue(fixture.fakeGameplay.submitted.isEmpty())
             assertTrue(fixture.fakeMessages.playerTexts.any { "金币不足" in it && "按 0 投入" in it })
             assertEquals(0L, store.account("poorplayer")?.coins)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `join greets with rank and register promotes the guest to soldier`() {
+        val data = directory.resolve("plugins").resolve("tserver-search-withdraw")
+        writeConfig(data, startingCoins = 10)
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        plugin.onEnable(fixture.context)
+        try {
+            fixture.listener.onEvent(RoomEvent.PlayerJoined(fixture.scope, member("player-1", "Tester", "uuid-guest")))
+            assertTrue(
+                fixture.fakeMessages.playerTexts.any { it == "欢迎 游民 Tester 介入战局!" },
+                fixture.fakeMessages.playerTexts.toString(),
+            )
+            assertTrue(fixture.fakeMessages.playerTexts.any { "sw register" in it })
+
+            val registered = fixture.command("sw register").execute(
+                call(mapOf("密码" to "password1"), actor(fixture.scope, "uuid-guest")),
+            )
+            assertEquals(ReplyStatus.ACCEPTED, registered.status, registered.text)
+            val account = requireNotNull(AccountStore(data, ExtractionConfig.load(data, Logger.getLogger("t"))).accountByUuid("uuid-guest"))
+            assertEquals("士兵", account.rank)
+            assertEquals(10L, account.capacity)
+            assertEquals(3L, account.coins)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `registered account must log in before spending`() {
+        val data = directory.resolve("plugins").resolve("tserver-search-withdraw")
+        writeConfig(data, startingCoins = 10)
+        val store = AccountStore(data, ExtractionConfig.load(data, Logger.getLogger("test")))
+        assertTrue(store.register("uuid-member", "Member", "password1") is RegisterResult.Created)
+
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        plugin.onEnable(fixture.context)
+        try {
+            fixture.listener.onEvent(RoomEvent.PlayerJoined(fixture.scope, member("player-1", "Member", "uuid-member")))
+            assertTrue(
+                fixture.fakeMessages.playerTexts.any { it == "欢迎 士兵 Member 介入战局!" },
+                fixture.fakeMessages.playerTexts.toString(),
+            )
+            assertTrue(fixture.fakeMessages.playerTexts.any { "sw login" in it })
+
+            val blocked = fixture.command("sw spend").execute(
+                call(mapOf("金币" to "2"), actor(fixture.scope, "uuid-member")),
+            )
+            assertEquals(ReplyStatus.REJECTED, blocked.status, blocked.text)
+            assertTrue(blocked.text.contains("sw login"), blocked.text)
+
+            val wrong = fixture.command("sw login").execute(
+                call(mapOf("密码" to "wrong-password"), actor(fixture.scope, "uuid-member")),
+            )
+            assertEquals(ReplyStatus.REJECTED, wrong.status, wrong.text)
+
+            val ok = fixture.command("sw login").execute(
+                call(mapOf("密码" to "password1"), actor(fixture.scope, "uuid-member")),
+            )
+            assertEquals(ReplyStatus.ACCEPTED, ok.status, ok.text)
+
+            val spend = fixture.command("sw spend").execute(
+                call(mapOf("金币" to "3"), actor(fixture.scope, "uuid-member")),
+            )
+            assertEquals(ReplyStatus.SUCCESS, spend.status, spend.text)
+            assertEquals(3, store.account("member")?.matchSpend)
         } finally {
             plugin.onDisable()
         }
@@ -164,7 +245,17 @@ class ExtractionRoomPluginTest {
         """.trimIndent() + "\n", Charsets.UTF_8)
     }
 
-    private fun actor(scope: MessageScope): CommandActor = CommandActor(
+    private fun member(playerId: String, name: String, fingerprint: String?): RoomMember = RoomMember(
+        target = MessageTarget("session-1", "instance-1", playerId),
+        name = name,
+        slot = 1,
+        team = 1,
+        controller = false,
+        participantId = "participant-1",
+        clientFingerprint = fingerprint,
+    )
+
+    private fun actor(scope: MessageScope, fingerprint: String? = null): CommandActor = CommandActor(
         playerId = "player-1",
         name = "Tester",
         slot = 1,
@@ -172,6 +263,7 @@ class ExtractionRoomPluginTest {
         controller = false,
         target = MessageTarget(scope.sessionId, scope.instanceId, "player-1"),
         participantId = "participant-1",
+        clientFingerprint = fingerprint,
     )
 
     private fun call(arguments: Map<String, String>, actor: CommandActor): CommandCall =

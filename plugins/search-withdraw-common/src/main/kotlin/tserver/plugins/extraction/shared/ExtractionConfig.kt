@@ -24,6 +24,10 @@ data class ExtractionConfig(
     val sessionMinutes: Int,
     val maxAccounts: Int,
     val passwordIterations: Int,
+    /** 军衔档位，索引即晋升顺序；容量是余额上限。 */
+    val ranks: List<Rank> = Ranks.defaults,
+    /** 超出军衔容量后转入「滞纳」的上限；滞纳不能被消费，只在晋升时回流余额。 */
+    val overflowCap: Long = 10,
 ) {
     init {
         require(startingCoins in 0..MAX_COINS) { "startingCoins 越界" }
@@ -37,7 +41,23 @@ data class ExtractionConfig(
         require(sessionMinutes in 1..10_080) { "sessionMinutes 必须在 1..10080" }
         require(maxAccounts in 1..50_000) { "maxAccounts 必须在 1..50000" }
         require(passwordIterations in 1_000..2_000_000) { "passwordIterations 必须在 1000..2000000" }
+        require(ranks.size in 2..16) { "军衔档位数量必须在 2..16" }
+        require(overflowCap in 0..MAX_COINS) { "overflowCap 越界" }
     }
+
+    val guestRank: Rank get() = ranks[Ranks.GUEST_INDEX]
+
+    val memberRank: Rank get() = ranks[Ranks.MEMBER_INDEX]
+
+    fun rankAt(index: Int): Rank = ranks[index.coerceIn(0, ranks.lastIndex)]
+
+    fun rankNamed(name: String): Rank? =
+        ranks.firstOrNull { it.name.equals(name.trim(), ignoreCase = true) }
+
+    fun indexOf(rank: Rank): Int = ranks.indexOfFirst { it.name == rank.name }.coerceAtLeast(0)
+
+    /** 某个军衔索引对应的余额上限。 */
+    fun capacityOf(rankIndex: Int): Long = rankAt(rankIndex).capacity
 
     companion object {
         const val HARD_MAX_SPEND = 10
@@ -79,8 +99,13 @@ data class ExtractionConfig(
                 sessionMinutes = int("sessionMinutes", 720),
                 maxAccounts = int("maxAccounts", 5_000),
                 passwordIterations = int("passwordIterations", 210_000),
+                ranks = Ranks.parse(text("ranks", Ranks.format(Ranks.defaults))),
+                overflowCap = long("overflowCap", 10),
             )
-            logger.info("搜打撤配置：共享目录=$directory，初始金币=${config.startingCoins}，单局上限=${config.maxSpend}")
+            logger.info(
+                "搜打撤配置：共享目录=$directory，初始金币=${config.startingCoins}，单局上限=${config.maxSpend}" +
+                    "，军衔档位=${config.ranks.size}，滞纳上限=${config.overflowCap}",
+            )
             return config
         }
 
@@ -97,6 +122,8 @@ data class ExtractionConfig(
                 sessionMinutes=720
                 maxAccounts=5000
                 passwordIterations=210000
+                ranks=游民:3,士兵:10,队长:15,排长:20,营长:30,连长:40,旅长:50,师长:64,将军:100,铁锈元帅:200
+                overflowCap=10
             """.trimIndent() + "\n"
             val temporary = file.resolveSibling("${file.fileName}.tmp-${System.nanoTime()}")
             Files.writeString(temporary, defaults, StandardCharsets.UTF_8)

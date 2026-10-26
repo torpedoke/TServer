@@ -33,17 +33,16 @@
 <body>
 <main>
   <h1>搜打撤测试账号</h1>
-  <p>在网页注册或登录账号，再生成一次性绑定码。回到游戏战役室输入绑定命令后即可配置每局投入。</p>
+  <p>账号只能在游戏内注册：进服后输入 <code>sw register &lt;密码&gt;</code>，之后每次进服用 <code>sw login &lt;密码&gt;</code>。本页用于查看军衔与余额、设置每局投入，以及换机时生成一次性绑定码。</p>
   <p id="notice" role="status"></p>
 
   <section id="auth">
-    <h2>登录 / 注册</h2>
+    <h2>登录</h2>
     <div class="row">
-      <div><label for="username">用户名</label><input id="username" autocomplete="username" maxlength="24" placeholder="3-24 位字母数字下划线"></div>
+      <div><label for="username">账号别名</label><input id="username" autocomplete="username" maxlength="24" placeholder="游戏内 sw status 显示的别名"></div>
       <div><label for="password">密码</label><input id="password" type="password" autocomplete="current-password" maxlength="128" placeholder="至少 8 位"></div>
     </div>
     <button id="login">登录</button>
-    <button id="register" class="secondary">注册</button>
   </section>
 
   <section id="account" hidden>
@@ -52,7 +51,9 @@
       <button id="logout" class="secondary" style="margin:0">退出</button>
     </div>
     <div class="stats">
+      <div class="stat">军衔<b id="rankView">-</b></div>
       <div class="stat">金币<b id="coins">0</b></div>
+      <div class="stat">滞纳<b id="overflowView">0</b></div>
       <div class="stat">每局投入<b id="spendView">0</b></div>
       <div class="stat">绑定玩家<b id="boundPlayer">未绑定</b></div>
       <div class="stat">玩家槽位<b id="boundSlot">-</b></div>
@@ -127,21 +128,19 @@
     $('binding').hidden = false;
     $('accountName').textContent = account.username;
     $('coins').textContent = String(account.coins);
+    $('rankView').textContent = account.rank + '（上限 ' + account.capacity + '）';
+    $('overflowView').textContent = String(account.overflow);
     $('spendView').textContent = String(account.matchSpend);
     $('spend').value = String(account.matchSpend);
     $('boundPlayer').textContent = account.bound ? account.bound.name : '未绑定';
     $('boundSlot').textContent = account.bound ? String(account.bound.slot) : '-';
   }
 
-  async function authenticate(register) {
+  async function authenticate() {
     var username = $('username').value.trim();
     var password = $('password').value;
     if (!username || !password) { notice('请输入用户名和密码'); return; }
     try {
-      if (register) {
-        await api('register', { method: 'POST', body: { username: username, password: password } });
-        notice('注册成功，正在登录…', true);
-      }
       var result = await api('login', { method: 'POST', body: { username: username, password: password } });
       state.token = result.token;
       render(result.account);
@@ -189,8 +188,7 @@
     notice('已退出。');
   }
 
-  $('login').addEventListener('click', function () { authenticate(false); });
-  $('register').addEventListener('click', function () { authenticate(true); });
+  $('login').addEventListener('click', function () { authenticate(); });
   $('refresh').addEventListener('click', refresh);
   $('saveSpend').addEventListener('click', saveSpend);
   $('newCode').addEventListener('click', newCode);

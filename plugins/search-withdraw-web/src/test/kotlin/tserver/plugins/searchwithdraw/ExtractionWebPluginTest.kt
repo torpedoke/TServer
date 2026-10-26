@@ -27,7 +27,10 @@ import tserver.api.web.WebRequest
 import tserver.api.web.WebResponse
 import tserver.api.web.WebRoute
 import tserver.plugins.extraction.web.ExtractionWebPlugin
+import tserver.plugins.extraction.shared.AccountStore
+import tserver.plugins.extraction.shared.ExtractionConfig
 import java.math.BigDecimal
+import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionStage
@@ -38,21 +41,38 @@ class ExtractionWebPluginTest {
     lateinit var directory: Path
 
     @Test
-    fun `web register login spend binding and logout follow the plugin session contract`() {
+    fun `web login spend binding and logout follow the plugin session contract`() {
+        val data = directory.resolve("plugins").resolve("tserver-search-withdraw-web")
+        writeConfig(data)
+        val config = ExtractionConfig.load(data, Logger.getLogger("test"))
+        // 账号只能在游戏内建立：这里模拟玩家已经用 `sw register` 注册过。
+        assertTrue(AccountStore(data, config).register("uuid-webplayer", "Webplayer", "password1")
+            is tserver.plugins.extraction.shared.RegisterResult.Created)
+
         val web = FakeWeb()
         val plugin = ExtractionWebPlugin()
         plugin.onEnable(context(web))
         try {
-            val registered = web.call(WebMethod.POST, "/register", body(
+            // 网页注册被明确拒绝，而不是静默 404。
+            val rejected = web.call(WebMethod.POST, "/register", body(
                 "username" to WebJson.String("webplayer"),
                 "password" to WebJson.String("password1"),
             ))
-            assertEquals(201, registered.status)
-            val registeredBody = json(registered)
-            val token = string(registeredBody, "token")
+            assertEquals(403, rejected.status)
+            assertEquals("REGISTER_IN_GAME", string(json(rejected), "error"))
+
+            val loggedIn = web.call(WebMethod.POST, "/login", body(
+                "username" to WebJson.String("webplayer"),
+                "password" to WebJson.String("password1"),
+            ))
+            assertEquals(200, loggedIn.status)
+            val loginBody = json(loggedIn)
+            val token = string(loginBody, "token")
             assertTrue(token.length > 20)
-            val bindingCode = string(registeredBody, "bindingCode")
+            val bindingCode = string(loginBody, "bindingCode")
             assertTrue(bindingCode.matches(Regex("[A-Z2-9]{10}")))
+            assertEquals("士兵", string(objectField(loginBody, "account"), "rank"))
+            assertEquals(10L, number(objectField(loginBody, "account"), "capacity"))
 
             val state = json(web.call(
                 WebMethod.GET,
@@ -60,15 +80,23 @@ class ExtractionWebPluginTest {
                 headers = mapOf("X-Search-Withdraw-Session" to listOf(token)),
             ))
             assertEquals("webplayer", string(objectField(state, "account"), "username"))
-            assertEquals(10L, number(objectField(state, "account"), "coins"))
+            assertEquals(3L, number(objectField(state, "account"), "coins"))
 
             val spent = json(web.call(
                 WebMethod.POST,
                 "/spend",
-                body("coins" to WebJson.Number(BigDecimal("4"))),
+                body("coins" to WebJson.Number(BigDecimal("2"))),
                 mapOf("X-Search-Withdraw-Session" to listOf(token)),
             ))
-            assertEquals(4L, number(objectField(spent, "account"), "matchSpend"))
+            assertEquals(2L, number(objectField(spent, "account"), "matchSpend"))
+
+            // 投入不能超过余额：账号只有 3 金币时设置 4 会被拒绝。
+            assertEquals(400, web.call(
+                WebMethod.POST,
+                "/spend",
+                body("coins" to WebJson.Number(BigDecimal("4"))),
+                mapOf("X-Search-Withdraw-Session" to listOf(token)),
+            ).status)
 
             val code = json(web.call(
                 WebMethod.POST,
@@ -84,11 +112,6 @@ class ExtractionWebPluginTest {
                 "password" to WebJson.String("wrong-password"),
             ))
             assertEquals(401, wrong.status)
-            val invalid = web.call(WebMethod.POST, "/register", body(
-                "username" to WebJson.String("x"),
-                "password" to WebJson.String("short"),
-            ))
-            assertEquals(400, invalid.status)
 
             assertEquals(200, web.call(
                 WebMethod.POST,
@@ -105,6 +128,23 @@ class ExtractionWebPluginTest {
         } finally {
             plugin.onDisable()
         }
+    }
+
+    private fun writeConfig(data: Path) {
+        val shared = ExtractionConfig.sharedDirectory(data)
+        Files.createDirectories(shared)
+        Files.writeString(shared.resolve("search-withdraw.properties"), """
+            startingCoins=10
+            maxSpend=10
+            mineRewardCoins=1
+            extractorTypes=extractor,extractorT1
+            deployTypeKey=swDeployPad
+            actionPrefix=csw
+            bindingCodeMinutes=10
+            sessionMinutes=60
+            maxAccounts=100
+            passwordIterations=1000
+        """.trimIndent() + "\n", Charsets.UTF_8)
     }
 
     private fun context(web: FakeWeb): ApplicationPluginContext = object : ApplicationPluginContext {

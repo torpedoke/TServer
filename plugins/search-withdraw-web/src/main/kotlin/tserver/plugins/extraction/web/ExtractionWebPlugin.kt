@@ -46,8 +46,10 @@ class ExtractionWebPlugin : ApplicationPlugin {
             logger = context.logger
             val registered = ArrayList<Registration>()
             try {
-                registered += context.web.post("/register", WebAccess.Public) { call ->
-                    register(call, accountStore, sessionStore, loaded)
+                // 铁锈战争没有固定等待房，账号只能在游戏内用 `sw register <密码>` 建立；
+                // 这里保留路由只为给旧面板一个明确的错误码，而不是静默 404。
+                registered += context.web.post("/register", WebAccess.Public) { _ ->
+                    error("REGISTER_IN_GAME", "账号只能在游戏内注册：进服后使用 sw register <密码>。", 403)
                 }
                 registered += context.web.post("/login", WebAccess.Public) { call ->
                     login(call, accountStore, sessionStore, loginThrottle, loaded)
@@ -97,25 +99,6 @@ class ExtractionWebPlugin : ApplicationPlugin {
         }
     }
 
-    private fun register(
-        call: WebCall,
-        store: AccountStore,
-        sessions: WebSessions,
-        config: ExtractionConfig,
-    ): WebResponse = guarded("REGISTER_FAILED") {
-        val (username, password) = try {
-            credentials(call)
-        } catch (error: IllegalArgumentException) {
-            return@guarded error("INVALID_ARGUMENT", error.message ?: "注册信息无效。", 400)
-        }
-        when (val result = store.register(username, password)) {
-            is RegisterResult.Created -> authenticated(call, store, sessions, config, result.account, status = 201)
-            RegisterResult.AlreadyExists -> error("ACCOUNT_EXISTS", "用户名已存在。", 409)
-            RegisterResult.Full -> error("ACCOUNT_CAPACITY", "账号数量已达测试服上限。", 503)
-            is RegisterResult.Invalid -> error("INVALID_ARGUMENT", result.message, 400)
-        }
-    }
-
     private fun login(
         call: WebCall,
         store: AccountStore,
@@ -132,7 +115,7 @@ class ExtractionWebPlugin : ApplicationPlugin {
         if (!throttle.allowed(key)) {
             return@guarded error("RATE_LIMITED", "登录失败次数过多，请稍后再试。", 429)
         }
-        when (val result = store.login(username, password)) {
+        when (val result = store.loginByUsername(username, password)) {
             is LoginResult.Success -> {
                 throttle.succeeded(key)
                 authenticated(call, store, sessions, config, result.account)
@@ -197,6 +180,15 @@ class ExtractionWebPlugin : ApplicationPlugin {
             ?: return@guarded error("INVALID_SPEND", "coins 必须是整数。", 400)
         if (coins !in 0..config.maxSpend) {
             return@guarded error("INVALID_SPEND", "投入金币必须在 0..${config.maxSpend}。", 400)
+        }
+        val current = store.account(username)
+            ?: return@guarded error("ACCOUNT_MISSING", "账号已不存在。", 401)
+        if (coins > current.coins) {
+            return@guarded error(
+                "INSUFFICIENT_BALANCE",
+                "投入不能超过当前余额 ${current.coins} 金币。",
+                400,
+            )
         }
         val updated = store.setSpend(username, coins)
             ?: return@guarded error("ACCOUNT_MISSING", "账号已不存在。", 401)
@@ -274,7 +266,11 @@ class ExtractionWebPlugin : ApplicationPlugin {
 internal object SearchWithdrawJson {
     fun account(account: AccountView): WebJson.Object = obj(
         "username" to WebJson.String(account.username),
+        "displayName" to WebJson.String(account.displayName),
+        "rank" to WebJson.String(account.rank),
+        "capacity" to number(account.capacity),
         "coins" to number(account.coins),
+        "overflow" to number(account.overflow),
         "matchSpend" to number(account.matchSpend.toLong()),
         "bound" to (account.boundPlayer?.let {
             obj(

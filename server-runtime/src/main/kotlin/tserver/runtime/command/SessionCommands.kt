@@ -250,6 +250,7 @@ class SessionCommands private constructor(
                                             controller = snapshot.controller == it.id,
                                             target = target,
                                             participantId = it.participantId?.value,
+                                            clientFingerprint = it.clientFingerprint,
                                         )
                                     }
                                 }
