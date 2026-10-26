@@ -41,6 +41,7 @@ import kotlin.concurrent.withLock
  * - [owner]、[drainCallbacks]、[pollLifecycle] 只能在创建运行时的编排线程调用；
  * - 任务闭包只在固定 worker 池执行，不使用 caller-runs；
  * - 插件 handler 只在 [drainCallbacks] 内、编排线程上执行，执行时已释放内部锁；
+ * - 宿主传入的活性探测（`active`）也只在锁外调用，锁内只读运行时自己的标志位；
  * - 超时只发布一次终态，物理任务继续占用执行预算直到自己结束。
  *
  * 每次受理任务的预留（任务槽、回投槽、结果字节）只有三种归宿：
@@ -64,6 +65,8 @@ class ManagedIoRuntime(
     private val callbackIds = AtomicLong()
     private val executor: ExecutorService
 
+    /** 只读预检用 volatile：关服后的拒绝不必先抢锁，锁内仍会再核一次。 */
+    @Volatile
     private var accepting = true
     private var shutdownDeadlineNanos: Long? = null
     private var draining = false
@@ -213,9 +216,12 @@ class ManagedIoRuntime(
     ): IoSubmission {
         val target = completion.target as? ManagedTarget ?: return reject(IoFailure.STALE_TARGET)
         if (target.owner !== state) return reject(IoFailure.STALE_TARGET)
+        // 关服优先于租约状态；活性探测在锁外执行，锁内只复核运行时自己的标志。
+        if (!accepting) return reject(IoFailure.SERVICE_CLOSED)
+        if (!state.activeSafely() || !target.isCurrent()) return reject(IoFailure.OWNER_CLOSED)
         lock.withLock {
             if (!accepting) return rejectLocked(IoFailure.SERVICE_CLOSED)
-            if (!state.isOpen() || !target.isValid()) return rejectLocked(IoFailure.OWNER_CLOSED)
+            if (state.closed || !target.isCurrent()) return rejectLocked(IoFailure.OWNER_CLOSED)
             quota.tryReserveTask(state.usage, options.maxResultBytes)?.let { return rejectLocked(it) }
             val task = ManagedTask(
                 id = "io-" + taskIds.incrementAndGet(),
@@ -251,9 +257,11 @@ class ManagedIoRuntime(
             is IoValueValidation.Valid -> validation.encodedBytes.toLong()
             is IoValueValidation.Rejected -> return rejectCallback(validation.reason)
         }
+        if (!accepting) return rejectCallback(IoFailure.SERVICE_CLOSED)
+        if (!state.activeSafely() || !managed.isCurrent()) return rejectCallback(IoFailure.OWNER_CLOSED)
         lock.withLock {
             if (!accepting) return rejectCallbackLocked(IoFailure.SERVICE_CLOSED)
-            if (!state.isOpen() || !managed.isValid()) return rejectCallbackLocked(IoFailure.OWNER_CLOSED)
+            if (state.closed || !managed.isCurrent()) return rejectCallbackLocked(IoFailure.OWNER_CLOSED)
             quota.tryReserveCallback(state.usage, bytes)?.let { return rejectCallbackLocked(it) }
             enqueueCallbackLocked(
                 state,
@@ -427,7 +435,7 @@ class ManagedIoRuntime(
     private fun publishOrDropLocked(task: ManagedTask, result: IoResult) {
         if (task.delivery != TaskDeliveryState.RESERVED) return
         val owner = task.owner
-        if (!accepting || !owner.isOpen() || !task.target.isValid()) {
+        if (!accepting || owner.closed || !task.target.isCurrent()) {
             task.delivery = TaskDeliveryState.DROPPED
             task.result = null
             owner.tasks.remove(task.id)
@@ -487,10 +495,10 @@ class ManagedIoRuntime(
      * handler 在锁外执行，异常只记录并结算，不中断整轮。
      */
     private fun executeCallback(entry: CallbackEntry) {
-        val valid = lock.withLock {
-            val owner = owners[entry.owner.ownerId]
-            owner === entry.owner && accepting && owner.isOpen() && entry.target.isValid()
+        val runtimeAllows = lock.withLock {
+            owners[entry.owner.ownerId] === entry.owner && accepting && !entry.owner.closed && entry.target.isCurrent()
         }
+        val valid = runtimeAllows && entry.owner.activeSafely()
         if (!valid) {
             settleEntry(entry, TaskDeliveryState.DROPPED)
             return
@@ -584,7 +592,8 @@ class ManagedIoRuntime(
         private val generation: Long,
         val token: Long,
     ) : CallbackTarget {
-        fun isValid(): Boolean = owner.isOpen() && owner.generation(kind) == generation
+        /** 只读运行时标志与作用域代次；不触发宿主活性回调。 */
+        fun isCurrent(): Boolean = !owner.closed && owner.generation(kind) == generation
     }
 
     internal class CallbackEntry(

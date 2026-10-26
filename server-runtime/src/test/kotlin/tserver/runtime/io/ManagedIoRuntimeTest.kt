@@ -262,6 +262,29 @@ class ManagedIoRuntimeTest {
     }
 
     @Test
+    fun `a plugin implemented target is rejected by the host token check`() {
+        val io = newRuntime()
+        val lease = io.owner("lease-a")
+        val forged = object : CallbackTarget {}
+
+        assertEquals(
+            IoFailure.STALE_TARGET,
+            assertInstanceOf(
+                IoSubmission.Rejected::class.java,
+                lease.submit(taskOptions("forged"), forged.sink(HostCallback { })) { IoValue.Null },
+            ).reason,
+        )
+        assertEquals(
+            IoFailure.STALE_TARGET,
+            assertInstanceOf(
+                CallbackSubmission.Rejected::class.java,
+                lease.post(forged, IoValue.Null) { },
+            ).reason,
+        )
+        assertEquals(0, io.drainCallbacks())
+    }
+
+    @Test
     fun `closing a lease rejects new work and drops queued tasks`() {
         val io = newRuntime(IoRuntimeConfig(workerCount = 1, maxTasksPerOwner = 4))
         val lease = io.owner("lease-a")
