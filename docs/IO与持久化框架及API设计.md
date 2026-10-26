@@ -2,7 +2,7 @@
 
 状态：2026-10-26 新基线修订，**待实施**。代码依据为 PR #10 的 `b5688c8cab7d22dc716d0b5cb67c967f6e143514`；本次核对时 PR #10 仍为 OPEN，远端 master 为 `4c2b136`；本设计以 PR #11 叠加提交，先合入 PR #10 并复验，再核对 PR #11 的目标分支和实际差异。同步单位读写已由 PR #8 合并；后台任务、回投、数据库和持久身份尚不存在。本文 API、模块、状态和配置均为拟议契约。
 
-[新基线评估与实施计划](后台IO与数据库新基线评估设计-2026-10-26.md)记录代码接点、相对原稿的改动及验收门禁；本文维护唯一的当前 IO/存储契约。[首次设计复审](IO与持久化设计复审-2026-10-26.md)保留历史反例，涉及 CompletionStage、RowMapper、运行时迁移及关闭时序的旧方案以本文为准。身份与比赛业务另见[玩家身份与排位插件设计](玩家身份与排位插件设计.md)；按文件、测试与合并门禁拆分的实施顺序见[后台 IO 与数据库实施规划](后台IO与数据库实施规划-2026-10-26.md)。
+[新基线评估](后台IO与数据库新基线评估设计-2026-10-26.md)记录代码接点和相对原稿的改动，[实施规划](后台IO与数据库实施规划-2026-10-26.md)给出 PR 拆分、文件接点与阶段验收；本文维护唯一的当前 IO/存储契约。[首次设计复审](IO与持久化设计复审-2026-10-26.md)保留历史反例，涉及 CompletionStage、RowMapper、运行时迁移及关闭时序的旧方案以本文为准。身份与比赛业务另见[玩家身份与排位插件设计](玩家身份与排位插件设计.md)。
 
 ## 1. 范围与决定
 
@@ -111,12 +111,14 @@ interface CallbackTargets {
     fun currentMatch(): CallbackTargetResult
 }
 
-interface CallbackTarget {
+class CallbackTarget internal constructor(internal val token: Long) {
     /** 只有宿主发放的目标能创建 sink；绑定调用方租约、期限和回投槽。 */
-    fun <T : Any> sink(handler: HostCallback<T>): CompletionSink<T>
+    fun <T : Any> sink(handler: HostCallback<T>): CompletionSink<T> =
+        CompletionSink(this, handler)
 }
 
-data class CompletionSink<T : Any> internal constructor(
+/** 非 data class，避免生成 copy 绕过目标绑定；只能经目标 sink 创建。 */
+class CompletionSink<T : Any> internal constructor(
     val target: CallbackTarget,
     val handler: HostCallback<T>,
 )
@@ -168,11 +170,11 @@ CallbackTarget 由宿主发放且只能在所属编排线程捕获，插件不�
 
 ```text
 updateScope → drainOperations → updateScope → acceptInput → drainControls
-  → updateScope → advanceAsyncLifecycle → updateScope
+  → updateScope → advanceRuntimeLifecycle → updateScope
   → drainIoCallbacks → updateScope → stepRoom → updateScope → publish
 ```
 
-advanceAsyncLifecycle 只读后台已发布的准备/关闭状态，不做阻塞调用；无开放房间、关房中、插件迁移中也必须继续执行。每个 callback 执行前刷新/验证所需上下文，执行后更新范围；新提交任务留到以后轮次，不递归 drain。callback 队列锁、lane 锁、连接租用状态锁下均不调用插件代码；launcher 的串行应用锁内也禁止等待后台结束。
+advanceRuntimeLifecycle 只读后台已发布的准备/关闭状态，不做阻塞调用；无开放房间、关房中、插件迁移中也必须继续执行。每个 callback 执行前刷新/验证所需上下文，执行后更新范围；新提交任务留到以后轮次，不递归 drain。callback 队列锁、lane 锁、连接租用状态锁下均不调用插件代码；launcher 的串行应用锁内也禁止等待后台结束。
 
 后台工作/事务先到可判定执行边界，再释放可释放的数据库连接/事务资源并将结果放入预留邮箱；**执行/清理状态不依赖插件收到 callback**。投递接受不代表 handler 执行，交付状态区分 Executed、DroppedStale、OwnerClosed、CallbackFailed。目标过期仅抑制交付，不撤销已经提交的事务。
 
@@ -180,11 +182,11 @@ advanceAsyncLifecycle 只读后台已发布的准备/关闭状态，不做阻塞
 
 ### 4.3 现有 Web Future 的边界
 
-本 API 不再增加 CompletionStage 完成链，故不需要旧方案的专用“完成通知 worker”。现有 `WebHandler.handle(): CompletionStage<WebResponse>` 只是旧入口的兼容边界，PluginHttpServer 会在其线程 future.get 并在超时时 cancel(true)，不能假装它已经满足 IO 生命周期。Web 兼容入口不阻塞 I1/I2 的 IO 框架交付。I5 接入数据库 HTTP 时若沿用旧入口，必须新增仅宿主调用的 transport completion 内部 SPI：宿主在交付状态落定后 complete，隐藏原 handler 返回的任意 dependent；future 仍是内部兼容形状，不公开给 IO API。每次挂接、超时和完成都登记到同一 request lease，关闭只撤销 requestActive/响应权并等待 HTTP 线程终止；在途工作、结果与 handler 继续由插件任务 lease 跟踪，直到可以安全释放类加载器。
+本 API 不再增加 CompletionStage 完成链，故不需要旧方案的专用“完成通知 worker”。现有 `WebHandler.handle(): CompletionStage<WebResponse>` 只是旧入口的兼容边界，PluginHttpServer 会在其线程 future.get 并在超时时 cancel(true)，不能假装它已经满足 IO 生命周期。Web 兼容入口不阻塞 I1/I2 的 IO 框架交付。后续数据库 HTTP 切片若沿用旧入口，必须新增仅宿主调用的 transport completion 内部 SPI：宿主在交付状态落定后 complete，隐藏原 handler 返回的任意 dependent；future 仍是内部兼容形状，不公开给 IO API。每次挂接、超时和完成都登记到同一 request lease，关闭只撤销 requestActive/响应权并等待 HTTP 线程终止；在途工作、结果与 handler 继续由插件任务 lease 跟踪，直到可以安全释放类加载器。
 
-若旧入口不能满足这些不变量，就在 I5 增加新的 WebAsyncHandler 与宿主响应认领 API，旧 handler 仅用于即时短响应。I1–I4 不依赖 Web 异步响应，也不得把旧 HTTP future 当作新的任务完成机制。
+若旧入口不能满足这些不变量，就在该切片增加新的 WebAsyncHandler 与宿主响应认领 API，旧 handler 仅用于即时短响应。I1–I4 不依赖 Web 异步响应，也不得把旧 HTTP future 当作新的任务完成机制。
 
-首个数据库 HTTP 接入采用受理后返回 202 与宿主随机生成的不可猜测 opaque operation id，再以有界、限期、重新鉴权的状态查询获取结果；不要复用当前顺序 OperationId。记录绑定应用插件 lease、主体、权限和不可猜测 id，状态查询与发起使用相同鉴权边界。停监听撤销 requestActive 并关闭 exchange，因此停止期间不承诺继续查询；到达期限后移除 Web 可读值，只保留必要的宿主诊断/持久提交对账。复用 Web 响应字节预算；插件在关闭中已撤销路由/业务，不能借任务完成恢复业务入口。
+I5 的首个数据库 HTTP 接入采用受理后返回 202 与宿主随机生成的不可猜测 opaque operation id，再以有界、限期、重新鉴权的状态查询获取结果；不要复用当前顺序 OperationId。记录绑定应用插件 lease、主体、权限和不可猜测 id，状态查询与发起使用相同鉴权边界。停监听撤销 requestActive 并关闭 exchange，因此停止期间不承诺继续查询；到达期限后移除 Web 可读值，只保留必要的宿主诊断/持久提交对账。复用 Web 响应字节预算；插件在关闭中已撤销路由/业务，不能借任务完成恢复业务入口。
 
 ## 5. 插件与应用的非阻塞关闭
 
@@ -222,7 +224,7 @@ shutdown hook 改为线程安全地请求关闭/唤醒 owner，不直接从 hook
 
 ## 6. 存储 API 与事务
 
-PluginContext 和 ApplicationPluginContext 拟增加 `io`、`storage` 默认 Unsupported 能力。旧插件无需使用新能力；新插件声明最低宿主 API，宿主检查版本。源码默认实现不自动等于 JVM 二进制兼容，I0/I1 提升 api-version 并用旧插件 JAR fixture 验证加载行为。`io` 与 `storage` 可作为不同实现切片接入，但使用任一新增能力的插件都必须声明新版本。
+PluginContext 和 ApplicationPluginContext 拟在 I0 一并增加 `io`、`storage` 默认 Unsupported 能力，但 storage 的真实 SPI/驱动在 I3/I4 才装配。旧插件无需使用新能力；新插件声明最低宿主 API，宿主检查版本。源码默认实现不自动等于 JVM 二进制兼容，I0 提升 api-version 并用旧插件 JAR fixture 验证加载行为。`io` 与 `storage` 可作为不同实现切片接入，但使用任一新增能力的插件都必须声明新版本。
 
 ```kotlin
 interface PluginStorage {
@@ -298,7 +300,7 @@ DISCOVERED → PREPARING → MIGRATING → READY → onEnable → ENABLED
                            └→ FAILED             └→ 启用失败回滚
 ```
 
-应用级 StorageCoordinator 为核心及每个 namespace 去重准备工作，在 DB worker 建库、检查/迁移；编排线程 advanceAsyncLifecycle 观察成功后才构造并启用依赖存储的插件。迁移中不注册其命令、路由或提示接管。房间关闭后即便迁移完成，也不得为旧房间启用插件；完成只使 namespace 就绪，新房间的有效启用请求重新检查租约。
+应用级 StorageCoordinator 为核心及每个 namespace 去重准备工作，在 DB worker 建库、检查/迁移。首版采用启动门禁：独立启动线程执行准备，主流程在启动 Web 应用插件、自动开房前取得明确的 READY/FAILED；迁移失败不构造插件、不注册命令/路由/提示接管。该等待只发生在启动阶段且不在游戏/编排回调或内部锁内，不把迁移完成通知做成插件回调。房间关闭后即便迁移完成，也不得为旧房间启用插件；完成只使 namespace 就绪，新房间的有效启用请求重新检查租约。
 
 首期 SQLite 的启动迁移放在绑定端口、启用插件和自动开房之前：由专用 boot 线程向 DB worker 提交迁移并在应用锁外等待一个明确期限。此时尚未提供游戏或 HTTP 服务，不是运行时 callback 阻塞；失败时记录结构化诊断并停止依赖存储的启动，不以空库继续。该做法刻意不建设异步启动面板。只有后续 PostgreSQL 需要提前诊断时，才另设计在线迁移状态页。插件库失败只隔离对应插件，不能删除库后空库重建。
 
@@ -332,7 +334,7 @@ D 切片需在 HostedGameRoom/核心结果观察路径将复制事实转交应�
 
 ## 9. 实施门禁
 
-具体文件接点和验收反例见[新基线评估与实施计划](后台IO与数据库新基线评估设计-2026-10-26.md)。顺序为 I0（API 边界）→ I1（调度/回投）→ I2（插件/房间/关服生命周期）→ I3（存储 SPI/迁移）→ I4（SQLite 与故障恢复）→ I5/I6/I7（身份/事实/胜负）；I8（PostgreSQL）在 I1–I4 契约稳定后独立排期。Web 异步响应在 I5 接入，不阻塞 I1–I4。I0/I1 可以用假任务/假后端验证，但只有 I2 完成才允许在生产插件生命周期接入后台工作。
+具体文件接点和验收反例见[实施规划](后台IO与数据库实施规划-2026-10-26.md)与[新基线评估](后台IO与数据库新基线评估设计-2026-10-26.md)。顺序为 I0（API 边界）→ I1（调度/回投）→ I2（插件/房间/关服生命周期）→ I3（存储 SPI/迁移与启动门禁）→ I4（SQLite 与故障恢复）→ I5（Web 异步桥/身份）→ I6/I7（比赛事实/排位）；I8（PostgreSQL）在 I1–I4 契约稳定后独立排期。数据库 HTTP 的 202 受理与查询协议归入 I5，不阻塞 I1–I4。I0/I1 可以用假任务/假后端验证，但只有 I2 完成才允许在生产插件生命周期接入后台工作。
 
 I1–I4 完成仍不代表排位可靠；SQLite 和 PostgreSQL 分别运行同一业务约束集，并各自通过平台、驱动和故障测试。第一版不引入通用 ORM、跨库分布式事务、任意线程强杀、游戏命令自动重放、资产商城或默认评分算法。
 
