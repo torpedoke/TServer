@@ -1,6 +1,6 @@
 # IO、持久化框架与插件 API 设计
 
-状态：2026-10-26 新基线修订，**待实施**。代码依据为 PR #10 的 `b5688c8cab7d22dc716d0b5cb67c967f6e143514`；本次核对时 PR #10 仍为 OPEN，远端 master 为 `4c2b136`。同步单位读写已由 PR #8 合并；后台任务、回投、数据库和持久身份尚不存在。本文 API、模块、状态和配置均为拟议契约。
+状态：2026-10-26 新基线修订，**待实施**。代码依据为 PR #10 的 `b5688c8cab7d22dc716d0b5cb67c967f6e143514`；本次核对时 PR #10 仍为 OPEN，远端 master 为 `4c2b136`；本设计以 PR #11 叠加提交，先合入 PR #10 并复验，再核对 PR #11 的目标分支和实际差异。同步单位读写已由 PR #8 合并；后台任务、回投、数据库和持久身份尚不存在。本文 API、模块、状态和配置均为拟议契约。
 
 [新基线评估与实施计划](后台IO与数据库新基线评估设计-2026-10-26.md)记录代码接点、相对原稿的改动及验收门禁；本文维护唯一的当前 IO/存储契约。[首次设计复审](IO与持久化设计复审-2026-10-26.md)保留历史反例，涉及 CompletionStage、RowMapper、运行时迁移及关闭时序的旧方案以本文为准。身份与比赛业务另见[玩家身份与排位插件设计](玩家身份与排位插件设计.md)。
 
@@ -60,7 +60,7 @@ SQL 来自可信插件代码，插件 namespace 与账号/schema 是归属及部
 
 1. 官方游戏线程继续负责同步快照与锁步提交，不读取数据库，不等待文件、网络或 Future。
 2. 应用编排线程负责短校验、生命周期推进、结果回投和业务决定；所有 callback 仍串行执行。
-3. 普通 IO worker 执行外部文件/网络工作；DB worker 执行数据库适配器和事务闭包，均只消费已复制值，不读取活的 GameSession、CommandCall 或 WebCall。
+3. 普通 IO worker 执行外部文件/网络工作；DB worker 执行数据库适配器和事务闭包，只使用提交时的有界不可变参数和 SQL 绑定值，不读取活的 GameSession、CommandCall 或 WebCall。IoWork 闭包的捕获对象由可信插件负责保持有界不可变，宿主只计量公开 DTO、宿主复制的值与结果，不对闭包堆占用作保证。
 
 SQLite lane 是每个规范化数据库文件的串行邮箱，共享固定 DB executor；同一连接不并发使用，线程可在任务间换班。邮箱只调度队首，不让 worker 占着线程等待其他 worker 执行的前置 future。一个任务结束后将该 lane 放回就绪队列尾部，避免热点库持续独占。
 
@@ -74,7 +74,7 @@ SQLite lane 是每个规范化数据库文件的串行邮箱，共享固定 DB e
 | DB worker | 插件 3、核心 1；不为每个插件永久创建线程 |
 | 未结清任务 | 全局 256、每插件启用租约 32、每 SQLite lane 64；全局中 16 个名额仅供核心/维护 |
 | 未投递 callback 槽 | 全局 256、每租约 32；含已预留但结果尚未产生的槽；其中 16 个为核心保留 |
-| 宿主保留的数据 | 全局 32 MiB、每租约 4 MiB；输入副本、预留结果上限及未消费结果共同计费 |
+| 宿主保留的数据 | 全局 32 MiB、每租约 4 MiB；宿主创建的 DTO 副本、预留结果上限及未消费结果共同计费 |
 | 单结果 | 默认 64 KiB、调用上限 4 MiB；额度不足在受理前拒绝 |
 | 查询 | 默认最多 1000 行、调用上限 10000 行、最多 128 列，同时受字节上限约束 |
 | 每轮回投 | 最多 8 个或已消耗 2 ms；租约间轮转，每租约每轮最多 2 个 |
@@ -84,11 +84,11 @@ SQLite lane 是每个规范化数据库文件的串行邮箱，共享固定 DB e
 
 以上不是吞吐保证，也不是任意插件 JVM 堆占用上限。宿主只限制自己复制和保留的数据；驱动内部缓存、插件工作中的临时对象、闭包捕获对象大小无法可靠计量。对回调的 2 ms 检查只能发生在回调之间，单个回调不返回仍可阻塞循环。
 
-Accepted 前原子取得任务名额、所属 lane 额度、结果预算和最终回投槽；任一失败整体回退，返回 QUEUE_FULL、RATE_LIMITED 或 RESULT_BUDGET_EXCEEDED。不得执行后才发现无处发布结果。输入先按上限验证并复制，不能为了计费先复制一个无界对象。执行、发布、回调/丢弃分别结清各自额度；超时在途工作仍计入执行和清理额度，不能用提前释放名额制造超额并发。
+Accepted 前原子取得任务名额、所属 lane 额度、结果预算和最终回投槽；任一失败整体回退，返回 QUEUE_FULL、RATE_LIMITED 或 RESULT_BUDGET_EXCEEDED。不得执行后才发现无处发布结果。先检查容量及目标有效摘要，再按上限验证、复制宿主创建的公开 DTO，不能为了计费先复制无界对象。执行、发布、回调/丢弃分别结清各自额度；超时在途工作仍计入执行和清理额度，不能用提前释放名额制造超额并发。
 
 ## 4. 受控 IO 与回投契约
 
-以下为接口草案，完整 DTO/错误枚举在 A0 落地时定义，不是可以直接编译的现有 API：
+以下为接口草案，完整 DTO/错误枚举在 I0 落地时定义，不是可以直接编译的现有 API：
 
 ```kotlin
 interface PluginIo {
@@ -111,7 +111,10 @@ interface CallbackTargets {
     fun currentMatch(): CallbackTargetResult
 }
 
-data class CompletionSink<T>(val target: CallbackTarget, val handler: HostCallback<T>)
+data class CompletionSink<T> internal constructor(
+    val target: CallbackTarget,
+    val handler: HostCallback<T>,
+)
 fun interface HostCallback<T> { fun handle(value: T) }
 fun interface IoWork { fun run(cancellation: CancellationSignal): IoValue }
 interface CancellationSignal { val requested: Boolean }
@@ -132,21 +135,25 @@ sealed interface IoSubmission {
 
 `IoResult` 区分 Completed(value)、Failed(code, diagnosticId)、CancelledBeforeStart、OutcomeUnknown(ticketId)。响应期限到达后对外只发布一个终态；若物理工作后来返回，更新内部执行/清理状态并释放引用，不再调用第二次业务 handler。未开始取消必须以 QUEUED 到 CANCELLED 的原子竞争结果证明；不能用 Future.cancel 的返回值推断未执行。一般 IO 存在任意外部副作用，超时后不自动重试。
 
-TaskSnapshot 分开表示执行状态（QUEUED/RUNNING/FINISHED）与交付状态（RESERVED/READY/EXECUTED/DROPPED/FAILED）；超时结果已发布时执行状态可以仍为 RUNNING。ticket 不提供 get/join、结果缓存或迟到监听入口。状态只保留有界元数据；持久提交以数据库回执为准，进程退出不保证内存 ticket 可恢复。
+work 正常返回后，在发布前再次按 maxResultBytes、深度、元素数和总字节上限计量；超限整体返回 RESULT_LIMIT_EXCEEDED，不进入回投邮箱、不调用结果 handler，不静默截断。
+
+IoWork 抛普通 Exception 映射为 Failed(code, diagnosticId)；InterruptedException 设置取消/中断诊断并恢复当前 worker 的中断标志，不把任务说成已取消副作用。VirtualMachineError、ThreadDeath 等 JVM 致命错误原样传播并进入失败清理，不转成普通业务失败吞掉。post 在容量与目标检查失败时不复制大值，也不调用 handler。
+
+TaskSnapshot 只能由本插件启用租约的非阻塞状态入口读取，不能让 ticket 跨插件借用作通用结果总线。TaskSnapshot 分开表示执行状态（QUEUED/RUNNING/FINISHED）与交付状态（RESERVED/READY/EXECUTED/DROPPED/FAILED）；超时结果已发布时执行状态可以仍为 RUNNING。ticket 不提供 get/join、结果缓存或迟到监听入口。状态只保留有界元数据；持久提交以数据库回执为准，进程退出不保证内存 ticket 可恢复。
 
 ### 4.1 目标与权限
 
-CallbackTarget 由宿主发放且只能在所属编排线程捕获，插件不可拼接字符串制造有效目标；捕获失败区分无房间/无对局、错线程、租约过期和未授权。application 插件可在 onEnable 捕获应用目标，供后续 HTTP/IO 线程提交时复用。投递可以从后台线程进行，但目标不能跨插件租约借用。
+CallbackTarget 由宿主发放且只能在所属编排线程捕获，插件不可拼接字符串制造有效目标；捕获失败区分无房间/无对局、错线程、租约过期和未授权。CompletionSink 只能由捕获成功返回的 opaque CallbackTarget 创建；不能把原始字符串、失败结果或插件自行构造的目标交给 submit。CallbackTarget 没有公开字段/公开构造器。应用生命周期插件可在 onEnable 捕获应用目标，供后续 HTTP/IO 线程提交时复用。房间插件的 target 都保留本房间租约，不提供跨房存活的应用目标。投递可以从后台线程进行，但目标不能跨插件租约借用。
 
 | 目标 | 有效性 |
 | --- | --- |
 | application | worker applicationId + 本次插件启用 lease；普通关房不使应用插件目标失效 |
 | room | 上述租约 + 宿主房间实例令牌/实际 sessionId；不使用会随状态迁移变化的 RoomHost.revision |
-| match | 上述 room + generation + 已知 simulation epoch + 正在对局状态 |
+| match | 上述 room + generation + 该房间宿主已同步发布的 simulation epoch + 正在对局状态 |
 
-**房间插件取得 application 目标也不会变成应用插件**：关房撤销它的 lease 后目标照常失效。跨房结算由核心应用服务或应用生命周期消费者持有，不依赖已停用房间插件的 callback。application/room 目标不因普通 generation 或 resync 变化一律失效，历史查询不应被当作旧游戏写入丢弃。
+**房间插件不能取得跨房存活的 application 目标**：关房撤销它的 lease 后目标照常失效。跨房结算由核心应用服务或应用生命周期消费者持有，不依赖已停用房间插件的 callback。application/room 目标不因普通 generation 或 resync 变化一律失效，历史查询不应被当作旧游戏写入丢弃。match target 依赖 runtime 在房间循环中同步采集并发布的 epoch，不能拿后台线程自行读取 report 来伪造时效。
 
-投递时和取出执行前均检查 lease、目标身份与服务状态；关闭/返厅命令执行后必须刷新上下文。match 的 epoch 检查以 runtime 已观察到的上下文为准，不能将可能滞后的 report 当成对官方线程的原子屏障。真正的单位写入仍先获取新快照/UnitRef，再由现有 gameplay 入口在游戏线程最终校验 epoch、权限及目标。
+投递时和取出执行前均检查 lease、目标身份与服务状态；关闭/返厅命令执行后必须刷新上下文。任务目标和请求授权各自记录有效期；worker 超过期限后不能将业务值交给已过期请求。若插件租约和房间/对局目标仍有效，宿主可以用预留槽交付一次 TimedOut/OutcomeUnknown 终态；它不携带业务结果，也不复活请求授权。若目标/租约已撤销，只记录 DroppedStale/OwnerClosed 和宿主 ticket，不执行 handler。一个任务只交付一次终态，后续正常返回不第二次通知。核心事实对账不依赖已过期玩家请求。match 的 epoch 检查以 runtime 已观察到的上下文为准，不能将可能滞后的 report 当成对官方线程的原子屏障。真正的单位写入仍先获取新快照/UnitRef，再由现有 gameplay 入口在游戏线程最终校验 epoch、权限及目标。
 
 目标只决定交付位置，不授予房主、管理员、广播或 gameplay 权限。异步 HTTP/玩家请求须保存宿主认可的请求身份/连接标识并在执行前复查；复制昵称、IP、WebPrincipal 展示对象或 CallbackTarget 不能延长请求授权。
 
@@ -162,31 +169,37 @@ updateScope → drainOperations → updateScope → acceptInput → drainControl
 
 advanceAsyncLifecycle 只读后台已发布的准备/关闭状态，不做阻塞调用；无开放房间、关房中、插件迁移中也必须继续执行。每个 callback 执行前刷新/验证所需上下文，执行后更新范围；新提交任务留到以后轮次，不递归 drain。callback 队列锁、lane 锁、连接租用状态锁下均不调用插件代码；launcher 的串行应用锁内也禁止等待后台结束。
 
-后台工作/事务先到可判定执行边界，再释放可释放的数据库连接/事务资源并将结果放入预留邮箱；**执行/清理状态不依赖插件收到 callback**。投递接受不代表 handler 执行，回执区分 Executed、DroppedStale、OwnerClosed、CallbackFailed。目标过期仅抑制交付，不撤销已经提交的事务。
+后台工作/事务先到可判定执行边界，再释放可释放的数据库连接/事务资源并将结果放入预留邮箱；**执行/清理状态不依赖插件收到 callback**。投递接受不代表 handler 执行，交付状态区分 Executed、DroppedStale、OwnerClosed、CallbackFailed。目标过期仅抑制交付，不撤销已经提交的事务。
 
-独立 post 没有预留槽时立即拒绝，由调用方决定丢弃或有界重试；不能当成保证送达的事件总线。结构化错误只含代码及诊断编号，凭据、原始 JDBC URL、玩家敏感值留在受控日志策略之外，不直接返回。
+独立 post 先检查全局、租约和每目标槽位（每目标起始上限 16）；容量不足立即拒绝，由调用方决定丢弃或有界重试，不能当成保证送达的事件总线。结构化终态通知仍来自 submit 的预留槽，不另挤占 post 的临时队列。结构化错误只含代码及诊断编号，凭据、原始 JDBC URL、玩家敏感值留在受控日志策略之外，不直接返回。
 
 ### 4.3 现有 Web Future 的边界
 
-本 API 不再增加 CompletionStage 完成链，故不需要旧方案的专用“完成通知 worker”。现有 `WebHandler.handle(): CompletionStage<WebResponse>` 保留自身契约，本切片不声称已追踪其任意 dependent，也不保证插件自行持有的 future/静态对象能被卸载。
+本 API 不再增加 CompletionStage 完成链，故不需要旧方案的专用“完成通知 worker”。现有 `WebHandler.handle(): CompletionStage<WebResponse>` 只是旧入口的兼容边界，PluginHttpServer 会在其线程 future.get 并在超时时 cancel(true)，不能假装它已经满足 IO 生命周期。I2 若保留旧入口，必须新增仅宿主调用的 transport completion 内部 SPI：宿主在交付状态落定后 complete，隐藏原 handler 返回的任意 dependent；future 仍是内部兼容形状，不公开给 IO API。每次挂接、超时和完成都登记到同一 request lease，关闭只撤销 requestActive/响应权并等待 HTTP 线程终止；在途工作、结果与 handler 继续由插件任务 lease 跟踪，直到可以安全释放类加载器。
 
-首个数据库 HTTP 接入采用受理后返回 202 与请求所属的 operation id，再以有界、限期、重新鉴权的状态查询获取结果。operation 记录由应用插件 lease/请求主体隔离；不可按可猜测的 id 跨用户读取，必须复用 Web 响应字节预算。处理器不等待 DB，也不在宿主 callback 中 complete 一个可挂任意 dependent 的 Web future。完整流式/一次 HTTP 请求异步回应桥接另行设计，不作为 A/B 的依赖。
+若旧入口不能满足这些不变量，就在 I2 增加新的 WebAsyncHandler 与宿主响应认领 API，旧 handler 仅用于即时短响应。完整一次 HTTP 异步响应接入不是 I1–I4 已交付能力，不得以“HTTP 线程等待不会阻塞编排线程”绕过验收。
+
+首个数据库 HTTP 接入采用受理后返回 202 与宿主随机生成的不可猜测 opaque operation id，再以有界、限期、重新鉴权的状态查询获取结果；不要复用当前顺序 OperationId。记录绑定应用插件 lease、主体、权限和不可猜测 id，状态查询与发起使用相同鉴权边界。停监听撤销 requestActive 并关闭 exchange，因此停止期间不承诺继续查询；到达期限后移除 Web 可读值，只保留必要的宿主诊断/持久提交对账。复用 Web 响应字节预算；插件在关闭中已撤销路由/业务，不能借任务完成恢复业务入口。
 
 ## 5. 插件与应用的非阻塞关闭
 
-现有 PluginResourceScope 仍用于短小、同步可关闭资源；不能将 awaitTermination、Future 等待或 JDBC close 排空直接包进其 AutoCloseable。新增宿主管理的任务 lease：
+现有 PluginResourceScope 仍用于短小、同步可关闭资源；不能将 awaitTermination、Future 等待或 JDBC close 排空直接包进其 AutoCloseable。close 遇到其他线程正在关闭时也只在锁外作有界等待；无法立即确认时把该资源标为待确认，不能在编排线程无期限 condition.await。新增宿主管理的任务 lease：
 
 ```text
 ACTIVE → REVOKING → DRAINING → CLOSED
                          └→ CLEANUP_FAILED → 显式重试确认
 ```
 
-1. 在编排线程封闭新工作及回投、恢复返厅提示、撤销路由/命令/事件，原子取消未开始任务；onDisable 只通知停用并且最多调用一次，不等待后台。
+1. 在编排线程封闭新工作及回投、恢复返厅提示、撤销路由/命令/事件/玩家业务入口，原子取消未开始任务；onDisable 只通知停用并且最多调用一次，不等待后台。
 2. 普通 IO 请求协作取消；已取得 DB 执行权的事务由应用存储服务继续到提交/回滚/未知边界。工作闭包只使用独立输入，不依赖 onDisable 会修改的插件可变字段。
 3. 保留运行闭包、handler、插件 loader 和可能被任务使用的已登记资源。注册撤销与最终资源释放分开；在途任务结束后才能关闭相应资源和 loader。插件也不得在 onDisable 自行销毁在途工作依赖的资源。
-4. 后续应用轮次检查活动数、回调是否已丢弃/结束、连接是否已隔离或释放，再确认 CLOSED。失败继续保留对象；不得以超时、Future 取消或 handler 被丢弃替代执行结束。
+4. 后续应用轮次检查活动数、回调是否已丢弃/结束、连接是否已隔离或释放，再确认 CLOSED。失败继续保留对象；不得以超时、Future 取消或 handler 被丢弃替代执行结束。房间插件取得的应用级存储 worker 仍保存本插件 lease 的引用，直到该工作终结；应用服务接管核心事实时必须用纯 DTO 脱离插件闭包，不能让房间 close 自动解除插件类加载器保留。
 
-RoomHost 需要 CLOSING 状态及非阻塞 beginClose/pollClose：旧房间在真实清理确认前保留，restart/open 不得抢先创建新房。后端 CloseRoom/RestartRoom 对未确认操作返回 BackendExecution.Pending，poll 只读进度，不重新发关房命令；期限耗尽才进入 CLEANUP_FAILED。已有立即可确认的关闭路径仍可快速完成。API 状态映射、控制台命令、管理快照和测试必须一起更新。
+RoomHost 需要 CLOSING 状态及非阻塞 beginClose/pollClose：旧房间在真实清理确认前保留，restart/open 不得抢先创建新房。后端 CloseRoom/RestartRoom 对未确认操作返回 BackendExecution.Pending，poll 只读进度，不重新发关房命令；期限耗尽才进入 CLEANUP_FAILED。已有立即可确认的关闭路径仍可快速完成。I2 必须把 HostedGameRoom.close 拆成 beginClose/pollClose，先撤插件和入口再发唯一引擎关闭；CLOSING 也继续 poll 当前 room 的 lifecycle，不能只 poll lifecycle 而遗漏插件/资源清理。
+
+ApplicationOperations 现行 execute/poll 协议必须扩展：新 Record 在本轮先 poll；只有 poll 表示尚未发起时才 execute，并立即消费返回的 Pending，下一轮继续 poll。此后直到终态都不能再调用 backend.execute。record 只保存同一操作的 idempotence/进度。现有 execute 直接返回 Pending 的测试也要覆盖，否则首轮会永久不设置 poll。
+
+CloseRoom/RestartRoom 不用通用 30 秒 RUNNING 超时强制改写为 UNKNOWN。它们由统一关闭协调器记录期限；未确认时仍保持 CLOSING，期限耗尽转 CLEANUP_FAILED，请求记录也映射为失败/清理未确认，而非已经释放。后续轮次仍推进已有关闭；管理员重试可显式重新尝试尚未确认的资源释放，不能重新发送同一 CloseRoom 后端操作。当前 SessionLifecycle 30 秒 CLOSE 超时只表示引擎释放未确认，不能覆盖仍待处理的插件/连接清理。API 状态映射、控制台命令、管理快照和测试必须一起更新。
 
 房间关闭确认包括本房间管理的插件工作与引擎资源。核心应用服务持有、只含复制事实的存储任务单独记账，不属于已关闭房间的资源；关房完成不等于全部历史赛果已落盘。
 
@@ -198,13 +211,13 @@ RoomHost 需要 CLOSING 状态及非阻塞 beginClose/pollClose：旧房间在�
   → DB worker 关闭连接/池并确认 → 停执行器 → 释放 worker 锁 → 退出
 ```
 
-普通新任务封闭后，已登记核心事实和必要对账/关闭命令使用保留通道推进；该通道不对插件开放。Web 普通接入可先停，生命周期推进不能随 WebApplicationRuntime.close 一起停止。停止循环的条件须是应用整体关闭确认，而不是仅 RoomHost.STOPPED。
+普通新任务封闭后，已登记核心事实和必要对账/关闭命令使用保留通道推进；该通道不对插件开放。WebApplicationRuntime.close 当前先停监听、关插件宿主再 operations.close，不能直接复用为后台清理入口；先拆成停止传输、撤销业务租约、推进插件/HTTP 线程清理三个可重试阶段。ApplicationOperations 也必须支持 stopAccepting/drainProgress/finalize，而不是一开始就把待处理记录收敛为终态。关服期间不产生新的 Web 身份查询入口；只有尚在有效请求 lease 内的既有操作可查询到授权/请求失效为止。停止循环的条件须是应用整体关闭确认，而不是仅 RoomHost.STOPPED。
 
 shutdown hook 改为线程安全地请求关闭/唤醒 owner，不直接从 hook 在应用锁内调用插件 close。限时等待只能发生在应用锁及插件/连接锁之外，不能等待需要当前线程回投才能结束的工作。期限耗尽保留 CLEANUP_FAILED/Unknown 诊断并非零退出；不强杀线程、不关闭后立刻重用仍运行的连接或同一插件 JAR。进程最终退出可由 OS 回收资源，但不能伪造正常释放确认。断电/强杀可能来不及写任何失败记录，重启只恢复真正持久化的数据。
 
 ## 6. 存储 API 与事务
 
-PluginContext 和 ApplicationPluginContext 拟增加 `io`、`storage` 默认 Unsupported 能力。旧插件无需使用新能力；新插件声明最低宿主 API，宿主检查版本。源码默认实现不自动等于 JVM 二进制兼容，A0 用旧插件 JAR fixture 验证加载行为。
+PluginContext 和 ApplicationPluginContext 拟增加 `io`、`storage` 默认 Unsupported 能力。旧插件无需使用新能力；新插件声明最低宿主 API，宿主检查版本。源码默认实现不自动等于 JVM 二进制兼容，I0 提升 api-version 并用旧插件 JAR fixture 验证加载行为。
 
 ```kotlin
 interface PluginStorage {
@@ -240,9 +253,9 @@ query 超行数/列数/字节预算整体失败 RESULT_LIMIT_EXCEEDED，不返�
 
 DbTransaction 仅在一次 DB worker 回调中可借用；离开回调、跨线程、或事务终结后拒绝访问。无 commit/close、设置隔离级别、改自动提交、获取连接和 savepoint 能力。任意 SQL/解码异常将事务标为 rollback-only，即使插件捕获异常也不能提交部分结果。事务中不得等待宿主回投、网络请求、文件或其他 future。
 
-全部玩家/请求输入经 `?` 绑定值。标识符/排序方向只能取固定代码或宿主验证枚举。适配器限制多语句、事务控制、DDL、ATTACH、连接 PRAGMA/SET 和数据源切换；schema 只由迁移入口维护。SQL 分类限制用于守住托管连接约定，不是恶意插件隔离措施。
+全部玩家/请求输入经 `?` 绑定值。标识符/排序方向只能取固定代码或宿主验证枚举。适配器限制多语句、事务控制、DDL、ATTACH、连接 PRAGMA/SET 和数据源切换；schema 只由迁移入口维护。普通 query 与 TransactionWork 一律禁止读写 `storage_commits`、`schema_history`、feed_state/迁移锁等宿主保留表；保留表使用 `__tserver_host_` 前缀，业务表不能使用该前缀。普通 SQL 按解析后的对象引用校验而不是只靠字符串包含。插件迁移只声明自己的业务 schema，不能改写宿主回执、其他插件表或宿主迁移表。负向测试必须尝试插入/修改/删除回执、篡改 schema_history、声明保留前缀业务表和用别名/子查询绕过。SQL 分类限制用于守住托管连接约定，不是恶意插件隔离措施。
 
-query 使用实际只读连接/事务：SQLite 以只读模式打开查询连接，仍由同一文件 lane 串行使用；PostgreSQL 必须验证真实只读事务并在归还池时恢复状态。仅设置 isReadOnly 或检查 SELECT 前缀不足以证明只读。后端资格测试须覆盖 CTE/RETURNING、控制语句、存储函数及只读设置差异；可信插件不得经函数制造框架无法约束的外部副作用。
+query 使用实际只读连接/事务：SQLite 使用只读模式打开的独立 query connection 和独立 write connection，连接不由任务线程共享；两种连接仍由同一文件 lane 串行调度。不能在同一写连接上临时改设置或 SQL 前缀检查代替真实只读约束；PostgreSQL 必须验证真实只读事务并在归还池时恢复状态。仅设置 isReadOnly 或检查 SELECT 前缀不足以证明只读。后端资格测试须覆盖 CTE/RETURNING、控制语句、存储函数及只读设置差异；可信插件不得经函数制造框架无法约束的外部副作用。
 
 ### 6.1 结果类型
 
@@ -284,7 +297,7 @@ DISCOVERED → PREPARING → MIGRATING → READY → onEnable → ENABLED
 
 启动控制台/管理能力与无存储依赖的插件可以继续工作；核心存储失败时数据库依赖功能不可用，普通无排位房间可按明确策略开放。插件库失败只隔离对应插件，不能删除库后空库重建。WebApplicationRuntime.start 的同步 start 假设需要接入上述准备流程，不能在里面 join 迁移 future。
 
-应用服务取得独占迁移锁并记录 schema_history；已执行版本 checksum 变化、版本缺口和自动降级均拒绝。SQLite 首期只接受经验证可事务执行的固定 SQL 子集；非事务操作如 VACUUM 不混入原子迁移。PostgreSQL 的非事务 DDL 留给后续独立可恢复协议，不能笼统承诺失败全部回滚。同一 namespace 的旧插件工作尚在运行或清理未确认时，不允许新版本迁移与启用。
+应用服务取得独占迁移锁并记录 schema_history；已执行版本 checksum 变化、版本缺口和自动降级均拒绝。SQLite 首期只接受经验证可事务执行的固定 SQL 子集；不接受以网络文件系统承载的锁；非事务操作如 VACUUM 不混入原子迁移。PostgreSQL 的非事务 DDL 留给后续独立可恢复协议，不能笼统承诺失败全部回滚。同一 namespace 的旧插件工作尚在运行或清理未确认时，不允许新版本迁移与启用。
 
 ### 7.2 SQLite 首期
 
@@ -310,13 +323,13 @@ DISCOVERED → PREPARING → MIGRATING → READY → onEnable → ENABLED
 
 D 切片需在 HostedGameRoom/核心结果观察路径将复制事实转交应用级持久日志，优先于可失效的房间插件事件。RoomEvent.MatchFinished 仍是当前房间实时事件，不能作为唯一可靠消息源。核心事实受理也有容量限制：队列/库不可用时停止接受新的排位准入并暴露 UNPERSISTED/UNAVAILABLE，不把 Accepted 或通知广播当成已经落盘。断电发生在事件观察与提交之间时，未持久事实仍可能丢失；durable start 只帮助发现未决比赛，不能凭空恢复结果。
 
-排位消费者使用应用生命周期，事务内保存处理/跳过原因、统计与 cursor；房间命令异步回复绑定原连接目标。A/B 不实现身份 provider、持久 feed、排位消费者或跨插件服务容器；应用消费者与房间命令之间的窄查询接点在 C/D/E 单独验证，不借静态全局对象跨类加载器传递资源。
+排位消费者使用应用生命周期，事务内保存处理/跳过原因、统计与 cursor；房间命令异步回复绑定原连接目标。I1–I4 不实现身份 provider、持久 feed、排位消费者或跨插件服务容器；应用消费者与房间命令之间的窄查询接点在 I5/I6/I7 单独验证，不借静态全局对象跨类加载器传递资源。
 
 ## 9. 实施门禁
 
-具体文件接点和验收反例见[新基线评估与实施计划](后台IO与数据库新基线评估设计-2026-10-26.md)。顺序为 A0（API/调度/回投）→ A1（关闭与准备状态）→ B0（SQLite事务）→ B1（故障恢复）→ C/D/E（身份/事实/胜负）；F（PostgreSQL）在 A/B 契约稳定后独立排期。A0 可以用假任务/假后端验证，但只有 A1 完成才允许在生产插件生命周期接入后台工作。
+具体文件接点和验收反例见[新基线评估与实施计划](后台IO与数据库新基线评估设计-2026-10-26.md)。顺序为 I0（API 边界）→ I1（调度/回投）→ I2（关闭与 Web 生命周期）→ I3（存储 SPI/迁移）→ I4（SQLite 与故障恢复）→ I5/I6/I7（身份/事实/胜负）；I8（PostgreSQL）在 I1–I4 契约稳定后独立排期。I0/I1 可以用假任务/假后端验证，但只有 I2 完成才允许在生产插件生命周期接入后台工作。
 
-A/B 完成仍不代表排位可靠；SQLite 和 PostgreSQL 分别运行同一业务约束集，并各自通过平台、驱动和故障测试。第一版不引入通用 ORM、跨库分布式事务、任意线程强杀、游戏命令自动重放、资产商城或默认评分算法。
+I1–I4 完成仍不代表排位可靠；SQLite 和 PostgreSQL 分别运行同一业务约束集，并各自通过平台、驱动和故障测试。第一版不引入通用 ORM、跨库分布式事务、任意线程强杀、游戏命令自动重放、资产商城或默认评分算法。
 
 ## 10. 机制依据
 
