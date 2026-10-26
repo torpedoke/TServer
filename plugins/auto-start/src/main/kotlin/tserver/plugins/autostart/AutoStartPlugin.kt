@@ -118,6 +118,7 @@ class AutoStartPlugin(private val clock: () -> Long = System::nanoTime) : Plugin
         }
         // 本名单只尝试一次；拒绝/结果不明确时不循环重发开局。
         deadline = null
+        roster = null
         suppressed = players
         val result = context.roomAutomation.requestStart(snapshot)
         if (result == RoomStartResult.ACCEPTED) {

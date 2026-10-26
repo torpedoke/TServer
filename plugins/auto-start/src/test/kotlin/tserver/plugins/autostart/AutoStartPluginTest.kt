@@ -135,6 +135,27 @@ class AutoStartPluginTest {
     }
 
     @Test
+    fun `explicit resume after each start result gives unchanged roster a fresh countdown`(@TempDir dir: Path) {
+        for (result in RoomStartResult.entries) {
+            val run = Running(dir)
+            run.context.startResult = result
+            run.observe()
+            run.now = 10_000_000_000L
+            run.observe()
+            assertEquals(1, run.context.starts)
+            run.command("on")
+            assertDoesNotThrow { run.observe() }
+            run.now = 19_999_999_999L
+            run.observe()
+            assertEquals(1, run.context.starts, "恢复后必须给出完整倒计时：$result")
+            run.now++
+            run.observe()
+            assertEquals(2, run.context.starts, "同一名单应能显式重试：$result")
+            run.plugin.onDisable()
+        }
+    }
+
+    @Test
     fun `zero countdown starts immediately and invalid config fails before registering`(@TempDir dir: Path) {
         val run = Running(dir, "enabled=true\nplayers=2\ncountdownSeconds=0\n")
         run.observe()

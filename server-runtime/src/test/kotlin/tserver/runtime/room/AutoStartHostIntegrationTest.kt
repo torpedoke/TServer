@@ -20,6 +20,31 @@ import java.nio.file.Path
 /** 实际插件 jar + 隔离类加载器 + 消息服务 + 命令权限 + 会话循环。 */
 class AutoStartHostIntegrationTest {
     @Test
+    fun `production hosted room step drives the bundled plugin`(@TempDir root: Path) {
+        val plugins = Files.createDirectories(root.resolve("plugins"))
+        val pluginJar = Path.of(AutoStartPlugin::class.java.protectionDomain.codeSource.location.toURI())
+        Files.copy(pluginJar, plugins.resolve("tserver-auto-start.jar"))
+        val data = Files.createDirectories(plugins.resolve("tserver-auto-start"))
+        Files.writeString(data.resolve("auto-start.properties"), "enabled=true\nplayers=2\ncountdownSeconds=0\n")
+        val game = FakeGame().apply {
+            players = listOf("host", "guest").mapIndexed { slot, id ->
+                PlayerView(PlayerId(id), generation, slot, true, true, slot.toLong(), ai = false, spectator = false)
+            }
+        }
+        val room = tserver.runtime.application.HostedGameRoom(GameSession(game.ports()), root, null)
+        try {
+            assertEquals(tserver.game.OperationResult.Accepted, room.open())
+            assertEquals(0, game.startCalls)
+            room.step()
+            assertEquals(1, game.startCalls)
+            assertEquals(EnginePhase.IN_MATCH, game.phase)
+        } finally {
+            room.close()
+        }
+        assertTrue(room.isCloseConfirmed())
+    }
+
+    @Test
     fun `official plugin loads starts returns and is revoked by host`(@TempDir root: Path) {
         // 直接装载实际产出的插件 jar，包括配置类和真实元数据，验证发行插件边界。
         val pluginJar = Path.of(AutoStartPlugin::class.java.protectionDomain.codeSource.location.toURI())
