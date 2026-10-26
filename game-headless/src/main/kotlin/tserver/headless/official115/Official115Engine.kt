@@ -53,6 +53,8 @@ internal interface Official115Engine : AutoCloseable {
     val lobbyOpen: Boolean get() = false
     val inMatch: Boolean get() = false
     val tick: Long? get() = null
+    /** 本机官方网络存档重载次数；只在游戏线程读取。 */
+    fun observeResyncCount(await: Boolean, observer: (Int) -> Unit) { observer(0) }
     val matchRules: tserver.game.MatchRules? get() = null
 }
 
@@ -86,6 +88,7 @@ internal class Official115EngineRuntime(
     private val publicInfoQueryEnabled: Boolean = false,
     private val customMapsDir: Path? = null,
     private val listenPort: Int = Official115ListenPorts.DEFAULT,
+    private val mods: Official115Mods? = null,
 ) : Official115Engine {
     init { Official115ListenPorts.requireValid(listenPort) }
     private var engine: Any? = null
@@ -215,6 +218,9 @@ internal class Official115EngineRuntime(
     private val reloadMapField = bindings.engineClass.getField("bH")
     private val stoppedField = bindings.engineClass.getField("aq")
     private val networkReadyField = networkType.getField("bd")
+    private val resyncCountField = networkType.getField("ar").apply {
+        require(type == Int::class.javaPrimitiveType && !Modifier.isStatic(modifiers))
+    }
     private val networkMapPathField = networkType.getField("az")
     private val startFailedMethod = networkType.getMethod("af")
     private val broadcastTeamList = networkType.getMethod("Q")
@@ -806,6 +812,18 @@ internal class Official115EngineRuntime(
     override val tick: Long?
         get() = if (inMatch) (tickField.get(engine) as Number).toLong() else null
 
+    private val resyncObservationPending = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    override fun observeResyncCount(await: Boolean, observer: (Int) -> Unit) {
+        val sample = { observer(network?.let(resyncCountField::getInt) ?: 0) }
+        if (await) withLoader { onGameThread(sample) }
+        else if (gameThread?.isAlive == true && resyncObservationPending.compareAndSet(false, true)) {
+            gameQueue().add(Runnable {
+                try { sample() } finally { resyncObservationPending.set(false) }
+            })
+        }
+    }
+
     override fun openLobby(): Boolean = withLoader {
         if (lobbyOpen) return@withLoader true
         onGameThread {
@@ -813,6 +831,7 @@ internal class Official115EngineRuntime(
             val settingsObject = requireNotNull(settings) { "官方设置对象尚未就绪" }
             // TODO(HTTP兼容): 接入官方列表/HTTPS 时补齐 Android HTTP 空桩，再验证开启路径。
             publicInfoQuery.setBoolean(null, publicInfoQueryEnabled)
+            mods?.apply(requireNotNull(engine), net)
             // 官方 b(boolean) 会无条件用 SettingsEngine.networkPort 覆盖 NetworkEngine.m，
             // 所以必须在调用前写入配置端口；无头环境写 Preferences 无效（getIntPref 走默认值）。
             settingsPortField.setInt(settingsObject, listenPort)

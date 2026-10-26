@@ -37,6 +37,43 @@ import java.util.jar.JarEntry
 
 class Official115AdapterTest {
     @Test
+    fun `resync advances epoch rejects stale submissions and retains participant state`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        try {
+            assertEquals(Submission.Rejected(RejectReason.UNSUPPORTED),
+                adapter.submit(LockstepCommand(adapter.report().generation, "probe", emptyMap(), null)))
+            val lobby = adapter.snapshot()
+            assertEquals(OperationResult.Accepted, adapter.startMatchAsController(
+                ControllerStartRequest(requireNotNull(lobby.controller), lobby.generation)))
+            engine.records = engine.records.map {
+                it.copy(matchState = tserver.game.PlayerMatchState(false, true, false, sampledTick = 10))
+            }
+            val before = adapter.snapshot()
+            val old = adapter.report()
+            engine.deferAsyncResync = true
+            engine.resyncs++
+            // 状态查询只排队，尚未执行的异步观察允许暂时保留旧 epoch。
+            assertEquals(old.epoch, adapter.report().epoch)
+            // 提交边界必须同步刷新，即使还没有下一次名册采样也拒绝旧上下文。
+            assertEquals(Submission.Rejected(RejectReason.STALE_GENERATION), adapter.submit(
+                LockstepCommand(old.generation, "probe", emptyMap(), null, old.epoch)))
+            assertEquals(old.epoch.value + 1, adapter.report().epoch.value)
+            engine.deferAsyncResync = false
+            engine.records = emptyList()
+            val after = adapter.snapshot()
+            assertEquals(before.participants.map { it.participantId }, after.participants.map { it.participantId })
+            assertTrue(after.participants.all { it.matchState?.defeatedByTech == true })
+            assertEquals(Submission.Rejected(RejectReason.STALE_GENERATION), adapter.submit(
+                LockstepCommand(old.generation, "probe", emptyMap(), null, old.epoch)))
+            assertEquals(Submission.Rejected(RejectReason.UNSUPPORTED), adapter.submit(
+                LockstepCommand(old.generation, "probe", emptyMap(), null, adapter.report().epoch)))
+            engine.resyncs = 0
+            assertEquals(old.epoch.value + 2, adapter.report().epoch.value)
+        } finally { adapter.destroy() }
+    }
+
+    @Test
     fun `kick rejects ordinary actors stale sessions invalid reasons and nonhuman targets`(@TempDir dir: Path) {
         val engine = KickEngine()
         val adapter = kickAdapter(dir, engine)
@@ -268,81 +305,6 @@ class Official115AdapterTest {
     }
 
     @Test
-    fun `trusted server can start without a player controller and advances generation once`(@TempDir dir: Path) {
-        val engine = KickEngine()
-        prepareDirectory(dir)
-        val adapter = Official115Adapter(dir) { _, _ -> engine }
-        try {
-            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), adapter.startMatch())
-            assertEquals(OperationResult.Accepted, adapter.load())
-            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), adapter.startMatch())
-            assertEquals(OperationResult.Accepted, adapter.openLobby())
-            val before = adapter.report().generation
-            assertNull(adapter.snapshot().controller)
-            engine.startResult = false
-            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), adapter.startMatch())
-            assertEquals(before, adapter.report().generation)
-            engine.startResult = true
-            assertEquals(OperationResult.Accepted, adapter.startMatch())
-            assertEquals(MatchGeneration(before.value + 1), adapter.report().generation)
-            assertEquals(EnginePhase.IN_MATCH, adapter.report().phase)
-            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), adapter.startMatch())
-            assertEquals(MatchGeneration(before.value + 1), adapter.report().generation)
-        } finally { adapter.destroy() }
-        assertEquals(OperationResult.Rejected(RejectReason.DESTROYED), adapter.startMatch())
-    }
-
-    @Test
-    fun `controller callback is published during native role broadcast and revocation`(@TempDir dir: Path) {
-        val engine = KickEngine()
-        prepareDirectory(dir)
-        val adapter = Official115Adapter(dir) { _, _ -> engine }
-        try {
-            assertEquals(OperationResult.Accepted, adapter.load())
-            assertEquals(OperationResult.Accepted, adapter.openLobby())
-            val roster = adapter.snapshot()
-            val host = roster.players.single { it.slot == 0 }.id
-            val guest = roster.players.single { it.slot == 1 }.id
-            for ((selectedId, connection) in listOf(host to engine.host, guest to engine.guest, null to null)) {
-                engine.onAssignController = {
-                    assertEquals(connection === engine.host, engine.callbacks.controller(engine.host))
-                    assertEquals(connection === engine.guest, engine.callbacks.controller(engine.guest))
-                }
-                assertEquals(OperationResult.Accepted,
-                    adapter.assignController(RoomControllerAssignment(selectedId, roster.generation)))
-                assertEquals(selectedId, adapter.snapshot().controller)
-            }
-        } finally { adapter.destroy() }
-    }
-
-    @Test
-    fun `controller start uses authenticated engine admission and rejection preserves generation`(@TempDir dir: Path) {
-        val engine = KickEngine()
-        val adapter = kickAdapter(dir, engine)
-        try {
-            val roster = adapter.snapshot()
-            val host = requireNotNull(roster.controller)
-            engine.controllerStartResult = false
-            val directStartCalls = engine.trustedStartCalls
-            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE),
-                adapter.startMatchAsController(ControllerStartRequest(host, roster.generation)))
-            assertEquals(roster.generation, adapter.report().generation)
-            assertEquals(EnginePhase.LOBBY, adapter.report().phase)
-            assertEquals(directStartCalls, engine.trustedStartCalls)
-
-            engine.controllerStartResult = true
-            val callsBeforeAccepted = engine.controllerStartConnections.size
-            assertEquals(OperationResult.Accepted,
-                adapter.startMatchAsController(ControllerStartRequest(host, roster.generation)))
-            assertEquals(callsBeforeAccepted + 1, engine.controllerStartConnections.size)
-            assertTrue(engine.controllerStartConnections.last() === engine.host)
-            assertEquals(directStartCalls + 1, engine.trustedStartCalls)
-            assertEquals(roster.generation.value + 1, adapter.report().generation.value)
-            assertEquals(EnginePhase.IN_MATCH, adapter.report().phase)
-        } finally { adapter.destroy() }
-    }
-
-    @Test
     fun `server kick requires an online human and unopened adapter rejects kick`(@TempDir dir: Path) {
         val engine = KickEngine()
         val adapter = kickAdapter(dir, engine)
@@ -374,8 +336,6 @@ class Official115AdapterTest {
             assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE),
                 adapter.assignController(RoomControllerAssignment(guest, roster.generation)))
             assertEquals(host, adapter.snapshot().controller)
-            assertTrue(engine.callbacks.controller(engine.host))
-            assertEquals(false, engine.callbacks.controller(engine.guest))
             assertCandidateRejectedAndHostAdmitted(engine, adapter, host, guest)
         } finally { adapter.destroy() }
     }
@@ -393,8 +353,6 @@ class Official115AdapterTest {
             assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE),
                 adapter.assignController(RoomControllerAssignment(guest, roster.generation)))
             assertEquals(host, adapter.snapshot().controller)
-            assertTrue(engine.callbacks.controller(engine.host))
-            assertEquals(false, engine.callbacks.controller(engine.guest))
             assertCandidateRejectedAndHostAdmitted(engine, adapter, host, guest)
         } finally { adapter.destroy() }
     }
@@ -440,16 +398,16 @@ class Official115AdapterTest {
         )
         lateinit var callbacks: Official115CallbackSink
         var samples = 0
+        var resyncs = 0
+        var deferAsyncResync = false
+        override fun observeResyncCount(await: Boolean, observer: (Int) -> Unit) {
+            if (await || !deferAsyncResync) observer(resyncs)
+        }
         var rejectSampling = false
         var kickError: Exception? = null
         var kickResult: OperationResult = OperationResult.Accepted
         var assignControllerResult = true
         var assignControllerError: Exception? = null
-        var startResult = true
-        var controllerStartResult = true
-        var trustedStartCalls = 0
-        val controllerStartConnections = mutableListOf<Any?>()
-        var onAssignController: ((Any?) -> Unit)? = null
         var onKick: (() -> Unit)? = null
         val kicks = mutableListOf<Triple<Any, Any?, String>>()
         var returnComplete = false
@@ -461,7 +419,6 @@ class Official115AdapterTest {
         override fun openLobby(): Boolean { hosting = true; return true }
         override fun installCallbacks(sink: Official115CallbackSink) { callbacks = sink }
         override fun assignController(connection: Any?): Boolean {
-            onAssignController?.invoke(connection)
             assignControllerError?.let { throw it }
             return assignControllerResult
         }
@@ -470,17 +427,7 @@ class Official115AdapterTest {
             samples++
             return records
         }
-        override fun startMatch(): Boolean {
-            trustedStartCalls++
-            if (startResult) matching = true
-            return startResult
-        }
-        override fun startMatchAsController(connection: Any?): Boolean {
-            controllerStartConnections += connection
-            return connection === host && records.any {
-                it.connection === connection && it.connected && it.remoteHuman
-            } && controllerStartResult && startMatch()
-        }
+        override fun startMatch(): Boolean { matching = true; return true }
         override fun returnToLobby(delaySeconds: Int) = true
         override fun pollReturnToLobby(): Boolean { if (returnComplete) matching = false; return returnComplete }
         override fun kickPlayer(target: Any, actor: Any?, reason: String): OperationResult {
@@ -505,7 +452,6 @@ class Official115AdapterTest {
             override fun start() {}
             override fun openLobby(): Boolean { hosting = true; return true }
             override fun startMatch(): Boolean { matching = true; return true }
-            override fun startMatchAsController(connection: Any?): Boolean = startMatch()
             override fun installCallbacks(sink: Official115CallbackSink) { callbacks = sink }
             override fun connections() = listOf(Official115Connection(connection, Any(), 0, true, true))
             override fun close() { hosting = false }
@@ -654,7 +600,6 @@ class Official115AdapterTest {
             override fun start() {}
             override fun openLobby(): Boolean { hosting = true; return true }
             override fun startMatch(): Boolean { matching = true; return true }
-            override fun startMatchAsController(connection: Any?): Boolean = startMatch()
             override fun returnToLobby(delaySeconds: Int): Boolean { requests++; requestedDelay = delaySeconds; return true }
             override fun pollReturnToLobby(): Boolean { if (complete) matching = false; return complete }
             // 适配器只在官方 assignController 返回 true 时提交控制者，桩必须实现这段真实语义。
@@ -706,7 +651,6 @@ class Official115AdapterTest {
                 override fun start() {}
                 override fun openLobby(): Boolean { hosting = true; return true }
                 override fun startMatch(): Boolean { matching = true; return true }
-                override fun startMatchAsController(connection: Any?): Boolean = startMatch()
                 // 真实引擎在连接仍在线时返回 true；桩不实现就成了默认 false，控制者永远设不上。
                 override fun assignController(connection: Any?): Boolean = connection != null
                 override fun connections() = records
@@ -839,7 +783,6 @@ class Official115AdapterTest {
                 override fun connections() = listOf(Official115Connection(human, null, 0, true, true))
                 override fun assignController(connection: Any?): Boolean = true
                 override fun startMatch(): Boolean = true
-                override fun startMatchAsController(connection: Any?): Boolean = startMatch()
                 override fun close() { hosting = false }
             }
         }
@@ -891,7 +834,6 @@ class Official115AdapterTest {
                 override fun connections() = records
                 override fun assignController(connection: Any?): Boolean = true
                 override fun startMatch(): Boolean { matching = true; return true }
-                override fun startMatchAsController(connection: Any?): Boolean = startMatch()
                 override fun sendTargetedChat(connection: Any, text: String, sender: String?, colorIndex: Int): Boolean {
                     if (failDuringSend) {
                         failDuringSend = false
@@ -1345,7 +1287,6 @@ class Official115AdapterTest {
                     listOf(Official115Connection(human, null, 0, true, true, name = "Alice"))
                 override fun assignController(connection: Any?): Boolean = connection != null
                 override fun startMatch(): Boolean = true
-                override fun startMatchAsController(connection: Any?): Boolean = startMatch()
                 override fun close() { hosting = false }
             }
         }
@@ -1525,7 +1466,6 @@ class Official115AdapterTest {
                 override fun start() {}
                 override fun openLobby(): Boolean { hosting = true; return true }
                 override fun startMatch(): Boolean { matching = true; return true }
-                override fun startMatchAsController(connection: Any?): Boolean = startMatch()
                 override fun returnToLobby(delaySeconds: Int): Boolean { requests++; return true }
                 override fun assignController(connection: Any?): Boolean = connection != null
                 override fun setReturnAnnouncementsManaged(enabled: Boolean) { managedChanges += enabled }

@@ -292,6 +292,8 @@ class GameSession(
         if (command.generation != report.generation) {
             return Submission.Rejected(RejectReason.STALE_GENERATION)
         }
+        // 尚未进入引擎的旧上下文明确拒绝；Unknown 只用于已经入队后失联的操作。
+        if (command.epoch != report.epoch) return Submission.Rejected(RejectReason.STALE_GENERATION)
         return ports.lockstep.submit(command)
     }
 

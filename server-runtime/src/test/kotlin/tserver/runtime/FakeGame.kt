@@ -29,6 +29,7 @@ import tserver.game.ControllerStartRequest
 internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, RoomControl {
     var phase: EnginePhase = EnginePhase.ABSENT
     var generation: MatchGeneration = MatchGeneration(1)
+    var epoch = tserver.game.SimulationEpoch(0)
     var lastReturnDelay: Int? = null
     var rejectOpen: Boolean = false
     var startCalls: Int = 0
@@ -84,6 +85,7 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
         sessionId = SessionId("fake"),
         generation = generation,
         tick = if (phase == EnginePhase.IN_MATCH) 4L else null,
+        epoch = epoch,
     )
 
     override fun load(): OperationResult = OperationResult.Accepted

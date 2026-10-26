@@ -55,6 +55,8 @@ class Official115Adapter internal constructor(
     private val gameDir: Path?,
     private val customMapsDir: Path? = null,
     commandPrefixes: List<String> = listOf(".", "/"),
+    private val modsDir: Path? = null,
+    private val enabledMods: Set<String> = emptySet(),
     private val createEngine: (Official115ClassLoader, Official115Bindings) -> Official115Engine,
 ) :
     //主机生命周期    // 观察匹配
@@ -63,10 +65,12 @@ class Official115Adapter internal constructor(
     LockstepSubmitter, RoomControl {
     /** @param listenPort 官方房主监听端口；TCP 与 UDP 共用，校验后才交给运行时。 */
     constructor(gameDir: Path? = null, publicInfoQueryEnabled: Boolean = false, customMapsDir: Path? = null,
-        commandPrefixes: List<String> = listOf(".", "/"), listenPort: Int = 5123) : this(
-        gameDir, customMapsDir, commandPrefixes, { loader, checked ->
+        commandPrefixes: List<String> = listOf(".", "/"), listenPort: Int = 5123,
+        modsDir: Path? = null, enabledMods: Set<String> = emptySet()) : this(
+        gameDir, customMapsDir, commandPrefixes, modsDir, enabledMods, { loader, checked ->
             Official115EngineRuntime(loader, checked, requireNotNull(gameDir).toAbsolutePath().normalize(),
-                publicInfoQueryEnabled, customMapsDir, listenPort)
+                publicInfoQueryEnabled, customMapsDir, listenPort,
+                Official115Mods(loader, checked, modsDir, enabledMods))
         }) {
         Official115ListenPorts.requireValid(listenPort)
     }
@@ -124,6 +128,9 @@ class Official115Adapter internal constructor(
     /** 官方对局内槽位固定；用于重连后恢复控制角色和回调快速准入，不用作操作目标。 */
     @Volatile private var matchControllerSlot: Int? = null
     @Volatile private var generation = MatchGeneration(0)
+    @Volatile private var epoch = tserver.game.SimulationEpoch(0)
+    private val epochLock = Any()
+    private var observedResyncCount = -1
     private var pendingStart = false
     @Volatile private var returning = false
     private var returnDelaySeconds = 0
@@ -144,7 +151,10 @@ class Official115Adapter internal constructor(
     fun ports(): GamePorts = GamePorts(this, this, this, this)
 
     // 报告
-    override fun report(): EngineReport = EngineReport(
+    override fun report(): EngineReport {
+        // 只排队刷新；普通状态查询不等待游戏线程。snapshot/submit 在边界同步采样。
+        observeSimulationEpoch(await = false)
+        return EngineReport(
         phase = when {
             destroyed -> EnginePhase.DESTROYED
             returning -> EnginePhase.IN_MATCH
@@ -156,7 +166,9 @@ class Official115Adapter internal constructor(
         sessionId = sessionId,
         generation = generation,
         tick = engine?.tick,
-    )
+        epoch = epoch,
+        )
+    }
 
     /**
      * 校验资源与入口，在专用初始化线程准备环境、创建引擎并启动游戏线程。
@@ -337,6 +349,7 @@ class Official115Adapter internal constructor(
             })
             engineDir = dir
             ready = true
+            observeSimulationEpoch()
             OperationResult.Accepted
         } catch (error: Throwable) {
             // 中断状态待清理完成后恢复，避免 awaitTermination 立刻中断。
@@ -379,16 +392,8 @@ class Official115Adapter internal constructor(
         }
     }
 
-    /** 可信服务端入口；玩家必须使用带身份与代次的 startMatchAsController。 */
-    @Synchronized
-    override fun startMatch(): OperationResult {
-        if (destroyed) return OperationResult.Rejected(RejectReason.DESTROYED)
-        if (report().phase != EnginePhase.LOBBY) return OperationResult.Rejected(RejectReason.INVALID_STATE)
-        val controllerSlot = synchronized(identities) {
-            identities[controllerConnection]?.takeIf { it.connected && it.remoteHuman && !it.ai }?.slot
-        }
-        return beginMatch(controllerSlot)
-    }
+    /** 本切片不开局。 */
+    override fun startMatch(): OperationResult = unavailable()
 
     /**
      * 控制本适配器调用官方 {@code d(float)} 时是否隐藏那一条英文返厅倒计时通知。
@@ -490,6 +495,7 @@ class Official115Adapter internal constructor(
 
     /** 引擎未加载，玩家列表为空。名册字段只在游戏线程采样后映射，不在这里再反射。 */
     override fun snapshot(): MatchSnapshot {
+        observeSimulationEpoch()
         val report = report()
         // 未就绪或已销毁时不向引擎要连接：那会走游戏线程队列并超时。
         val records = if (ready && !destroyed) engine?.connections().orEmpty() else emptyList()
@@ -567,6 +573,20 @@ class Official115Adapter internal constructor(
         )
     }
 
+    private fun observeSimulationEpoch(await: Boolean = true) {
+        if (!ready || destroyed) return
+        engine?.observeResyncCount(await) { current ->
+            synchronized(epochLock) {
+                if (observedResyncCount >= 0 && current != observedResyncCount) {
+                    // 官方换房可把计数归零；epoch 自身始终单调，不能复用旧引用。
+                    epoch = tserver.game.SimulationEpoch(epoch.value +
+                        if (current > observedResyncCount) (current - observedResyncCount).toLong() else 1L)
+                }
+                observedResyncCount = current
+            }
+        }
+    }
+
     /** Snapshot only real connected remote humans in a ready lobby or active match. */
     override fun messageSnapshot(): MessageRoomSnapshot? {
         if (destroyed || !ready) return null
@@ -613,7 +633,17 @@ class Official115Adapter internal constructor(
         else ChatSendResult.Rejected(ChatSendFailure.STALE_TARGET)
     }
 
-    override fun submit(command: LockstepCommand): Submission = Submission.Rejected(reason())
+    override fun submit(command: LockstepCommand): Submission {
+        val lifecycleReason = reason()
+        if (lifecycleReason != RejectReason.UNSUPPORTED || !ready || destroyed || engine?.inMatch != true) {
+            return Submission.Rejected(lifecycleReason)
+        }
+        observeSimulationEpoch()
+        if (command.generation != generation || command.epoch != epoch) {
+            return Submission.Rejected(RejectReason.STALE_GENERATION)
+        }
+        return Submission.Rejected(RejectReason.UNSUPPORTED)
+    }
 
     override fun drainTextCommands(): List<tserver.game.PlayerTextCommand> =
         ArrayList<tserver.game.PlayerTextCommand>().also { textCommands.drainTo(it) }
@@ -683,23 +713,16 @@ class Official115Adapter internal constructor(
         val connection = assignment.player?.let { id -> synchronized(identities) { identities.entries.firstOrNull { it.value.id == id }?.key } }
         if (assignment.player != null && connection == null) return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
         val runtime = engine ?: return OperationResult.Rejected(RejectReason.INVALID_STATE)
-        // runtime.assignController 会同步广播 SERVER_INFO，其间回调必须看到候选连接。
-        // runtime 仍会独立校验 assignedController + 在线状态；观察快照只在成功后提交。
-        val previousConnection = controllerConnection
-        controllerConnection = connection
         val assigned = try {
             runtime.assignController(connection)
         } catch (error: Exception) {
-            controllerConnection = previousConnection
             if (error is InterruptedException) Thread.currentThread().interrupt()
             LOG.warning("官方控制角色分配失败：${error.javaClass.name}")
             return OperationResult.Rejected(RejectReason.INVALID_STATE)
         }
-        if (!assigned) {
-            controllerConnection = previousConnection
-            return OperationResult.Rejected(RejectReason.INVALID_STATE)
-        }
+        if (!assigned) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         controller = assignment.player
+        controllerConnection = connection
         return OperationResult.Accepted
     }
 
@@ -717,17 +740,7 @@ class Official115Adapter internal constructor(
         }
         val controllerSlot = synchronized(identities) { identities[controllerConnection]?.slot }
             ?: return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
-        return beginMatch(controllerSlot, asController = true)
-    }
-
-    /** 两种入口共用代次推进和上局身份清理，不将请求受理当作地图加载完成。 */
-    private fun beginMatch(controllerSlot: Int?, asController: Boolean = false): OperationResult {
-        if (pendingStart || returning) return OperationResult.Rejected(RejectReason.INVALID_STATE)
-        val connection = if (asController) controllerConnection else null
-        val runtime = engine ?: return OperationResult.Rejected(RejectReason.INVALID_STATE)
-        // 控制台无需玩家房主；玩家入口仍须由官方游戏线程复查当前连接和在线身份。
-        val accepted = if (asController) runtime.startMatchAsController(connection) else runtime.startMatch()
-        if (!accepted) return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        if (engine?.startMatch() != true) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         matchControllerSlot = controllerSlot
         // 新对局即新代次：旧代次的玩家身份与未完成请求立即失效，不重放到新对局。
         synchronized(matchParticipants) { matchParticipants.clear() }

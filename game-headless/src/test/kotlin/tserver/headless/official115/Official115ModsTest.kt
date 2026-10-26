@@ -1,0 +1,209 @@
+package tserver.headless.official115
+
+import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Assumptions.assumeTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.nio.file.Files
+import java.nio.file.Path
+import java.io.IOException
+import java.nio.file.NoSuchFileException
+
+class Official115ModsTest {
+    @Test
+    fun `missing later source leaves no copies and retry succeeds in same home`(@TempDir dir: Path) {
+        val home = home(dir)
+        val root = Files.createDirectory(dir.resolve("mods"))
+        Files.createDirectory(root.resolve("alpha"))
+        Files.writeString(root.resolve("alpha/mod-info.txt"), "alpha")
+        assertThrows(NoSuchFileException::class.java) {
+            Official115ModFiles.install(root, setOf("alpha", "beta"), home)
+        }
+        assertEquals(emptyList<String>(), enabledNames(home))
+        Files.createDirectory(root.resolve("beta"))
+        Files.writeString(root.resolve("beta/mod-info.txt"), "beta")
+        assertEquals(listOf("alpha", "beta"),
+            Official115ModFiles.install(root, setOf("alpha", "beta"), home).map { it.id })
+        assertEquals(listOf("alpha", "beta"), enabledNames(home))
+        assertNoStaging(home)
+    }
+
+    @Test
+    fun `failed later publish rolls back only transaction directories and permits retry`(@TempDir dir: Path) {
+        val home = home(dir)
+        val root = Files.createDirectory(dir.resolve("mods"))
+        for (id in listOf("alpha", "beta")) {
+            Files.createDirectory(root.resolve(id))
+            Files.writeString(root.resolve("$id/mod-info.txt"), id)
+        }
+        val sentinel = home.resolve("assets/builtin_mods_enabled/mods_here_will_be_enabled_by_default.txt")
+        Files.writeString(sentinel, "preserve")
+        assertThrows(IOException::class.java) {
+            Official115ModFiles.install(root, setOf("alpha", "beta"), home) { source, target ->
+                if (target.fileName.toString() == "beta") throw IOException("simulated second move failure")
+                Files.move(source, target)
+            }
+        }
+        assertEquals(listOf(sentinel.fileName.toString()), enabledNames(home))
+        assertEquals("preserve", Files.readString(sentinel))
+        assertNoStaging(home)
+        assertEquals(2, Official115ModFiles.install(root, setOf("alpha", "beta"), home).size)
+    }
+
+    @Test
+    fun `failed first publish cleans staging and preserves unrelated directories`(@TempDir dir: Path) {
+        val home = home(dir)
+        val root = Files.createDirectory(dir.resolve("mods"))
+        Files.createDirectory(root.resolve("alpha"))
+        Files.writeString(root.resolve("alpha/mod-info.txt"), "alpha")
+        val unknown = home.resolve("unrelated")
+        Files.createDirectory(unknown)
+        Files.writeString(unknown.resolve("keep"), "keep")
+        assertThrows(IOException::class.java) {
+            Official115ModFiles.install(root, setOf("alpha"), home) { _, _ -> throw IOException("publish interrupted") }
+        }
+        assertEquals(emptyList<String>(), enabledNames(home))
+        assertEquals("keep", Files.readString(unknown.resolve("keep")))
+        assertNoStaging(home)
+        assertEquals(1, Official115ModFiles.install(root, setOf("alpha"), home).size)
+    }
+
+    @Test
+    fun `copy interruption and source changes clean staging before any publish`(@TempDir dir: Path) {
+        val home = home(dir)
+        val root = Files.createDirectory(dir.resolve("mods"))
+        Files.createDirectory(root.resolve("alpha"))
+        Files.writeString(root.resolve("alpha/mod-info.txt"), "alpha")
+        assertThrows(IOException::class.java) {
+            Official115ModFiles.install(root, setOf("alpha"), home,
+                copyFile = { _, _ -> throw IOException("copy interrupted") })
+        }
+        assertEquals(emptyList<String>(), enabledNames(home))
+        assertNoStaging(home)
+        assertThrows(IllegalArgumentException::class.java) {
+            Official115ModFiles.install(root, setOf("alpha"), home, copyFile = { source, target ->
+                Files.copy(source, target)
+                Files.writeString(source, "changed during copy")
+            })
+        }
+        assertEquals(emptyList<String>(), enabledNames(home))
+        assertNoStaging(home)
+        assertEquals(1, Official115ModFiles.install(root, setOf("alpha"), home).size)
+    }
+
+    @Test
+    fun `official source may resolve inside a validated wrapper directory`(@TempDir dir: Path) {
+        val home = home(dir)
+        val root = Files.createDirectory(dir.resolve("mods"))
+        Files.createDirectories(root.resolve("alpha/package"))
+        Files.writeString(root.resolve("alpha/package/mod-info.txt"), "alpha")
+        val mod = Official115ModFiles.install(root, setOf("alpha"), home).single()
+        Official115ModFiles.verifyLoadedSource(home, mod, home.resolve("assets/builtin_mods_enabled/alpha/package"))
+    }
+
+    @Test
+    fun `same id from builtin or other roots cannot attest the installed digest`(@TempDir dir: Path) {
+        val home = home(dir)
+        val root = Files.createDirectory(dir.resolve("mods"))
+        Files.createDirectory(root.resolve("mega_builders"))
+        Files.writeString(root.resolve("mega_builders/mod-info.txt"), "fixture")
+        val mod = Official115ModFiles.install(root, setOf("mega_builders"), home).single()
+        val expected = home.resolve("assets/builtin_mods_enabled/mega_builders")
+        Official115ModFiles.verifyLoadedSource(home, mod, expected)
+        for (foreign in listOf(home.resolve("assets/builtin_mods/mega_builders"),
+            home.resolve("mods/units/mega_builders"), root.resolve("mega_builders"),
+            home.resolve("assets/builtin_mods_enabled/mega_builders-other"))) {
+            Files.createDirectories(foreign)
+            Files.writeString(foreign.resolve("mod-info.txt"), "fixture")
+            assertThrows(IllegalArgumentException::class.java) { Official115ModFiles.verifyLoadedSource(home, mod, foreign) }
+        }
+        Files.writeString(expected.resolve("mod-info.txt"), "modified")
+        assertThrows(IllegalArgumentException::class.java) { Official115ModFiles.verifyLoadedSource(home, mod, expected) }
+    }
+
+    private fun enabledNames(home: Path): List<String> = Files.list(home.resolve("assets/builtin_mods_enabled"))
+        .use { paths -> paths.map { it.fileName.toString() }.sorted().toList() }
+
+    private fun assertNoStaging(home: Path) {
+        assertTrue(Files.list(home).use { paths -> paths.noneMatch { it.fileName.toString().startsWith("tserver-mod-staging-") } })
+    }
+
+    @Test
+    fun `rejects source nested and destination junctions before copying`(@TempDir dir: Path) {
+        assumeTrue(System.getProperty("os.name").startsWith("Windows"))
+        val home = home(dir)
+        val root = Files.createDirectory(dir.resolve("mods"))
+        val outside = Files.createDirectory(dir.resolve("outside"))
+        Files.writeString(outside.resolve("mod-info.txt"), "external")
+        fun junction(link: Path) {
+            val process = ProcessBuilder("cmd.exe", "/c", "mklink", "/J", link.toString(), outside.toString())
+                .redirectErrorStream(true).start()
+            val output = process.inputStream.readAllBytes()
+            check(process.waitFor() == 0) { String(output) }
+        }
+        val sourceLink = root.resolve("alpha")
+        junction(sourceLink)
+        try {
+            assertThrows(IllegalArgumentException::class.java) { Official115ModFiles.install(root, setOf("alpha"), home) }
+        } finally { Files.delete(sourceLink) }
+        val source = Files.createDirectory(sourceLink)
+        val nested = source.resolve("nested")
+        junction(nested)
+        try {
+            assertThrows(IllegalArgumentException::class.java) { Official115ModFiles.install(root, setOf("alpha"), home) }
+        } finally { Files.delete(nested) }
+        val destination = home.resolve("assets/builtin_mods_enabled/alpha")
+        junction(destination)
+        try {
+            assertThrows(IllegalArgumentException::class.java) { Official115ModFiles.install(root, setOf("alpha"), home) }
+        } finally { Files.delete(destination) }
+        assertEquals("external", Files.readString(outside.resolve("mod-info.txt")))
+    }
+
+    private fun home(dir: Path): Path = Files.createDirectory(dir.resolve("home")).also {
+        Files.createDirectories(it.resolve("assets/builtin_mods_enabled"))
+    }
+
+    @Test
+    fun `default is disabled and explicit ids copy only matching directory with digest`(@TempDir dir: Path) {
+        val home = home(dir)
+        val root = Files.createDirectory(dir.resolve("mods"))
+        Files.createDirectory(root.resolve("alpha"))
+        Files.createDirectory(root.resolve("unselected"))
+        Files.writeString(root.resolve("alpha/mod-info.txt"), "测试")
+        assertTrue(Official115ModFiles.install(null, emptySet(), home).isEmpty())
+        val installed = Official115ModFiles.install(root, setOf("alpha"), home).single()
+        assertEquals("alpha", installed.id)
+        assertEquals(Official115ModFiles.treeDigest(root.resolve("alpha")), installed.contentDigest)
+        assertEquals(installed.contentDigest, Official115ModFiles.treeDigest(home.resolve("assets/builtin_mods_enabled/alpha")))
+        assertFalse(Files.exists(home.resolve("assets/builtin_mods_enabled/unselected")))
+        assertEquals(listOf(installed), Official115ModFiles.install(root, setOf("alpha"), home))
+        Files.writeString(root.resolve("alpha/mod-info.txt"), "changed")
+        assertNotEquals(installed.contentDigest, Official115ModFiles.treeDigest(root.resolve("alpha")))
+        assertThrows(IllegalArgumentException::class.java) { Official115ModFiles.install(root, setOf("alpha"), home) }
+    }
+
+    @Test
+    fun `explicit mods require root and reject traversal and existing copies`(@TempDir dir: Path) {
+        val home = home(dir)
+        assertThrows(IllegalArgumentException::class.java) { Official115ModFiles.install(null, setOf("alpha"), home) }
+        assertThrows(IllegalArgumentException::class.java) { Official115ModFiles.install(dir, setOf("../alpha"), home) }
+        Files.createDirectory(home.resolve("assets/builtin_mods_enabled/old"))
+        assertThrows(IllegalArgumentException::class.java) { Official115ModFiles.install(dir, emptySet(), home) }
+        assertTrue(Files.isDirectory(home.resolve("assets/builtin_mods_enabled/old")))
+    }
+
+    @Test
+    fun `digest covers paths empty directories and bytes`(@TempDir dir: Path) {
+        val a = Files.createDirectory(dir.resolve("a"))
+        val b = Files.createDirectory(dir.resolve("b"))
+        Files.write(a.resolve("one"), byteArrayOf(0, 1, 2))
+        Files.write(b.resolve("one"), byteArrayOf(0, 1, 2))
+        assertEquals(Official115ModFiles.treeDigest(a), Official115ModFiles.treeDigest(b))
+        Files.createDirectory(b.resolve("empty"))
+        assertNotEquals(Official115ModFiles.treeDigest(a), Official115ModFiles.treeDigest(b))
+        Files.delete(b.resolve("empty"))
+        Files.move(b.resolve("one"), b.resolve("two"))
+        assertNotEquals(Official115ModFiles.treeDigest(a), Official115ModFiles.treeDigest(b))
+    }
+}

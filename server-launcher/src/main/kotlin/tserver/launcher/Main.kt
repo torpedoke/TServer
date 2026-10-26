@@ -70,7 +70,8 @@ private fun runServer(): Int {
     }
     val host = RoomHost {
         HostedGameRoom(Official115Adapter(EngineDirectory.resolve(), publicInfoQueryEnabled,
-            serverDir?.resolve("maps"), commandPrefixes, listenPort = configuration.listenPort),
+            serverDir?.resolve("maps"), commandPrefixes, listenPort = configuration.listenPort,
+            modsDir = serverDir?.resolve("mods"), enabledMods = configuration.enabledMods),
             configuration, serverDir, catalog) { controls.install(it.registry) }
     }
     val hostId = java.util.UUID.randomUUID().toString()
@@ -228,8 +229,7 @@ private class HostedGameRoom(
     private val applicationCatalog: PluginCatalog?,
     private val configureCommands: (tserver.runtime.command.SessionCommands) -> Unit,
 ) : ApplicationHostedRoom {
-    val session = GameSession(adapter.ports(), hostPolicy = configuration.hostPolicy.createPolicy(),
-        outcomePolicy = tserver.runtime.MatchOutcomePolicy.STANDARD_ELIMINATION,
+    val session = GameSession(adapter.ports(), outcomePolicy = tserver.runtime.MatchOutcomePolicy.STANDARD_ELIMINATION,
         allowControllerReturn = configuration.allowControllerReturn)
     private val cleanup = mutableListOf<AutoCloseable>()
     private lateinit var messages: SessionMessages

@@ -7,30 +7,8 @@ import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
-import tserver.runtime.RoomHostPolicyMode
 
 class ServerConfigurationTest {
-    @Test
-    fun `host policy defaults to first player and none can be selected`(@TempDir root: Path) {
-        assertEquals(RoomHostPolicyMode.FIRST_PLAYER, ServerConfiguration.load(null).hostPolicy)
-        assertEquals(RoomHostPolicyMode.FIRST_PLAYER, ServerConfiguration.load(root).hostPolicy)
-        assertTrue(Files.readString(root.resolve("config/server.properties")).contains("room.host_policy=first_player"))
-        write(root, "server.port=5123\n")
-        assertEquals(RoomHostPolicyMode.FIRST_PLAYER, ServerConfiguration.load(root).hostPolicy)
-        write(root, "room.host_policy=none\n")
-        assertEquals(RoomHostPolicyMode.NONE, ServerConfiguration.load(root).hostPolicy)
-        write(root, "room.host_policy= first_player \n")
-        assertEquals(RoomHostPolicyMode.FIRST_PLAYER, ServerConfiguration.load(root).hostPolicy)
-    }
-
-    @Test
-    fun `invalid and todo host policies fail explicitly`(@TempDir root: Path) {
-        for (value in listOf("", "random", "FIRST_PLAYER", "specified_uid")) {
-            write(root, "room.host_policy=$value\n")
-            assertThrows(IllegalArgumentException::class.java) { ServerConfiguration.load(root) }
-        }
-    }
-
     @Test
     fun `missing root keeps the official default port`() {
         val configuration = ServerConfiguration.load(null)
@@ -77,6 +55,18 @@ class ServerConfigurationTest {
             write(root, "server.port=$value\n")
             assertThrows(IllegalArgumentException::class.java) { ServerConfiguration.load(root) }
         }
+    }
+
+    @Test
+    fun `mods are disabled by default and explicit ids are parsed strictly`(@TempDir root: Path) {
+        write(root, "server.port=5123\n")
+        assertEquals(emptySet<String>(), ServerConfiguration.load(root).enabledMods)
+
+        write(root, "mods.enabled=alpha, beta-2,alpha\n")
+        assertEquals(setOf("alpha", "beta-2"), ServerConfiguration.load(root).enabledMods)
+
+        write(root, "mods.enabled=../alpha\n")
+        assertThrows(IllegalArgumentException::class.java) { ServerConfiguration.load(root) }
     }
 
     @Test
