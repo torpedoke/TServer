@@ -1,6 +1,8 @@
 package tserver.api
 
 import tserver.api.gameplay.PluginGameplay
+import tserver.api.io.PluginIo
+import tserver.api.storage.PluginStorage
 import java.nio.file.Path
 import java.util.logging.Logger
 
@@ -24,6 +26,12 @@ interface PluginContext {
      * submit 返回 NOT_AUTHORIZED。
      */
     val gameplay: PluginGameplay get() = PluginGameplay.Unsupported
+
+    /** 宿主未装配后台 IO 时返回 Unsupported；接口存在不代表任务能力已启用。 */
+    val io: PluginIo get() = PluginIo.Unsupported
+
+    /** 宿主未装配存储后端时返回 Unsupported。 */
+    val storage: PluginStorage get() = PluginStorage.Unsupported
 }
 
 fun interface Registration : AutoCloseable { override fun close() }

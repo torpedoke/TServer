@@ -17,6 +17,8 @@ data class PluginDescriptor(
     val lifecycle: PluginLifecycle,
     val messageAccess: MessageGrants,
     val serverAccess: Set<String>,
+    /** 插件声明的宿主 API 版本；1 为旧契约，2 起可使用 IO/storage 默认能力。 */
+    val apiVersion: Int = 1,
 )
 
 /** 只读取当前插件 jar 中的精确条目；实现必须先限长再读取，不借用父加载器资源。 */

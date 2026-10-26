@@ -14,7 +14,7 @@ import java.util.logging.Logger
  * 一次插件目录扫描的不可变结果，由房间宿主与应用宿主共享，避免同一目录被扫描出两套结论。
  *
  * - 每个 jar 的 `lifecycle` 缺省为 `room`，新增 `application`；其他值拒绝整个插件；
- * - `api-version` 仍只接受 `1`，其余元数据校验与旧 [PluginHost] 一致；
+ * - `api-version` 接受 1..2：旧插件 JAR 继续加载，要求更高版本的插件在加载前拒绝；
  * - 全目录按 ID 去重：同一 ID 出现在多个 jar（包括 room/application 交叉）时全部拒绝，
  *   不允许同一插件分别进入两个宿主；
  * - `server-access` 只记录插件请求的宿主能力（`server.read`、`room.manage`），未知项拒绝；
@@ -98,7 +98,8 @@ internal object PluginDescriptorReader {
         fun value(key: String) = requireNotNull(properties.getProperty(key)?.trim()?.takeIf { it.isNotEmpty() }) {
             "缺少 $key"
         }
-        require(value("api-version") == "1") { "不支持的插件 API 版本" }
+        val apiVersion = value("api-version").toIntOrNull()
+        require(apiVersion != null && apiVersion in SUPPORTED_API_VERSIONS) { "不支持的插件 API 版本" }
         val id = value("id")
         require(id.matches(ID_PATTERN)) { "插件 ID 无效" }
         val main = value("main")
@@ -129,6 +130,7 @@ internal object PluginDescriptorReader {
             lifecycle = lifecycle,
             messageAccess = messageAccess,
             serverAccess = serverAccess,
+            apiVersion = apiVersion,
         )
     }
 
@@ -144,6 +146,8 @@ internal object PluginDescriptorReader {
         }
         return Collections.unmodifiableSet(granted)
     }
+
+    private val SUPPORTED_API_VERSIONS = 1..2
 }
 
 /**

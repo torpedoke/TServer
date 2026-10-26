@@ -96,6 +96,15 @@ class PluginCatalogTest {
     }
 
     @Test
+    fun `current API version is accepted and exposes the declared version`() {
+        PluginTestJars.write(root.resolve("v1"), id = "old-api", main = FixturePlugin::class.java, api = "1")
+        PluginTestJars.write(root.resolve("v2"), id = "new-api", main = FixturePlugin::class.java, api = "2")
+
+        assertEquals(1, PluginCatalog.scan(root.resolve("v1")).descriptors.single().apiVersion)
+        assertEquals(2, PluginCatalog.scan(root.resolve("v2")).descriptors.single().apiVersion)
+    }
+
+    @Test
     fun `jars packaging host classes are rejected`() {
         PluginTestJars.write(
             root.resolve("runtime"), id = "smuggler", main = FixturePlugin::class.java,

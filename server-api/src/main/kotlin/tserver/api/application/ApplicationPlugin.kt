@@ -1,6 +1,8 @@
 package tserver.api.application
 
 import tserver.api.Registration
+import tserver.api.io.PluginIo
+import tserver.api.storage.PluginStorage
 import tserver.api.web.PluginWeb
 import java.nio.file.Path
 import java.util.logging.Logger
@@ -22,6 +24,8 @@ interface ApplicationPluginContext {
     val web: PluginWeb
     val server: ServerView
     val resources: PluginResources
+    val io: PluginIo get() = PluginIo.Unsupported
+    val storage: PluginStorage get() = PluginStorage.Unsupported
 }
 
 /**
