@@ -12,13 +12,41 @@ class ApplicationCycleTest {
             updateScope = { stages += "scope" }, drainOperations = { stages += "operations" },
             acceptInput = { stages += "input" }, drainControls = { stages += "controls" },
             stepRoom = { stages += "room" }, publish = { stages += "publish" },
+            advanceRuntimeLifecycle = { stages += "lifecycle" },
+            drainIoCallbacks = { stages += "io" },
         )
         cycle.step()
-        assertEquals(listOf("scope", "operations", "scope", "input", "controls", "scope", "room", "publish"), stages)
+        assertEquals(
+            listOf(
+                "scope",
+                "lifecycle",
+                "operations",
+                "scope",
+                "input",
+                "controls",
+                "scope",
+                "io",
+                "room",
+                "publish",
+            ),
+            stages,
+        )
         val failure = AtomicReference<Throwable>()
         Thread { try { cycle.step() } catch (error: Throwable) { failure.set(error) } }.apply { start(); join(2000) }
         assertTrue(failure.get() is IllegalStateException)
-        assertEquals(8, stages.size)
+        assertEquals(10, stages.size)
+    }
+
+    @Test
+    fun `io hooks are optional so hosts without a runtime keep the previous order`() {
+        val stages = mutableListOf<String>()
+        val cycle = ApplicationCycle(
+            updateScope = { stages += "scope" }, drainOperations = { stages += "operations" },
+            acceptInput = { stages += "input" }, drainControls = { stages += "controls" },
+            stepRoom = { stages += "room" }, publish = { stages += "publish" },
+        )
+        cycle.step()
+        assertEquals(listOf("scope", "operations", "scope", "input", "controls", "scope", "room", "publish"), stages)
     }
 
     @Test

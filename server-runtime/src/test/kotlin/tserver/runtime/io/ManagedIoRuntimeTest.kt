@@ -445,6 +445,51 @@ class ManagedIoRuntimeTest {
         maxResultBytes: Int = 4096,
     ) = IoOptions(label, timeoutMillis, maxResultBytes)
 
+    @Test
+    fun `fatal worker error settles the task and keeps the pool alive`() {
+        val runtime = ManagedIoRuntime(IoRuntimeConfig(workerCount = 1))
+        runtime.use {
+            val owner = it.owner("plugin-a") { true }
+            val delivered = CopyOnWriteArrayList<IoResult>()
+            owner.submit(options("fatal"), collectingSink(targetOf(owner.callbacks), delivered)) {
+                throw OutOfMemoryError("fake")
+            }
+
+            drainUntil(it) { delivered.size >= 1 }
+            val failed = assertInstanceOf(IoResult.Failed::class.java, delivered.single())
+            assertEquals(IoFailure.INTERNAL, failed.reason)
+            assertEquals(0, it.stats().running)
+            assertEquals(0, it.stats().callbackSlots)
+
+            val after = CopyOnWriteArrayList<IoResult>()
+            owner.submit(options("after"), collectingSink(targetOf(owner.callbacks), after)) {
+                IoValue.Text("ok")
+            }
+            drainUntil(it) { after.size >= 1 }
+            assertEquals(IoResult.Completed(IoValue.Text("ok")), after.single())
+        }
+    }
+
+    @Test
+    fun `close releases queued callback slots without invoking handlers`() {
+        val runtime = ManagedIoRuntime(IoRuntimeConfig(workerCount = 1))
+        runtime.use {
+            val owner = it.owner("plugin-a") { true }
+            val handled = CopyOnWriteArrayList<IoValue>()
+            assertInstanceOf(
+                CallbackSubmission.Queued::class.java,
+                owner.post(targetOf(owner.callbacks), IoValue.Int64(1)) { handled += it },
+            )
+
+            assertEquals(IoRuntimeState.CLOSED, it.beginClose(deadlineMillis = 5_000))
+            assertEquals(0, it.stats().callbackSlots)
+            assertEquals(0L, it.stats().reservedBytes)
+            assertEquals(1L, it.stats().droppedCallbacks)
+            assertEquals(0, it.drainCallbacks())
+            assertTrue(handled.isEmpty())
+        }
+    }
+
     private fun targetOf(targets: CallbackTargets): CallbackTarget =
         assertInstanceOf(CallbackTargetResult.Captured::class.java, targets.application()).target
 

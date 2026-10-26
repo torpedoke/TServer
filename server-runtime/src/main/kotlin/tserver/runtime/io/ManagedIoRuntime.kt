@@ -275,23 +275,23 @@ class ManagedIoRuntime(
         handler: HostCallback<IoValue>,
     ): CallbackSubmission {
         val managed = target as? ManagedTarget
-            ?: return CallbackSubmission.Rejected(IoFailure.STALE_TARGET)
-        if (managed.owner !== owner) return CallbackSubmission.Rejected(IoFailure.STALE_TARGET)
+            ?: return rejectCallback(IoFailure.STALE_TARGET)
+        if (managed.owner !== owner) return rejectCallback(IoFailure.STALE_TARGET)
         val bytes = when (val validation = IoValue.validate(value)) {
             is IoValueValidation.Valid -> validation.encodedBytes.toLong()
-            is IoValueValidation.Rejected -> return CallbackSubmission.Rejected(validation.reason)
+            is IoValueValidation.Rejected -> return rejectCallback(validation.reason)
         }
-        if (!owner.isActive()) return CallbackSubmission.Rejected(IoFailure.OWNER_CLOSED)
+        if (!owner.isActive()) return rejectCallback(IoFailure.OWNER_CLOSED)
         val callbackId = "cb-" + ids.incrementAndGet()
         lock.withLock {
             when {
-                !accepting -> return CallbackSubmission.Rejected(IoFailure.SERVICE_CLOSED)
-                owner.revoked || !managed.valid -> return CallbackSubmission.Rejected(IoFailure.OWNER_CLOSED)
+                !accepting -> return rejectCallback(IoFailure.SERVICE_CLOSED)
+                owner.revoked || !managed.valid -> return rejectCallback(IoFailure.OWNER_CLOSED)
                 owner.callbackSlots >= config.maxCallbacksPerOwner ||
-                    callbackSlots >= config.maxCallbacks -> return CallbackSubmission.Rejected(IoFailure.QUEUE_FULL)
+                    callbackSlots >= config.maxCallbacks -> return rejectCallback(IoFailure.QUEUE_FULL)
                 owner.reservedBytes + bytes > config.maxReservedBytesPerOwner ||
                     reservedBytes + bytes > config.maxReservedBytes ->
-                    return CallbackSubmission.Rejected(IoFailure.RESULT_BUDGET_EXCEEDED)
+                    return rejectCallback(IoFailure.RESULT_BUDGET_EXCEEDED)
                 else -> {
                     reserveCallbackSlotLocked(owner, bytes)
                     enqueueCallbackLocked(
@@ -307,6 +307,11 @@ class ManagedIoRuntime(
     private fun reject(reason: IoFailure): IoSubmission = lock.withLock {
         rejectedCount++
         IoSubmission.Rejected(reason)
+    }
+
+    private fun rejectCallback(reason: IoFailure): CallbackSubmission = lock.withLock {
+        rejectedCount++
+        CallbackSubmission.Rejected(reason)
     }
 
     private fun reserveCallbackSlotLocked(owner: OwnerState, bytes: Long) {
@@ -400,10 +405,10 @@ class ManagedIoRuntime(
                 IoResult.Failed(IoFailure.INTERRUPTED, task.id)
             } catch (error: VirtualMachineError) {
                 abortTask(task, error)
-                return
+                continue
             } catch (error: ThreadDeath) {
                 abortTask(task, error)
-                return
+                continue
             } catch (error: Throwable) {
                 logger.log(Level.WARNING, "IO 任务失败：${task.label}", error)
                 IoResult.Failed(IoFailure.EXECUTION_FAILED, task.id)
@@ -550,6 +555,19 @@ class ManagedIoRuntime(
             cancelledCount++
             publishTaskLocked(task, IoResult.CancelledBeforeStart)
         }
+        // 已就绪但还没执行的回投不再调用插件 handler，直接结算，避免关闭期限被回投槽拖住。
+        while (owner.callbacks.isNotEmpty()) {
+            val entry = owner.callbacks.removeFirst()
+            releaseCallbackSlotLocked(owner, entry.bytes)
+            entry.task?.let { task ->
+                task.delivery = TaskDeliveryState.DROPPED
+                task.result = null
+                owner.tasks.remove(task.id)
+            }
+            droppedCallbackCount++
+        }
+        callbackOwners.remove(owner)
+        owner.served = 0
     }
 
     private fun closeStateLocked(): IoRuntimeState {
