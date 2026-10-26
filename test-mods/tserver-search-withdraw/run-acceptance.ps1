@@ -19,6 +19,8 @@ param(
     [string]$Token = 'acceptance-token-0123456789abcdef',
     [string]$Username = 'acceptance',
     [string]$Password = 'acceptance-password-123',
+    [switch]$InstallClientMods,
+    [string[]]$ClientModsRoots = @('D:\Rusted Warfare\mods\units', 'D:\RWJS\mods\units'),
     [switch]$Stop
 )
 $ErrorActionPreference = 'Stop'
@@ -49,11 +51,36 @@ function Stop-Acceptance {
         }
         Remove-Item -LiteralPath $pidFile -Force -ErrorAction SilentlyContinue
     }
+    # .bat 只是壳，真正监听的是子 java；壳先退出时用端口反查兜底。
+    Start-Sleep -Seconds 2
+    foreach ($port in @($GamePort, $WebPort)) {
+        $owner = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if ($owner) {
+            Write-Host "端口 $port 仍被 pid=$($owner.OwningProcess) 占用，强制结束"
+            Stop-Process -Id $owner.OwningProcess -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 if ($Stop) {
     Stop-Acceptance
     return
+}
+
+if ($InstallClientMods) {
+    foreach ($root in $ClientModsRoots) {
+        if (!(Test-Path -LiteralPath $root -PathType Container)) {
+            Write-Warning "跳过不存在的客户端 mod 目录：$root"
+            continue
+        }
+        $target = Join-Path $root 'tserver-search-withdraw'
+        if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+        New-Item -ItemType Directory -Force -Path $target | Out-Null
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'mod-info.txt') -Destination $target -Force
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'units') -Destination $target -Recurse
+        Write-Host "客户端 mod 已部署：$target"
+    }
 }
 
 if (!(Test-Path -LiteralPath (Join-Path $installPath 'lib'))) {
