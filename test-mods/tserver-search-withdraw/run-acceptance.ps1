@@ -21,6 +21,7 @@ param(
     [string]$Password = 'acceptance-password-123',
     [switch]$InstallClientMods,
     [string[]]$ClientModsRoots = @('D:\Rusted Warfare\mods\units', 'D:\RWJS\mods\units'),
+    [switch]$Report,
     [switch]$Stop
 )
 $ErrorActionPreference = 'Stop'
@@ -65,6 +66,41 @@ function Stop-Acceptance {
 
 if ($Stop) {
     Stop-Acceptance
+    return
+}
+
+function ConvertFrom-Base64Url([string]$value) {
+    if ([string]::IsNullOrEmpty($value)) { return '' }
+    $text = $value.Replace('-', '+').Replace('_', '/')
+    switch ($text.Length % 4) {
+        2 { $text += '==' }
+        3 { $text += '=' }
+    }
+    return [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($text))
+}
+
+function Show-Report {
+    $stateFile = Join-Path $homePath 'plugins/.tserver-search-withdraw/accounts.state'
+    if (!(Test-Path -LiteralPath $stateFile)) { Write-Warning "还没有账号状态：$stateFile"; return }
+    $found = $false
+    foreach ($line in Get-Content -LiteralPath $stateFile -Encoding UTF8) {
+        $fields = $line -split "`t"
+        if ($fields.Count -lt 15) { continue }
+        if ((ConvertFrom-Base64Url $fields[0]) -ne $Username) { continue }
+        $found = $true
+        $bound = if ($fields[12] -ne '-1') { "slot=$($fields[12]) name=$(ConvertFrom-Base64Url $fields[11])" } else { '未绑定' }
+        Write-Host ("账号      : {0}" -f $Username)
+        Write-Host ("金币      : {0}" -f $fields[1])
+        Write-Host ("下一局投入: {0}" -f $fields[2])
+        Write-Host ("绑定      : {0}" -f $bound)
+        Write-Host ("最近扣款  : 金额={0} 状态={1} key={2}" -f $fields[13], (ConvertFrom-Base64Url $fields[14]), (ConvertFrom-Base64Url $fields[3]))
+        Write-Host ("最近结算  : key={0}" -f (ConvertFrom-Base64Url $fields[4]))
+    }
+    if (-not $found) { Write-Warning "状态文件里没有账号 $Username" }
+}
+
+if ($Report) {
+    Show-Report
     return
 }
 
@@ -173,6 +209,7 @@ Write-Host '3. 输入：sw spend 3   （每 1 金币 = 1 辆坦克，最多 10�
 Write-Host '4. 房主开局，观察自己基地的「搜打撤部署台」旁是否出现 3 辆小坦克'
 Write-Host '5. 造 0/1/2 个采矿建筑，结束对局，核对结算消息里的矿井数与金币'
 Write-Host '6. 回到大厅输入：sw status 查看余额'
-Write-Host ("7. 收尾：powershell -NoProfile -File {0} -Stop" -f $PSCommandPath)
+Write-Host ("7. 收尾核对：powershell -NoProfile -File {0} -Report" -f $PSCommandPath)
+Write-Host ("             powershell -NoProfile -File {0} -Stop   （关服并读回金币）" -f $PSCommandPath)
 Write-Host '==============================================='
 Write-Host ("当前金币={0}，绑定码={1}" -f $response.account.coins, $response.bindingCode)
