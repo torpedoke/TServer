@@ -1179,6 +1179,15 @@ class ExtractionRoomPlugin : Plugin {
         if (!active) return
         maybeRequestReturn(snapshot)
         retryPendingSettlement()
+        val clock = clock ?: return
+        if (clock.settled || snapshot.scope != clock.scope) return
+        val config = config ?: return
+        // 调度器只负责更准时的播报；截止判断仍在 MatchFinished 之后的房间回调执行。
+        onMatchTimer()
+        if (!clock.settled) {
+            val remainingMillis = remainingMillis(clock, timeSource())
+            if (clock.durationMillis > 0 && remainingMillis <= 0) finishByTime(clock, config)
+        }
     }
 
     /** 用原生调度器做对局时钟：只驱动计时、播报、读秒与时间到，不采样单位存活。 */
@@ -1187,7 +1196,7 @@ class ExtractionRoomPlugin : Plugin {
         val target = when (val captured = io.targets.currentMatch()) {
             is CallbackTargetResult.Captured -> captured.target
             is CallbackTargetResult.Rejected -> {
-                logger?.warning("搜打撤：宿主未提供对局调度目标，本局不播报剩余时间")
+                logger?.warning("搜打撤：宿主未提供对局调度目标，计时回退到房间循环")
                 return
             }
         }
@@ -1199,7 +1208,7 @@ class ExtractionRoomPlugin : Plugin {
         )) {
             is ScheduleSubmission.Accepted -> submission.ticket
             is ScheduleSubmission.Rejected -> {
-                logger?.warning("搜打撤：计时任务创建被拒绝（${submission.reason}），本局不播报剩余时间")
+                logger?.warning("搜打撤：计时任务创建被拒绝（${submission.reason}），计时回退到房间循环")
                 null
             }
         }
@@ -1211,13 +1220,14 @@ class ExtractionRoomPlugin : Plugin {
         val clock = clock ?: return
         if (clock.settled) return
         val config = config ?: return
-        val now = timeSource()
-        val elapsedMillis = TimeUnit.NANOSECONDS.toMillis(now - clock.startedAt)
-        val remainingMillis = if (clock.durationMillis > 0) clock.durationMillis - elapsedMillis else Long.MAX_VALUE
+        val remainingMillis = remainingMillis(clock, timeSource())
         announceRemaining(clock, config, remainingMillis)
-        if (clock.durationMillis > 0 && remainingMillis <= 0) {
-            finishByTime(clock, config)
-        }
+    }
+
+    private fun remainingMillis(clock: MatchClock, now: Long): Long {
+        if (clock.durationMillis <= 0) return Long.MAX_VALUE
+        val elapsedMillis = TimeUnit.NANOSECONDS.toMillis(now - clock.startedAt)
+        return clock.durationMillis - elapsedMillis
     }
 
     private fun announceRemaining(clock: MatchClock, config: ExtractionConfig, remainingMillis: Long) {
