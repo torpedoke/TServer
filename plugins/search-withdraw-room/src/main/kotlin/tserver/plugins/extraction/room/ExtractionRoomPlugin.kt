@@ -203,12 +203,14 @@ class ExtractionRoomPlugin : Plugin {
         )) { call -> spend(store, config, call) }
 
         registrations += commands.register(PluginCommand(
-            name = "status",
+            // 不能叫 status：宿主核心已经注册了 `.status`（房间阶段/人数/tick），
+            // 命令表按前缀判重，同名会让整个插件启用失败。
+            name = "wallet",
             description = "查看军衔、胜场进度、资金、待结算与本局部署状态",
             access = CommandAccess.EVERYONE,
             phases = setOf(RoomPhase.LOBBY, RoomPhase.IN_MATCH),
-            aliases = listOf("搜打撤状态", "sw status", "sw 状态"),
-            examples = listOf(".status"),
+            aliases = listOf("钱包", "搜打撤状态", "sw status", "sw 状态"),
+            examples = listOf(".wallet"),
         )) { call -> status(store, config, call) }
 
         registrations += commands.register(PluginCommand(
