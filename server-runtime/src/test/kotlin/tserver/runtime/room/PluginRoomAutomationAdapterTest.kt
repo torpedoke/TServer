@@ -155,4 +155,78 @@ class PluginRoomAutomationAdapterTest {
         assertEquals(RoomStartResult.STALE, result)
         assertEquals(0, game.startCalls)
     }
+
+    @Test
+    fun `in match callback may request return and repeated requests are idempotent`() {
+        val game = game().apply {
+            phase = EnginePhase.IN_MATCH
+            deferReturn = true
+        }
+        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports())) { true }
+        val results = mutableListOf<RoomReturnResult>()
+        adapter.subscribe { snapshot ->
+            results += adapter.requestReturnToLobby(snapshot.copy(), 3)
+            results += adapter.requestReturnToLobby(snapshot, 7)
+            results += adapter.requestReturnToLobby(snapshot, 7)
+            results += adapter.requestReturnToLobby(snapshot, 8)
+        }
+        adapter.observe(game.snapshot())
+        assertEquals(
+            listOf(
+                RoomReturnResult.STALE,
+                RoomReturnResult.ACCEPTED,
+                RoomReturnResult.ACCEPTED,
+                RoomReturnResult.WRONG_PHASE,
+            ),
+            results,
+        )
+        assertEquals(7, game.lastReturnDelay)
+        assertEquals(1, game.returnCalls)
+    }
+
+    @Test
+    fun `return needs the current callback and in match phase`() {
+        val lobby = game()
+        val adapter = PluginRoomAutomationAdapter(GameSession(lobby.ports())) { true }
+        var retained: AutomationSnapshot? = null
+        var lobbyResult: RoomReturnResult? = null
+        adapter.subscribe { snapshot ->
+            retained = snapshot
+            lobbyResult = adapter.requestReturnToLobby(snapshot)
+        }
+        adapter.observe(lobby.snapshot())
+        assertEquals(RoomReturnResult.WRONG_PHASE, lobbyResult)
+        assertEquals(RoomReturnResult.STALE, adapter.requestReturnToLobby(retained!!))
+        assertNull(lobby.lastReturnDelay)
+    }
+
+    @Test
+    fun `return rejects wrong thread and revoked lease`() {
+        val game = game().apply { phase = EnginePhase.IN_MATCH }
+        var active = true
+        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports())) { active }
+        val results = mutableListOf<RoomReturnResult>()
+        adapter.subscribe { snapshot ->
+            val fromThread = AtomicReference<RoomReturnResult>()
+            Thread { fromThread.set(adapter.requestReturnToLobby(snapshot, 1)) }.apply { start(); join() }
+            results += fromThread.get()
+            active = false
+            results += adapter.requestReturnToLobby(snapshot, 1)
+        }
+        adapter.observe(game.snapshot())
+        assertEquals(listOf(RoomReturnResult.STALE, RoomReturnResult.STALE), results)
+        assertNull(game.lastReturnDelay)
+    }
+
+    @Test
+    fun `server automation return is not blocked by controller return config`() {
+        val game = game().apply { phase = EnginePhase.IN_MATCH }
+        val session = GameSession(game.ports(), allowControllerReturn = false)
+        val adapter = PluginRoomAutomationAdapter(session) { true }
+        var result: RoomReturnResult? = null
+        adapter.subscribe { result = adapter.requestReturnToLobby(it, 1) }
+        adapter.observe(game.snapshot())
+        assertEquals(RoomReturnResult.ACCEPTED, result)
+        assertEquals(1, game.lastReturnDelay)
+    }
 }

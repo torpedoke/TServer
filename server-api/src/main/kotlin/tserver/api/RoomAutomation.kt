@@ -24,4 +24,12 @@ enum class RoomStartResult { ACCEPTED, STALE, WRONG_PHASE, UNAVAILABLE, FAILED }
 interface PluginRoomAutomation {
     fun subscribe(listener: RoomAutomationListener): Registration
     fun requestStart(snapshot: AutomationSnapshot): RoomStartResult
+
+    /**
+     * 从当前观察回调请求整局返回战役室。只允许使用同一次 observe 的快照；
+     * 宿主持久化代次、阶段与租约校验，ACCEPTED 只代表已提交，完成以
+     * [RoomEvent.ReturnedToLobby] 为准。
+     */
+    fun requestReturnToLobby(snapshot: AutomationSnapshot, delaySeconds: Int = 0): RoomReturnResult =
+        RoomReturnResult.UNAVAILABLE
 }

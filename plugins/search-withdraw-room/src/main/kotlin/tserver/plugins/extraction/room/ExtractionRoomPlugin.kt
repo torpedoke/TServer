@@ -14,6 +14,7 @@ import tserver.api.PluginCommands
 import tserver.api.PluginContext
 import tserver.api.PluginMessageSubmission
 import tserver.api.PluginMessages
+import tserver.api.PluginRoomAutomation
 import tserver.api.Registration
 import tserver.api.ReplyStatus
 import tserver.api.ResultParticipant
@@ -22,6 +23,8 @@ import tserver.api.RoomEventListener
 import tserver.api.RoomMember
 import tserver.api.RoomMessage
 import tserver.api.RoomPhase
+import tserver.api.RoomReturnFailure
+import tserver.api.RoomReturnResult
 import tserver.api.RoomAutomationListener
 import tserver.api.TextArgument
 import tserver.api.TextArgumentType
@@ -116,6 +119,12 @@ class ExtractionRoomPlugin : Plugin {
     private var logger: java.util.logging.Logger? = null
     private var subscription: Registration? = null
     private var automationSubscription: Registration? = null
+    private var roomAutomation: PluginRoomAutomation? = null
+    private var pendingReturnScope: MessageScope? = null
+    private var pendingReturnAttempts = 0
+    private var pendingReturnNotBeforeNanos = 0L
+    private var awaitingReturnScope: MessageScope? = null
+    private var returnOperationId: Long? = null
     private val registrations = mutableListOf<Registration>()
     private val players = LinkedHashMap<String, LivePlayer>()
     private val rounds = LinkedHashMap<String, RoundDeployment>()
@@ -141,7 +150,9 @@ class ExtractionRoomPlugin : Plugin {
             messages = context.messages
             active = true
             // 宿主房间循环每轮广播一次快照；借它当对局计时与读秒的时钟，不自己起线程。
-            automationSubscription = context.roomAutomation.subscribe(RoomAutomationListener(::onRoomTick))
+            val automation = context.roomAutomation
+            roomAutomation = automation
+            automationSubscription = automation.subscribe(RoomAutomationListener(::onRoomTick))
             registerCommands(context.commands, accountStore, loaded)
             context.logger.info(
                 "搜打撤房间插件已启用；Deploy=${loaded.deployTypeKey}，Action=${loaded.actionPrefix + "{1..10}"}，" +
@@ -170,6 +181,12 @@ class ExtractionRoomPlugin : Plugin {
         active = false
         automationSubscription?.close()
         automationSubscription = null
+        roomAutomation = null
+        pendingReturnScope = null
+        pendingReturnAttempts = 0
+        pendingReturnNotBeforeNanos = 0L
+        awaitingReturnScope = null
+        returnOperationId = null
         subscription?.close()
         subscription = null
         registrations.asReversed().forEach {
@@ -536,7 +553,15 @@ class ExtractionRoomPlugin : Plugin {
                 is RoomEvent.PlayerLeft -> playerLeft(event.player)
                 is RoomEvent.MatchStarted -> matchStarted(event)
                 is RoomEvent.MatchFinished -> matchFinished(event)
-                else -> Unit
+                is RoomEvent.ReturnStarted -> if (event.scope == awaitingReturnScope) {
+                    returnOperationId = event.operationId
+                    awaitingReturnScope = null
+                }
+                is RoomEvent.ReturnedToLobby -> {
+                    awaitingReturnScope = null
+                    returnOperationId = null
+                }
+                is RoomEvent.ReturnFailed -> returnFailed(event)
             }
         } catch (error: Exception) {
             logger?.log(Level.WARNING, "搜打撤处理房间事件失败：${event.javaClass.simpleName}", error)
@@ -682,6 +707,11 @@ class ExtractionRoomPlugin : Plugin {
         val matchKey = matchKey(event.scope, event.number)
         rounds.clear()
         roundMembers.clear()
+        pendingReturnScope = null
+        pendingReturnAttempts = 0
+        pendingReturnNotBeforeNanos = 0L
+        awaitingReturnScope = null
+        returnOperationId = null
         val now = timeSource()
         clock = config?.let { loaded ->
             MatchClock(
@@ -863,11 +893,14 @@ class ExtractionRoomPlugin : Plugin {
         val config = config ?: return
         val key = "finished:${matchKey(event.scope, event.number)}"
         if (!settled.add(key)) return
+        // 只接管本插件亲自跟踪的那一局；旧 clock 或别的 scope 不能触发自动返厅。
+        val tracked = clock?.scope == event.scope
         clock?.settled = true
         val mines = readMines(config)
         if (mines == null) {
             room(event.scope, "搜打撤：无法读取矿井归属，本局未发放金币。", MessageColor.RED)
             clearRound()
+            if (tracked) scheduleReturn(event.scope)
             return
         }
         settleRound(
@@ -879,6 +912,7 @@ class ExtractionRoomPlugin : Plugin {
             zeroLoserMines = event.winners.isNotEmpty(),
             headline = "搜打撤结算",
         )
+        if (tracked) scheduleReturn(event.scope)
     }
 
     /** 读不到矿井就返回 null：宁可本局不发金币，也不猜归属。 */
@@ -955,6 +989,7 @@ class ExtractionRoomPlugin : Plugin {
      */
     private fun onRoomTick(snapshot: AutomationSnapshot) {
         if (!active) return
+        maybeRequestReturn(snapshot)
         val clock = clock ?: return
         if (clock.settled || snapshot.scope != clock.scope) return
         val config = config ?: return
@@ -986,22 +1021,19 @@ class ExtractionRoomPlugin : Plugin {
         }
     }
 
-    /**
-     * 时间到：按当前矿井数量结算。
-     *
-     * 宿主目前没有给插件「主动结束对局」的能力，所以这一局在引擎侧仍可能打完；
-     * 之后的 MatchFinished 会因为同一把幂等键被跳过，不会二次发奖。
-     */
+    /** 时间到：按当前矿井数量结算，然后请求宿主返回战役室。 */
     private fun finishByTime(clock: MatchClock, config: ExtractionConfig) {
         if (!claimSettlement(clock)) return
+        val scope = clock.scope
         val mines = readMines(config)
         if (mines == null) {
-            room(clock.scope, "搜打撤：时间到，但无法读取矿井归属，本局未发放金币。", MessageColor.RED)
+            room(scope, "搜打撤：时间到，但无法读取矿井归属，本局未发放金币。", MessageColor.RED)
             clearRound()
+            scheduleReturn(scope)
             return
         }
         settleRound(
-            scope = clock.scope,
+            scope = scope,
             matchKey = clock.matchKey,
             participants = roundMembers.values.toList(),
             winners = emptySet(),
@@ -1009,6 +1041,78 @@ class ExtractionRoomPlugin : Plugin {
             zeroLoserMines = false,
             headline = "搜打撤时间到（${config.matchMinutes} 分钟）",
         )
+        scheduleReturn(scope)
+    }
+
+    /** 结算完成后记下待返厅；真正提交发生在后续房间观察回调（MatchFinished 同轮即可）。 */
+    private fun scheduleReturn(scope: MessageScope) {
+        if (pendingReturnScope != scope) pendingReturnAttempts = 0
+        pendingReturnScope = scope
+        pendingReturnNotBeforeNanos = 0L
+    }
+
+    /**
+     * 只能在房间观察回调内提交返厅：宿主用当次快照校验代次、阶段与租约。
+     * 时间到与最后一人结算都会走到这里；意外失败按上限退避重试。
+     */
+    private fun maybeRequestReturn(snapshot: AutomationSnapshot) {
+        val scope = pendingReturnScope ?: return
+        if (scope != snapshot.scope) return
+        val automation = roomAutomation ?: run {
+            pendingReturnScope = null
+            logger?.warning("搜打撤：宿主未提供返厅自动化能力，本局结算后留在对局内。")
+            return
+        }
+        if (timeSource() < pendingReturnNotBeforeNanos) return
+        val delay = config?.returnDelaySeconds ?: 10
+        when (val result = automation.requestReturnToLobby(snapshot, delay)) {
+            RoomReturnResult.ACCEPTED -> {
+                pendingReturnScope = null
+                pendingReturnAttempts = 0
+                awaitingReturnScope = scope
+                logger?.info("搜打撤：已请求 ${delay} 秒后返回战役室。")
+            }
+            RoomReturnResult.STALE -> {
+                // 同一快照已提交过或租约已失效；不无限重试。
+                pendingReturnScope = null
+            }
+            RoomReturnResult.WRONG_PHASE -> {
+                pendingReturnScope = null
+                logger?.warning("搜打撤：当前阶段不允许返厅（$result）。")
+            }
+            RoomReturnResult.NOT_ALLOWED,
+            RoomReturnResult.INVALID_ARGUMENT,
+            RoomReturnResult.UNAVAILABLE -> {
+                pendingReturnScope = null
+                logger?.warning("搜打撤：返厅请求失败（$result）。")
+            }
+            RoomReturnResult.FAILED -> {
+                pendingReturnAttempts += 1
+                if (pendingReturnAttempts < MAX_RETURN_ATTEMPTS) {
+                    pendingReturnNotBeforeNanos = timeSource() + TimeUnit.SECONDS.toNanos(RETURN_RETRY_DELAY_SECONDS)
+                    logger?.warning(
+                        "搜打撤：返厅请求失败（$result），${RETURN_RETRY_DELAY_SECONDS} 秒后重试" +
+                            "（${pendingReturnAttempts}/${MAX_RETURN_ATTEMPTS}）。",
+                    )
+                } else {
+                    pendingReturnScope = null
+                    logger?.warning("搜打撤：返厅请求连续失败，已放弃；本局停留在对局内。")
+                }
+            }
+        }
+    }
+
+    /** 只处理本插件发起的返厅失败；被拒绝时按有上限的节奏重试。 */
+    private fun returnFailed(event: RoomEvent.ReturnFailed) {
+        if (returnOperationId != event.operationId) return
+        returnOperationId = null
+        awaitingReturnScope = null
+        if (event.reason == RoomReturnFailure.REJECTED && event.scope.phase == RoomPhase.IN_MATCH) {
+            logger?.warning("搜打撤：返厅被拒绝（${event.reason}），将重试。")
+            scheduleReturn(event.scope)
+        } else {
+            logger?.warning("搜打撤：返厅失败（${event.reason}），未自动重试。")
+        }
     }
 
     /** 一局只结算一次：时间到与 MatchFinished 共用这把键。 */
@@ -1187,5 +1291,9 @@ class ExtractionRoomPlugin : Plugin {
 
         /** 宿主生成后再等一点：锁步命令要一两个 tick 才落地。 */
         const val DEPLOY_SPAWN_LOOKUP_ATTEMPTS = 6
+
+        /** 返厅失败后的重试上限与间隔；避免无限刷日志，也避免一次失败就卡死房间。 */
+        const val MAX_RETURN_ATTEMPTS = 3
+        const val RETURN_RETRY_DELAY_SECONDS = 2L
     }
 }
