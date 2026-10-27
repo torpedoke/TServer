@@ -15,6 +15,8 @@ class ApplicationCycle(
     private val stepRoom: () -> Unit,
     private val publish: () -> Unit,
     private val timing: CallbackTiming = CallbackTiming(Logger.getLogger(ApplicationCycle::class.java.name)),
+    private val advanceRuntimeLifecycle: () -> Unit = {},
+    private val drainIoCallbacks: () -> Unit = {},
 ) {
     private val ownerThread = Thread.currentThread()
     private var stepping = false
@@ -30,6 +32,10 @@ class ApplicationCycle(
                 updateScope()
                 acceptInput()
                 drainControls()
+                updateScope()
+                advanceRuntimeLifecycle()
+                updateScope()
+                drainIoCallbacks()
                 updateScope()
                 stepRoom()
                 publish()

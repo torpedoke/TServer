@@ -1,0 +1,233 @@
+package tserver.runtime.io
+
+import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Test
+import tserver.api.io.*
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+class PluginIoRuntimeTest {
+    private fun target(owner: PluginIoRuntime.Owner) =
+        (owner.targets.application() as CallbackTargetResult.Captured).target
+    private fun until(predicate: () -> Boolean) {
+        val deadline = System.nanoTime() + 3_000_000_000L
+        while (!predicate() && System.nanoTime() - deadline < 0) Thread.sleep(1)
+        assertTrue(predicate(), "后台任务未在测试期限内到达预期状态")
+    }
+
+    @Test fun `work runs off host and callbacks only run when host drains`() {
+        val runtime = PluginIoRuntime(workers = 1)
+        try {
+            val owner = runtime.owner(true, { true })
+            val workThread = AtomicReference<Thread>()
+            val replies = mutableListOf<IoResult>()
+            val host = Thread.currentThread()
+            val submission = owner.submit(sink = target(owner).sink {
+                assertSame(host, Thread.currentThread()); replies += it
+            }, work = IoWork { workThread.set(Thread.currentThread()); IoValue.Text("ok") }) as IoSubmission.Accepted
+            until { submission.ticket.snapshot().execution == TaskExecution.FINISHED }
+            assertNotSame(host, workThread.get())
+            assertTrue(replies.isEmpty())
+            assertEquals(1, runtime.stats().outstanding)
+            runtime.drain()
+            assertEquals("ok", ((replies.single() as IoResult.Completed).value as IoValue.Text).value)
+            assertEquals(TaskDelivery.EXECUTED, submission.ticket.snapshot().delivery)
+            assertEquals(0, runtime.stats().outstanding)
+        } finally { runtime.close(); assertTrue(runtime.awaitTermination(1000)) }
+    }
+
+    @Test fun `foreign targets wrong thread and room scope cannot grant application capability`() {
+        val runtime = PluginIoRuntime()
+        try {
+            val one = runtime.owner(true, { true })
+            val two = runtime.owner(true, { true })
+            val foreign = target(one).sink<IoResult> { }
+            assertEquals(IoFailure.STALE_TARGET, (two.submit(sink = foreign, work = IoWork { IoValue.Null }) as IoSubmission.Rejected).reason)
+            val fromWorker = AtomicReference<CallbackTargetResult>()
+            Thread { fromWorker.set(one.targets.application()) }.apply { start(); join() }
+            assertEquals(CallbackTargetFailure.WRONG_THREAD, (fromWorker.get() as CallbackTargetResult.Rejected).reason)
+            val room = runtime.owner(false, { true }, { IoScope("room") })
+            assertEquals(CallbackTargetFailure.UNAVAILABLE, (room.targets.application() as CallbackTargetResult.Rejected).reason)
+            assertEquals(CallbackTargetFailure.NO_MATCH, (room.targets.currentMatch() as CallbackTargetResult.Rejected).reason)
+        } finally { runtime.close(); assertTrue(runtime.awaitTermination(1000)) }
+    }
+
+    @Test fun `queued cancellation proves work was not started`() {
+        val runtime = PluginIoRuntime(workers = 1)
+        val entered = CountDownLatch(1); val release = CountDownLatch(1)
+        try {
+            val owner = runtime.owner(true, { true })
+            val sink = target(owner).sink<IoResult> { }
+            owner.submit(sink = sink, work = IoWork { entered.countDown(); release.await(); IoValue.Null })
+            assertTrue(entered.await(1, TimeUnit.SECONDS))
+            var executed = false
+            val reply = mutableListOf<IoResult>()
+            val queued = owner.submit(sink = target(owner).sink { reply += it },
+                work = IoWork { executed = true; IoValue.Null }) as IoSubmission.Accepted
+            assertTrue(queued.ticket.cancel())
+            runtime.drain()
+            assertSame(IoResult.CancelledBeforeStart, reply.single())
+            assertFalse(executed)
+        } finally { release.countDown(); runtime.close(); assertTrue(runtime.awaitTermination(1000)) }
+    }
+
+    @Test fun `running timeout delivers unknown once and retains physical budget`() {
+        var now = 0L
+        val runtime = PluginIoRuntime(workers = 1, maxTasks = 1, nanoTime = { now })
+        val entered = CountDownLatch(1); val release = CountDownLatch(1)
+        try {
+            val owner = runtime.owner(true, { true })
+            val replies = mutableListOf<IoResult>()
+            val sink = target(owner).sink<IoResult> { replies += it }
+            val accepted = owner.submit(IoOptions(timeoutMillis = 1), sink, IoWork {
+                entered.countDown(); release.await(); IoValue.Text("late")
+            }) as IoSubmission.Accepted
+            assertTrue(entered.await(1, TimeUnit.SECONDS))
+            now = 2_000_000
+            runtime.drain()
+            assertTrue(replies.single() is IoResult.OutcomeUnknown)
+            assertEquals(TaskExecution.RUNNING, accepted.ticket.snapshot().execution)
+            assertTrue(runtime.stats().reservedBytes > 0)
+            assertEquals(IoFailure.QUEUE_FULL, (owner.submit(sink = sink, work = IoWork { IoValue.Null }) as IoSubmission.Rejected).reason)
+            release.countDown()
+            until { runtime.stats().outstanding == 0 }
+            runtime.drain()
+            assertEquals(1, replies.size)
+        } finally { release.countDown(); runtime.close(); assertTrue(runtime.awaitTermination(1000)) }
+    }
+
+    @Test fun `result awaiting delivery still consumes capacity and stale match result is dropped`() {
+        var scope = IoScope("room", 1, 0)
+        val runtime = PluginIoRuntime(workers = 1, maxTasks = 1)
+        try {
+            val owner = runtime.owner(false, { true }, { scope })
+            val match = (owner.targets.currentMatch() as CallbackTargetResult.Captured).target
+            var delivered = false
+            val accepted = owner.submit(sink = match.sink { delivered = true }, work = IoWork { IoValue.Null }) as IoSubmission.Accepted
+            until { accepted.ticket.snapshot().execution == TaskExecution.FINISHED }
+            assertEquals(1, runtime.stats().outstanding)
+            scope = scope.copy(epoch = 1)
+            runtime.drain()
+            assertFalse(delivered)
+            assertEquals(TaskDelivery.DROPPED, accepted.ticket.snapshot().delivery)
+            assertEquals(0, runtime.stats().outstanding)
+        } finally { runtime.close(); assertTrue(runtime.awaitTermination(1000)) }
+    }
+
+    @Test fun `revocation is nonblocking and keeps running task until physically ended`() {
+        val runtime = PluginIoRuntime(workers = 1)
+        val entered = CountDownLatch(1); val release = CountDownLatch(1)
+        try {
+            val owner = runtime.owner(true, { true })
+            var callback = false
+            owner.submit(sink = target(owner).sink { callback = true },
+                work = IoWork { entered.countDown(); release.await(); IoValue.Null })
+            assertTrue(entered.await(1, TimeUnit.SECONDS))
+            owner.close()
+            assertFalse(owner.isDrained())
+            runtime.drain()
+            assertFalse(callback)
+            assertEquals(1, runtime.stats().outstanding)
+            release.countDown()
+            until { owner.isDrained() }
+            assertEquals(0, runtime.stats().reservedBytes)
+        } finally { release.countDown(); runtime.close(); assertTrue(runtime.awaitTermination(1000)) }
+    }
+
+    @Test fun `closing owner inside callback cannot release the callback stack early`() {
+        val runtime = PluginIoRuntime()
+        try {
+            val owner = runtime.owner(true, { true })
+            var drainedInside = true
+            val accepted = owner.submit(sink = target(owner).sink {
+                owner.close()
+                drainedInside = owner.isDrained()
+            }, work = IoWork { IoValue.Null }) as IoSubmission.Accepted
+            until { accepted.ticket.snapshot().execution == TaskExecution.FINISHED }
+            runtime.drain()
+            assertFalse(drainedInside)
+            assertTrue(owner.isDrained())
+        } finally { runtime.close(); assertTrue(runtime.awaitTermination(1000)) }
+    }
+
+    @Test fun `oversized invalid Unicode nonfinite and deep results are rejected whole`() {
+        val runtime = PluginIoRuntime()
+        try {
+            val owner = runtime.owner(true, { true })
+            val values = listOf(IoValue.Text("x".repeat(1000)), IoValue.Text("\uD800"), IoValue.Number(Double.NaN),
+                (1..20).fold<Int, IoValue>(IoValue.Null) { previous, _ -> IoValue.Array(listOf(previous)) })
+            val replies = mutableListOf<IoResult>()
+            val tickets = values.map { value ->
+                (owner.submit(IoOptions(maxResultBytes = 64), target(owner).sink { replies += it },
+                    IoWork { value }) as IoSubmission.Accepted).ticket
+            }
+            until { tickets.all { it.snapshot().execution == TaskExecution.FINISHED } }
+            repeat(2) { runtime.drain() }
+            assertEquals(4, replies.size)
+            assertTrue(replies.all { it == IoResult.Failed(IoFailure.RESULT_TOO_LARGE) })
+        } finally { runtime.close(); assertTrue(runtime.awaitTermination(1000)) }
+    }
+
+    @Test fun `one plugin cannot monopolize callbacks and callback failure does not stop others`() {
+        val runtime = PluginIoRuntime(workers = 1)
+        try {
+            val one = runtime.owner(true, { true }); val two = runtime.owner(true, { true })
+            val replies = mutableListOf<String>()
+            val tickets = listOf(one, one, one, two, two).mapIndexed { index, owner ->
+                (owner.submit(sink = target(owner).sink<IoResult> {
+                    replies += if (owner === one) "one" else "two"
+                    if (index == 0) error("test callback failure")
+                }, work = IoWork { IoValue.Null }) as IoSubmission.Accepted).ticket
+            }
+            until { tickets.all { it.snapshot().execution == TaskExecution.FINISHED } }
+            runtime.drain(maxNanos = 1_000_000_000)
+            assertEquals(2, replies.count { it == "one" })
+            assertEquals(2, replies.count { it == "two" })
+            assertEquals(TaskDelivery.FAILED, tickets.first().snapshot().delivery)
+            runtime.drain()
+            assertEquals(5, replies.size)
+        } finally { runtime.close(); assertTrue(runtime.awaitTermination(1000)) }
+    }
+
+    @Test fun `capture factories cannot forge host ownership and room targets survive match changes`() {
+        val runtime = PluginIoRuntime()
+        try {
+            val forged = object : CallbackTargets() {
+                override fun application() = CallbackTargetResult.Captured(issueTarget())
+                override fun currentRoom() = application()
+                override fun currentMatch() = application()
+            }
+            val owner = runtime.owner(true, { true })
+            val fake = (forged.application() as CallbackTargetResult.Captured).target
+            assertEquals(IoFailure.STALE_TARGET, (owner.submit(sink = fake.sink { }, work = IoWork { IoValue.Null }) as IoSubmission.Rejected).reason)
+            var scope = IoScope("room", 1, 0)
+            val room = runtime.owner(false, { true }, { scope })
+            val before = (room.targets.currentRoom() as CallbackTargetResult.Captured).target
+            scope = IoScope("room", 2, 0)
+            val after = (room.targets.currentRoom() as CallbackTargetResult.Captured).target
+            assertSame(before, after)
+        } finally { runtime.close(); assertTrue(runtime.awaitTermination(1000)) }
+    }
+
+    @Test fun `slow database close is outside host lock shares deadline and is not repeated`() {
+        val entered = CountDownLatch(1); val release = CountDownLatch(1)
+        var closes = 0
+        val backend = object : tserver.runtime.storage.StorageBackend {
+            override fun prepare(descriptor: tserver.runtime.plugin.PluginDescriptor) = null
+            override fun close() { closes++; entered.countDown(); release.await() }
+        }
+        val native = PluginNativeServices(backend)
+        try {
+            val start = System.nanoTime()
+            assertFalse(native.finishClose(100))
+            assertTrue(System.nanoTime() - start < 1_000_000_000)
+            assertTrue(entered.await(1, TimeUnit.SECONDS))
+            assertFalse(native.finishClose(5000), "重复调用不得重置总期限")
+            assertEquals(1, closes)
+            release.countDown()
+            until { native.finishClose(1) }
+            assertEquals(1, closes)
+        } finally { release.countDown(); native.close() }
+    }
+}

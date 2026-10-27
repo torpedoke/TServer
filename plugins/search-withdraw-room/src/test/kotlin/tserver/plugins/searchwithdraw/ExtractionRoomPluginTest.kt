@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import tserver.api.CommandActor
 import tserver.api.CommandCall
+import tserver.api.AutomationSnapshot
 import tserver.api.MessageScope
 import tserver.api.MessageTarget
 import tserver.api.PluginCommand
@@ -17,16 +18,19 @@ import tserver.api.PluginMessageReport
 import tserver.api.PluginMessageStatus
 import tserver.api.PluginMessageSubmission
 import tserver.api.PluginMessages
+import tserver.api.PluginRoomAutomation
 import tserver.api.Registration
 import tserver.api.ReplyStatus
 import tserver.api.ResultParticipant
 import tserver.api.RoomActions
+import tserver.api.RoomAutomationListener
 import tserver.api.RoomEvent
 import tserver.api.RoomEventListener
 import tserver.api.RoomMember
 import tserver.api.RoomMessage
 import tserver.api.RoomPhase
 import tserver.api.RoomResultSource
+import tserver.api.RoomStartResult
 import tserver.api.gameplay.GameplayContext
 import tserver.api.gameplay.PluginGameplay
 import tserver.api.gameplay.UnitActionSubmission
@@ -42,6 +46,7 @@ import tserver.plugins.extraction.shared.RegisterResult
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 import java.util.logging.Logger
 
 class ExtractionRoomPluginTest {
@@ -243,8 +248,206 @@ class ExtractionRoomPluginTest {
             val account = requireNotNull(store.accountByUuid("uuid-late"))
             assertEquals("late", account.username)
             assertEquals("游民", account.rank)
-            // 新账号还没设投入，本局按 0 投入，但账号已经存在，后续结算能记账。
-            assertTrue(fixture.fakeGameplay.submitted.isEmpty())
+            // 新账号默认投入 3（不超过开局资金），所以本局会真的扣款并提交部署。
+            assertEquals(3, account.matchSpend)
+            assertEquals(listOf(11L to "csw3"), fixture.fakeGameplay.submitted)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `info repeats the account block without the welcome line`() {
+        val data = data()
+        val store = AccountStore(data, ExtractionConfig.load(data, Logger.getLogger("test")))
+        assertTrue(store.register("uuid-info", "Info", "abc123") is RegisterResult.Created)
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        plugin.onEnable(fixture.context)
+        try {
+            fixture.listener.onEvent(RoomEvent.PlayerJoined(
+                fixture.scope,
+                member("player-1", "Info", "uuid-info"),
+            ))
+            val info = fixture.command("info").execute(
+                call(emptyMap(), actor(fixture.scope, "uuid-info")),
+            )
+            assertEquals(ReplyStatus.SUCCESS, info.status, info.text)
+            assertTrue(info.text.contains("| 资金: 3/3, 待结算: 0"), info.text)
+            assertTrue(info.text.contains("| 你还有 (0/3) 胜"), info.text)
+            assertTrue(info.text.contains("| 投入: 3/10 资金，预计 3 辆小坦；用 .spend <数量> 改变投入，最多 10"), info.text)
+            assertTrue(info.text.contains(".login <密码> 验证 以结算入账"), info.text)
+            assertTrue(!info.text.contains("欢迎"), info.text)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `web login auth is honoured on join and settles pending coins`() {
+        val data = data()
+        val store = AccountStore(data, ExtractionConfig.load(data, Logger.getLogger("test")))
+        assertTrue(store.register("uuid-web", "Webby", "abc123") is RegisterResult.Created)
+        assertTrue(store.promote("webby", "士兵") is tserver.plugins.extraction.shared.PromoteResult.Promoted)
+        store.award("webby", "previous-match", 5)
+        assertEquals(5L, store.account("webby")?.pending)
+        // 玩家先在网页登录，再进游戏。
+        requireNotNull(store.markWebLogin("webby"))
+
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        plugin.onEnable(fixture.context)
+        try {
+            fixture.listener.onEvent(RoomEvent.PlayerJoined(
+                fixture.scope,
+                member("player-1", "Webby", "uuid-web"),
+            ))
+            val account = requireNotNull(store.account("webby"))
+            assertEquals(0L, account.pending, "进服时应把待结算搬进资金")
+            assertEquals(8L, account.coins)
+            assertTrue(
+                fixture.fakeMessages.playerTexts.any { "已登录（网页）" in it },
+                fixture.fakeMessages.playerTexts.toString(),
+            )
+            assertTrue(
+                fixture.fakeMessages.playerTexts.any { "检测到网页登录" in it },
+                fixture.fakeMessages.playerTexts.toString(),
+            )
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `match timer warns at milestones counts down and settles when time is up`() {
+        val data = directory.resolve("plugins").resolve("tserver-search-withdraw")
+        writeConfig(data, startingCoins = 10, matchMinutes = 2, warnMinutes = "1", countdownSeconds = 3)
+        val config = ExtractionConfig.load(data, Logger.getLogger("test"))
+        val store = AccountStore(data, config)
+        requireNotNull(store.ensurePlayer("uuid-tester", "Tester"))
+        store.setSpend("tester", 3)
+
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        var now = 0L
+        plugin.timeSource = { now }
+        plugin.onEnable(fixture.context)
+        try {
+            fixture.listener.onEvent(RoomEvent.MatchStarted(
+                fixture.scope,
+                1,
+                listOf(member("player-1", "Tester", "uuid-tester")),
+            ))
+            fixture.tick()
+            assertTrue(
+                fixture.fakeMessages.roomTexts.any { "本局时长 2 分钟" in it },
+                fixture.fakeMessages.roomTexts.toString(),
+            )
+
+            now = TimeUnit.SECONDS.toNanos(60)
+            fixture.tick()
+            assertTrue(
+                fixture.fakeMessages.roomTexts.any { "对局剩余 1 分钟" in it },
+                fixture.fakeMessages.roomTexts.toString(),
+            )
+
+            // 最后 3 秒逐秒读秒，同一秒重复回调不会重复播。
+            now = TimeUnit.SECONDS.toNanos(117)
+            fixture.tick()
+            fixture.tick()
+            now = TimeUnit.SECONDS.toNanos(118)
+            fixture.tick()
+            now = TimeUnit.SECONDS.toNanos(119)
+            fixture.tick()
+            assertEquals(1, fixture.fakeMessages.roomTexts.count { "剩余 3 秒" in it })
+            assertTrue(fixture.fakeMessages.roomTexts.any { "剩余 2 秒" in it })
+            assertTrue(fixture.fakeMessages.roomTexts.any { "剩余 1 秒" in it })
+
+            now = TimeUnit.SECONDS.toNanos(120)
+            fixture.tick()
+            assertTrue(
+                fixture.fakeMessages.roomTexts.any { "搜打撤时间到（2 分钟）" in it },
+                fixture.fakeMessages.roomTexts.toString(),
+            )
+            assertTrue(fixture.fakeMessages.roomTexts.any { "占据 2 个矿井" in it })
+            assertEquals(2L, requireNotNull(store.account("tester")).pending)
+
+            // 时间到已经结算过，之后引擎再报终局不能二次发奖。
+            fixture.listener.onEvent(RoomEvent.MatchFinished(
+                fixture.scope,
+                number = 1,
+                source = RoomResultSource.INFERRED_STANDARD_ELIMINATION,
+                winners = listOf(ResultParticipant("participant-1", "Tester", 1, 1)),
+                losers = emptyList(),
+            ))
+            assertEquals(2L, requireNotNull(store.account("tester")).pending)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `last side standing settles at once and the loser mines are void`() {
+        val data = directory.resolve("plugins").resolve("tserver-search-withdraw")
+        writeConfig(data, startingCoins = 10)
+        val config = ExtractionConfig.load(data, Logger.getLogger("test"))
+        val store = AccountStore(data, config)
+        requireNotNull(store.ensurePlayer("uuid-a", "Alpha"))
+        requireNotNull(store.ensurePlayer("uuid-b", "Beta"))
+
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        var now = 0L
+        plugin.timeSource = { now }
+        plugin.onEnable(fixture.context)
+        try {
+            val context = GameplayContext(fixture.scope.sessionId, fixture.scope.generation, 0)
+            fun unit(id: Long, typeKey: String, slot: Int) =
+                UnitView(UnitRef(context, id), typeKey, slot, 1, 10.0, 10.0, 1.0, 1.0, false)
+
+            fixture.fakeGameplay.units = listOf(
+                unit(30, "commandCenter", 1),
+                unit(31, "extractorT1", 1),
+                unit(32, "commandCenter", 2),
+                unit(33, "extractorT1", 2),
+                unit(34, "extractorT2", 2),
+            )
+            fixture.listener.onEvent(RoomEvent.MatchStarted(
+                fixture.scope,
+                1,
+                listOf(
+                    member("player-1", "Alpha", "uuid-a", slot = 1, participantId = "participant-1"),
+                    member("player-2", "Beta", "uuid-b", slot = 2, participantId = "participant-2"),
+                ),
+            ))
+
+            // 过开局宽限期：双方都还活着。
+            now = TimeUnit.SECONDS.toNanos(25)
+            fixture.tick()
+            assertTrue(fixture.fakeMessages.roomTexts.none { "立刻结算" in it })
+
+            // Alpha 被全灭，只剩 Beta：第一次采样只是候选，第二次才确认结算。
+            fixture.fakeGameplay.units = listOf(
+                unit(32, "commandCenter", 2),
+                unit(33, "extractorT1", 2),
+                unit(34, "extractorT2", 2),
+            )
+            now = TimeUnit.SECONDS.toNanos(26)
+            fixture.tick()
+            assertTrue(fixture.fakeMessages.roomTexts.none { "立刻结算" in it })
+
+            now = TimeUnit.SECONDS.toNanos(27)
+            fixture.tick()
+            assertTrue(
+                fixture.fakeMessages.roomTexts.any { "立刻结算" in it },
+                fixture.fakeMessages.roomTexts.toString(),
+            )
+            assertTrue(fixture.fakeMessages.roomTexts.any { "战败，矿井作废" in it })
+
+            assertEquals(2L, requireNotNull(store.account("beta")).pending, "胜者只算矿井数量")
+            assertEquals(1, requireNotNull(store.account("beta")).winsInRank)
+            assertEquals(0L, requireNotNull(store.account("alpha")).pending, "败者矿井作废")
+            assertEquals(0, requireNotNull(store.account("alpha")).winsInRank)
         } finally {
             plugin.onDisable()
         }
@@ -254,7 +457,13 @@ class ExtractionRoomPluginTest {
         writeConfig(it, startingCoins = 10)
     }
 
-    private fun writeConfig(data: Path, startingCoins: Int) {
+    private fun writeConfig(
+        data: Path,
+        startingCoins: Int,
+        matchMinutes: Int = 30,
+        warnMinutes: String = "10,5",
+        countdownSeconds: Int = 60,
+    ) {
         val shared = ExtractionConfig.sharedDirectory(data)
         Files.createDirectories(shared)
         Files.writeString(shared.resolve("search-withdraw.properties"), """
@@ -268,16 +477,25 @@ class ExtractionRoomPluginTest {
             sessionMinutes=60
             maxAccounts=100
             passwordIterations=1000
+            matchMinutes=$matchMinutes
+            warnMinutes=$warnMinutes
+            countdownSeconds=$countdownSeconds
         """.trimIndent() + "\n", Charsets.UTF_8)
     }
 
-    private fun member(playerId: String, name: String, fingerprint: String?): RoomMember = RoomMember(
+    private fun member(
+        playerId: String,
+        name: String,
+        fingerprint: String?,
+        slot: Int = 1,
+        participantId: String = "participant-1",
+    ): RoomMember = RoomMember(
         target = MessageTarget("session-1", "instance-1", playerId),
         name = name,
-        slot = 1,
+        slot = slot,
         team = 1,
         controller = false,
-        participantId = "participant-1",
+        participantId = participantId,
         clientFingerprint = fingerprint,
     )
 
@@ -308,6 +526,7 @@ class ExtractionRoomPluginTest {
         val fakeMessages = FakeMessages()
         val fakeGameplay = FakeGameplay(scope)
         var listener: RoomEventListener = RoomEventListener { }
+        var automationListener: RoomAutomationListener? = null
 
         val context: PluginContext = object : PluginContext {
             override val dataDirectory: Path = data
@@ -325,39 +544,58 @@ class ExtractionRoomPluginTest {
                     return Registration { }
                 }
             }
+            override val roomAutomation: PluginRoomAutomation = object : PluginRoomAutomation {
+                override fun subscribe(listener: RoomAutomationListener): Registration {
+                    automationListener = listener
+                    return Registration { automationListener = null }
+                }
+
+                override fun requestStart(snapshot: AutomationSnapshot): RoomStartResult =
+                    RoomStartResult.UNAVAILABLE
+            }
             override val gameplay: PluginGameplay get() = fakeGameplay
         }
 
         fun command(name: String): PluginCommandHandler = requireNotNull(handlers[name])
+
+        /** 模拟宿主房间循环的一轮（真实宿主约每秒 10 轮）。 */
+        fun tick(scope: MessageScope = this.scope) {
+            requireNotNull(automationListener) { "插件没有订阅房间观察" }.observe(
+                AutomationSnapshot(scope, emptyList()),
+            )
+        }
     }
 
     private class FakeGameplay(scope: MessageScope) : PluginGameplay {
         private val context = GameplayContext(scope.sessionId, scope.generation, 0)
         val submitted = mutableListOf<Pair<Long, String>>()
 
+        /** 当前地图上的单位；测试可直接改写，用来模拟战损与矿井易主。 */
+        var units: List<UnitView> = listOf(
+            // 原版基础采矿建筑的 [core] name 是 extractorT1，typeKey 按它上报。
+            UnitView(UnitRef(context, 20), "extractorT1", 1, 1, 50.0, 50.0, 20.0, 20.0, false),
+            UnitView(UnitRef(context, 21), "extractorT2", 1, 1, 50.0, 50.0, 30.0, 30.0, false),
+            UnitView(UnitRef(context, 22), "tank", 0, 1, 10.0, 10.0, 5.0, 5.0, false),
+        )
+
         override fun readUnits(query: UnitQuery): UnitQueryResult {
-            val deploy = UnitView(
-                UnitRef(context, 10),
-                "swDeployPad",
-                1,
-                1,
-                100.0,
-                100.0,
-                10.0,
-                10.0,
-                false,
-                actionIds = listOf("csw1", "csw2", "csw3"),
-            )
             if (query.typeKey == "swDeployPad") {
-                return UnitQueryResult.Available(UnitSnapshot(context, 200, listOf(deploy.copy(ownerSlot = 1))))
+                val slot = query.ownerSlot ?: 1
+                val deploy = UnitView(
+                    UnitRef(context, 10L + slot),
+                    "swDeployPad",
+                    slot,
+                    1,
+                    100.0,
+                    100.0,
+                    10.0,
+                    10.0,
+                    false,
+                    actionIds = listOf("csw1", "csw2", "csw3"),
+                )
+                return UnitQueryResult.Available(UnitSnapshot(context, 200, listOf(deploy)))
             }
-            val mines = listOf(
-                // 原版基础采矿建筑的 [core] name 是 extractorT1，typeKey 按它上报。
-                UnitView(UnitRef(context, 20), "extractorT1", 1, 1, 50.0, 50.0, 20.0, 20.0, false),
-                UnitView(UnitRef(context, 21), "extractorT2", 1, 1, 50.0, 50.0, 30.0, 30.0, false),
-                UnitView(UnitRef(context, 22), "tank", 0, 1, 10.0, 10.0, 5.0, 5.0, false),
-            )
-            return UnitQueryResult.Available(UnitSnapshot(context, 300, mines))
+            return UnitQueryResult.Available(UnitSnapshot(context, 300, units))
         }
 
         override fun submit(operationId: String, target: UnitRef, actionId: String): UnitActionSubmission {

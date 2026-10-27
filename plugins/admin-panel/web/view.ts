@@ -143,6 +143,14 @@ export class PanelView {
     element("return-control").hidden = snapshot.room === null;
     this.setUpdated(new Date());
     this.renderPlayers(snapshot.room?.players ?? []);
+    const plugins = element("plugins");
+    plugins.replaceChildren();
+    for (const plugin of snapshot.plugins) {
+      const item = document.createElement("li");
+      item.className = "player-item";
+      item.textContent = `${plugin.id ?? plugin.file} · ${plugin.state} · ${plugin.code} · ${plugin.detail}`;
+      plugins.append(item);
+    }
   }
 
   clearStatus(): void {
@@ -157,6 +165,7 @@ export class PanelView {
     element("last-updated").textContent = "";
     document.querySelector(".status-panel")?.setAttribute("data-stale", "false");
     this.renderPlayers([]);
+    element("plugins").replaceChildren();
   }
 
   private renderPlayers(players: Player[]): void {

@@ -175,10 +175,22 @@ class AccountStoreTest {
         assertEquals(1L, first.account("poor_player")?.coins)
     }
 
-    private fun config(startingCoins: Long = 10): ExtractionConfig = ExtractionConfig(
+    @Test
+    fun `new account starts with default spend capped by coins`() {
+        val data = directory.resolve("plugins").resolve("tserver-search-withdraw")
+        val store = AccountStore(data, config(defaultSpend = 3))
+        val account = requireNotNull(store.ensurePlayer("uuid-default-spend", "新人"))
+        assertEquals(3, account.matchSpend)
+
+        val poorData = directory.resolve("poor").resolve("tserver-search-withdraw")
+        val poor = AccountStore(poorData, config(startingCoins = 2, defaultSpend = 3))
+        assertEquals(2, requireNotNull(poor.ensurePlayer("uuid-poor", "新人")).matchSpend)
+    }
+    private fun config(startingCoins: Long = 10, defaultSpend: Int = 0): ExtractionConfig = ExtractionConfig(
         startingCoins = startingCoins,
         maxSpend = 10,
         mineRewardCoins = 1,
+        defaultSpend = defaultSpend,
         extractorTypes = setOf("extractor", "extractorT2"),
         deployTypeKey = "swDeployPad",
         actionPrefix = "csw",

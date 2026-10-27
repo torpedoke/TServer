@@ -55,7 +55,7 @@ class ExtractionWebPlugin : ApplicationPlugin {
                     login(call, accountStore, sessionStore, loginThrottle, loaded)
                 }
                 registered += context.web.post("/logout", WebAccess.Public) { call ->
-                    logout(call, sessionStore)
+                    logout(call, sessionStore, accountStore)
                 }
                 registered += context.web.get("/state", WebAccess.Public) { call ->
                     state(call, accountStore, sessionStore, loaded)
@@ -118,7 +118,9 @@ class ExtractionWebPlugin : ApplicationPlugin {
         when (val result = store.loginByUsername(username, password)) {
             is LoginResult.Success -> {
                 throttle.succeeded(key)
-                authenticated(call, store, sessions, config, result.account)
+                // 网页验证过密码，就让游戏那边在有效期内视同已登录，玩家不必再敲一次 .login。
+                val account = store.markWebLogin(result.account.username) ?: result.account
+                authenticated(call, store, sessions, config, account)
             }
             LoginResult.Invalid -> {
                 throttle.failed(key)
@@ -147,8 +149,11 @@ class ExtractionWebPlugin : ApplicationPlugin {
         ), status = status)
     }
 
-    private fun logout(call: WebCall, sessions: WebSessions): WebResponse {
-        sessions.revoke(sessionToken(call))
+    private fun logout(call: WebCall, sessions: WebSessions, store: AccountStore): WebResponse {
+        val token = sessionToken(call)
+        val username = token?.let(sessions::username)
+        sessions.revoke(token)
+        if (username != null) store.clearWebLogin(username)
         return WebResponse.json(SearchWithdrawJson.obj("ok" to WebJson.Boolean(true)))
     }
 
@@ -273,6 +278,7 @@ internal object SearchWithdrawJson {
         "winsInRank" to number(account.winsInRank.toLong()),
         "winsNeeded" to number(account.winsNeeded.toLong()),
         "nextRank" to WebJson.String(account.nextRank),
+        "webAuthUntil" to number(account.webAuthUntil),
         "matchSpend" to number(account.matchSpend.toLong()),
         "bound" to (account.boundPlayer?.let {
             obj(

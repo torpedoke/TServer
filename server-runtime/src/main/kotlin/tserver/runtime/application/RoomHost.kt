@@ -21,6 +21,8 @@ interface HostedRoom {
 
     /** 房间是否已确认释放；只在 [close] 返回 [Accepted] 后才用于判定。 */
     fun isCloseConfirmed(): Boolean
+    /** 只表示可轮询的清理在途；不代表已释放。 */
+    fun isClosePending(): Boolean = false
 }
 
 /** [RoomHost] 持有的房间状态。 */
@@ -30,6 +32,7 @@ enum class HostState {
 
     /** 房间已开放。 */
     OPEN,
+    CLOSING,
 
     /** 仍有未确认释放的实例；必须先显式重试 close/shutdown，禁止新建。 */
     CLEANUP_FAILED,
@@ -44,10 +47,17 @@ enum class HostState {
  * 只允许创建房间的主线程调用，内部不加锁；shutdown hook 的同步由组装入口负责。
  * 失败时只清理到确认边界为止：无法确认释放的实例不会被丢弃，也不会被再次 open。
  */
-class RoomHost<R : HostedRoom>(private val createRoom: () -> R) {
+class RoomHost<R : HostedRoom>(
+    private val createRoom: () -> R,
+    private val nanoTime: () -> Long,
+    private val closeTimeoutNanos: Long,
+) {
+    constructor(createRoom: () -> R) : this(createRoom, System::nanoTime, 10_000_000_000L)
     private var currentRoom: R? = null
     private var currentState: HostState = HostState.CLOSED
     private var currentRevision: Long = 0L
+    private var closingSince: Long? = null
+    private var afterClose = 0 // 0=close, 1=restart, 2=shutdown
 
     /** 当前实例；[HostState.OPEN] / [HostState.CLEANUP_FAILED] 时非空。 */
     val room: R? get() = currentRoom
@@ -99,12 +109,20 @@ class RoomHost<R : HostedRoom>(private val createRoom: () -> R) {
      * 失败保留实例进入 [HostState.CLEANUP_FAILED] 可显式重试；无实例时幂等成功且不推进 revision。
      */
     fun close(): OperationResult {
+        afterClose = 0
+        return closeRoom()
+    }
+    private fun closeRoom(): OperationResult {
         val target = currentRoom ?: return Accepted
         return if (release(target)) {
+            closingSince = null
             record(HostState.CLOSED, null)
             Accepted
         } else {
-            record(HostState.CLEANUP_FAILED, target)
+            val now = nanoTime()
+            val since = closingSince ?: now.also { closingSince = it }
+            record(if (target.isClosePending() && now - since < closeTimeoutNanos) HostState.CLOSING
+                else HostState.CLEANUP_FAILED, target)
             Rejected(RejectReason.RELEASE_FAILED)
         }
     }
@@ -112,7 +130,8 @@ class RoomHost<R : HostedRoom>(private val createRoom: () -> R) {
     /** 确认释放旧房后再 open 新实例；旧房失败直接返回且不新建，[HostState.STOPPED] 下拒绝。 */
     fun restart(): OperationResult {
         if (currentState == HostState.STOPPED) return Rejected(RejectReason.INVALID_STATE)
-        val closed = close()
+        afterClose = 1
+        val closed = closeRoom()
         if (closed is Rejected) return closed
         return open()
     }
@@ -120,10 +139,24 @@ class RoomHost<R : HostedRoom>(private val createRoom: () -> R) {
     /** 关闭并停止：只有 close 成功才进入 [HostState.STOPPED]；失败可重试，STOPPED 下幂等。 */
     fun shutdown(): OperationResult {
         if (currentState == HostState.STOPPED) return Accepted
-        val closed = close()
+        afterClose = 2
+        val closed = closeRoom()
         if (closed is Rejected) return closed
         record(HostState.STOPPED, null)
         return Accepted
+    }
+
+    /** 自动推进同一次关闭；底层 HostedRoom 必须保证不重复提交不确定的引擎销毁请求。 */
+    fun pollClose(): OperationResult? {
+        if (currentState != HostState.CLOSING) return null
+        val transition = afterClose
+        val result = closeRoom()
+        if (result == Accepted) {
+            afterClose = 0
+            if (transition == 1) return open()
+            if (transition == 2) record(HostState.STOPPED, null)
+        }
+        return result
     }
 
     /** 记录一次生命周期变化；只有 state/room 实际变化时才推进 revision。 */
@@ -136,13 +169,9 @@ class RoomHost<R : HostedRoom>(private val createRoom: () -> R) {
 
     /** 开房失败后的唯一一次清理；无法确认释放时保留实例等待显式重试。 */
     private fun abandonAfterFailedOpen(target: R): OperationResult {
-        return if (release(target)) {
-            record(HostState.CLOSED, null)
-            Rejected(RejectReason.OPEN_FAILED)
-        } else {
-            record(HostState.CLEANUP_FAILED, target)
-            Rejected(RejectReason.OPEN_FAILED)
-        }
+        afterClose = 0
+        closeRoom()
+        return Rejected(RejectReason.OPEN_FAILED)
     }
 
     /** 只尝试一次 close 并核对确认标记；Exception 视为失败，系统级错误标记清理边界后原样抛出。 */

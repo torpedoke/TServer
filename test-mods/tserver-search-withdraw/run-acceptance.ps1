@@ -138,8 +138,12 @@ if (!(Test-Path -LiteralPath (Join-Path $GameDir 'game-lib.jar'))) {
     throw "找不到原版引擎：$GameDir"
 }
 foreach ($port in @($GamePort, $WebPort)) {
-    $busy = Get-NetTCPConnection -LocalPort $port -ErrorAction SilentlyContinue
-    if ($busy) { throw "端口 $port 已被占用（pid=$($busy[0].OwningProcess)）；先 -Stop 或换端口" }
+    # 只看 Listen：上一次运行留下的 TIME_WAIT / ESTABLISHED 不该挡住重启。
+    $busy = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
+    if ($busy) {
+        $ownerPid = $busy[0].OwningProcess
+        throw "端口 $port 已被占用（pid=$ownerPid）；先 -Stop 或换端口"
+    }
 }
 
 # 1) 隔离安装：mods / plugins / config 全部在独立数据根下。
@@ -157,7 +161,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $homePath 'plugins/tserver-search-wi
     throw "发行包里没有 search-withdraw 插件：$pluginSource"
 }
 
-$actions = (1..10 | ForEach-Object { "swDeployPad/csw$_" }) -join ','
+$actions = (1..10 | ForEach-Object { "swDeployHelper/csw$_" }) -join ','
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [IO.File]::WriteAllLines((Join-Path $homePath 'config/server.properties'), [string[]]@(
     'room.allow_controller_return=true'
@@ -166,6 +170,9 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     "server.port=$GamePort"
     'mods.enabled=tserver-search-withdraw'
     "gameplay.unit_actions=$actions"
+    # 需要原生 P0（PR #23）：把同一批 action 标成服务器专用，客户端点击会被宿主丢弃。
+    "gameplay.server_only_actions=$actions"
+    "gameplay.spawn_units=swDeployHelper"
     'debug.allow_room_controller=false'
     'room.host_policy=first_player'
 ), $utf8NoBom)
@@ -219,10 +226,11 @@ Write-Host ("1. 原版客户端连接 127.0.0.1:{0}（两端的 mods/units 里�
 Write-Host '2. 进服应看到：欢迎 游民 <名字> 介入战局! 以及 资金/待结算/胜场 三行明细'
 Write-Host '3. 输入：.register <密码>   （6 位以上、不含空格；只设凭证，晋级仍看胜场）'
 Write-Host ("   若该账号已设置过密码，改为：.login {0}" -f $Password)
-Write-Host '4. 输入：.status 确认军衔/资金/待结算，再输入：.spend 3（每 1 金币 = 1 辆坦克，最多 10）'
+Write-Host '   也可以先在网页登录：登录后的有效期内进游戏视同已登录，进服自动入账，无需再敲 .login'
+Write-Host '4. 输入：.info 确认军衔/资金/待结算，再输入：.spend 3（每 1 金币 = 1 辆坦克，最多 10）'
 Write-Host '5. 房主开局，观察自己基地的「搜打撤部署台」旁是否出现 3 辆小坦克'
 Write-Host '6. 造 0/1/2 个采矿建筑，结束对局，核对结算消息里的矿井数与金币'
-Write-Host '7. 回到大厅输入：.status 查看资金与待结算；.login <密码> 把待结算入账'
+Write-Host '7. 回到大厅输入：.info 查看资金与待结算；.login <密码> 把待结算入账'
 Write-Host ("8. 收尾核对：powershell -NoProfile -File {0} -Report" -f $PSCommandPath)
 Write-Host ("             powershell -NoProfile -File {0} -Stop   （关服并读回金币）" -f $PSCommandPath)
 Write-Host '==============================================='

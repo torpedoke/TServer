@@ -151,6 +151,28 @@ class GameSession(
         }
     }
 
+    /**
+     * 插件单位生成入口：只在对局阶段、结束流程空闲时；玩家存活与类型白名单由引擎侧再校验。
+     */
+    fun spawnUnit(request: tserver.game.UnitSpawnRequest): tserver.game.UnitSpawnSubmission {
+        val report = report()
+        if (report.phase != EnginePhase.IN_MATCH || lifecycle.blocksMutations()) {
+            return tserver.game.UnitSpawnSubmission.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
+        }
+        if (!request.valid()) {
+            return tserver.game.UnitSpawnSubmission.Rejected(tserver.game.UnitGameplayFailure.INVALID_ARGUMENT)
+        }
+        val observation = snapshot()
+        if (observation.sessionId != report.sessionId || observation.generation != report.generation) {
+            return tserver.game.UnitSpawnSubmission.Rejected(tserver.game.UnitGameplayFailure.STALE_CONTEXT)
+        }
+        return try {
+            ports.gameplay.spawnUnit(request)
+        } catch (_: Exception) {
+            tserver.game.UnitSpawnSubmission.Rejected(tserver.game.UnitGameplayFailure.ENGINE_FAILURE)
+        }
+    }
+
     private fun gameplayContext(report: EngineReport): GameplayContext =
         GameplayContext(report.sessionId, report.generation, report.epoch)
 

@@ -17,6 +17,8 @@ data class ExtractionConfig(
     val startingCoins: Long,
     val maxSpend: Int,
     val mineRewardCoins: Long,
+    /** 新账号默认投入；0..maxSpend，且不超过开局资金。 */
+    val defaultSpend: Int,
     val extractorTypes: Set<String>,
     val deployTypeKey: String,
     val actionPrefix: String,
@@ -28,11 +30,20 @@ data class ExtractionConfig(
     val ranks: List<Rank> = Ranks.defaults,
     /** 「待结算」上限；0 表示不设上限。待结算只能通过登录结算入账。 */
     val pendingCap: Long = 0,
+    /** 对局时长（分钟）；0 表示不按时间结算，只靠「全员战败」结算。 */
+    val matchMinutes: Int = 30,
+    /** 剩余时间播报点（分钟），默认开局 30 分钟后剩 10 分钟、5 分钟各播一次。 */
+    val warnMinutes: List<Int> = listOf(10, 5),
+    /** 最后 N 秒逐秒读秒；0 表示关闭读秒。 */
+    val countdownSeconds: Int = 60,
+    /** 只剩一方存活时立刻按矿井数量结算（败方矿井作废）。 */
+    val settleOnElimination: Boolean = true,
 ) {
     init {
         require(startingCoins in 0..MAX_COINS) { "startingCoins 越界" }
         require(maxSpend in 0..HARD_MAX_SPEND) { "maxSpend 必须为 0..$HARD_MAX_SPEND" }
         require(mineRewardCoins in 0..MAX_COINS) { "mineRewardCoins 越界" }
+        require(defaultSpend in 0..maxSpend) { "defaultSpend 必须为 0..maxSpend" }
         require(extractorTypes.isNotEmpty() && extractorTypes.size <= 32) { "extractorTypes 数量无效" }
         require(extractorTypes.all { it.isNotBlank() && it.length <= 128 }) { "extractorTypes 含无效类型" }
         require(deployTypeKey.isNotBlank() && deployTypeKey.length <= 128) { "deployTypeKey 无效" }
@@ -43,6 +54,12 @@ data class ExtractionConfig(
         require(passwordIterations in 1_000..2_000_000) { "passwordIterations 必须在 1000..2000000" }
         require(ranks.size in 2..16) { "军衔档位数量必须在 2..16" }
         require(pendingCap in 0..MAX_COINS) { "pendingCap 越界" }
+        require(matchMinutes in 0..MAX_MATCH_MINUTES) { "matchMinutes 必须在 0..$MAX_MATCH_MINUTES" }
+        require(warnMinutes.size <= 8) { "warnMinutes 最多 8 个播报点" }
+        require(warnMinutes.all { it in 1..MAX_MATCH_MINUTES }) { "warnMinutes 含无效分钟数" }
+        require(countdownSeconds in 0..MAX_COUNTDOWN_SECONDS) {
+            "countdownSeconds 必须在 0..$MAX_COUNTDOWN_SECONDS"
+        }
     }
 
     val guestRank: Rank get() = ranks[Ranks.GUEST_INDEX]
@@ -61,6 +78,9 @@ data class ExtractionConfig(
 
     companion object {
         const val HARD_MAX_SPEND = 10
+        const val DEFAULT_SPEND = 3
+        const val MAX_MATCH_MINUTES = 600
+        const val MAX_COUNTDOWN_SECONDS = 600
         const val MAX_COINS = 1_000_000_000_000L
         private const val FILE_NAME = "search-withdraw.properties"
 
@@ -83,17 +103,19 @@ data class ExtractionConfig(
             fun int(key: String, default: Int): Int =
                 text(key, default.toString()).toIntOrNull()
                     ?: error("$FILE_NAME 的 $key 必须是整数")
+            val maxSpend = int("maxSpend", HARD_MAX_SPEND).coerceAtMost(HARD_MAX_SPEND)
             val config = ExtractionConfig(
                 startingCoins = long("startingCoins", 10),
-                maxSpend = int("maxSpend", HARD_MAX_SPEND).coerceAtMost(HARD_MAX_SPEND),
+                maxSpend = maxSpend,
                 mineRewardCoins = long("mineRewardCoins", 1),
+                defaultSpend = int("defaultSpend", DEFAULT_SPEND).coerceIn(0, maxSpend),
                 extractorTypes = text(
                     "extractorTypes",
                     // 原版基础采矿建筑的 INI 是 units/extractor/extractor.ini，但 [core] name 是 extractorT1，
                     // 引擎上报的 typeKey 用 [core] name，所以必须列 extractorT1 才数得到最低级矿井。
                     "extractor,extractorT1,extractorT2,extractorT3,extractorT3_overclocked,extractorT3_reinforced",
                 ).split(',').map(String::trim).filter(String::isNotEmpty).toSet(),
-                deployTypeKey = text("deployTypeKey", "swDeployPad"),
+                deployTypeKey = text("deployTypeKey", "swDeployHelper"),
                 actionPrefix = text("actionPrefix", "csw"),
                 bindingCodeMinutes = int("bindingCodeMinutes", 10),
                 sessionMinutes = int("sessionMinutes", 720),
@@ -101,10 +123,21 @@ data class ExtractionConfig(
                 passwordIterations = int("passwordIterations", 210_000),
                 ranks = Ranks.parse(text("ranks", Ranks.format(Ranks.defaults))),
                 pendingCap = long("pendingCap", 0),
+                matchMinutes = int("matchMinutes", 30).coerceIn(0, MAX_MATCH_MINUTES),
+                warnMinutes = text("warnMinutes", "10,5")
+                    .split(',')
+                    .mapNotNull { it.trim().toIntOrNull() }
+                    .filter { it in 1..MAX_MATCH_MINUTES }
+                    .distinct()
+                    .sortedDescending(),
+                countdownSeconds = int("countdownSeconds", 60).coerceIn(0, MAX_COUNTDOWN_SECONDS),
+                settleOnElimination = text("settleOnElimination", "true").toBooleanStrictOrNull() ?: true,
             )
             logger.info(
                 "搜打撤配置：共享目录=$directory，初始金币=${config.startingCoins}，单局上限=${config.maxSpend}" +
-                    "，军衔档位=${config.ranks.size}，待结算上限=${config.pendingCap}",
+                    "，军衔档位=${config.ranks.size}，待结算上限=${config.pendingCap}" +
+                    "，对局时长=${config.matchMinutes} 分钟，播报=${config.warnMinutes.joinToString("/")} 分钟" +
+                    "，读秒=${config.countdownSeconds} 秒",
             )
             return config
         }
@@ -115,8 +148,10 @@ data class ExtractionConfig(
                 startingCoins=10
                 maxSpend=10
                 mineRewardCoins=1
+                # 新账号默认投入；0..maxSpend，且不超过开局资金
+                defaultSpend=3
                 extractorTypes=extractor,extractorT1,extractorT2,extractorT3,extractorT3_overclocked,extractorT3_reinforced
-                deployTypeKey=swDeployPad
+                deployTypeKey=swDeployHelper
                 actionPrefix=csw
                 bindingCodeMinutes=10
                 sessionMinutes=720
@@ -124,6 +159,14 @@ data class ExtractionConfig(
                 passwordIterations=210000
                 ranks=游民:3:3,士兵:10:5,队长:15:7,排长:20:10,营长:30:13,连长:40:17,旅长:50:22,师长:64:28,将军:100:35,铁锈元帅:200:0
                 pendingCap=0
+                # 对局时长（分钟）；0 表示不限时，只靠「全员战败」结算
+                matchMinutes=30
+                # 剩余时间播报点（分钟，逗号分隔）
+                warnMinutes=10,5
+                # 最后 N 秒逐秒读秒；0 表示关闭
+                countdownSeconds=60
+                # 只剩一方存活时立刻结算（败方矿井作废）
+                settleOnElimination=true
             """.trimIndent() + "\n"
             val temporary = file.resolveSibling("${file.fileName}.tmp-${System.nanoTime()}")
             Files.writeString(temporary, defaults, StandardCharsets.UTF_8)

@@ -107,6 +107,8 @@ class ExtractionWebPluginTest {
             assertEquals("游民", string(objectField(loginBody, "account"), "rank"))
             assertEquals(3L, number(objectField(loginBody, "account"), "capacity"))
             assertEquals(0L, number(objectField(loginBody, "account"), "pending"))
+            // 网页登录即视为凭证验证：游戏侧在有效期内视同已登录。
+            assertTrue(number(objectField(loginBody, "account"), "webAuthUntil") > 0L)
 
             val state = json(web.call(
                 WebMethod.GET,
@@ -153,6 +155,8 @@ class ExtractionWebPluginTest {
                 WebJson.Object(emptyMap()),
                 mapOf("X-Search-Withdraw-Session" to listOf(token)),
             ).status)
+            // 登出必须让网页登录态一起失效，否则游戏侧还是「已登录」。
+            assertEquals(0L, requireNotNull(AccountStore(data, config).account("webplayer")).webAuthUntil)
             assertEquals(401, web.call(
                 WebMethod.GET,
                 "/state",

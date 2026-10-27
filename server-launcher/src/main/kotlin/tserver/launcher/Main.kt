@@ -71,11 +71,24 @@ private fun runServer(): Int {
             null
         }
     }
+    val nativeServices = try {
+        tserver.runtime.io.PluginNativeServices(serverDir?.let {
+            tserver.storage.jdbc.SqliteStorageBackend(it.resolve("data/storage"))
+        })
+    } catch (error: Exception) {
+        System.err.println("原生存储初始化失败：${error.javaClass.simpleName}"); return 1
+    }
+    try { if (catalog != null) nativeServices.prepare(catalog) }
+    catch (error: Exception) {
+        nativeServices.finishClose()
+        System.err.println("存储启动准备未完成，未启用插件：${error.javaClass.simpleName}"); return 1
+    }
     val host = RoomHost {
         val adapter = Official115Adapter(EngineDirectory.resolve(), publicInfoQueryEnabled,
             serverDir?.resolve("maps"), commandPrefixes, listenPort = configuration.listenPort,
             modsDir = serverDir?.resolve("mods"), enabledMods = configuration.enabledMods,
-            allowedUnitActions = configuration.allowedUnitActions)
+            allowedUnitActions = configuration.allowedUnitActions, serverOnlyActions = configuration.serverOnlyUnitActions,
+            spawnUnitTypes = configuration.allowedSpawnTypes)
         activeAdapter = adapter
         adapter.setChecksumAdmission(object : tserver.headless.official115.Official115ChecksumAdmissionPolicy {
             override fun allows(connection: Any, name: String?, ip: String?): Boolean =
@@ -97,6 +110,10 @@ private fun runServer(): Int {
             setReturnAnnouncementsManaged = adapter::setReturnAnnouncementsManaged,
             onOpened = { printConnectionMethods(configuration.listenPort) },
             configureCommands = { controls.install(it.registry) },
+            requiredPlugins = configuration.requiredPlugins.filter { id ->
+                catalog?.forLifecycle(tserver.runtime.plugin.PluginLifecycle.ROOM)?.any { it.id == id } == true
+            }.toSet(),
+            nativeServices = nativeServices,
         )
     }
     var publishedSyncScope: String? = null
@@ -124,7 +141,7 @@ private fun runServer(): Int {
     val hostId = java.util.UUID.randomUUID().toString()
     // 应用后端与操作队列都只在当前编排线程使用；HTTP 只投递，不等待房间锁。
     val backend = RoomHostApplicationBackend(hostId, host)
-    val web = WebApplicationRuntime(webConfiguration, backend, serverDir?.resolve("plugins"), catalog)
+    val web = WebApplicationRuntime(webConfiguration, backend, serverDir?.resolve("plugins"), catalog, nativeServices = nativeServices)
     val currentScope = java.util.concurrent.atomic.AtomicReference<tserver.runtime.command.CommandScope?>()
     fun updateScope() {
         val report = host.room?.session?.report()
@@ -135,22 +152,32 @@ private fun runServer(): Int {
     }
     var restartRequested = false
     val restartServer: (() -> OperationResult)? = if (EngineProcess.isSupervisedWorker()) {
-        { host.shutdown().also { if (it == Accepted) restartRequested = true } }
+        { host.shutdown().also { if (it == Accepted || host.state == HostState.CLOSING) restartRequested = true } }
     } else null
-    controls = HostConsoleCommands(host, restartServer) { currentScope.get() }
+    controls = HostConsoleCommands(host, restartServer, pluginHealth = { catalog?.diagnostics?.snapshot().orEmpty() }) { currentScope.get() }
     val console = ConsoleCommandInput(System.`in`.reader(Charsets.UTF_8), { currentScope.get() })
     // 退出/Hook：先关 HTTP 并撤销插件与队列，再回收房间；Hook 只记录，不改变退出码。
+    val stopRequested = java.util.concurrent.atomic.AtomicBoolean(false)
+    val shutdownComplete = CountDownLatch(1)
     val shutdown = Thread({
-        closeWeb(web)
-        runCatching { modSync?.close() }
-        synchronized(lock) { println("TServer 关闭：${host.shutdown().toChinese()}") }
+        stopRequested.set(true)
+        shutdownComplete.await(12, TimeUnit.SECONDS)
     }, "tserver-shutdown")
     Runtime.getRuntime().addShutdownHook(shutdown)
     var exitCode = 0
     try {
         // Web 必须先于引擎初始化：房间失败或未自动开房时管理面仍然可用。
         val address = try {
-            web.start()
+            val available = catalog?.descriptors.orEmpty().map { it.id }.toSet()
+            check((configuration.requiredPlugins - available).isEmpty()) {
+                "必要插件缺失、被禁用或描述无效：" + (configuration.requiredPlugins - available).sorted().joinToString(",")
+            }
+            web.start().also {
+                val requiredApplications = configuration.requiredPlugins.filter { id ->
+                    catalog?.forLifecycle(tserver.runtime.plugin.PluginLifecycle.APPLICATION)?.any { it.id == id } == true
+                }.toSet()
+                catalog?.diagnostics?.requireEnabled(requiredApplications, web.enabledApplicationPluginIds())
+            }
         } catch (error: Exception) {
             backend.recordStartupFailure("管理面启动失败")
             System.err.println("Web 启动失败：${error.message}")
@@ -224,6 +251,8 @@ private fun runServer(): Int {
                     }
                 },
                 drainControls = { controls.dispatcher.drain(1) },
+                advanceRuntimeLifecycle = { host.pollClose() },
+                drainIoCallbacks = { nativeServices.drain() },
                 stepRoom = {
                     if (host.state == HostState.OPEN) {
                         val room = requireNotNull(host.room)
@@ -249,6 +278,7 @@ private fun runServer(): Int {
             )
             val idle = CountDownLatch(1)
             while (host.state != HostState.STOPPED) {
+                if (stopRequested.get()) break
                 synchronized(lock) { cycle.step() }
                 idle.await(100, TimeUnit.MILLISECONDS)
             }
@@ -257,16 +287,27 @@ private fun runServer(): Int {
         console.close()
         controls.close()
         backend.markStopping()
-        val webClosed = closeWeb(web)
+        var webClosed = closeWeb(web)
         try { modSync?.close() } catch (error: Exception) {
             System.err.println("ModSync 清理失败：${error.message}")
             exitCode = 1
         }
-        val cleanup = synchronized(lock) { host.shutdown() }
+        var cleanup = synchronized(lock) { host.shutdown() }
+        nativeServices.close()
+        // 物理等待只发生在应用锁外；不能因 ticket 超时就提前关连接或卸载类。
+        val nativeClosed = nativeServices.finishClose()
+        if (nativeClosed) {
+            webClosed = closeWeb(web)
+            cleanup = synchronized(lock) { host.shutdown() }
+        }
         println("服务器清理：${cleanup.toChinese()}")
+        println(if (nativeClosed) "原生后台与存储清理：已确认"
+            else "原生后台与存储清理：未确认，未提前释放仍在使用的资源")
         // 组件清理失败必须反映到退出码，不能被后续成功覆盖。
         if (!webClosed) exitCode = 1
         if (cleanup is Rejected) exitCode = 1
+        if (!nativeClosed) exitCode = 1
+        shutdownComplete.countDown()
         try { Runtime.getRuntime().removeShutdownHook(shutdown) } catch (_: IllegalStateException) { }
     }
     return if (restartRequested && exitCode == 0) EngineProcess.RESTART_EXIT_CODE else exitCode

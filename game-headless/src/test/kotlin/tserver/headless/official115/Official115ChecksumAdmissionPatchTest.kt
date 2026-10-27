@@ -21,9 +21,10 @@ class Official115ChecksumAdmissionPatchTest {
             val entry = requireNotNull(jar.getJarEntry("com/corrodinggames/rts/gameFramework/j/ad.class"))
             jar.getInputStream(entry).use { it.readBytes() }
         }
-        val announcements = Official115NetworkEnginePatch.patch(bytes)
+        val announcements = Official115ClientActionPatch.patch(Official115NetworkEnginePatch.patch(bytes), true)
         val patched = Official115ChecksumAdmissionPatch.patch(announcements)
         assertFalse(bytes.contentEquals(patched))
         assertArrayEquals(patched, Official115ChecksumAdmissionPatch.patch(patched))
+        assertArrayEquals(patched, Official115ClientActionPatch.patch(patched, true))
     }
 }

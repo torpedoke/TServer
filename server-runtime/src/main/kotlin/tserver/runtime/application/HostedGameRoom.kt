@@ -33,6 +33,8 @@ class HostedGameRoom(
     private val setReturnAnnouncementsManaged: (Boolean) -> Unit = {},
     private val onOpened: () -> Unit = {},
     private val configureCommands: (tserver.runtime.command.SessionCommands) -> Unit = {},
+    private val requiredPlugins: Set<String> = emptySet(),
+    private val nativeServices: tserver.runtime.io.PluginNativeServices? = null,
 ) : ApplicationHostedRoom {
     private val cleanup = mutableListOf<AutoCloseable>()
     private lateinit var messages: SessionMessages
@@ -46,6 +48,8 @@ class HostedGameRoom(
     private val roster = RoomRosterWatch()
     private val outcomes = MatchOutcomeWatch()
     private var lastEndOperation: Pair<Long, tserver.runtime.SessionEndState>? = null
+    private var ioDraining = false
+    private var destroyRequested = false
 
     /**
      * 供应用层读取的不可变房间快照，只在房间循环里随已采样的 MatchSnapshot 更新；
@@ -94,6 +98,8 @@ class HostedGameRoom(
         val plugins = serverDir?.let {
             tserver.runtime.plugin.PluginHost(it.resolve("plugins"), commands, disabledPlugins,
                 notifications = notifications, catalog = applicationCatalog,
+                requiredPlugins = requiredPlugins,
+                nativeServices = nativeServices,
                 returnAnnouncementsChanged = setReturnAnnouncementsManaged)
                 .also { cleanup += it }
         }
@@ -106,17 +112,24 @@ class HostedGameRoom(
     }
 
     override fun close(): OperationResult {
+        ioDraining = false
         setReturnAnnouncementsManaged(false)
         // 关闭前保留一份最近快照，清理失败时管理面仍能看到当时的玩家与阶段。
         refreshRoomSnapshot()
         // 单个组件失败也继续回收其他组件；失败引用保留给显式重试。
         cleanup.toList().asReversed().forEach { resource ->
             try { resource.close(); cleanup.remove(resource) }
-            catch (error: Exception) { System.err.println("房间服务清理失败：${error.javaClass.simpleName}：${error.message}") }
+            catch (error: Exception) {
+                if (error is tserver.runtime.io.PluginWorkDrainingException) ioDraining = true
+                else System.err.println("房间服务清理失败：${error.javaClass.simpleName}：${error.message}")
+            }
         }
-        val result = session.destroy()
+        val result = if (!destroyRequested) session.destroy().also { if (it == Accepted) destroyRequested = true }
+            else { session.pollLifecycle(); Accepted }
         return if (cleanup.isEmpty()) result else Rejected(tserver.game.RejectReason.RELEASE_FAILED)
     }
+    override fun isClosePending(): Boolean = ioDraining ||
+        session.lifecycleStatus()?.state == tserver.runtime.SessionEndState.PENDING
 
     /** 构造时的兜底快照：只读生命周期报告，不采样名册，也不加载引擎。 */
     private fun initialRoomSnapshot(): RoomSnapshot {

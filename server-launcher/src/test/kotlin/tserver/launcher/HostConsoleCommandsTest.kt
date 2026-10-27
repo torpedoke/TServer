@@ -185,7 +185,7 @@ class HostConsoleCommandsTest {
         HostConsoleCommands(host) { scope }.use { controls ->
             assertEquals(setOf(
                 "room open", "room close", "room restart", "room help", "shutdown",
-                "server restart", "host status", "help", "status",
+                "server restart", "host status", "help", "status", "plugins",
             ), controls.declaredDefinitions.map { it.name }.toSet())
             controls.declaredDefinitions.forEach { definition ->
                 assertEquals(CommandDomain.HOST, definition.domain, definition.name)

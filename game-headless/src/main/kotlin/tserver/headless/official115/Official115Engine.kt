@@ -68,6 +68,8 @@ internal interface Official115Engine : AutoCloseable {
         tserver.game.UnitQueryResult.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
     fun submitUnitAction(request: tserver.game.UnitActionRequest, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitActionSubmission =
         tserver.game.UnitActionSubmission.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
+    fun spawnUnit(request: tserver.game.UnitSpawnRequest, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitSpawnSubmission =
+        tserver.game.UnitSpawnSubmission.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
     val matchRules: tserver.game.MatchRules? get() = null
 }
 
@@ -105,12 +107,15 @@ internal class Official115EngineRuntime(
     private val listenPort: Int = Official115ListenPorts.DEFAULT,
     private val mods: Official115Mods? = null,
     private val allowedUnitActions: Set<String> = emptySet(),
+    private val allowedSpawnTypes: Set<String> = emptySet(),
 ) : Official115Engine {
     init { Official115ListenPorts.requireValid(listenPort) }
     @Volatile override var modExports: List<Official115ModExport>? = null
         private set
     private var engine: Any? = null
-    private val unitGameplay by lazy { Official115UnitGameplay(loader, allowedUnitActions.toSet()) }
+    private val unitGameplay by lazy {
+        Official115UnitGameplay(loader, allowedUnitActions.toSet(), allowedSpawnTypes.toSet())
+    }
     private var gameThread: Thread? = null
     private var factoryAttempted = false
     private var network: Any? = null
@@ -883,6 +888,14 @@ internal class Official115EngineRuntime(
             if (!inMatch || returnRequested) return@onGameThread tserver.game.UnitActionSubmission.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
             // 最终epoch校验、解析单位、校验白名单、组包和入队都在本次游戏线程任务内。
             unitGameplay.submit(requireNotNull(engine), requireNotNull(network),
+                context(resyncCountField.getInt(requireNotNull(network))), request)
+        } }
+
+    override fun spawnUnit(request: tserver.game.UnitSpawnRequest, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitSpawnSubmission =
+        withLoader { onGameThread {
+            if (!inMatch || returnRequested) return@onGameThread tserver.game.UnitSpawnSubmission.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
+            // 玩家存活判定、类型白名单、组包和入队都在本次游戏线程任务内完成。
+            unitGameplay.spawn(requireNotNull(engine), requireNotNull(network),
                 context(resyncCountField.getInt(requireNotNull(network))), request)
         } }
 
