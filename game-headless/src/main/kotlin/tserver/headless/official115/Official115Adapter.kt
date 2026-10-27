@@ -131,11 +131,12 @@ class Official115Adapter internal constructor(
     @Volatile private var epoch = tserver.game.SimulationEpoch(0)
     private val epochLock = Any()
     private var observedResyncCount = -1
-    private var pendingStart = false
+    @Volatile private var pendingStart = false
     @Volatile private var returning = false
     private var returnDelaySeconds = 0
     /** 默认 false：保留官方英文返厅通知，供提示插件启停失败时回退。 */
     @Volatile private var returnAnnouncementsManaged = false
+    @Volatile private var checksumAdmission: Official115ChecksumAdmissionPolicy? = null
 
     private data class PlayerIdentity(
         val id: PlayerId,
@@ -149,6 +150,21 @@ class Official115Adapter internal constructor(
     )
 
     fun ports(): GamePorts = GamePorts(this, this, this, this, this)
+
+    /** 已加载 Mod 的不可变导出描述；此处不执行 IO 或引擎采样。 */
+    fun modExports(): List<Official115ModExport>? = engine?.modExports
+
+    /** 只由图鉴权通过后安装；null 表示严格保留原版包 110 校验。 */
+    fun setChecksumAdmission(policy: Official115ChecksumAdmissionPolicy?) {
+        checksumAdmission = policy
+        engine?.setChecksumAdmission(policy)
+    }
+
+    /** 当前真实单位表校验和；只在开房成功后非空。 */
+    fun unitsChecksum(): Int? = engine?.unitsChecksum()
+
+    /** 接受开局后代次先推进、地图稍后加载；这个窗口也不能再接收预同步。 */
+    fun acceptsPreJoinModSync(): Boolean = !pendingStart && !returning && report().phase == EnginePhase.LOBBY
 
     // 报告
     override fun report(): EngineReport {
@@ -202,6 +218,7 @@ class Official115Adapter internal constructor(
             val runtime = createEngine(loader, checked)
             engine = runtime
             runtime.setReturnAnnouncementsManaged(returnAnnouncementsManaged)
+            runtime.setChecksumAdmission(checksumAdmission)
             worker.call { runtime.start() }
             mapEntries = Official115MapCatalog.scanDirectories(dir, customMapsDir)
             runtime.installCallbacks(object : Official115CallbackSink {
@@ -351,6 +368,7 @@ class Official115Adapter internal constructor(
                     offerConnectionEvent(connection, tserver.game.ConnectionEvent.Kind.REGISTERED, previousName)
                 }
                 override fun connectionClosed(connection: Any?, name: String?) {
+                    if (connection != null) checksumAdmission?.connectionClosed(connection)
                     offerConnectionEvent(connection, tserver.game.ConnectionEvent.Kind.CLOSED)
                 }
             })

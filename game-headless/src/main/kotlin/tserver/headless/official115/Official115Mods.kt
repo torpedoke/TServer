@@ -33,6 +33,9 @@ internal class Official115Mods(
     private val networkType = Class.forName("com.corrodinggames.rts.gameFramework.j.ad", false, loader)
     private val roomUsesModsField = networkType.getField("o")
     private var installed: List<Official115Mod>? = null
+    private var installedNames: Map<String, String> = emptyMap()
+
+    fun displayName(id: String): String = installedNames[id] ?: id
 
     fun apply(engine: Any, network: Any): List<Official115Mod> {
         val content = installed ?: run {
@@ -64,6 +67,10 @@ internal class Official115Mods(
             check(active.map { idField.get(it) }.toSet() == enabledIds) { "官方 Mod 选择与配置不一致" }
             check(active.all { errorField.get(it) == null }) { "官方 Mod 加载失败：${active.map { errorField.get(it) }}" }
             verifySources(active)
+            installedNames = active.associate { record ->
+                val id = idField.get(record) as String
+                id to ((modType.getField("s").get(record) as? String)?.takeIf { it.isNotBlank() } ?: id)
+            }
             staged.also { installed = it }
         }
         // x 由官方 host/start 流程管理，不能在空 Mod 房间强行开启。

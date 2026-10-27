@@ -8,23 +8,32 @@ import java.util.jar.JarFile
 
 /**
  * 官方 PC 1.15 的类加载器。官方类和 Android 兼容类由本加载器定义，
- * 其余类沿用父加载器优先的规则。加载时仅对已验证的返厅通知调用点做内存字节码适配，
- * 不初始化引擎、不改磁盘 JAR。
+ * 其余类沿用父加载器优先的规则。加载时仅对已验证的返厅通知和包 110 校验和
+ * 分支做内存字节码适配，不初始化引擎、不改磁盘 JAR。
  *
  * 使用方负责 close() 释放 JAR 文件句柄；关闭加载器不等于停止引擎线程或卸载类。
  */
 internal class Official115ClassLoader private constructor(
     urls: Array<URL>,
     parent: ClassLoader,
+    private val patchRegistrationChecksum: Boolean,
 ) : URLClassLoader(urls, parent) {
 
     override fun findClass(name: String): Class<*> {
-        if (name != Official115NetworkEnginePatch.TARGET) return super.findClass(name)
+        if (name != Official115NetworkEnginePatch.TARGET &&
+            name != Official115ChecksumAdmissionPatch.TARGET
+        ) return super.findClass(name)
         val resource = findResource(name.replace('.', '/') + ".class") ?: throw ClassNotFoundException(name)
         // jar: URL 默认缓存的 JarFile 不归 URLClassLoader.close 管理，Windows 会因此无法替换 JAR。
         val connection = resource.openConnection().apply { useCaches = false }
         val original = connection.getInputStream().use { it.readBytes() }
-        val patched = Official115NetworkEnginePatch.patch(original)
+        var patched = original
+        if (name == Official115NetworkEnginePatch.TARGET) {
+            patched = Official115NetworkEnginePatch.patch(patched)
+        }
+        if (patchRegistrationChecksum && name == Official115ChecksumAdmissionPatch.TARGET) {
+            patched = Official115ChecksumAdmissionPatch.patch(patched)
+        }
         return defineClass(name, patched, 0, patched.size)
     }
 
@@ -46,6 +55,7 @@ internal class Official115ClassLoader private constructor(
         fun open(
             gameDir: Path,
             parent: ClassLoader = Official115ClassLoader::class.java.classLoader,
+            patchRegistrationChecksum: Boolean = true,
         ): Official115ClassLoader {
             val directory = gameDir.toAbsolutePath().normalize()
             val gameJar = directory.resolve("game-lib.jar")
@@ -61,7 +71,11 @@ internal class Official115ClassLoader private constructor(
             val jars = listOf(gameJar) + dependencies
             // 提前发现损坏或伪装成 JAR 的文件，避免加载深处才报错。
             jars.forEach { jar -> JarFile(jar.toFile()).use { } }
-            return Official115ClassLoader(jars.map { it.toUri().toURL() }.toTypedArray(), parent)
+            return Official115ClassLoader(
+                jars.map { it.toUri().toURL() }.toTypedArray(),
+                parent,
+                patchRegistrationChecksum,
+            )
         }
     }
 }

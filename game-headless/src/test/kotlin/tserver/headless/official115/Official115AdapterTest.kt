@@ -39,6 +39,22 @@ import java.util.jar.JarEntry
 
 class Official115AdapterTest {
     @Test
+    fun `connection close callback releases the exact checksum admission identity`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        val closed = mutableListOf<Any>()
+        adapter.setChecksumAdmission(object : Official115ChecksumAdmissionPolicy {
+            override fun allows(connection: Any, name: String?, ip: String?) = true
+            override fun connectionClosed(connection: Any) { closed.add(connection) }
+        })
+        try {
+            engine.callbacks.connectionClosed(engine.guest, "Alice")
+            assertEquals(1, closed.size)
+            assertSame(engine.guest, closed.single())
+        } finally { adapter.destroy() }
+    }
+
+    @Test
     fun `unit API uses final game thread epoch and returns unknown on uncertain writes`(@TempDir dir: Path) {
         val engine = KickEngine()
         val adapter = kickAdapter(dir, engine)
@@ -386,6 +402,32 @@ class Official115AdapterTest {
             assertEquals(MatchGeneration(before.value + 1), adapter.report().generation)
         } finally { adapter.destroy() }
         assertEquals(OperationResult.Rejected(RejectReason.DESTROYED), adapter.startMatch())
+    }
+
+    @Test
+    fun `prejoin sync remains closed while accepted start is still loading`(@TempDir dir: Path) {
+        var hosting = false
+        val engine = object : Official115Engine {
+            override val lobbyOpen get() = hosting
+            override fun start() {}
+            override fun openLobby(): Boolean { hosting = true; return true }
+            override fun startMatch(): Boolean = true // 官方只受理请求，尚未进入 IN_MATCH。
+            override fun close() { hosting = false }
+        }
+        prepareDirectory(dir)
+        val adapter = Official115Adapter(dir) { _, _ -> engine }
+        try {
+            assertFalse(adapter.acceptsPreJoinModSync())
+            assertEquals(OperationResult.Accepted, adapter.load())
+            assertEquals(OperationResult.Accepted, adapter.openLobby())
+            assertTrue(adapter.acceptsPreJoinModSync())
+            val generation = adapter.report().generation
+            assertEquals(OperationResult.Accepted, adapter.startMatch())
+            assertEquals(MatchGeneration(generation.value + 1), adapter.report().generation)
+            assertEquals(EnginePhase.LOBBY, adapter.report().phase)
+            assertFalse(adapter.acceptsPreJoinModSync())
+        } finally { adapter.destroy() }
+        assertFalse(adapter.acceptsPreJoinModSync())
     }
 
     @Test

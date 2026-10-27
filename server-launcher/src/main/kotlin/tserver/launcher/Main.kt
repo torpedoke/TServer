@@ -47,6 +47,19 @@ private fun runServer(): Int {
     }
     val commandPrefixes = System.getenv("TSERVER_COMMAND_PREFIXES")?.split(',')?.map { it.trim() }
         ?: listOf(".", "/")
+    // TXJS relaymod 兼容服务：默认开启，只读暴露已加载 Mod；不暴露管理面 token。
+    val modSync = if (serverDir != null && configuration.modSync.enabled) {
+        if (webConfiguration.enabled && webConfiguration.port == configuration.modSync.port) {
+            System.err.println("Mod 同步 HTTP 端口与管理面端口冲突，请设置 mods.sync.port")
+            return 1
+        }
+        tserver.launcher.modsync.ModSyncService(
+            configuration.modSync,
+            configuration.listenPort,
+            serverDir.resolve("cache/mod-sync").resolve(java.util.UUID.randomUUID().toString()),
+        )
+    } else null
+    var activeAdapter: Official115Adapter? = null
     val lock = Any()
     lateinit var controls: HostConsoleCommands<HostedGameRoom>
     // 插件目录只扫描一次：应用插件常驻，房间宿主只取 room 生命周期项，避免两套结论。
@@ -63,10 +76,20 @@ private fun runServer(): Int {
             serverDir?.resolve("maps"), commandPrefixes, listenPort = configuration.listenPort,
             modsDir = serverDir?.resolve("mods"), enabledMods = configuration.enabledMods,
             allowedUnitActions = configuration.allowedUnitActions)
+        activeAdapter = adapter
+        adapter.setChecksumAdmission(object : tserver.headless.official115.Official115ChecksumAdmissionPolicy {
+            override fun allows(connection: Any, name: String?, ip: String?): Boolean =
+                modSync?.allowsChecksumMismatch(connection, name, ip) == true
+
+            override fun connectionClosed(connection: Any) {
+                modSync?.connectionClosed(connection)
+            }
+        })
         HostedGameRoom(
             session = GameSession(adapter.ports(), hostPolicy = configuration.hostPolicy.createPolicy(),
                 outcomePolicy = tserver.runtime.MatchOutcomePolicy.STANDARD_ELIMINATION,
-                allowControllerReturn = configuration.allowControllerReturn),
+                allowControllerReturn = configuration.allowControllerReturn,
+                startGuard = { start -> modSync?.guardStart(start) ?: start() }),
             serverDir = serverDir,
             applicationCatalog = catalog,
             debugPolicy = tserver.runtime.command.DebugCommandPolicy(configuration.debugAllowRoomController),
@@ -74,6 +97,28 @@ private fun runServer(): Int {
             setReturnAnnouncementsManaged = adapter::setReturnAnnouncementsManaged,
             onOpened = { printConnectionMethods(configuration.listenPort) },
             configureCommands = { controls.install(it.registry) },
+        )
+    }
+    var publishedSyncScope: String? = null
+    var publishedUnitsChecksum: Long? = null
+    fun publishModSync() {
+        val adapter = activeAdapter
+        val report = host.room?.session?.report()
+        val exports = adapter?.modExports()
+        val active = host.state == HostState.OPEN && report != null && exports != null
+        val scope = if (active) "${report.sessionId.value}:${report.generation.value}" else null
+        if (scope != publishedSyncScope) {
+            publishedSyncScope = scope
+            publishedUnitsChecksum = null
+        }
+        if (active && publishedUnitsChecksum == null) {
+            publishedUnitsChecksum = adapter.unitsChecksum()?.toLong()
+        }
+        modSync?.observe(
+            scope = scope,
+            lobby = active && adapter.acceptsPreJoinModSync(),
+            sources = exports?.map { tserver.launcher.modsync.SyncSource(it.name, it.directory, it::verify) },
+            hostUnitsChecksum = publishedUnitsChecksum,
         )
     }
     val hostId = java.util.UUID.randomUUID().toString()
@@ -97,6 +142,7 @@ private fun runServer(): Int {
     // 退出/Hook：先关 HTTP 并撤销插件与队列，再回收房间；Hook 只记录，不改变退出码。
     val shutdown = Thread({
         closeWeb(web)
+        runCatching { modSync?.close() }
         synchronized(lock) { println("TServer 关闭：${host.shutdown().toChinese()}") }
     }, "tserver-shutdown")
     Runtime.getRuntime().addShutdownHook(shutdown)
@@ -112,6 +158,14 @@ private fun runServer(): Int {
         }
         if (address != null) {
             println("管理面：http://${address.hostString}:${address.port}（需要管理员 token，不回显）")
+        }
+        try {
+            modSync?.start()?.let {
+                println("[ModSync] 默认开启：${modSync.endpoint()}，room=${modSync.roomKey()}，列表=${modSync.endpoint()}/servers")
+            }
+        } catch (error: Exception) {
+            System.err.println("ModSync 启动失败：${error.message}")
+            return 1
         }
         backend.markReady()
         synchronized(lock) {
@@ -130,7 +184,7 @@ private fun runServer(): Int {
                 // 保留应用主循环与控制台：可以查看失败状态并显式重试。
                 println("开房失败（$detail）；管理面与控制台仍可用。")
             }
-            synchronized(lock) { updateScope(); web.publish() }
+            synchronized(lock) { updateScope(); web.publish(); publishModSync() }
         } else {
             println("未自动开房（room.auto_open=false）；可通过管理面或控制台显式开房。")
         }
@@ -138,7 +192,7 @@ private fun runServer(): Int {
             console.start()
             println("控制台：help 查看当前命令；room help 查看房间命令（无需前缀，兼容 . 和 /）。")
             val cycle = ApplicationCycle(
-                updateScope = ::updateScope,
+                updateScope = { updateScope(); publishModSync() },
                 drainOperations = {
                     try {
                         web.drainOperations(8)
@@ -186,6 +240,7 @@ private fun runServer(): Int {
                 publish = {
                     try {
                         web.publish()
+                        publishModSync()
                     } catch (error: Exception) {
                         java.util.logging.Logger.getLogger("tserver.launcher")
                             .log(java.util.logging.Level.WARNING, "应用状态发布失败", error)
@@ -203,6 +258,10 @@ private fun runServer(): Int {
         controls.close()
         backend.markStopping()
         val webClosed = closeWeb(web)
+        try { modSync?.close() } catch (error: Exception) {
+            System.err.println("ModSync 清理失败：${error.message}")
+            exitCode = 1
+        }
         val cleanup = synchronized(lock) { host.shutdown() }
         println("服务器清理：${cleanup.toChinese()}")
         // 组件清理失败必须反映到退出码，不能被后续成功覆盖。

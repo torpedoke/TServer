@@ -20,6 +20,29 @@ import tserver.game.Submission
 
 class GameSessionTest {
     @Test
+    fun allStartPathsRespectTheSameGuard() {
+        val actor = PlayerId("host")
+        val fake = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            controller = actor
+            players = listOf(PlayerView(actor, generation, 0, true, true, 1))
+        }
+        var ready = false
+        var guarded = 0
+        val session = GameSession(fake.ports(), startGuard = { start ->
+            guarded++
+            if (ready) start() else OperationResult.Rejected(RejectReason.INVALID_STATE)
+        })
+        assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), session.startMatch())
+        assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), session.requestStartMatch(actor, fake.generation))
+        assertEquals(0, fake.startCalls)
+        assertEquals(2, guarded)
+        ready = true
+        assertEquals(OperationResult.Accepted, session.requestStartMatch(actor, fake.generation))
+        assertEquals(1, fake.startCalls)
+    }
+
+    @Test
     fun `pre submission stale epoch is rejected without enqueuing`() {
         val fake = FakeGame().apply { phase = EnginePhase.IN_MATCH }
         val session = GameSession(fake.ports())

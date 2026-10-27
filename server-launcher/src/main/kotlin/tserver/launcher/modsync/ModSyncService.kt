@@ -1,0 +1,882 @@
+package tserver.launcher.modsync
+
+import com.google.gson.Gson
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpServer
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardOpenOption.READ
+import java.time.Duration
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import tserver.game.OperationResult
+import tserver.game.RejectReason
+import tserver.web.transport.JvmHttpDefaults
+
+/**
+ * TXJS 现有 relaymod 协议的只读服务器端。
+ *
+ * - 清单与文件路径完全沿用 `/api/v1/rooms/{key}`、`/api/v1/files/{sha256}`；
+ * - Presence 使用 `/api/v1/rooms/{key}/peers/{peer_id}`，原版 TXJS 无需改动；
+ * - 额外提供最小 RWList `/servers` 列表，让列表进房产生的 `sid:<server_id>` 能命中本服务；
+ * - 不接收 Mod 上传、不信任客户端名称或 User-Agent，也不修改锁步协议。
+ */
+internal class ModSyncService(
+    private val configuration: ModSyncConfiguration,
+    private val gamePort: Int,
+    private val cache: Path,
+    private val clock: () -> Long = System::nanoTime,
+) : AutoCloseable {
+    private data class Room(
+        val scope: String,
+        val status: String,
+        val gameVersion: String,
+        val hostUnitsChecksum: Long?,
+        val lobby: Boolean,
+        /** 打包完成前也要让客户端看到“有 Mod”，避免它把空清单当成原版房直接进。 */
+        val pendingNames: List<String> = emptyList(),
+        val mods: List<SyncArtifact> = emptyList(),
+    )
+
+    private data class Peer(
+        val id: String,
+        val secret: String,
+        val ip: String,
+        val name: String,
+        val phase: String,
+        val currentModName: String,
+        val currentBytes: Long,
+        val currentTotal: Long,
+        val modIndex: Int,
+        val modCount: Int,
+        val updatedAt: String,
+        var touched: Long,
+    )
+
+    /** Presence 可过期，但已放行的游戏连接必须一直受到开局门控。 */
+    private data class AdmittedConnection(val peerId: String, val secret: String, val name: String, val ip: String)
+
+    private class PeerForbidden : RuntimeException()
+
+    internal data class PeerUpdate(
+        val displayName: String,
+        val phase: String,
+        val currentModName: String = "",
+        val currentBytes: Long = 0,
+        val currentTotal: Long = 0,
+        val modIndex: Int = 0,
+        val modCount: Int = 0,
+    )
+
+    internal data class PeerResult(val created: Boolean, val peerSecret: String?, val peer: PeerView)
+    internal data class PeerView(
+        val peerId: String,
+        val displayName: String,
+        val phase: String,
+        val currentModName: String,
+        val currentBytes: Long,
+        val currentTotal: Long,
+        val modIndex: Int,
+        val modCount: Int,
+        val updatedAt: String,
+        val ip: String?,
+    )
+
+    private val mutex = Any()
+    private val gson = Gson()
+    private val closed = AtomicBoolean()
+    private val serverId = configuration.serverId.removePrefix("sid:")
+        .ifBlank { UUID.randomUUID().toString().replace("-", "") }
+    private val roomKey = "sid:$serverId"
+    private val advertiseHost = configuration.advertiseHost.ifBlank(::detectAdvertiseHost)
+    private val gameEndpoint = endpoint(advertiseHost, gamePort)
+    private val packer = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "tserver-modsync-pack").apply { isDaemon = true }
+    }
+    private val httpWorkers = ThreadPoolExecutor(
+        2, 4, 30, TimeUnit.SECONDS, ArrayBlockingQueue(32),
+        { task -> Thread(task, "tserver-modsync-http").apply { isDaemon = true } },
+        ThreadPoolExecutor.AbortPolicy(),
+    )
+    // 慢速文件响应不占控制面线程，避免下载耗尽线程后 Presence 心跳超时。
+    private val downloads = ThreadPoolExecutor(
+        4, 4, 0, TimeUnit.SECONDS, ArrayBlockingQueue(8),
+        { task -> Thread(task, "tserver-modsync-download").apply { isDaemon = true } },
+        ThreadPoolExecutor.AbortPolicy(),
+    )
+    private var server: HttpServer? = null
+    @Volatile private var listeningPort = configuration.port
+    private var room: Room? = null
+    private var startingKey: String? = null
+    private var roomSecret = randomSecret()
+    private var lastBlockedLog: Long? = null
+    private val peers = linkedMapOf<String, Peer>()
+    private val admitted = java.util.IdentityHashMap<Any, AdmittedConnection>()
+    private val ownedFiles = java.util.concurrent.ConcurrentHashMap.newKeySet<Path>()
+    @Volatile private var packing = false
+
+    fun start(): InetSocketAddress? = synchronized(mutex) {
+        if (!configuration.enabled) return null
+        check(!closed.get())
+        check(server == null)
+        JvmHttpDefaults.applyOnce()
+        val http = HttpServer.create(InetSocketAddress(configuration.bindAddress, configuration.port), 32)
+        try {
+            http.executor = httpWorkers
+            http.createContext("/") { exchange ->
+                var closeHere = true
+                try {
+                    closeHere = !handle(exchange)
+                } catch (_: IllegalArgumentException) {
+                    runCatching { json(exchange, 400, mapOf("error" to "invalid_request")) }
+                } catch (_: PeerForbidden) {
+                    runCatching { json(exchange, 403, mapOf("error" to "forbidden")) }
+                } catch (_: com.google.gson.JsonParseException) {
+                    runCatching { json(exchange, 400, mapOf("error" to "invalid_json")) }
+                } catch (error: Exception) {
+                    if (!closed.get()) System.err.println("[ModSync] 请求失败：${error.javaClass.simpleName}")
+                    runCatching { json(exchange, 500, mapOf("error" to "internal_error")) }
+                } finally {
+                    if (closeHere) exchange.close()
+                }
+            }
+            http.start()
+            server = http
+            listeningPort = http.address.port
+            if (configuration.advertiseHost.isBlank()) {
+                System.out.println(
+                    "[ModSync] advertise_host 自动选择 $advertiseHost；若客户端不可达请显式配置 mods.sync.advertise_host"
+                )
+            }
+            http.address
+        } catch (error: Throwable) {
+            http.stop(0)
+            throw error
+        }
+    }
+
+    fun endpoint(): String = "http://${endpoint(advertiseHost, listeningPort)}"
+
+    fun roomKey(): String = roomKey
+
+    /**
+     * 宿主循环调用。只在游戏线程采到 checksum 后开始打包；不在这里做文件 IO。
+     */
+    fun observe(
+        scope: String?,
+        lobby: Boolean,
+        sources: List<SyncSource>?,
+        hostUnitsChecksum: Long?,
+        gameVersion: String = GAME_VERSION,
+    ) {
+        if (!configuration.enabled || closed.get()) return
+        val toPack: Pair<String, List<SyncSource>>? = synchronized(mutex) {
+            prunePeers()
+            if (scope == null || sources == null) {
+                room = null
+                startingKey = null
+                peers.clear()
+                admitted.clear()
+                return
+            }
+            val current = room
+            if (current == null || current.scope != scope) {
+                room = Room(
+                    scope = scope,
+                    status = "preparing",
+                    gameVersion = gameVersion,
+                    hostUnitsChecksum = hostUnitsChecksum,
+                    lobby = lobby && startingKey != roomKey,
+                    pendingNames = sources.map { it.name }.sorted(),
+                )
+                startingKey = null
+                peers.clear()
+                admitted.clear()
+                roomSecret = randomSecret()
+            } else {
+                room = current.copy(
+                    gameVersion = gameVersion,
+                    hostUnitsChecksum = hostUnitsChecksum ?: current.hostUnitsChecksum,
+                    lobby = if (startingKey == roomKey) false else lobby,
+                    pendingNames = if (current.mods.isEmpty()) sources.map { it.name }.sorted() else emptyList(),
+                )
+            }
+            val effective = requireNotNull(room)
+            if (sources.isEmpty()) {
+                room = effective.copy(status = "ready", pendingNames = emptyList())
+                null
+            } else if (effective.status == "error") {
+                // 内容在一个房间代次内固定；失败后保留错误，下一次开房才重试。
+                null
+            } else if (effective.hostUnitsChecksum == null) {
+                room = effective.copy(status = "preparing")
+                null
+            } else if (effective.mods.isNotEmpty() || packing) {
+                null
+            } else {
+                room = effective.copy(pendingNames = sources.map { it.name }.sorted())
+                packing = true
+                scope to sources.toList()
+            }
+        }
+        if (toPack != null) submitPack(toPack.first, toPack.second)
+    }
+
+    private fun submitPack(scope: String, sources: List<SyncSource>) {
+        try {
+            packer.execute {
+                val artifacts = mutableListOf<SyncArtifact>()
+                try {
+                    require(sources.all {
+                        it.name.isNotBlank() && it.name.length <= 512 && it.name.none(Char::isISOControl)
+                    }) { "无效 Mod 名称" }
+                    require(sources.size <= 64 && sources.map { it.name }.distinct().size == sources.size) {
+                        "启用 Mod 数量超限"
+                    }
+                    var total = 0L
+                    sources.sortedBy { it.name }.forEach { source ->
+                        val artifact = ModSyncArtifact.prepare(source, cache, configuration.maxModBytes)
+                        ownedFiles.add(artifact.file)
+                        artifacts += artifact
+                        total += artifact.size
+                        require(total <= configuration.maxTotalBytes) { "模组传输总大小超限" }
+                    }
+                    synchronized(mutex) {
+                        if (!closed.get() && room?.scope == scope) {
+                            room = room!!.copy(status = "ready", pendingNames = emptyList(), mods = artifacts.toList())
+                        }
+                    }
+                    System.out.println(
+                        "[ModSync] 清单已就绪：room=$roomKey，${artifacts.size} 个 Mod，$total 字节"
+                    )
+                } catch (error: Exception) {
+                    synchronized(mutex) {
+                        if (room?.scope == scope) room = room!!.copy(status = "error")
+                    }
+                    if (!closed.get()) System.err.println("[ModSync] 准备失败：${error.message}")
+                } finally {
+                    val retained = synchronized(mutex) {
+                        if (room?.scope == scope) room?.mods?.map { it.file }?.toSet().orEmpty() else emptySet()
+                    }
+                    ownedFiles.filter { it !in retained }.forEach { file ->
+                        runCatching { Files.deleteIfExists(file) }.onSuccess { ownedFiles.remove(file) }
+                    }
+                    packing = false
+                }
+            }
+        } catch (error: RejectedExecutionException) {
+            synchronized(mutex) {
+                packing = false
+                if (room?.scope == scope) room = room!!.copy(status = "error")
+            }
+            if (!closed.get()) throw error
+        }
+    }
+
+    /** 加入者 `joining/waiting/downloading/applying` 时允许原版包 110 校验和暂时不一致。 */
+    fun allowsChecksumMismatch(connection: Any, name: String?, ip: String?): Boolean = synchronized(mutex) {
+        prunePeers()
+        val current = room ?: return false
+        if (!current.lobby || startingKey == roomKey) return false
+        val peerName = name?.trim().orEmpty()
+        val clientIp = normalizeIp(ip) ?: return false
+        // 同名同 IP 的多个 Presence 无法安全区分；一个 peer 也不能同时认领两个连接。
+        val peer = peers.values.singleOrNull {
+            it.phase != PHASE_SYNCED && it.name == peerName && it.ip == clientIp
+        } ?: return false
+        if (admitted.entries.any { (other, value) -> other !== connection && value.peerId == peer.id }) return false
+        admitted[connection] = AdmittedConnection(peer.id, peer.secret, peer.name, peer.ip)
+        true
+    }
+
+    /** 官方连接关闭回调，不依赖昵称，也不删除可能正在重连的 Presence。 */
+    fun connectionClosed(connection: Any) = synchronized(mutex) { admitted.remove(connection); Unit }
+
+    /** 开局门控：任何未 synced 的 Presence 都阻止开局；不修改锁步或校验语义。 */
+    fun guardStart(start: () -> OperationResult): OperationResult {
+        val (blocked, guarded) = synchronized(mutex) {
+            prunePeers()
+            val current = room
+            if (current == null || !current.lobby) return@synchronized false to false
+            val unsynced = peers.values.filter { it.phase != PHASE_SYNCED }.map(::view)
+            if (unsynced.isNotEmpty() || admitted.isNotEmpty()) {
+                val now = clock()
+                if (lastBlockedLog?.let { now - it < TimeUnit.SECONDS.toNanos(5) } != true) {
+                    System.out.println(
+                        "[ModSync] 暂缓开局：${unsynced.joinToString { "${it.displayName}(${it.phase})" }}" +
+                            "，待同步连接=${admitted.size}"
+                    )
+                    lastBlockedLog = now
+                }
+                true to false
+            } else {
+                startingKey = roomKey
+                room = current.copy(lobby = false)
+                false to true
+            }
+        }
+        if (blocked) return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        if (!guarded) return start()
+        var accepted = false
+        try {
+            return start().also { accepted = it == OperationResult.Accepted }
+        } finally {
+            synchronized(mutex) {
+                if (startingKey == roomKey) startingKey = null
+                if (!accepted) room = room?.copy(lobby = true)
+            }
+        }
+    }
+
+    internal fun upsertPeer(
+        key: String,
+        peerId: String,
+        update: PeerUpdate,
+        suppliedSecret: String?,
+        ip: String?,
+    ): PeerResult? = synchronized(mutex) {
+        prunePeers()
+        val current = room ?: return null
+        if (key != roomKey || !current.lobby || current.status == "error") return null
+        require(peerId.matches(Regex("[A-Za-z0-9_-]{1,128}"))) { "peer_id 无效" }
+        val name = update.displayName.trim()
+        require(name.length in 1..64 && name.none(Char::isISOControl)) { "display_name 无效" }
+        require(update.phase in PHASES) { "phase 无效" }
+        require(update.currentModName.length <= 512 && update.currentModName.none(Char::isISOControl)) {
+            "current_mod_name 无效"
+        }
+        require(update.currentBytes in 0..MAX_PROGRESS && update.currentTotal in 0..MAX_PROGRESS &&
+            update.modIndex in 0..MAX_INDEX && update.modCount in 0..MAX_INDEX) { "进度字段无效" }
+        val clientIp = normalizeIp(ip) ?: return null
+        val now = clock()
+        val existing = peers[peerId]
+        if (existing != null) {
+            require(existing.ip == clientIp) { "peer IP 不一致" }
+            if (!secretEquals(existing.secret, suppliedSecret)) throw PeerForbidden()
+            val updated = existing.copy(
+                name = name,
+                phase = update.phase,
+                currentModName = update.currentModName,
+                currentBytes = update.currentBytes,
+                currentTotal = update.currentTotal,
+                modIndex = update.modIndex,
+                modCount = update.modCount,
+                updatedAt = Instant.now().toString(),
+                touched = now,
+            )
+            peers[peerId] = updated
+            if (updated.phase == PHASE_SYNCED) releaseSyncedConnections(updated)
+            if (existing.phase != updated.phase) {
+                System.out.println("[ModSync] ${updated.name}: ${existing.phase} -> ${updated.phase}")
+            }
+            PeerResult(false, null, view(updated))
+        } else {
+            require(peers.size < MAX_PEERS && peers.values.count { it.ip == clientIp } < MAX_PEERS_PER_IP) {
+                "peer 数量超限"
+            }
+            // 心跳超时或 DELETE 后，只有原 secret 才能恢复与游戏连接绑定的 Presence。
+            val reserved = admitted.values.firstOrNull { it.peerId == peerId }
+            if (reserved != null && (!secretEquals(reserved.secret, suppliedSecret) ||
+                    reserved.ip != clientIp || reserved.name != name)) throw PeerForbidden()
+            val created = Peer(
+                id = peerId,
+                secret = reserved?.secret ?: randomSecret(),
+                ip = clientIp,
+                name = name,
+                phase = update.phase,
+                currentModName = update.currentModName,
+                currentBytes = update.currentBytes,
+                currentTotal = update.currentTotal,
+                modIndex = update.modIndex,
+                modCount = update.modCount,
+                updatedAt = Instant.now().toString(),
+                touched = now,
+            )
+            peers[peerId] = created
+            if (created.phase == PHASE_SYNCED && reserved != null) releaseSyncedConnections(created)
+            System.out.println("[ModSync] ${created.name}: new peer ${created.phase}")
+            PeerResult(true, created.secret, view(created))
+        }
+    }
+
+    private fun releaseSyncedConnections(peer: Peer) {
+        admitted.entries.removeIf { (_, connection) ->
+            connection.peerId == peer.id && connection.secret == peer.secret &&
+                connection.name == peer.name && connection.ip == peer.ip
+        }
+    }
+
+    internal fun deletePeer(key: String, peerId: String, peerSecret: String?, roomSecret: String?): Boolean =
+        synchronized(mutex) {
+            if (key != roomKey) return false
+            val peer = peers[peerId] ?: return true
+            when {
+                roomSecret != null && secretEquals(this.roomSecret, roomSecret) -> peers.remove(peerId)
+                secretEquals(peer.secret, peerSecret) -> peers.remove(peerId)
+                else -> return false
+            }
+            true
+        }
+
+    internal fun clearPeers(key: String, roomSecret: String): Boolean = synchronized(mutex) {
+        if (key != roomKey || !secretEquals(this.roomSecret, roomSecret)) return false
+        peers.clear()
+        true
+    }
+
+    internal fun peers(key: String, roomSecret: String?, peerSecret: String?): List<PeerView>? =
+        synchronized(mutex) {
+            prunePeers()
+            if (key != roomKey) return null
+            val host = roomSecret != null && secretEquals(this.roomSecret, roomSecret)
+            val peerView = !host && peerSecret != null && peers.values.any { secretEquals(it.secret, peerSecret) }
+            if (!host && !peerView) return null
+            peers.values.map { view(it, includeIp = host) }
+        }
+
+    /** 供本机调试页/控制台读取，不包含任何 secret。 */
+    fun status(): Map<String, Any?> = synchronized(mutex) {
+        prunePeers()
+        val current = room
+        mapOf(
+            "enabled" to configuration.enabled,
+            "server_id" to serverId,
+            "room_key" to roomKey,
+            "game_endpoint" to gameEndpoint,
+            "room_name" to configuration.roomName,
+            "status" to current?.status,
+            "lobby" to current?.lobby,
+            "host_units_checksum" to current?.hostUnitsChecksum,
+            "mods" to current?.mods?.map { it.descriptor() }.orEmpty(),
+            "peers" to peers.values.map {
+                mapOf(
+                    "display_name" to it.name,
+                    "phase" to it.phase,
+                    "current_mod_name" to it.currentModName,
+                    "current_bytes" to it.currentBytes,
+                    "current_total" to it.currentTotal,
+                    "mod_index" to it.modIndex,
+                    "mod_count" to it.modCount,
+                    "updated_at" to it.updatedAt,
+                )
+            },
+            "pending_connections" to admitted.values.map { mapOf("display_name" to it.name) },
+            "client_config" to mapOf(
+                "roomListApiUrls" to endpoint(),
+                "modSyncApiUrls" to endpoint(),
+                "join" to "从该列表进入房间；原版 TXJS 会用 sid 查询房间清单",
+            ),
+        )
+    }
+
+    private fun prunePeers() {
+        val now = clock()
+        peers.entries.removeIf { (_, peer) -> now - peer.touched > PEER_TTL }
+    }
+
+    private fun handle(e: HttpExchange): Boolean {
+        if (closed.get()) {
+            json(e, 503, mapOf("error" to "stopping"))
+            return false
+        }
+        val path = e.requestURI.path
+        require(path.length <= 512 && '\u0000' !in path)
+        if (path == "/health" && e.requestMethod == "GET") {
+            json(e, 200, mapOf("code" to 0, "data" to mapOf(
+                "status" to "ok",
+                "allow_custom_name" to false,
+            )))
+            return false
+        }
+        if (configuration.publicList && path == "/servers/room-types" && e.requestMethod == "GET") {
+            json(e, 200, mapOf("code" to 0, "data" to mapOf("room_types" to listOf("模组同步", "默认"))))
+            return false
+        }
+        if (configuration.publicList && path == "/servers" && e.requestMethod == "GET") {
+            json(e, 200, mapOf("code" to 0, "data" to serverList()))
+            return false
+        }
+        if (path == "/tserver/modsync/status" && e.requestMethod == "GET") {
+            json(e, 200, status())
+            return false
+        }
+        if (!path.startsWith("/api/v1/")) {
+            json(e, 404, mapOf("error" to "not_found"))
+            return false
+        }
+        val parts = path.removePrefix("/api/v1/").split('/')
+        return when {
+            parts.size == 2 && parts[0] == "rooms" && e.requestMethod == "GET" ->
+                manifest(e, parts[1])
+            parts.size == 4 && parts[0] == "rooms" && parts[2] == "peers" ->
+                peerById(e, parts[1], parts[3])
+            parts.size == 3 && parts[0] == "rooms" && parts[2] == "peers" ->
+                peerList(e, parts[1])
+            parts.size == 2 && parts[0] == "files" && e.requestMethod in setOf("GET", "HEAD") ->
+                file(e, parts[1])
+            else -> {
+                json(e, 404, mapOf("error" to "not_found"))
+                false
+            }
+        }
+    }
+
+    private fun manifest(e: HttpExchange, key: String): Boolean {
+        val current = synchronized(mutex) { room }
+        if (current == null || key != roomKey) {
+            json(e, 404, mapOf("error" to "room_not_found"))
+            return false
+        }
+        if (current.status == "error") {
+            json(e, 503, mapOf("error" to "manifest_unavailable"))
+            return false
+        }
+        val descriptors = if (current.mods.isNotEmpty()) current.mods.map { it.descriptor() } else {
+            current.pendingNames.map { name ->
+                mapOf("name" to name, "size" to 0L, "sha256" to "0".repeat(64))
+            }
+        }
+        val body = linkedMapOf<String, Any>(
+            "status" to current.status,
+            "game_version" to current.gameVersion,
+            "mods" to descriptors,
+        )
+        current.hostUnitsChecksum?.let { body["host_units_checksum"] = it }
+        json(e, 200, body)
+        return false
+    }
+
+    private fun peerById(e: HttpExchange, key: String, peerId: String): Boolean {
+        when (e.requestMethod) {
+            "PUT" -> {
+                val body = body(e)
+                val update = PeerUpdate(
+                    displayName = string(body, "display_name"),
+                    phase = string(body, "phase"),
+                    currentModName = optionalString(body, "current_mod_name"),
+                    currentBytes = optionalLong(body, "current_bytes"),
+                    currentTotal = optionalLong(body, "current_total"),
+                    modIndex = optionalInt(body, "mod_index"),
+                    modCount = optionalInt(body, "mod_count"),
+                )
+                val result = upsertPeer(
+                    key, peerId, update,
+                    e.requestHeaders.getFirst(HEADER_PEER_SECRET),
+                    e.remoteAddress.address.hostAddress,
+                )
+                if (result == null) {
+                    json(e, 409, mapOf("error" to "peer_not_accepted"))
+                } else {
+                    val data = linkedMapOf<String, Any>(
+                        "peer_id" to result.peer.peerId,
+                        "display_name" to result.peer.displayName,
+                        "phase" to result.peer.phase,
+                        "current_mod_name" to result.peer.currentModName,
+                        "current_bytes" to result.peer.currentBytes,
+                        "current_total" to result.peer.currentTotal,
+                        "mod_index" to result.peer.modIndex,
+                        "mod_count" to result.peer.modCount,
+                        "updated_at" to result.peer.updatedAt,
+                    )
+                    result.peerSecret?.let { data["peer_secret"] = it }
+                    json(e, if (result.created) 201 else 200, data)
+                }
+                return false
+            }
+            "DELETE" -> {
+                val accepted = deletePeer(
+                    key, peerId,
+                    e.requestHeaders.getFirst(HEADER_PEER_SECRET),
+                    e.requestHeaders.getFirst(HEADER_ROOM_SECRET),
+                )
+                if (!accepted) json(e, 403, mapOf("error" to "forbidden"))
+                else json(e, 200, mapOf("ok" to true))
+                return false
+            }
+            else -> {
+                json(e, 405, mapOf("error" to "method_not_allowed"))
+                return false
+            }
+        }
+    }
+
+    private fun peerList(e: HttpExchange, key: String): Boolean {
+        when (e.requestMethod) {
+            "GET" -> {
+                val list = peers(
+                    key,
+                    e.requestHeaders.getFirst(HEADER_ROOM_SECRET),
+                    e.requestHeaders.getFirst(HEADER_PEER_SECRET),
+                )
+                if (list == null) json(e, 403, mapOf("error" to "forbidden"))
+                else json(e, 200, mapOf("peers" to list.map(::peerJson)))
+                return false
+            }
+            "DELETE" -> {
+                val secret = e.requestHeaders.getFirst(HEADER_ROOM_SECRET)
+                val accepted = secret != null && clearPeers(key, secret)
+                if (!accepted) json(e, 403, mapOf("error" to "forbidden"))
+                else json(e, 200, mapOf("ok" to true))
+                return false
+            }
+            else -> {
+                json(e, 405, mapOf("error" to "method_not_allowed"))
+                return false
+            }
+        }
+    }
+
+    private fun peerJson(peer: PeerView): Map<String, Any?> = linkedMapOf<String, Any?>(
+        "peer_id" to peer.peerId,
+        "display_name" to peer.displayName,
+        "phase" to peer.phase,
+        "current_mod_name" to peer.currentModName,
+        "current_bytes" to peer.currentBytes,
+        "current_total" to peer.currentTotal,
+        "mod_index" to peer.modIndex,
+        "mod_count" to peer.modCount,
+        "updated_at" to peer.updatedAt,
+        "ip" to peer.ip,
+    ).filterValues { it != null }
+
+    private fun serverList(): Map<String, Any> {
+        val current = synchronized(mutex) { room }
+        val entries = if (current == null || !current.lobby) emptyList() else listOf(
+            linkedMapOf(
+                "name" to configuration.roomName,
+                "ip" to gameEndpoint,
+                "needpass" to false,
+                "mapname" to "",
+                "roomtype" to if (current.mods.isEmpty() && current.pendingNames.isEmpty()) "默认" else "模组同步",
+                "max_players" to 32,
+                "current_players" to 0,
+                "required_mod" to gson.toJson(
+                    (if (current.mods.isNotEmpty()) current.mods.map { it.name } else current.pendingNames)
+                        .map { mapOf("modName" to it) },
+                ),
+                "available" to if (current.status == "error") "0" else "1",
+                "server_id" to serverId,
+            )
+        )
+        return linkedMapOf(
+            "total" to entries.size,
+            "page" to 1,
+            "page_size" to 100,
+            "list" to entries,
+        )
+    }
+
+    private fun file(e: HttpExchange, hash: String): Boolean {
+        require(hash.matches(Regex("[0-9a-f]{64}")))
+        val current = synchronized(mutex) { room }
+        val mod = current?.mods?.firstOrNull { it.sha256 == hash }
+        if (current == null || current.status != "ready" || mod == null) {
+            json(e, 404, mapOf("error" to "file_not_found"))
+            return false
+        }
+        try {
+            downloads.execute {
+                try {
+                    sendFile(e, mod)
+                } catch (_: Exception) {
+                    runCatching { json(e, 500, mapOf("error" to "download_failed")) }
+                } finally {
+                    e.close()
+                }
+            }
+            return true
+        } catch (_: RejectedExecutionException) {
+            json(e, 503, mapOf("error" to "download_busy"))
+            return false
+        }
+    }
+
+    private fun body(e: HttpExchange): JsonObject {
+        require(e.requestHeaders.getFirst("Content-Type")?.startsWith("application/json") == true)
+        val data = e.requestBody.readNBytes(MAX_JSON_BYTES + 1)
+        require(data.size <= MAX_JSON_BYTES)
+        val parsed = JsonParser.parseString(data.toString(Charsets.UTF_8))
+        require(parsed.isJsonObject)
+        return parsed.asJsonObject
+    }
+
+    private fun string(body: JsonObject, name: String): String {
+        val value = body.get(name)
+        require(value != null && value.isJsonPrimitive && value.asJsonPrimitive.isString)
+        return value.asString
+    }
+
+    private fun optionalString(body: JsonObject, name: String): String {
+        val value = body.get(name) ?: return ""
+        require(value.isJsonPrimitive && value.asJsonPrimitive.isString)
+        return value.asString
+    }
+
+    private fun optionalLong(body: JsonObject, name: String): Long {
+        val value = body.get(name) ?: return 0L
+        require(value.isJsonPrimitive && value.asJsonPrimitive.isNumber)
+        return value.asLong
+    }
+
+    private fun optionalInt(body: JsonObject, name: String): Int {
+        val value = body.get(name) ?: return 0
+        require(value.isJsonPrimitive && value.asJsonPrimitive.isNumber)
+        return value.asInt
+    }
+
+    private fun json(e: HttpExchange, status: Int, data: Any) {
+        e.responseHeaders.set("Content-Type", "application/json; charset=utf-8")
+        e.responseHeaders.set("Cache-Control", "no-store")
+        e.responseHeaders.set("X-Content-Type-Options", "nosniff")
+        val bytes = gson.toJson(data).toByteArray(Charsets.UTF_8)
+        e.sendResponseHeaders(status, bytes.size.toLong())
+        e.responseBody.use { it.write(bytes) }
+    }
+
+    private fun sendFile(e: HttpExchange, mod: SyncArtifact) {
+        var first = 0L
+        var last = mod.size - 1
+        val range = e.requestHeaders.getFirst("Range")
+        if (range != null) {
+            val match = Regex("bytes=([0-9]{1,12})-([0-9]{0,12})").matchEntire(range)
+            if (match == null) {
+                e.responseHeaders.set("Content-Range", "bytes */${mod.size}")
+                json(e, 416, mapOf("error" to "range"))
+                return
+            }
+            first = match.groupValues[1].toLong()
+            last = match.groupValues[2].takeIf { it.isNotEmpty() }?.toLong()?.coerceAtMost(last) ?: last
+            if (first > last || first >= mod.size) {
+                e.responseHeaders.set("Content-Range", "bytes */${mod.size}")
+                json(e, 416, mapOf("error" to "range"))
+                return
+            }
+        }
+        e.responseHeaders.set("Content-Type", "application/octet-stream")
+        e.responseHeaders.set("Accept-Ranges", "bytes")
+        e.responseHeaders.set("ETag", "\"${mod.sha256}\"")
+        e.responseHeaders.set("X-Content-Type-Options", "nosniff")
+        val size = last - first + 1
+        if (range != null) e.responseHeaders.set("Content-Range", "bytes $first-$last/${mod.size}")
+        if (e.requestMethod == "HEAD") {
+            e.responseHeaders.set("Content-Length", size.toString())
+            e.sendResponseHeaders(if (range == null) 200 else 206, -1)
+            return
+        }
+        FileChannel.open(mod.file, READ).use { channel ->
+            require(channel.size() == mod.size)
+            e.sendResponseHeaders(if (range == null) 200 else 206, size)
+            e.responseBody.use { output ->
+                channel.position(first)
+                val buffer = ByteBuffer.allocate(64 * 1024)
+                var remaining = size
+                while (remaining > 0 && !closed.get()) {
+                    buffer.clear().limit(minOf(buffer.capacity().toLong(), remaining).toInt())
+                    val count = channel.read(buffer)
+                    if (count < 0) error("Mod 制品被截断")
+                    output.write(buffer.array(), 0, count)
+                    remaining -= count
+                }
+            }
+        }
+    }
+
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        synchronized(mutex) {
+            room = null
+            peers.clear()
+            admitted.clear()
+            startingKey = null
+        }
+        synchronized(mutex) { server.also { server = null } }?.stop(0)
+        packer.shutdownNow()
+        httpWorkers.shutdownNow()
+        downloads.shutdownNow()
+        val packerStopped = packer.awaitTermination(5, TimeUnit.SECONDS)
+        val workersStopped = httpWorkers.awaitTermination(5, TimeUnit.SECONDS)
+        val downloadsStopped = downloads.awaitTermination(5, TimeUnit.SECONDS)
+        val stopped = packerStopped && workersStopped && downloadsStopped
+        if (stopped) {
+            ownedFiles.forEach { file -> Files.deleteIfExists(file) }
+            ownedFiles.clear()
+            Files.deleteIfExists(cache)
+        }
+        check(stopped) { "ModSync IO 工作者尚未退出" }
+    }
+
+    private fun view(peer: Peer, includeIp: Boolean = true) = PeerView(
+        peer.id, peer.name, peer.phase, peer.currentModName, peer.currentBytes, peer.currentTotal,
+        peer.modIndex, peer.modCount, peer.updatedAt, if (includeIp) peer.ip else null,
+    )
+
+    private fun secretEquals(expected: String, supplied: String?): Boolean =
+        supplied != null && java.security.MessageDigest.isEqual(
+            expected.toByteArray(Charsets.UTF_8),
+            supplied.toByteArray(Charsets.UTF_8),
+        )
+
+    companion object {
+        const val GAME_VERSION = "176"
+        private const val PHASE_SYNCED = "synced"
+        private val PHASES = setOf("joining", "waiting_host", "downloading", "applying", PHASE_SYNCED)
+        private val PEER_TTL = Duration.ofSeconds(45).toNanos()
+        private const val MAX_PEERS = 64
+        private const val MAX_PEERS_PER_IP = 8
+        private const val MAX_PROGRESS = 4L * 1024 * 1024 * 1024
+        private const val MAX_INDEX = 4096
+        private const val MAX_JSON_BYTES = 64 * 1024
+        private const val HEADER_ROOM_SECRET = "X-Secret"
+        private const val HEADER_PEER_SECRET = "X-Peer-Secret"
+
+        private fun randomSecret(): String =
+            UUID.randomUUID().toString().replace("-", "") + UUID.randomUUID().toString().replace("-", "")
+
+        private fun normalizeIp(ip: String?): String? {
+            if (ip == null) return null
+            var value = ip.trim()
+            if (value.startsWith("[") && value.endsWith("]")) value = value.substring(1, value.length - 1)
+            value = value.substringBefore('%')
+            if (value.startsWith("::ffff:", ignoreCase = true) && value.substringAfter(':').contains('.')) {
+                value = value.substringAfter("::ffff:")
+            }
+            return value.takeIf { it.isNotEmpty() }
+        }
+
+        private fun endpoint(host: String, port: Int): String =
+            if (host.contains(':')) "[$host]:$port" else "$host:$port"
+
+        private fun detectAdvertiseHost(): String {
+            val candidates = runCatching {
+                NetworkInterface.getNetworkInterfaces().toList()
+                    .filter { runCatching { it.isUp && !it.isLoopback }.getOrDefault(false) }
+                    .flatMap { it.inetAddresses.toList() }
+                    .filterIsInstance<InetAddress>()
+                    .filter { it is java.net.Inet4Address && !it.isLoopbackAddress && !it.isLinkLocalAddress }
+                    .mapNotNull { it.hostAddress }
+            }.getOrDefault(emptyList())
+            fun rank(address: String): Int = when {
+                address.startsWith("192.168.") -> 0
+                address.startsWith("10.") -> 1
+                address.matches(Regex("""172\.(1[6-9]|2[0-9]|3[01])\..*""")) -> 2
+                address.startsWith("169.254.") -> 9
+                address.startsWith("198.18.") || address.startsWith("198.19.") -> 9
+                else -> 5
+            }
+            return candidates.minWithOrNull(compareBy(::rank)) ?: "127.0.0.1"
+        }
+    }
+}

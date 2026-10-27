@@ -5,6 +5,7 @@ plugins {
 dependencies {
     api(project(":game-contract"))
     implementation(libs.asm)
+    implementation(libs.asm.tree)
 }
 
 // @TempDir 默认落在用户 %TEMP%（Windows 上常被安全软件占用），清理时会 AccessDenied。

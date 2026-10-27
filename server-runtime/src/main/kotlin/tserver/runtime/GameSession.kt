@@ -53,6 +53,8 @@ class GameSession(
     private val allowControllerReturn: Boolean = true,
     unitQueriesPerSecond: Int = 40,
     queryClock: () -> Long = System::nanoTime,
+    /** 同一个门控覆盖房主、控制台和自动开局；不修改锁步/校验语义。 */
+    private val startGuard: ((() -> OperationResult) -> OperationResult) = { start -> start() },
 ) {
     private val unitQueryLimiter = tserver.runtime.gameplay.UnitQueryRateLimiter(unitQueriesPerSecond, queryClock)
     private val lifecycle = SessionLifecycle(ports.lifecycle)
@@ -313,7 +315,7 @@ class GameSession(
             }) {
             return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
         }
-        return ports.room.startMatchAsController(ControllerStartRequest(actor, generation))
+        return startGuard { ports.room.startMatchAsController(ControllerStartRequest(actor, generation)) }
     }
 
 
@@ -334,7 +336,7 @@ class GameSession(
             return rejectedForPhase()
         }
         // 在战役室那就启动
-        return ports.lifecycle.startMatch()
+        return startGuard { ports.lifecycle.startMatch() }
     }
 
     // 返回大厅
