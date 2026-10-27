@@ -89,7 +89,11 @@ repairBay / turret / antiAirTurret / laserDefence / experimentalLandFactory / an
 `displayType` 完全不参与显隐判断。**引擎里不存在「宿主能提交、玩家点不到」的动作**——
 所以 MOD 层堵不住「玩家自己点按钮白拿坦克」。
 
-根治方向只有两条，都属于宿主能力：
+**已解决（宿主侧，非 MOD）**：原生 P0（PR #23）新增 `gameplay.server_only_actions`，
+默认继承 `gameplay.unit_actions`，在客户端指令入口按 action ID 拒收；服务器锁步提交不受影响。
+部署动作因此保持可见、可排队，但玩家点击会被丢弃。本 MOD 无需再改。
+
+其他根治方向（如后续需要）也都属于宿主能力：
 
 1. 服务端直接生成单位（游戏线程内、可锁步复现的生成路径）；
 2. 宿主拦截玩家发起的动作指令，只放行自己发出的那一条。
