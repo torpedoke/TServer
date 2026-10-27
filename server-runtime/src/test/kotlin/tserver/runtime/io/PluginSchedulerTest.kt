@@ -96,7 +96,7 @@ class PluginSchedulerTest {
 
     @Test
     fun `callback failures are isolated and a lease cannot monopolize a drain`() {
-        val runtime = PluginIoRuntime()
+        val runtime = PluginIoRuntime(nanoTime = { 0L })
         try {
             val first = runtime.owner(false, { true }) { IoScope("room") }
             val second = runtime.owner(false, { true }) { IoScope("room") }
