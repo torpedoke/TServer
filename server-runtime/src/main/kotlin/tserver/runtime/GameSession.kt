@@ -120,6 +120,29 @@ class GameSession(
         }
     }
 
+    /** 与单位读取共用会话预算；整体失败不能返回部分统计。 */
+    fun countUnits(query: tserver.game.UnitCountQuery): tserver.game.UnitCountResult {
+        if (report().phase != EnginePhase.IN_MATCH || lifecycle.blocksMutations()) {
+            return tserver.game.UnitCountResult.Rejected(UnitGameplayFailure.NOT_READY)
+        }
+        if (!query.valid()) return tserver.game.UnitCountResult.Rejected(UnitGameplayFailure.INVALID_ARGUMENT)
+        if (!unitQueryLimiter.acquire()) return tserver.game.UnitCountResult.Rejected(UnitGameplayFailure.RATE_LIMITED)
+        val result = try { ports.gameplay.countUnits(query) } catch (_: Exception) {
+            return tserver.game.UnitCountResult.Rejected(UnitGameplayFailure.ENGINE_FAILURE)
+        }
+        return when (result) {
+            is tserver.game.UnitCountResult.Rejected -> result
+            is tserver.game.UnitCountResult.Available -> {
+                val current = report()
+                if (current.phase != EnginePhase.IN_MATCH || lifecycle.blocksMutations()) {
+                    tserver.game.UnitCountResult.Rejected(UnitGameplayFailure.NOT_READY)
+                } else if (result.snapshot.context != gameplayContext(current)) {
+                    tserver.game.UnitCountResult.Rejected(UnitGameplayFailure.STALE_CONTEXT)
+                } else result
+            }
+        }
+    }
+
     /**
      * 插件单位写入入口。只表达无参数 Mod action，且只在对局阶段、结束流程空闲时提交。
      * operationId 的去重由持有插件租约的宿主层负责；这里校验当前上下文并让引擎二次校验引用。

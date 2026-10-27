@@ -25,6 +25,24 @@ import tserver.runtime.message.SessionMessages
 import java.util.concurrent.TimeUnit
 
 class SessionNotificationsTest {
+    @Test
+    fun `match start tolerates a missing recipient sample only for previously verified connections`() {
+        val harness = Harness()
+        val seen = mutableListOf<RoomEvent>()
+        harness.notifications.pluginServices("probe", MessageGrants()) { true }.events.subscribe { seen += it }
+        harness.notifications.use {
+            harness.game.players = listOf(player("known", 0))
+            harness.observe()
+            harness.game.phase = EnginePhase.IN_MATCH
+            harness.game.players = listOf(player("known", 0), player("unknown", 1))
+            harness.game.messageRecipientsOverride = emptyList()
+            harness.observe()
+            val members = seen.filterIsInstance<RoomEvent.MatchStarted>().single().players
+            assertEquals(listOf("known"), members.map { it.name })
+            assertEquals("known", members.single().target.playerId)
+        }
+    }
+
     private class Harness(phase: EnginePhase = EnginePhase.LOBBY) {
         val game = FakeGame().apply { this.phase = phase }
         val session = GameSession(game.ports())

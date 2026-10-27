@@ -30,14 +30,12 @@ data class ExtractionConfig(
     val ranks: List<Rank> = Ranks.defaults,
     /** 「待结算」上限；0 表示不设上限。待结算只能通过登录结算入账。 */
     val pendingCap: Long = 0,
-    /** 对局时长（分钟）；0 表示不按时间结算，只靠「全员战败」结算。 */
+    /** 对局时长（分钟）；0 表示不按时间结算，只靠最后一人结算。 */
     val matchMinutes: Int = 30,
     /** 剩余时间播报点（分钟），默认开局 30 分钟后剩 10 分钟、5 分钟各播一次。 */
     val warnMinutes: List<Int> = listOf(10, 5),
     /** 最后 N 秒逐秒读秒；0 表示关闭读秒。 */
     val countdownSeconds: Int = 60,
-    /** 只剩一方存活时立刻按矿井数量结算（败方矿井作废）。 */
-    val settleOnElimination: Boolean = true,
 ) {
     init {
         require(startingCoins in 0..MAX_COINS) { "startingCoins 越界" }
@@ -131,7 +129,6 @@ data class ExtractionConfig(
                     .distinct()
                     .sortedDescending(),
                 countdownSeconds = int("countdownSeconds", 60).coerceIn(0, MAX_COUNTDOWN_SECONDS),
-                settleOnElimination = text("settleOnElimination", "true").toBooleanStrictOrNull() ?: true,
             )
             logger.info(
                 "搜打撤配置：共享目录=$directory，初始金币=${config.startingCoins}，单局上限=${config.maxSpend}" +
@@ -159,14 +156,12 @@ data class ExtractionConfig(
                 passwordIterations=210000
                 ranks=游民:3:3,士兵:10:5,队长:15:7,排长:20:10,营长:30:13,连长:40:17,旅长:50:22,师长:64:28,将军:100:35,铁锈元帅:200:0
                 pendingCap=0
-                # 对局时长（分钟）；0 表示不限时，只靠「全员战败」结算
+                # 对局时长（分钟）；0 表示不限时，只靠最后一人结算
                 matchMinutes=30
                 # 剩余时间播报点（分钟，逗号分隔）
                 warnMinutes=10,5
                 # 最后 N 秒逐秒读秒；0 表示关闭
                 countdownSeconds=60
-                # 只剩一方存活时立刻结算（败方矿井作废）
-                settleOnElimination=true
             """.trimIndent() + "\n"
             val temporary = file.resolveSibling("${file.fileName}.tmp-${System.nanoTime()}")
             Files.writeString(temporary, defaults, StandardCharsets.UTF_8)

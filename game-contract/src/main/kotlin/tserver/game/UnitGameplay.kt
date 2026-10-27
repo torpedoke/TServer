@@ -63,6 +63,17 @@ sealed interface UnitQueryResult {
     data class Rejected(val reason: UnitGameplayFailure) : UnitQueryResult
 }
 
+data class UnitCountQuery(val typeKeys: Set<String>, val ownerSlots: Set<Int>? = null, val includeDead: Boolean = false) {
+    fun valid(): Boolean = typeKeys.size in 1..64 && typeKeys.all { it.isNotBlank() && it.length <= 128 } &&
+        (ownerSlots == null || ownerSlots.size <= 256 && ownerSlots.all { it >= 0 })
+}
+data class UnitCount(val ownerSlot: Int?, val typeKey: String, val count: Long)
+data class UnitCountSnapshot(val context: GameplayContext, val tick: Long, val counts: List<UnitCount>)
+sealed interface UnitCountResult {
+    data class Available(val snapshot: UnitCountSnapshot) : UnitCountResult
+    data class Rejected(val reason: UnitGameplayFailure) : UnitCountResult
+}
+
 data class UnitActionRequest(val target: UnitRef, val actionId: String)
 
 /**
@@ -98,6 +109,7 @@ sealed interface UnitActionSubmission {
 }
 
 interface UnitGameplay {
+    fun countUnits(query: UnitCountQuery): UnitCountResult = UnitCountResult.Rejected(UnitGameplayFailure.UNSUPPORTED)
     fun readUnits(query: UnitQuery = UnitQuery()): UnitQueryResult =
         UnitQueryResult.Rejected(UnitGameplayFailure.UNSUPPORTED)
     fun submitUnitAction(request: UnitActionRequest): UnitActionSubmission =

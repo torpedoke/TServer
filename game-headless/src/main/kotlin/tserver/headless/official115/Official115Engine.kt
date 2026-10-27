@@ -66,6 +66,8 @@ internal interface Official115Engine : AutoCloseable {
     fun observeResyncCount(await: Boolean, observer: (Int) -> Unit) { observer(0) }
     fun readUnits(query: tserver.game.UnitQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitQueryResult =
         tserver.game.UnitQueryResult.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
+    fun countUnits(query: tserver.game.UnitCountQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitCountResult =
+        tserver.game.UnitCountResult.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
     fun submitUnitAction(request: tserver.game.UnitActionRequest, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitActionSubmission =
         tserver.game.UnitActionSubmission.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
     fun spawnUnit(request: tserver.game.UnitSpawnRequest, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitSpawnSubmission =
@@ -881,6 +883,12 @@ internal class Official115EngineRuntime(
         withLoader { onGameThread {
             if (!inMatch || returnRequested) return@onGameThread tserver.game.UnitQueryResult.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
             unitGameplay.read(requireNotNull(engine), context(resyncCountField.getInt(requireNotNull(network))), query)
+        } }
+
+    override fun countUnits(query: tserver.game.UnitCountQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitCountResult =
+        withLoader { onGameThread {
+            if (!inMatch || returnRequested) return@onGameThread tserver.game.UnitCountResult.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
+            unitGameplay.count(requireNotNull(engine), context(resyncCountField.getInt(requireNotNull(network))), query)
         } }
 
     override fun submitUnitAction(request: tserver.game.UnitActionRequest, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitActionSubmission =

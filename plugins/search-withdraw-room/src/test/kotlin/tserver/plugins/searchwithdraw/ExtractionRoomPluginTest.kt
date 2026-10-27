@@ -387,7 +387,7 @@ class ExtractionRoomPluginTest {
     }
 
     @Test
-    fun `last side standing settles at once and the loser mines are void`() {
+    fun `match finished rewards the winner and voids loser mines`() {
         val data = directory.resolve("plugins").resolve("tserver-search-withdraw")
         writeConfig(data, startingCoins = 10)
         val config = ExtractionConfig.load(data, Logger.getLogger("test"))
@@ -397,8 +397,6 @@ class ExtractionRoomPluginTest {
 
         val fixture = Fixture(data)
         val plugin = ExtractionRoomPlugin()
-        var now = 0L
-        plugin.timeSource = { now }
         plugin.onEnable(fixture.context)
         try {
             val context = GameplayContext(fixture.scope.sessionId, fixture.scope.generation, 0)
@@ -406,9 +404,7 @@ class ExtractionRoomPluginTest {
                 UnitView(UnitRef(context, id), typeKey, slot, 1, 10.0, 10.0, 1.0, 1.0, false)
 
             fixture.fakeGameplay.units = listOf(
-                unit(30, "commandCenter", 1),
                 unit(31, "extractorT1", 1),
-                unit(32, "commandCenter", 2),
                 unit(33, "extractorT1", 2),
                 unit(34, "extractorT2", 2),
             )
@@ -420,30 +416,18 @@ class ExtractionRoomPluginTest {
                     member("player-2", "Beta", "uuid-b", slot = 2, participantId = "participant-2"),
                 ),
             ))
+            fixture.listener.onEvent(RoomEvent.MatchFinished(
+                fixture.scope,
+                number = 1,
+                source = RoomResultSource.INFERRED_STANDARD_ELIMINATION,
+                winners = listOf(ResultParticipant("participant-2", "Beta", 2, 1)),
+                losers = listOf(ResultParticipant("participant-1", "Alpha", 1, 1)),
+            ))
 
-            // 过开局宽限期：双方都还活着。
-            now = TimeUnit.SECONDS.toNanos(25)
-            fixture.tick()
-            assertTrue(fixture.fakeMessages.roomTexts.none { "立刻结算" in it })
-
-            // Alpha 被全灭，只剩 Beta：第一次采样只是候选，第二次才确认结算。
-            fixture.fakeGameplay.units = listOf(
-                unit(32, "commandCenter", 2),
-                unit(33, "extractorT1", 2),
-                unit(34, "extractorT2", 2),
-            )
-            now = TimeUnit.SECONDS.toNanos(26)
-            fixture.tick()
-            assertTrue(fixture.fakeMessages.roomTexts.none { "立刻结算" in it })
-
-            now = TimeUnit.SECONDS.toNanos(27)
-            fixture.tick()
             assertTrue(
-                fixture.fakeMessages.roomTexts.any { "立刻结算" in it },
+                fixture.fakeMessages.roomTexts.any { "战败，矿井作废" in it },
                 fixture.fakeMessages.roomTexts.toString(),
             )
-            assertTrue(fixture.fakeMessages.roomTexts.any { "战败，矿井作废" in it })
-
             assertEquals(2L, requireNotNull(store.account("beta")).pending, "胜者只算矿井数量")
             assertEquals(1, requireNotNull(store.account("beta")).winsInRank)
             assertEquals(0L, requireNotNull(store.account("alpha")).pending, "败者矿井作废")

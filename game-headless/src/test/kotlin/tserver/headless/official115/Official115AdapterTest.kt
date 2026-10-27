@@ -55,6 +55,25 @@ class Official115AdapterTest {
     }
 
     @Test
+    fun `unit counts preserve the sampled epoch and propagate engine failures`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        try {
+            val query = tserver.game.UnitCountQuery(setOf("extractor"))
+            assertEquals(tserver.game.UnitCountResult.Rejected(tserver.game.UnitGameplayFailure.NOT_READY), adapter.countUnits(query))
+            assertEquals(OperationResult.Accepted, adapter.startMatch())
+            val first = (adapter.countUnits(query) as tserver.game.UnitCountResult.Available).snapshot
+            assertEquals(2L, first.counts.single().count)
+            engine.deferAsyncResync = true
+            engine.resyncs++
+            val second = (adapter.countUnits(query) as tserver.game.UnitCountResult.Available).snapshot
+            assertEquals(first.context.epoch.value + 1, second.context.epoch.value)
+            assertEquals(tserver.game.UnitCountResult.Rejected(tserver.game.UnitGameplayFailure.INVALID_ARGUMENT),
+                adapter.countUnits(tserver.game.UnitCountQuery(emptySet())))
+        } finally { adapter.destroy() }
+    }
+
+    @Test
     fun `unit API uses final game thread epoch and returns unknown on uncertain writes`(@TempDir dir: Path) {
         val engine = KickEngine()
         val adapter = kickAdapter(dir, engine)
@@ -612,6 +631,10 @@ class Official115AdapterTest {
         override fun readUnits(query: tserver.game.UnitQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitQueryResult =
             if (!inMatch) tserver.game.UnitQueryResult.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
             else tserver.game.UnitQueryResult.Available(tserver.game.UnitSnapshot(context(resyncs), 100, emptyList()))
+        override fun countUnits(query: tserver.game.UnitCountQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitCountResult =
+            if (!inMatch) tserver.game.UnitCountResult.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
+            else tserver.game.UnitCountResult.Available(tserver.game.UnitCountSnapshot(context(resyncs), 100,
+                listOf(tserver.game.UnitCount(0, "extractor", 2))))
         override fun submitUnitAction(request: tserver.game.UnitActionRequest, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitActionSubmission {
             if (!inMatch) return tserver.game.UnitActionSubmission.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
             val current = context(resyncs)

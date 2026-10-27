@@ -16,6 +16,7 @@ interface ApplicationPlugin {
 }
 
 interface ApplicationPluginContext {
+    val scheduler: tserver.api.schedule.PluginScheduler get() = tserver.api.schedule.PluginScheduler.Unsupported
     val io: tserver.api.io.PluginIo get() = tserver.api.io.PluginIo.Unsupported
     val storage: tserver.api.storage.PluginStorage get() = tserver.api.storage.PluginStorage.Unsupported
     val pluginId: String

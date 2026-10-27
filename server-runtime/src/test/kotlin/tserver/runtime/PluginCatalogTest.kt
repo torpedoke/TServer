@@ -16,6 +16,14 @@ class PluginCatalogTest {
     @TempDir lateinit var root: Path
 
     @Test
+    fun `version three descriptors are accepted without dropping older versions`() {
+        PluginTestJars.write(root, "v1.jar", id = "v1", main = FixturePlugin::class.java, api = "1")
+        PluginTestJars.write(root, "v2.jar", id = "v2", main = FixturePlugin::class.java, api = "2")
+        PluginTestJars.write(root, "v3.jar", id = "v3", main = FixturePlugin::class.java, api = "3")
+        assertEquals(setOf("v1", "v2", "v3"), PluginCatalog.scan(root).descriptors.map { it.id }.toSet())
+    }
+
+    @Test
     fun `missing lifecycle defaults to room and application is explicit`() {
         PluginTestJars.write(root, "room.jar", id = "room-one", main = FixturePlugin::class.java)
         PluginTestJars.write(

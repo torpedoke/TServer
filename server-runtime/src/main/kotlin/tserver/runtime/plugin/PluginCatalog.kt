@@ -14,7 +14,7 @@ import java.util.logging.Logger
  * 一次插件目录扫描的不可变结果，由房间宿主与应用宿主共享，避免同一目录被扫描出两套结论。
  *
  * - 每个 jar 的 `lifecycle` 缺省为 `room`，新增 `application`；其他值拒绝整个插件；
- * - `api-version` 接受旧版 `1` 和提供原生 IO/Storage 的 `2`；
+ * - `api-version` 接受旧版 `1`、原生 IO/Storage 的 `2` 和目录/调度能力的 `3`；
  * - 全目录按 ID 去重：同一 ID 出现在多个 jar（包括 room/application 交叉）时全部拒绝，
  *   不允许同一插件分别进入两个宿主；
  * - `server-access` 只记录插件请求的宿主能力（`server.read`、`room.manage`），未知项拒绝；
@@ -107,7 +107,7 @@ internal object PluginDescriptorReader {
         fun value(key: String) = requireNotNull(properties.getProperty(key)?.trim()?.takeIf { it.isNotEmpty() }) {
             "缺少 $key"
         }
-        require(value("api-version") in setOf("1", "2")) { "不支持的插件 API 版本" }
+        require(value("api-version") in setOf("1", "2", "3")) { "不支持的插件 API 版本" }
         val id = value("id")
         require(id.matches(ID_PATTERN)) { "插件 ID 无效" }
         val main = value("main")
@@ -129,7 +129,7 @@ internal object PluginDescriptorReader {
         val migrations = properties.getProperty("storage.migrations")?.trim()
         require((namespace == null) == (migrations == null)) { "存储命名空间与迁移清单必须同时声明" }
         if (namespace != null) {
-            require(value("api-version") == "2") { "存储插件需要 api-version=2" }
+            require(value("api-version") in setOf("2", "3")) { "存储插件需要 api-version=2 或 3" }
             require(namespace == id) { "首版仅允许本插件 ID 作为存储命名空间" }
             require(migrations!!.matches(Regex("[A-Za-z0-9_/-]+\\.properties")) &&
                 migrations.split('/').none { it == ".." || it.isEmpty() }) { "迁移清单路径无效" }

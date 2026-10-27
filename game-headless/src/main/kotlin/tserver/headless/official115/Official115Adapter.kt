@@ -640,6 +640,18 @@ class Official115Adapter internal constructor(
         }
     }
 
+    override fun countUnits(query: tserver.game.UnitCountQuery): tserver.game.UnitCountResult {
+        if (!query.valid()) return tserver.game.UnitCountResult.Rejected(tserver.game.UnitGameplayFailure.INVALID_ARGUMENT)
+        val runtime = engine
+        if (!ready || destroyed || returning || runtime == null) {
+            return tserver.game.UnitCountResult.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
+        }
+        return try { runtime.countUnits(query, ::gameplayContext) } catch (error: Exception) {
+            handleUnitFailure(error)
+            tserver.game.UnitCountResult.Rejected(tserver.game.UnitGameplayFailure.ENGINE_FAILURE)
+        }
+    }
+
     override fun submitUnitAction(request: tserver.game.UnitActionRequest): tserver.game.UnitActionSubmission {
         val runtime = engine
         if (!ready || destroyed || returning || runtime == null) {

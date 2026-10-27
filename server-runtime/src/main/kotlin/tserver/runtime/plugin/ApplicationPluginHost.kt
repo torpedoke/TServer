@@ -181,6 +181,7 @@ class ApplicationPluginHost(
         val context: ApplicationPluginContext = object : ApplicationPluginContext {
             override val io get() = ioOwner ?: tserver.api.io.PluginIo.Unsupported
             override val storage get() = ioOwner?.let { nativeServices!!.storage(descriptor, it) } ?: tserver.api.storage.PluginStorage.Unsupported
+            override val scheduler get() = ioOwner?.scheduler ?: tserver.api.schedule.PluginScheduler.Unsupported
             override val pluginId: String get() = descriptor.id
             override val dataDirectory: Path by lazy {
                 directory.resolve(descriptor.id).also { Files.createDirectories(it) }

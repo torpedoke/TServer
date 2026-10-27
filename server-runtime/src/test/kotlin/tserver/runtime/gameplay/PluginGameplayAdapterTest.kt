@@ -25,6 +25,38 @@ import java.util.concurrent.atomic.AtomicReference
 
 class PluginGameplayAdapterTest {
     @Test
+    fun `aggregated counts preserve empty and rejected results and validate post sample context`() {
+        val game = game()
+        val adapter = PluginGameplayAdapter(GameSession(game.ports()), { true })
+        val types = linkedSetOf("extractor", "extractorT2")
+        val query = tserver.api.gameplay.UnitCountQuery(types, setOf(0, 1))
+        types.clear()
+        game.unitCount = {
+            tserver.game.UnitCountResult.Available(tserver.game.UnitCountSnapshot(
+                tserver.game.GameplayContext(tserver.game.SessionId("fake"), game.generation, game.epoch),
+                42, listOf(tserver.game.UnitCount(0, "extractor", 2))))
+        }
+        val available = adapter.count(query) as tserver.api.gameplay.UnitCountResult.Available
+        assertEquals(setOf("extractor", "extractorT2"), game.unitCountQueries.single().typeKeys)
+        assertEquals(2L, available.snapshot.counts.single().count)
+        assertThrows(UnsupportedOperationException::class.java) {
+            (available.snapshot.counts as MutableList).clear()
+        }
+        game.unitCount = { tserver.game.UnitCountResult.Rejected(tserver.game.UnitGameplayFailure.BUDGET_EXCEEDED) }
+        assertEquals(UnitGameplayFailure.BUDGET_EXCEEDED,
+            (adapter.count(query) as tserver.api.gameplay.UnitCountResult.Rejected).reason)
+        game.unitCount = {
+            val old = tserver.game.GameplayContext(tserver.game.SessionId("fake"), game.generation, game.epoch)
+            game.epoch = tserver.game.SimulationEpoch(4)
+            tserver.game.UnitCountResult.Available(tserver.game.UnitCountSnapshot(old, 42, emptyList()))
+        }
+        assertEquals(UnitGameplayFailure.STALE_CONTEXT,
+            (adapter.count(query) as tserver.api.gameplay.UnitCountResult.Rejected).reason)
+        assertEquals(UnitGameplayFailure.INVALID_ARGUMENT,
+            (adapter.count(tserver.api.gameplay.UnitCountQuery(emptySet())) as tserver.api.gameplay.UnitCountResult.Rejected).reason)
+    }
+
+    @Test
     fun `per lease and session quotas both apply and reload cannot reset shared quota`() {
         var now = 0L
         val game = game()

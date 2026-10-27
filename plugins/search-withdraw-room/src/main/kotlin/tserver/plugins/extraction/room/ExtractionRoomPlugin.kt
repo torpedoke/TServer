@@ -89,30 +89,21 @@ class ExtractionRoomPlugin : Plugin {
     )
 
     /**
-     * 一局的时间线与存活状态。
+     * 一局的时间线。
      *
-     * 计时用墙钟（玩家感受到的时间）；存活判定走低频单位采样，因为宿主对插件有
-     * 每秒单位查询次数上限，必须给部署查询留余量。
+     * 计时用墙钟（玩家感受到的时间）；结算只由 MatchFinished 或倒计时触发，
+     * 不再采样单位存活状态。
      */
     private class MatchClock(
         val scope: MessageScope,
-        val number: Long,
         val matchKey: String,
         val startedAt: Long,
         /** 0 表示不限时。 */
         val durationMillis: Long,
-        /** 开局后这段时间内不做全员战败判定，避免单位还没落地时误判。 */
-        val graceUntil: Long,
     ) {
         /** 已播报过的剩余毫秒标记，保证每个播报点只播一次。 */
         val announced = HashSet<Long>()
         var lastCountdown: Int = Int.MAX_VALUE
-        /** 上一次存活采样的时刻；null 表示本局还没采过。 */
-        var lastPoll: Long? = null
-        /** 至少见过一次「有存活单位」的槽位；只有全员都见过才允许判全员战败。 */
-        val everAlive = HashSet<Int>()
-        /** 连续两次采样都只剩这一方，才确认全灭。 */
-        var candidateSlot: Int? = null
         var settled: Boolean = false
     }
 
@@ -149,7 +140,7 @@ class ExtractionRoomPlugin : Plugin {
             subscription = context.events.subscribe(RoomEventListener(::onEvent))
             messages = context.messages
             active = true
-            // 宿主房间循环每轮广播一次快照；借它当对局计时与存活判定的时钟，不自己起线程。
+            // 宿主房间循环每轮广播一次快照；借它当对局计时与读秒的时钟，不自己起线程。
             automationSubscription = context.roomAutomation.subscribe(RoomAutomationListener(::onRoomTick))
             registerCommands(context.commands, accountStore, loaded)
             context.logger.info(
@@ -695,11 +686,9 @@ class ExtractionRoomPlugin : Plugin {
         clock = config?.let { loaded ->
             MatchClock(
                 scope = event.scope,
-                number = event.number,
                 matchKey = matchKey,
                 startedAt = now,
                 durationMillis = TimeUnit.MINUTES.toMillis(loaded.matchMinutes.toLong()),
-                graceUntil = now + TimeUnit.SECONDS.toNanos(ELIMINATION_GRACE_SECONDS),
             )
         }
         if (config != null && config.matchMinutes > 0) {
@@ -866,9 +855,9 @@ class ExtractionRoomPlugin : Plugin {
     }
 
     /**
-     * 引擎判定对局结束：按各自矿井数量结算。
+     * 终局事件：最后一方存活或引擎官方胜利时按矿井数量结算。
      *
-     * 与「全员战败即时结算」「时间到结算」共用同一把幂等键，谁先到谁结算，其余路径自动跳过。
+     * 有胜者时败方矿井作废；与时间到结算共用同一把幂等键，谁先到谁结算。
      */
     private fun matchFinished(event: RoomEvent.MatchFinished) {
         val config = config ?: return
@@ -887,7 +876,7 @@ class ExtractionRoomPlugin : Plugin {
             participants = (event.winners + event.losers).mapNotNull(::memberFor),
             winners = event.winners.mapNotNull { memberFor(it)?.username }.toSet(),
             mines = mines,
-            zeroLoserMines = false,
+            zeroLoserMines = event.winners.isNotEmpty(),
             headline = "搜打撤结算",
         )
     }
@@ -905,7 +894,7 @@ class ExtractionRoomPlugin : Plugin {
     /**
      * 统一发奖：按账号发奖、记胜场、在线已登录的当场入账。
      *
-     * [zeroLoserMines] 为真时败方矿井作废（全员战败的即时结算），否则各算各的矿井。
+     * [zeroLoserMines] 为真时败方矿井作废（存在胜者时），否则各算各的矿井。
      */
     private fun settleRound(
         scope: MessageScope,
@@ -959,7 +948,8 @@ class ExtractionRoomPlugin : Plugin {
     }
 
     /**
-     * 宿主房间循环回调（约每秒 10 次）。这里驱动对局计时、播报、读秒与全员战败判定。
+     * 宿主房间循环回调（约每秒 10 次）。这里驱动对局计时、播报、读秒与时间到结算；
+     * 最后一人由 MatchFinished 事件结算。
      *
      * 只有 [MatchClock] 存在（本局已由本插件记账开局）时才动作，且必须同一 scope。
      */
@@ -976,7 +966,6 @@ class ExtractionRoomPlugin : Plugin {
             finishByTime(clock, config)
             return
         }
-        detectElimination(clock, config, now)
     }
 
     private fun announceRemaining(clock: MatchClock, config: ExtractionConfig, remainingMillis: Long) {
@@ -1022,52 +1011,7 @@ class ExtractionRoomPlugin : Plugin {
         )
     }
 
-    /**
-     * 只剩一方存活就立刻结算：胜者只算矿井数量，败者矿井作废。
-     *
-     * 判定要满足三条，避免开局单位还没落地时误判：过了开局宽限期、每个参赛者都至少
-     * 被见过一次存活、连续两次采样都只剩同一方。
-     */
-    private fun detectElimination(clock: MatchClock, config: ExtractionConfig, now: Long) {
-        if (!config.settleOnElimination) return
-        if (roundMembers.size < 2) return
-        if (now < clock.graceUntil) return
-        val lastPoll = clock.lastPoll
-        if (lastPoll != null && now - lastPoll < TimeUnit.MILLISECONDS.toNanos(ELIMINATION_POLL_MILLIS)) return
-        clock.lastPoll = now
-        val snapshot = when (val result = gameplay.readUnits(UnitQuery(limit = UnitQuery.MAX_LIMIT))) {
-            is UnitQueryResult.Available -> result.snapshot
-            // 限流或读取失败都不猜，下一轮再判。
-            is UnitQueryResult.Rejected -> return
-        }
-        val aliveSlots = snapshot.units.asSequence()
-            .filter { !it.dead && it.ownerSlot != null }
-            .mapNotNull { it.ownerSlot }
-            .toSet()
-        roundMembers.values.forEach { member -> if (member.slot in aliveSlots) clock.everAlive += member.slot }
-        val aliveMembers = roundMembers.values.filter { it.slot in aliveSlots }
-        if (aliveMembers.size != 1 || !roundMembers.values.all { it.slot in clock.everAlive }) {
-            clock.candidateSlot = null
-            return
-        }
-        val winner = aliveMembers.first()
-        if (clock.candidateSlot != winner.slot) {
-            clock.candidateSlot = winner.slot
-            return
-        }
-        if (!claimSettlement(clock)) return
-        settleRound(
-            scope = clock.scope,
-            matchKey = clock.matchKey,
-            participants = roundMembers.values.toList(),
-            winners = setOf(winner.username),
-            mines = countMines(snapshot.units, config.extractorTypes),
-            zeroLoserMines = true,
-            headline = "搜打撤：${winner.name} 消灭了所有对手，立刻结算",
-        )
-    }
-
-    /** 一局只结算一次：即时结算与 MatchFinished 共用这把键。 */
+    /** 一局只结算一次：时间到与 MatchFinished 共用这把键。 */
     private fun claimSettlement(clock: MatchClock): Boolean {
         if (clock.settled) return false
         clock.settled = true
@@ -1243,11 +1187,5 @@ class ExtractionRoomPlugin : Plugin {
 
         /** 宿主生成后再等一点：锁步命令要一两个 tick 才落地。 */
         const val DEPLOY_SPAWN_LOOKUP_ATTEMPTS = 6
-
-        /** 开局后这段时间内不判全员战败：单位落地、读取都可能有延迟。 */
-        const val ELIMINATION_GRACE_SECONDS = 20L
-
-        /** 存活轮询间隔：宿主每插件每秒只给 10 次单位查询，必须给部署查询留余量。 */
-        const val ELIMINATION_POLL_MILLIS = 1_000L
     }
 }

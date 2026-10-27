@@ -91,6 +91,35 @@ internal class Official115UnitGameplay(
         UnitQueryResult.Rejected(UnitGameplayFailure.BUDGET_EXCEEDED)
     }
 
+    /** 在同一游戏线程采样中聚合；预算耗尽时拒绝整份统计，不返回局部结果。 */
+    fun count(engine: Any, context: GameplayContext, query: UnitCountQuery): UnitCountResult {
+      return try {
+        if (!query.valid()) return UnitCountResult.Rejected(UnitGameplayFailure.INVALID_ARGUMENT)
+        val budget = Official115QueryBudget(queryLimits, queryClock)
+        val counts = linkedMapOf<Pair<Int?, String>, Long>()
+        val ownerSlots = query.ownerSlots
+        for (target in pool.get(null) as Iterable<*>) {
+            budget.scan()
+            if (target == null || !actual.isInstance(target)) continue
+            if (!query.includeDead && dead.getBoolean(target)) continue
+            val owner = player.get(target)?.let(slot::getInt)
+            if (ownerSlots != null && (owner == null || owner !in ownerSlots)) continue
+            val key = typeKey(target)
+            budget.text(key)
+            if (key !in query.typeKeys) continue
+            val group = owner to key
+            if (group !in counts && counts.size >= 256) return UnitCountResult.Rejected(UnitGameplayFailure.LIMIT_EXCEEDED)
+            counts[group] = (counts[group] ?: 0L) + 1
+        }
+        budget.checkpoint()
+        val tick = (engine.javaClass.getField("bx").get(engine) as Number).toLong()
+        UnitCountResult.Available(UnitCountSnapshot(context, tick, Collections.unmodifiableList(
+            counts.map { (key, value) -> UnitCount(key.first, key.second, value) })))
+      } catch (_: Official115QueryBudgetExceeded) {
+          UnitCountResult.Rejected(UnitGameplayFailure.BUDGET_EXCEEDED)
+      }
+    }
+
     private fun readWithinBudget(engine: Any, context: GameplayContext, query: UnitQuery, budget: Official115QueryBudget): UnitQueryResult {
         if (!query.valid()) return UnitQueryResult.Rejected(UnitGameplayFailure.INVALID_ARGUMENT)
         val selected = arrayListOf<Any>()

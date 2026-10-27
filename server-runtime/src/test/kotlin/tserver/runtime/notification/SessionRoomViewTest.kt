@@ -1,0 +1,138 @@
+package tserver.runtime.notification
+
+import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Test
+import tserver.api.MessageScope
+import tserver.api.RoomPhase
+import tserver.api.room.*
+import tserver.game.*
+
+class SessionRoomViewTest {
+    private val session = SessionId("session")
+    private val generation = MatchGeneration(3)
+    private val scope = MessageScope("session", "instance", 3, RoomPhase.IN_MATCH)
+
+    private fun player(id: String, slot: Int, connected: Boolean = true) = PlayerView(
+        id = PlayerId(id), generation = generation, slot = slot, connected = connected,
+        remoteHuman = true, joinSequence = slot.toLong(), name = id,
+        team = LobbyTeam.Fixed(slot), ai = false, spectator = false,
+        participantId = MatchParticipantId("participant-$id"),
+    )
+
+    private fun snapshot(players: List<PlayerView>, participants: List<PlayerView> = players,
+                         start: List<PlayerView>? = null) =
+        MatchSnapshot(session, generation, 5, players, participants, startParticipants = start)
+
+    private fun SessionRoomView.Lease.current() = (snapshot() as RoomViewResult.Available).snapshot
+
+    @Test
+    fun `partial roster retains offline participants without fabricating a message target`() {
+        var now = 0L
+        val view = SessionRoomView(clock = { now }, id = { "match-1" }, collectionTimeoutNanos = 10)
+        val lease = view.lease { true }
+        val alice = player("alice", 0)
+        val bob = player("bob", 1, connected = false)
+        view.observe(snapshot(listOf(alice), listOf(alice, bob)), scope, emptyList())
+        val first = lease.current()
+        assertEquals(listOf("alice"), first.connections.map { it.playerId })
+        assertNull(first.connections.single().target)
+        assertEquals(RosterState.COLLECTING, first.roster!!.state)
+        assertEquals(listOf("participant-alice", "participant-bob"), first.roster!!.entries.map { it.participantId })
+        assertTrue(first.roster!!.entries.all { it.connectionAtStart == null })
+        assertTrue(first.roster!!.entries.all { it.remoteHuman })
+        now = 11
+        view.observe(snapshot(listOf(alice), listOf(alice, bob)), scope, emptyList())
+        assertEquals(RosterState.INCOMPLETE, lease.current().roster!!.state)
+        assertEquals(first.currentMatch, lease.current().currentMatch)
+        assertThrows(UnsupportedOperationException::class.java) {
+            (first.roster!!.entries as MutableList).clear()
+        }
+        view.close()
+    }
+
+    @Test
+    fun `only explicit complete start roster becomes ready and is frozen`() {
+        val view = SessionRoomView(id = { "match" })
+        val lease = view.lease { true }
+        val alice = player("alice", 0)
+        val bob = player("bob", 1)
+        view.observe(snapshot(listOf(alice, bob), start = listOf(alice, bob)), scope, emptyList())
+        val first = lease.current()
+        assertEquals(RosterState.READY, first.roster!!.state)
+        view.observe(snapshot(listOf(alice.copy(name = "renamed")),
+            listOf(alice.copy(name = "renamed"), bob.copy(connected = false))),
+            scope.copy(instanceId = "reconnected"), emptyList())
+        val next = lease.current()
+        assertEquals(first.currentMatch, next.currentMatch)
+        assertEquals("alice", next.roster!!.entries.first().nameAtStart)
+        assertEquals(RosterState.READY, next.roster!!.state)
+        view.observe(snapshot(listOf(alice), listOf(alice, bob, player("intruder", 2))), scope, emptyList())
+        assertEquals(RosterState.CONFLICT, lease.current().roster!!.state)
+        view.close()
+    }
+
+    @Test
+    fun `invalid or duplicate authoritative evidence never becomes ready`() {
+        val view = SessionRoomView(id = { "match" })
+        val lease = view.lease { true }
+        val alice = player("alice", 0)
+        view.observe(snapshot(listOf(alice), start = listOf(alice, alice.copy(slot = 1))), scope, emptyList())
+        assertEquals(RosterState.CONFLICT, lease.current().roster!!.state)
+        view.close()
+    }
+
+    @Test
+    fun `duplicate observed participant is a conflict even before completeness is known`() {
+        val view = SessionRoomView(id = { "match" })
+        val lease = view.lease { true }
+        val alice = player("alice", 0)
+        view.observe(snapshot(listOf(alice), listOf(alice, alice.copy(slot = 1))), scope, emptyList())
+        assertEquals(RosterState.CONFLICT, lease.current().roster!!.state)
+        assertTrue(RosterProblem.DUPLICATE_PARTICIPANT in lease.current().roster!!.problems)
+        view.close()
+    }
+
+    @Test
+    fun `team changes after the roster was frozen are reported as conflicts`() {
+        val view = SessionRoomView(id = { "match" })
+        val lease = view.lease { true }
+        val alice = player("alice", 0)
+        view.observe(snapshot(listOf(alice), start = listOf(alice)), scope, emptyList())
+        view.observe(snapshot(listOf(alice.copy(team = LobbyTeam.Fixed(9)))), scope, emptyList())
+        assertEquals(RosterState.CONFLICT, lease.current().roster!!.state)
+        view.close()
+    }
+
+    @Test
+    fun `subscription is scoped to lease and does not fire for tick only changes`() {
+        var active = true
+        val view = SessionRoomView(id = { "match" })
+        val lease = view.lease { active }
+        var callbacks = 0
+        lease.subscribe { callbacks++ }
+        val alice = player("alice", 0)
+        view.observe(snapshot(listOf(alice)), scope, emptyList())
+        view.observe(snapshot(listOf(alice)).copy(tick = 6), scope, emptyList())
+        assertEquals(1, callbacks)
+        active = false
+        view.observe(snapshot(listOf(alice, player("bob", 1))), scope, emptyList())
+        assertEquals(1, callbacks)
+        assertEquals(RoomViewFailure.OWNER_CLOSED, (lease.snapshot() as RoomViewResult.Rejected).reason)
+        lease.close()
+        view.close()
+    }
+
+    @Test
+    fun `new generation receives a new match identity`() {
+        var nextId = 0
+        val view = SessionRoomView(id = { "match-${++nextId}" })
+        val lease = view.lease { true }
+        val alice = player("alice", 0)
+        view.observe(snapshot(listOf(alice)), scope, emptyList())
+        val first = lease.current().currentMatch
+        view.observe(snapshot(listOf(alice)).copy(generation = MatchGeneration(4), players = emptyList(),
+            participants = emptyList()), scope.copy(generation = 4), emptyList())
+        assertNotEquals(first, lease.current().currentMatch)
+        view.close()
+    }
+}

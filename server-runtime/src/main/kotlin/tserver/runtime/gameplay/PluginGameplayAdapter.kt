@@ -28,12 +28,25 @@ internal class PluginGameplayAdapter(
     private val ownerThread: Thread = Thread.currentThread(),
     private val ledgerLimit: Int = DEFAULT_LEDGER_LIMIT,
     private val queryLimiter: UnitQueryRateLimiter = UnitQueryRateLimiter(10),
-) : PluginGameplay {
+) : PluginGameplay, tserver.api.gameplay.PluginUnitOperations {
     init {
         require(ledgerLimit in 1..DEFAULT_LEDGER_LIMIT) { "去重账本上限必须在 1..$DEFAULT_LEDGER_LIMIT" }
     }
 
     private val operations = LinkedHashSet<String>()
+
+    override fun count(query: tserver.api.gameplay.UnitCountQuery): tserver.api.gameplay.UnitCountResult {
+        if (!isActive()) return tserver.api.gameplay.UnitCountResult.Rejected(UnitGameplayFailure.OWNER_CLOSED)
+        if (Thread.currentThread() !== ownerThread) return tserver.api.gameplay.UnitCountResult.Rejected(UnitGameplayFailure.WRONG_THREAD)
+        if (!query.valid()) return tserver.api.gameplay.UnitCountResult.Rejected(UnitGameplayFailure.INVALID_ARGUMENT)
+        if (!queryLimiter.acquire()) return tserver.api.gameplay.UnitCountResult.Rejected(UnitGameplayFailure.RATE_LIMITED)
+        return when (val result = session.countUnits(tserver.game.UnitCountQuery(query.typeKeys, query.ownerSlots, query.includeDead))) {
+            is tserver.game.UnitCountResult.Rejected -> tserver.api.gameplay.UnitCountResult.Rejected(result.reason.toApi())
+            is tserver.game.UnitCountResult.Available -> tserver.api.gameplay.UnitCountResult.Available(
+                tserver.api.gameplay.UnitCountSnapshot(result.snapshot.context.toApi(), result.snapshot.tick,
+                    result.snapshot.counts.map { tserver.api.gameplay.UnitCount(it.ownerSlot, it.typeKey, it.count) }))
+        }
+    }
 
     override fun readUnits(query: UnitQuery): UnitQueryResult {
         if (!isActive()) return UnitQueryResult.Rejected(UnitGameplayFailure.OWNER_CLOSED)
