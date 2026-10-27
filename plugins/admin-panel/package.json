@@ -1,0 +1,21 @@
+{
+  "name": "tserver-admin-panel",
+  "version": "1.0.0",
+  "private": true,
+  "description": "TypeScript frontend for the TServer administration plugin",
+  "scripts": {
+    "build": "tsc --noEmit && esbuild web/main.ts --bundle --format=iife --target=es2020 --outfile=build/web/panel/app.js && node tools/copy-assets.js",
+    "check": "tsc --noEmit",
+    "test": "npm run build && node tools/page-behavior-test.js",
+    "test:ui": "npm run build && playwright test"
+  },
+  "dependencies": {
+    "lucide": "1.61.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.64.1",
+    "@types/node": "24.10.1",
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3"
+  }
+}

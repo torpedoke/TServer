@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f7f7f8">
+  <title>TServer 管理面板</title>
+  <link rel="stylesheet" href="panel.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">TS</span>
+        <h1>TServer <span>管理面板</span></h1>
+      </div>
+      <div class="header-actions">
+        <span id="connection" class="connection" data-state="offline" hidden>
+          <span class="connection-dot" aria-hidden="true"></span>
+          <span id="connection-label">未连接</span>
+        </span>
+        <div class="theme-control" role="group" aria-label="界面主题">
+          <button id="theme-light" class="icon-button" type="button" aria-label="浅色主题" aria-pressed="false" title="浅色主题"><i data-lucide="sun"></i></button>
+          <button id="theme-dark" class="icon-button" type="button" aria-label="深色主题" aria-pressed="false" title="深色主题"><i data-lucide="moon"></i></button>
+        </div>
+        <button id="forget" class="button button-quiet logout-button" type="button" hidden>
+          <i data-lucide="log-out"></i><span>退出</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section id="login" class="login-view" aria-labelledby="login-title">
+      <div class="login-panel">
+        <div class="login-icon"><i data-lucide="terminal"></i></div>
+        <h2 id="login-title">连接到服务器</h2>
+        <p class="login-description">使用管理员访问令牌管理房间与玩家。</p>
+        <form id="login-form">
+          <label for="token">管理员访问令牌</label>
+          <div class="token-field">
+            <input id="token" name="token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="粘贴 web.token 的值" required>
+            <button id="token-visibility" class="icon-button" type="button" aria-label="显示访问令牌" aria-pressed="false" title="显示访问令牌"><i data-lucide="eye"></i></button>
+          </div>
+          <button id="connect" class="button button-primary login-submit" type="submit">
+            <i data-lucide="arrow-right"></i><span>连接服务器</span>
+          </button>
+        </form>
+        <p class="config-hint">令牌位于服务器目录的 <code>config/web.properties</code> 文件中。</p>
+      </div>
+    </section>
+
+    <div id="console" class="console-view" hidden>
+      <div class="workspace-heading">
+        <div>
+          <h2>服务器概览</h2>
+        </div>
+        <span id="last-updated" class="last-updated" role="status"></span>
+        <button id="refresh" class="button button-secondary" type="button" aria-label="刷新状态" title="刷新状态">
+          <i data-lucide="refresh-cw"></i><span>刷新状态</span>
+        </button>
+      </div>
+
+      <p id="banner" class="banner" role="status" hidden></p>
+
+      <div class="dashboard-grid">
+        <section class="panel status-panel" aria-labelledby="status-title">
+          <div class="panel-heading">
+            <div class="panel-title"><i data-lucide="activity"></i><h3 id="status-title">运行状态</h3></div>
+            <span id="application-state" class="status-badge">读取中</span>
+          </div>
+          <div class="room-summary">
+            <div id="room-icon" class="room-icon"><i data-lucide="door-open"></i></div>
+            <div>
+              <span class="field-label">当前房间</span>
+              <p id="room-name">尚未创建</p>
+              <span id="room-state" class="muted">服务器已就绪，可以创建房间</span>
+            </div>
+          </div>
+          <dl class="details-list">
+            <div><dt>应用 ID</dt><dd id="application-id" class="mono">-</dd></div>
+            <div><dt>配置版本</dt><dd id="revision" class="mono">-</dd></div>
+            <div id="session-row" hidden><dt>会话 ID</dt><dd id="session-id" class="mono">-</dd></div>
+            <div id="generation-row" hidden><dt>房间代次</dt><dd id="generation" class="mono">-</dd></div>
+          </dl>
+          <div id="problem" class="problem" hidden>
+            <span id="problem-kind" class="field-label"></span>
+            <p id="problem-message"></p>
+          </div>
+        </section>
+
+        <section class="panel operations-panel" aria-labelledby="operations-title">
+          <div class="panel-heading">
+            <div class="panel-title"><i data-lucide="sliders-horizontal"></i><h3 id="operations-title">房间操作</h3></div>
+          </div>
+          <div class="room-actions">
+            <button id="open" class="button button-primary" type="button" disabled><i data-lucide="plus"></i><span>创建房间</span></button>
+            <button id="restart" class="button button-secondary" type="button" disabled><i data-lucide="rotate-ccw"></i><span>重建房间</span></button>
+            <button id="close" class="button button-danger" type="button" disabled><i data-lucide="square"></i><span>关闭房间</span></button>
+          </div>
+          <div id="return-control" class="return-control" hidden>
+            <div class="return-heading">
+              <div><label for="delay">返回大厅</label><p class="muted">结束当前对局，延迟后返回大厅。</p></div>
+              <i data-lucide="corner-up-left"></i>
+            </div>
+            <div class="return-form">
+              <div class="delay-field"><input id="delay" type="number" min="0" max="3600" step="1" value="0" inputmode="numeric" aria-label="返厅延迟秒数"><span>秒</span></div>
+              <button id="return" class="button button-secondary" type="button" disabled>返回大厅</button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <section id="players-section" class="panel players-panel" aria-labelledby="players-title" hidden>
+        <div class="panel-heading">
+          <div class="panel-title"><i data-lucide="users"></i><h3 id="players-title">玩家</h3><span id="player-count" class="count-badge">0</span></div>
+        </div>
+        <ul id="players" class="player-list"></ul>
+      </section>
+
+      <section class="activity-section" aria-labelledby="activity-title">
+        <div class="activity-heading">
+          <div class="panel-title"><i data-lucide="list-tree"></i><h3 id="activity-title">操作记录</h3></div>
+          <span id="operation-state" class="status-badge neutral">空闲</span>
+        </div>
+        <div id="operation" class="operation-empty">
+          <i data-lucide="inbox"></i><p>尚未提交操作</p><span>房间操作受理后会在这里显示进度与结果。</span>
+        </div>
+      </section>
+    </div>
+  </main>
+  <dialog id="action-dialog" class="action-dialog" aria-labelledby="dialog-title" aria-describedby="dialog-description">
+    <form method="dialog">
+      <div class="dialog-heading"><div class="dialog-icon"><i data-lucide="triangle-alert"></i></div><h2 id="dialog-title">确认操作</h2></div>
+      <p id="dialog-description" class="dialog-description"></p>
+      <p id="dialog-players" class="dialog-players"></p>
+      <div class="dialog-actions">
+        <button id="dialog-cancel" class="button button-secondary" value="cancel" autofocus>取消</button>
+        <button id="dialog-confirm" class="button button-danger-solid" value="confirm">确认操作</button>
+      </div>
+    </form>
+  </dialog>
+  <aside id="toast" class="toast" role="status" aria-live="polite" hidden>
+    <i data-lucide="circle-check"></i>
+    <span id="toast-message"></span>
+    <span id="toast-countdown" class="toast-countdown" aria-hidden="true"></span>
+    <button id="toast-close" class="toast-close" type="button" aria-label="关闭提示" title="关闭提示"><i data-lucide="x"></i></button>
+  </aside>
+  <footer class="footer"><span>TServer Admin</span></footer>
+</body>
+</html>

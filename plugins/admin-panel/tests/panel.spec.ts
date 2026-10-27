@@ -1,0 +1,150 @@
+import { expect, test, type Page } from "@playwright/test";
+
+const snapshot = {
+  host: { applicationId: "e875436a-aa2b-4048-ab5c-94423981b416", revision: 12 },
+  state: "READY",
+  room: {
+    context: { sessionId: "7e9064e4-20de-4c43-9a77-f745946a462d", generation: 3 },
+    state: "LOBBY",
+    players: [
+      { playerId: "1", joinSequence: 1, name: "Player One", controller: true, spectator: false },
+      { playerId: "2", joinSequence: 2, name: "观察者", controller: false, spectator: true },
+    ],
+  },
+  problem: null,
+};
+
+async function login(page: Page): Promise<void> {
+  await page.route("**/api/v1/status", async (route) => {
+    await route.fulfill({ json: snapshot, headers: { "Cache-Control": "no-store" } });
+  });
+  await page.goto("/plugins/tserver-admin/ui/index.html");
+  await page.getByLabel("管理员访问令牌", { exact: true }).fill("test-token");
+  await page.getByRole("button", { name: "连接服务器" }).click();
+  await expect(page.getByRole("heading", { name: "服务器概览" })).toBeVisible();
+}
+
+function expectNoOverflow(width: number) {
+  return async ({ page }: { page: Page }) => {
+    await page.setViewportSize({ width, height: 1000 });
+    await login(page);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    const headerBounds = await page.locator(".masthead-inner").boundingBox();
+    expect(headerBounds).not.toBeNull();
+    expect(headerBounds!.x).toBeGreaterThanOrEqual(0);
+    expect(headerBounds!.x + headerBounds!.width).toBeLessThanOrEqual(width);
+    if (width === 503) {
+      const title = await page.locator("h1").boundingBox();
+      expect(title!.height).toBeLessThan(24);
+      expect(await page.locator(".dashboard-grid").evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(" ").length)).toBe(1);
+    }
+    await page.screenshot({ path: `test-results/panel-${width}.png`, fullPage: true });
+  };
+}
+
+test("desktop dashboard", expectNoOverflow(1440));
+test("tablet dashboard", expectNoOverflow(768));
+test("compact window dashboard", expectNoOverflow(520));
+test("screenshot regression window", expectNoOverflow(503));
+test("mobile dashboard", expectNoOverflow(390));
+test("small mobile dashboard", expectNoOverflow(320));
+
+test("mobile login and dark theme", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/plugins/tserver-admin/ui/index.html");
+  await page.getByRole("button", { name: "深色主题" }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await expect(page.locator("body")).toHaveCSS("background-color", "rgb(24, 25, 27)");
+  await expect(page.getByRole("heading", { name: "连接到服务器" })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await page.screenshot({ path: "test-results/login-mobile-dark.png", fullPage: true });
+});
+
+test("operation result and long content stay within the viewport", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await login(page);
+  await page.route("**/api/v1/operations/**", async (route) => {
+    await route.fulfill({ json: {
+      id: { applicationId: snapshot.host.applicationId, sequence: 42 },
+      action: { type: "RETURN_TO_LOBBY", delaySeconds: 30 },
+      state: "COMPLETED",
+      createdAt: "2026-10-25T01:02:03Z",
+      updatedAt: "2026-10-25T01:02:33Z",
+      failure: null,
+      detail: "操作已完成",
+    } });
+  });
+  await page.route("**/api/v1/room/return", async (route) => {
+    await route.fulfill({ status: 202, json: { operationId: { applicationId: snapshot.host.applicationId, sequence: 42 } } });
+  });
+  await page.getByRole("button", { name: "返回大厅", exact: true }).click();
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await page.getByRole("dialog").getByRole("button", { name: "返回大厅", exact: true }).click();
+  await expect(page.locator("#operation-state")).toHaveText("已完成");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await page.screenshot({ path: "test-results/operation-mobile.png", fullPage: true });
+});
+
+test("destructive actions require confirmation and cancel sends nothing", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await login(page);
+  await page.getByRole("button", { name: "深色主题" }).click();
+  let requests = 0;
+  await page.route("**/api/v1/room/close", async (route) => {
+    requests += 1;
+    await route.fulfill({ status: 202, json: { operationId: { applicationId: snapshot.host.applicationId, sequence: 43 } } });
+  });
+  await page.getByRole("button", { name: "关闭房间", exact: true }).click();
+  await expect(page.getByRole("dialog")).toContainText("当前房间有 2 名玩家");
+  await page.screenshot({ path: "test-results/confirm-mobile-dark.png", fullPage: true });
+  const bounds = await page.getByRole("dialog").boundingBox();
+  expect(bounds!.x).toBeGreaterThanOrEqual(0);
+  expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(390);
+  await page.getByRole("button", { name: "取消", exact: true }).click();
+  expect(requests).toBe(0);
+  await expect(page.getByRole("dialog")).not.toBeVisible();
+});
+
+test("refresh feedback and stale data after disconnect", async ({ page }) => {
+  await login(page);
+  await page.unroute("**/api/v1/status");
+  let fail = false;
+  await page.route("**/api/v1/status", async (route) => {
+    if (fail) await route.abort();
+    else {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      await route.fulfill({ json: snapshot });
+    }
+  });
+  await page.getByRole("button", { name: "刷新状态", exact: true }).click();
+  await expect(page.locator("#refresh")).toHaveAttribute("aria-busy", "true");
+  await expect(page.locator("#toast")).toBeVisible();
+  await expect(page.locator("#toast-message")).toHaveText("状态已更新");
+  await expect(page.locator("#toast-countdown")).toHaveText(/\d+ 秒/);
+  await page.getByRole("button", { name: "关闭提示", exact: true }).click();
+  await expect(page.locator("#toast")).toBeHidden();
+  await expect(page.locator("#last-updated")).toContainText("更新于");
+  fail = true;
+  await page.getByRole("button", { name: "刷新状态", exact: true }).click();
+  await expect(page.locator(".status-panel")).toHaveAttribute("data-stale", "true");
+  await expect(page.locator("#last-updated")).toContainText("数据可能过期");
+  await expect(page.locator("#application-id")).toHaveText(snapshot.host.applicationId);
+});
+
+test("empty room hides lobby controls and completed operation survives reload", async ({ page }) => {
+  await page.route("**/api/v1/status", async (route) => route.fulfill({ json: { ...snapshot, room: null } }));
+  await page.goto("/plugins/tserver-admin/ui/index.html");
+  await page.getByLabel("管理员访问令牌", { exact: true }).fill("test-token");
+  await page.getByRole("button", { name: "连接服务器" }).click();
+  await expect(page.locator("#return-control")).toBeHidden();
+  await page.evaluate((applicationId) => sessionStorage.setItem("tserver-admin-operation", JSON.stringify({
+    id: { applicationId, sequence: 42 },
+    action: { type: "CLOSE_ROOM" }, state: "COMPLETED",
+    createdAt: "2026-10-25T01:02:03Z", updatedAt: "2026-10-25T01:02:33Z",
+    failure: null, detail: "房间已关闭",
+  })), snapshot.host.applicationId);
+  await page.reload();
+  await expect(page.locator("#application-id")).toHaveText(snapshot.host.applicationId);
+  await expect(page.locator("#operation-state")).toHaveText("已完成");
+  await expect(page.locator("#operation")).toContainText("刷新页面之前");
+});
