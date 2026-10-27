@@ -28,8 +28,17 @@ import tserver.api.RoomReturnResult
 import tserver.api.RoomAutomationListener
 import tserver.api.TextArgument
 import tserver.api.TextArgumentType
+import tserver.api.io.CallbackTargetResult
+import tserver.api.io.PluginIo
+import tserver.api.schedule.PluginScheduler
+import tserver.api.schedule.ScheduleSubmission
+import tserver.api.schedule.ScheduledCallback
+import tserver.api.schedule.ScheduledTicket
 import tserver.api.gameplay.PluginGameplay
+import tserver.api.gameplay.PluginUnitOperations
 import tserver.api.gameplay.UnitActionSubmission
+import tserver.api.gameplay.UnitCountQuery
+import tserver.api.gameplay.UnitCountResult
 import tserver.api.gameplay.UnitGameplayFailure
 import tserver.api.gameplay.UnitQuery
 import tserver.api.gameplay.UnitQueryResult
@@ -125,6 +134,9 @@ class ExtractionRoomPlugin : Plugin {
     private var settlementJournal: SettlementJournal? = null
     private var config: ExtractionConfig? = null
     private var gameplay: PluginGameplay = PluginGameplay.Unsupported
+    private var unitOperations: PluginUnitOperations = PluginUnitOperations.Unsupported
+    private var scheduler: PluginScheduler = PluginScheduler.Unsupported
+    private var io: PluginIo = PluginIo.Unsupported
     private var messages: PluginMessages? = null
     private var logger: java.util.logging.Logger? = null
     private var subscription: Registration? = null
@@ -140,6 +152,7 @@ class ExtractionRoomPlugin : Plugin {
     private val rounds = LinkedHashMap<String, RoundDeployment>()
     private val roundMembers = LinkedHashMap<String, RoundMember>()
     private var clock: MatchClock? = null
+    private var timerTicket: ScheduledTicket? = null
     private val settled = LinkedHashSet<String>()
     private val loginAttempts = LinkedHashMap<String, Attempts>()
     private val authenticated = LinkedHashSet<String>()
@@ -157,6 +170,9 @@ class ExtractionRoomPlugin : Plugin {
         store = accountStore
         config = loaded
         gameplay = context.gameplay
+        unitOperations = context.unitOperations
+        scheduler = context.scheduler
+        io = context.io
         logger = context.logger
         try {
             val journal = settlementJournalFactory(context.dataDirectory.resolve("settlement-journal"))
@@ -178,6 +194,8 @@ class ExtractionRoomPlugin : Plugin {
             )
         } catch (error: Throwable) {
             active = false
+            timerTicket?.close()
+            timerTicket = null
             automationSubscription?.close()
             automationSubscription = null
             subscription?.close()
@@ -206,6 +224,8 @@ class ExtractionRoomPlugin : Plugin {
         pendingSettlement = null
         pendingSettlementNotBeforeNanos = 0L
         pendingSettlementAttempts = 0
+        timerTicket?.close()
+        timerTicket = null
         automationSubscription?.close()
         automationSubscription = null
         roomAutomation = null
@@ -233,6 +253,9 @@ class ExtractionRoomPlugin : Plugin {
         authenticated.clear()
         messages = null
         gameplay = PluginGameplay.Unsupported
+        unitOperations = PluginUnitOperations.Unsupported
+        scheduler = PluginScheduler.Unsupported
+        io = PluginIo.Unsupported
         store = null
         settlementJournal = null
         config = null
@@ -797,6 +820,7 @@ class ExtractionRoomPlugin : Plugin {
                 durationMillis = TimeUnit.MINUTES.toMillis(loaded.matchMinutes.toLong()),
             )
         }
+        clock?.let(::startTimer)
         if (config != null && config.matchMinutes > 0) {
             room(
                 event.scope,
@@ -1016,9 +1040,17 @@ class ExtractionRoomPlugin : Plugin {
 
     /** 读不到矿井就返回 null：宁可本局不发金币，也不猜归属。 */
     private fun readMines(config: ExtractionConfig): Map<Int, Int>? =
-        when (val result = gameplay.readUnits(UnitQuery(limit = UnitQuery.MAX_LIMIT))) {
-            is UnitQueryResult.Available -> countMines(result.snapshot.units, config.extractorTypes)
-            is UnitQueryResult.Rejected -> {
+        when (val result = unitOperations.count(UnitCountQuery(config.extractorTypes))) {
+            is UnitCountResult.Available -> {
+                val counts = LinkedHashMap<Int, Int>()
+                result.snapshot.counts.forEach { unit ->
+                    val slot = unit.ownerSlot ?: return@forEach
+                    val add = unit.count.coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
+                    counts[slot] = (counts[slot] ?: 0) + add
+                }
+                counts
+            }
+            is UnitCountResult.Rejected -> {
                 logger?.warning("搜打撤读取矿井失败：${failureText(result.reason)}")
                 null
             }
@@ -1142,18 +1174,42 @@ class ExtractionRoomPlugin : Plugin {
         }
     }
 
-    /**
-     * 宿主房间循环回调（约每秒 10 次）。这里驱动对局计时、播报、读秒与时间到结算；
-     * 最后一人由 MatchFinished 事件结算。
-     *
-     * 只有 [MatchClock] 存在（本局已由本插件记账开局）时才动作，且必须同一 scope。
-     */
+    /** 房间观察回调只负责返厅和结算重试；计时由原生调度器独立驱动。 */
     private fun onRoomTick(snapshot: AutomationSnapshot) {
         if (!active) return
         maybeRequestReturn(snapshot)
         retryPendingSettlement()
+    }
+
+    /** 用原生调度器做对局时钟：只驱动计时、播报、读秒与时间到，不采样单位存活。 */
+    private fun startTimer(clock: MatchClock) {
+        if (clock.durationMillis <= 0) return
+        val target = when (val captured = io.targets.currentMatch()) {
+            is CallbackTargetResult.Captured -> captured.target
+            is CallbackTargetResult.Rejected -> {
+                logger?.warning("搜打撤：宿主未提供对局调度目标，本局不播报剩余时间")
+                return
+            }
+        }
+        timerTicket?.close()
+        timerTicket = when (val submission = scheduler.every(
+            target,
+            TIMER_TICK_MILLIS,
+            ScheduledCallback { onMatchTimer() },
+        )) {
+            is ScheduleSubmission.Accepted -> submission.ticket
+            is ScheduleSubmission.Rejected -> {
+                logger?.warning("搜打撤：计时任务创建被拒绝（${submission.reason}），本局不播报剩余时间")
+                null
+            }
+        }
+    }
+
+    /** 计时回调；真正的时间基准仍是单调 [timeSource]，调度器只负责按时唤回宿主线程。 */
+    private fun onMatchTimer() {
+        if (!active) return
         val clock = clock ?: return
-        if (clock.settled || snapshot.scope != clock.scope) return
+        if (clock.settled) return
         val config = config ?: return
         val now = timeSource()
         val elapsedMillis = TimeUnit.NANOSECONDS.toMillis(now - clock.startedAt)
@@ -1161,7 +1217,6 @@ class ExtractionRoomPlugin : Plugin {
         announceRemaining(clock, config, remainingMillis)
         if (clock.durationMillis > 0 && remainingMillis <= 0) {
             finishByTime(clock, config)
-            return
         }
     }
 
@@ -1388,6 +1443,8 @@ class ExtractionRoomPlugin : Plugin {
     }
 
     private fun clearRound() {
+        timerTicket?.close()
+        timerTicket = null
         roundMembers.clear()
         rounds.clear()
         clock = null
@@ -1571,14 +1628,6 @@ class ExtractionRoomPlugin : Plugin {
     private fun memberFor(participant: ResultParticipant): RoundMember? =
         roundMembers.values.firstOrNull { it.participantId == participant.participantId }
 
-    private fun countMines(units: List<UnitView>, extractorTypes: Set<String>): Map<Int, Int> {
-        val counts = LinkedHashMap<Int, Int>()
-        units.asSequence()
-            .filter { !it.dead && it.ownerSlot != null && it.typeKey in extractorTypes }
-            .forEach { unit -> counts[unit.ownerSlot!!] = (counts[unit.ownerSlot!!] ?: 0) + 1 }
-        return counts
-    }
-
     /**
      * 开局名单到账号的解析顺序：先按客户端指纹（主路径），再退回一次性绑定码建立的关系。
      * 绑定码路径留在换机（指纹变化）时使用。
@@ -1730,6 +1779,9 @@ class ExtractionRoomPlugin : Plugin {
 
         /** 宿主生成后再等一点：锁步命令要一两个 tick 才落地。 */
         const val DEPLOY_SPAWN_LOOKUP_ATTEMPTS = 6
+
+        /** 对局计时回调间隔；读秒以秒为单位，1 秒足够。 */
+        const val TIMER_TICK_MILLIS = 1_000L
 
         /** PREPARED 首次落盘失败后的基础重试间隔；连续失败线性退避。 */
         val SETTLEMENT_RETRY_DELAY_NANOS = TimeUnit.SECONDS.toNanos(2)
