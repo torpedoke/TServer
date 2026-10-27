@@ -74,7 +74,8 @@ private fun runServer(): Int {
         val adapter = Official115Adapter(EngineDirectory.resolve(), publicInfoQueryEnabled,
             serverDir?.resolve("maps"), commandPrefixes, listenPort = configuration.listenPort,
             modsDir = serverDir?.resolve("mods"), enabledMods = configuration.enabledMods,
-            allowedUnitActions = configuration.allowedUnitActions, serverOnlyActions = configuration.serverOnlyUnitActions)
+            allowedUnitActions = configuration.allowedUnitActions, serverOnlyActions = configuration.serverOnlyUnitActions,
+            spawnUnitTypes = configuration.allowedSpawnTypes)
         HostedGameRoom(
             session = GameSession(adapter.ports(), hostPolicy = configuration.hostPolicy.createPolicy(),
                 outcomePolicy = tserver.runtime.MatchOutcomePolicy.STANDARD_ELIMINATION,

@@ -28,6 +28,7 @@ import tserver.api.gameplay.UnitActionSubmission
 import tserver.api.gameplay.UnitGameplayFailure
 import tserver.api.gameplay.UnitQuery
 import tserver.api.gameplay.UnitQueryResult
+import tserver.api.gameplay.UnitSpawnSubmission
 import tserver.api.gameplay.UnitView
 import tserver.plugins.extraction.shared.AccountStore
 import tserver.plugins.extraction.shared.AccountView
@@ -672,39 +673,34 @@ class ExtractionRoomPlugin : Plugin {
         val store = store ?: return
         val config = config ?: return
         // 槽位以开局名单快照为准：玩家可能在大厅换位，旧槽位会失效。
-        // 部署辅助单位由基地在开局首帧的 autoTrigger 生成，可能比 MatchStarted 晚一两帧，
-        // 所以这里有界重试；次数与间隔都很短，找不到才按 0 投入退款。
-        var trigger: UnitView? = null
-        var rejected: UnitGameplayFailure? = null
-        for (attempt in 0 until DEPLOY_LOOKUP_ATTEMPTS) {
-            if (attempt > 0) Thread.sleep(DEPLOY_LOOKUP_DELAY_MILLIS)
-            when (val result = gameplay.readUnits(UnitQuery(
-                ownerSlot = slot,
-                typeKey = config.deployTypeKey,
-                actions = true,
-                limit = 64,
-            ))) {
-                is UnitQueryResult.Rejected -> {
-                    rejected = result.reason
-                    break
+        // 辅助单位由**宿主**在开局生成（MOD 不再替换任何原版单位）。生成走锁步命令队列，
+        // 落地要等一两个 tick，所以先生成、再有界重试；都失败才按 0 投入退款。
+        var trigger = awaitDeployHelper(slot, config)
+        if (trigger == null) {
+            val anchor = deployAnchor(slot)
+            if (anchor == null) {
+                refund(store, account.username, matchKey, target, scope,
+                    "找不到该玩家的基地位置，无法生成部署单位，本局按 0 投入")
+                return
+            }
+            when (val spawned = gameplay.spawnUnit(slot, config.deployTypeKey, anchor.x, anchor.y)) {
+                is UnitSpawnSubmission.Rejected -> {
+                    refund(store, account.username, matchKey, target, scope,
+                        "生成部署单位被拒绝（${failureText(spawned.reason)}），本局按 0 投入")
+                    return
                 }
-                is UnitQueryResult.Available -> {
-                    trigger = result.snapshot.units.firstOrNull {
-                        !it.dead && it.ownerSlot == slot && it.typeKey == config.deployTypeKey
-                    }
-                    if (trigger != null) break
+                is UnitSpawnSubmission.Queued -> {
+                    logger?.info(
+                        "搜打撤：已请求宿主生成 ${config.deployTypeKey}（slot=$slot，tick=${spawned.targetTick}）",
+                    )
+                    trigger = awaitDeployHelper(slot, config, DEPLOY_SPAWN_LOOKUP_ATTEMPTS)
                 }
             }
-        }
-        if (rejected != null) {
-            refund(store, account.username, matchKey, target, scope,
-                "无法读取部署单位（${failureText(rejected)}），本局按 0 投入")
-            return
-        }
-        if (trigger == null) {
-            refund(store, account.username, matchKey, target, scope,
-                "未找到 ${config.deployTypeKey} 部署单位，本局按 0 投入")
-            return
+            if (trigger == null) {
+                refund(store, account.username, matchKey, target, scope,
+                    "生成 ${config.deployTypeKey} 后仍未出现，本局按 0 投入")
+                return
+            }
         }
         val actionId = config.actionPrefix + coins
         if (actionId !in trigger.actionIds.orEmpty()) {
@@ -731,6 +727,35 @@ class ExtractionRoomPlugin : Plugin {
                     MessageColor.YELLOW)
             }
         }
+    }
+
+    /** 有界等待部署辅助单位出现；返回 null 表示超时或读取被拒绝。 */
+    private fun awaitDeployHelper(slot: Int, config: ExtractionConfig, attempts: Int = DEPLOY_LOOKUP_ATTEMPTS): UnitView? {
+        repeat(attempts) { attempt ->
+            if (attempt > 0) Thread.sleep(DEPLOY_LOOKUP_DELAY_MILLIS)
+            when (val result = gameplay.readUnits(UnitQuery(
+                ownerSlot = slot,
+                typeKey = config.deployTypeKey,
+                actions = true,
+                limit = 64,
+            ))) {
+                is UnitQueryResult.Rejected -> return null
+                is UnitQueryResult.Available -> result.snapshot.units.firstOrNull {
+                    !it.dead && it.ownerSlot == slot && it.typeKey == config.deployTypeKey
+                }?.let { return it }
+            }
+        }
+        return null
+    }
+
+    /** 生成位置：优先该玩家的指挥基地，其次任意存活单位。 */
+    private fun deployAnchor(slot: Int): UnitView? {
+        val snapshot = when (val result = gameplay.readUnits(UnitQuery(ownerSlot = slot, limit = 256))) {
+            is UnitQueryResult.Available -> result.snapshot
+            is UnitQueryResult.Rejected -> return null
+        }
+        val alive = snapshot.units.filter { !it.dead && it.ownerSlot == slot }
+        return alive.firstOrNull { it.typeKey == "commandCenter" } ?: alive.firstOrNull()
     }
 
     private fun refund(
@@ -961,7 +986,10 @@ class ExtractionRoomPlugin : Plugin {
         const val LOGIN_BLOCK_SECONDS = 60L
 
         /** 部署辅助单位由基地 autoTrigger 在开局首帧生成，给一点有界等待。 */
-        const val DEPLOY_LOOKUP_ATTEMPTS = 10
+        const val DEPLOY_LOOKUP_ATTEMPTS = 4
         const val DEPLOY_LOOKUP_DELAY_MILLIS = 50L
+
+        /** 宿主生成后再等一点：锁步命令要一两个 tick 才落地。 */
+        const val DEPLOY_SPAWN_LOOKUP_ATTEMPTS = 20
     }
 }

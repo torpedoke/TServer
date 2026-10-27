@@ -165,10 +165,23 @@ sealed interface UnitActionSubmission {
  * 结果为 [UnitActionSubmission.Unknown] 的情况）。账本不跨进程持久化，因此本 API
  * 不承诺 exactly-once，跨重启去重需由调用方按自己的记录对账。
  */
+sealed interface UnitSpawnSubmission {
+    /** 已进入官方锁步队列；不保证立刻出现在单位表里，需要重新 readUnits 确认。 */
+    data class Queued(val targetTick: Long) : UnitSpawnSubmission
+    data class Rejected(val reason: UnitGameplayFailure) : UnitSpawnSubmission
+}
+
 interface PluginGameplay {
     fun readUnits(query: UnitQuery = UnitQuery()): UnitQueryResult
 
     fun submit(operationId: String, target: UnitRef, actionId: String): UnitActionSubmission
+
+    /**
+     * 在指定玩家的位置上生成一个 Mod 单位。typeKey 必须在宿主 `gameplay.spawn_units` 白名单内，
+     * 宿主会先确认该玩家仍在局内且未失败，再走官方锁步命令队列。
+     */
+    fun spawnUnit(ownerSlot: Int, typeKey: String, x: Double, y: Double): UnitSpawnSubmission =
+        UnitSpawnSubmission.Rejected(UnitGameplayFailure.UNSUPPORTED)
 
     /** 默认实现：宿主未装配单位能力的旧宿主。 */
     object Unsupported : PluginGameplay {

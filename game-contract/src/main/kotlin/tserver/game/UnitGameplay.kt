@@ -65,6 +65,30 @@ sealed interface UnitQueryResult {
 
 data class UnitActionRequest(val target: UnitRef, val actionId: String)
 
+/**
+ * 由宿主在指定玩家的位置上生成一个 Mod 单位。typeKey 必须在宿主白名单 `gameplay.spawn_units` 内，
+ * 且只能命中 Mod 自定义类型（原版内置类型不走这条入口）。
+ */
+data class UnitSpawnRequest(
+    val ownerSlot: Int,
+    val typeKey: String,
+    val x: Double,
+    val y: Double,
+) {
+    fun valid(): Boolean = ownerSlot >= 0 && typeKey.isNotBlank() && typeKey.length <= 128 &&
+        x.isFinite() && y.isFinite() && kotlin.math.abs(x) <= MAX_COORDINATE && kotlin.math.abs(y) <= MAX_COORDINATE
+
+    companion object {
+        const val MAX_COORDINATE = 100_000.0
+    }
+}
+
+sealed interface UnitSpawnSubmission {
+    /** 已进入官方锁步队列；不保证本 tick 就出现在单位表里，需要重新采样确认。 */
+    data class Queued(val context: GameplayContext, val targetTick: Long) : UnitSpawnSubmission
+    data class Rejected(val reason: UnitGameplayFailure) : UnitSpawnSubmission
+}
+
 sealed interface UnitActionSubmission {
     /** 只证明进入官方锁步队列；没有声明效果已发生或客户端已确认。 */
     data class Queued(val context: GameplayContext, val targetTick: Long) : UnitActionSubmission
@@ -78,4 +102,7 @@ interface UnitGameplay {
         UnitQueryResult.Rejected(UnitGameplayFailure.UNSUPPORTED)
     fun submitUnitAction(request: UnitActionRequest): UnitActionSubmission =
         UnitActionSubmission.Rejected(UnitGameplayFailure.UNSUPPORTED)
+
+    fun spawnUnit(request: UnitSpawnRequest): UnitSpawnSubmission =
+        UnitSpawnSubmission.Rejected(UnitGameplayFailure.UNSUPPORTED)
 }

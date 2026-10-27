@@ -7,6 +7,7 @@ import tserver.api.gameplay.UnitGameplayFailure
 import tserver.api.gameplay.UnitMemoryValue
 import tserver.api.gameplay.UnitQuery
 import tserver.api.gameplay.UnitQueryResult
+import tserver.api.gameplay.UnitSpawnSubmission
 import tserver.api.gameplay.UnitRef
 import tserver.api.gameplay.UnitSnapshot
 import tserver.api.gameplay.UnitView
@@ -51,6 +52,19 @@ internal class PluginGameplayAdapter(
                 UnitQueryResult.Rejected(result.reason.toApi())
             is tserver.game.UnitQueryResult.Available ->
                 UnitQueryResult.Available(result.snapshot.toApi())
+        }
+    }
+
+    override fun spawnUnit(ownerSlot: Int, typeKey: String, x: Double, y: Double): UnitSpawnSubmission {
+        if (!isActive()) return UnitSpawnSubmission.Rejected(UnitGameplayFailure.OWNER_CLOSED)
+        if (Thread.currentThread() !== ownerThread) {
+            return UnitSpawnSubmission.Rejected(UnitGameplayFailure.WRONG_THREAD)
+        }
+        val request = tserver.game.UnitSpawnRequest(ownerSlot, typeKey, x, y)
+        if (!request.valid()) return UnitSpawnSubmission.Rejected(UnitGameplayFailure.INVALID_ARGUMENT)
+        return when (val result = session.spawnUnit(request)) {
+            is tserver.game.UnitSpawnSubmission.Queued -> UnitSpawnSubmission.Queued(result.targetTick)
+            is tserver.game.UnitSpawnSubmission.Rejected -> UnitSpawnSubmission.Rejected(result.reason.toApi())
         }
     }
 

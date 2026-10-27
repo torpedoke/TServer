@@ -23,6 +23,8 @@ internal data class ServerConfiguration(
     val debugAllowRoomController: Boolean = false,
     val requiredPlugins: Set<String> = emptySet(),
     val serverOnlyUnitActions: Set<String> = allowedUnitActions,
+    /** 允许宿主生成的 Mod 单位类型；只有显式登记的类型才能由服务器生成。 */
+    val allowedSpawnTypes: Set<String> = emptySet(),
 ) {
     companion object {
         /** 官方 PC 1.15 的默认端口；旧配置缺少 server.port 时沿用它。 */
@@ -68,6 +70,12 @@ internal data class ServerConfiguration(
                 "gameplay.server_only_actions 必须为 typeKey/cActionId"
             }
             require(serverOnly.isEmpty() || mods.isNotEmpty()) { "服务器专用 action 要求显式启用 Mod" }
+            val spawnTypes = properties.getProperty("gameplay.spawn_units", "")
+                .split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+            require(spawnTypes.all { it.matches(Regex("[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}")) }) {
+                "gameplay.spawn_units 必须为 typeKey，以逗号分隔"
+            }
+            require(spawnTypes.isEmpty() || mods.isNotEmpty()) { "服务器生成单位要求显式启用 Mod" }
             require(disabled.all { it.matches(Regex("[a-z][a-z0-9_-]{0,63}")) }) { "plugins.disabled 包含无效插件 ID" }
             val hostPolicy = when (val value = properties.getProperty("room.host_policy", "first_player").trim()) {
                 "none" -> RoomHostPolicyMode.NONE
@@ -80,7 +88,8 @@ internal data class ServerConfiguration(
                 "false" -> false
                 else -> throw IllegalArgumentException("debug.allow_room_controller 必须是 true 或 false，实际为：$value")
             }
-            return ServerConfiguration(allow, disabled, listenPort(properties), autoOpen, mods, hostPolicy, actions, debug, required, serverOnly)
+            return ServerConfiguration(allow, disabled, listenPort(properties), autoOpen, mods, hostPolicy, actions, debug,
+                required, serverOnly, spawnTypes)
         }
 
         /** 缺值沿用 5123；显式值必须是 1..65535 的十进制整数。 */
