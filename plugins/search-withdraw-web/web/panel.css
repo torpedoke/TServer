@@ -1,0 +1,207 @@
+:root {
+  color-scheme: dark;
+  --bg: #0e151c;
+  --surface: #17222c;
+  --surface-2: #101a23;
+  --border: #2b3d4d;
+  --text: #e8eef5;
+  --muted: #94a6b6;
+  --accent: #2f8fe0;
+  --accent-soft: #9440ff1a;
+  --ok: #7ee2a8;
+  --error: #ff9d9d;
+  font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: radial-gradient(1200px 600px at 50% -220px, #1b2b3a 0%, var(--bg) 60%);
+  color: var(--text);
+  min-height: 100vh;
+}
+
+main {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 40px 18px 64px;
+}
+
+.masthead h1 {
+  margin: 0 0 10px;
+  font-size: 26px;
+  letter-spacing: .5px;
+}
+
+.masthead h1 span { color: var(--muted); font-weight: 400; }
+
+.lede {
+  margin: 0;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.7;
+}
+
+code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #0a1118;
+  border: 1px solid var(--border);
+  color: #ffd88a;
+  font-size: 13px;
+  font-family: Consolas, "Cascadia Mono", monospace;
+}
+
+.notice {
+  margin: 18px 0 0;
+  padding: 10px 14px;
+  border-radius: 8px;
+  font-size: 14px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.notice[data-tone="ok"] { border-color: #2f6f4a; color: var(--ok); }
+.notice[data-tone="error"] { border-color: #7a3a3a; color: var(--error); }
+.notice[data-tone="quiet"] { color: var(--muted); }
+
+.card {
+  margin-top: 18px;
+  padding: 22px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: 0 18px 40px -30px #000;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+h2 { margin: 0; font-size: 17px; }
+h3 { margin: 0 0 8px; font-size: 15px; color: #bcd6ea; }
+
+.who { color: var(--muted); font-weight: 400; font-size: 15px; }
+
+label {
+  display: block;
+  margin: 16px 0 6px;
+  font-size: 14px;
+  color: #cfdce8;
+}
+
+label small {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+input {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: inherit;
+  font: inherit;
+}
+
+input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+button {
+  margin-top: 14px;
+  padding: 10px 18px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  transition: background .15s ease, border-color .15s ease;
+}
+
+button.primary {
+  background: var(--accent);
+  border-color: transparent;
+  color: #04121f;
+  font-weight: 600;
+}
+
+button.primary:hover { background: #4aa3f0; }
+button.quiet:hover { background: #1d2b37; }
+button:disabled { opacity: .45; cursor: progress; }
+
+.actions { margin-top: 4px; }
+
+.stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+  margin: 18px 0 0;
+}
+
+.stats > div {
+  padding: 12px 14px;
+  border-radius: 9px;
+  background: var(--surface-2);
+  border: 1px solid #22323f;
+}
+
+.stats dt { color: var(--muted); font-size: 12px; }
+.stats dd { margin: 6px 0 0; font-size: 17px; font-variant-numeric: tabular-nums; }
+
+.divider {
+  margin: 22px 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+
+.hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.inline input {
+  width: 110px;
+  margin-top: 14px;
+}
+
+.inline button { margin-top: 14px; }
+
+.code {
+  display: block;
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px dashed #4d6a80;
+  border-radius: 8px;
+  background: #0a1118;
+  color: #ffd88a;
+  font-family: Consolas, "Cascadia Mono", monospace;
+  font-size: 16px;
+  user-select: all;
+  word-break: break-all;
+}
+
+[hidden] { display: none !important; }
+
+@media (max-width: 520px) {
+  main { padding: 24px 14px 48px; }
+  .card { padding: 16px; }
+}

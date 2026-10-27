@@ -1,0 +1,14 @@
+{
+  "name": "tserver-search-withdraw-panel",
+  "version": "1.0.0",
+  "private": true,
+  "description": "TypeScript frontend for the TServer search-withdraw account plugin",
+  "scripts": {
+    "build": "tsc --noEmit && esbuild web/main.ts --bundle --format=iife --target=es2020 --outfile=build/web/panel/app.js && node tools/copy-assets.js",
+    "check": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3"
+  }
+}
