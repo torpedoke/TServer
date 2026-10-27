@@ -93,7 +93,7 @@ data class ExtractionConfig(
                     // 引擎上报的 typeKey 用 [core] name，所以必须列 extractorT1 才数得到最低级矿井。
                     "extractor,extractorT1,extractorT2,extractorT3,extractorT3_overclocked,extractorT3_reinforced",
                 ).split(',').map(String::trim).filter(String::isNotEmpty).toSet(),
-                deployTypeKey = text("deployTypeKey", "swDeployPad"),
+                deployTypeKey = text("deployTypeKey", "swDeployHelper"),
                 actionPrefix = text("actionPrefix", "csw"),
                 bindingCodeMinutes = int("bindingCodeMinutes", 10),
                 sessionMinutes = int("sessionMinutes", 720),
@@ -116,7 +116,7 @@ data class ExtractionConfig(
                 maxSpend=10
                 mineRewardCoins=1
                 extractorTypes=extractor,extractorT1,extractorT2,extractorT3,extractorT3_overclocked,extractorT3_reinforced
-                deployTypeKey=swDeployPad
+                deployTypeKey=swDeployHelper
                 actionPrefix=csw
                 bindingCodeMinutes=10
                 sessionMinutes=720
