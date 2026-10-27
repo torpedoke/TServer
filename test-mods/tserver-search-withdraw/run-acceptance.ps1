@@ -1,4 +1,4 @@
-﻿<#
+<#
 搜打撤真机验收一键准备脚本（原版 PC 1.15）。
 
 它只做三件事：准备隔离安装、启动服务端、在网页侧注册一个测试账号并打印绑定码。
@@ -161,7 +161,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $homePath 'plugins/tserver-search-wi
     throw "发行包里没有 search-withdraw 插件：$pluginSource"
 }
 
-$actions = (1..10 | ForEach-Object { "swDeployPad/csw$_" }) -join ','
+$actions = (1..10 | ForEach-Object { "swDeployHelper/csw$_" }) -join ','
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [IO.File]::WriteAllLines((Join-Path $homePath 'config/server.properties'), [string[]]@(
     'room.allow_controller_return=true'

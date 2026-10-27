@@ -663,21 +663,34 @@ class ExtractionRoomPlugin : Plugin {
         val store = store ?: return
         val config = config ?: return
         // 槽位以开局名单快照为准：玩家可能在大厅换位，旧槽位会失效。
-        val snapshot = when (val result = gameplay.readUnits(UnitQuery(
-            ownerSlot = slot,
-            typeKey = config.deployTypeKey,
-            actions = true,
-            limit = 64,
-        ))) {
-            is UnitQueryResult.Available -> result.snapshot
-            is UnitQueryResult.Rejected -> {
-                refund(store, account.username, matchKey, target, scope,
-                    "无法读取部署单位（${failureText(result.reason)}），本局按 0 投入")
-                return
+        // 部署辅助单位由基地在开局首帧的 autoTrigger 生成，可能比 MatchStarted 晚一两帧，
+        // 所以这里有界重试；次数与间隔都很短，找不到才按 0 投入退款。
+        var trigger: UnitView? = null
+        var rejected: UnitGameplayFailure? = null
+        for (attempt in 0 until DEPLOY_LOOKUP_ATTEMPTS) {
+            if (attempt > 0) Thread.sleep(DEPLOY_LOOKUP_DELAY_MILLIS)
+            when (val result = gameplay.readUnits(UnitQuery(
+                ownerSlot = slot,
+                typeKey = config.deployTypeKey,
+                actions = true,
+                limit = 64,
+            ))) {
+                is UnitQueryResult.Rejected -> {
+                    rejected = result.reason
+                    break
+                }
+                is UnitQueryResult.Available -> {
+                    trigger = result.snapshot.units.firstOrNull {
+                        !it.dead && it.ownerSlot == slot && it.typeKey == config.deployTypeKey
+                    }
+                    if (trigger != null) break
+                }
             }
         }
-        val trigger = snapshot.units.firstOrNull {
-            !it.dead && it.ownerSlot == slot && it.typeKey == config.deployTypeKey
+        if (rejected != null) {
+            refund(store, account.username, matchKey, target, scope,
+                "无法读取部署单位（${failureText(rejected)}），本局按 0 投入")
+            return
         }
         if (trigger == null) {
             refund(store, account.username, matchKey, target, scope,
@@ -937,5 +950,9 @@ class ExtractionRoomPlugin : Plugin {
     private companion object {
         const val MAX_LOGIN_FAILURES = 5
         const val LOGIN_BLOCK_SECONDS = 60L
+
+        /** 部署辅助单位由基地 autoTrigger 在开局首帧生成，给一点有界等待。 */
+        const val DEPLOY_LOOKUP_ATTEMPTS = 10
+        const val DEPLOY_LOOKUP_DELAY_MILLIS = 50L
     }
 }

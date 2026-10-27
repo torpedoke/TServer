@@ -98,12 +98,39 @@ repairBay / turret / antiAirTurret / laserDefence / experimentalLandFactory / an
 1. 服务端直接生成单位（游戏线程内、可锁步复现的生成路径）；
 2. 宿主拦截玩家发起的动作指令，只放行自己发出的那一条。
 
-### 5.3 当前形态
+### 5.3 最终形态：基地 + 不可选辅助单位（2026-10-27）
 
-- `[action_swN]`（可见）`→ alsoTriggerAction → [hiddenAction_投入N] → spawnUnits:tank*N`。
-- 玩家在操作栏里能看到并点这 10 个按钮，测试期属已知限制，需按 5.2 的方向在宿主侧解决。
+既然「宿主能提交、玩家点不到」在单单位上无解，就把它拆成两个单位：
 
+```text
+swDeployPad（替换 builder，玩家正常选中/建造，不带任何部署动作）
+  [hiddenAction_部署台初始化]  autoTrigger: if not self.tags(includes='t_sw_init')
+      spawnUnits: swDeployHelper*1(spawnSource=self,offsetRandomXY=32,maxSpawnLimit=1)
+      temporarilyAddTags: t_sw_init
+swDeployHelper（isUnselectable / isUnselectableAsTarget / canNotBeGivenOrdersByPlayer，isVisible:false）
+  [action_swN] id:swN  →  alsoTriggerAction: 投入N  →  [hiddenAction_投入N] spawnUnits: tank*N
+```
 
+真实引擎证据（`.testlab/sw-lab3/exp/results/sw-actions.txt`，2026-10-27）：
+
+```text
+at-first-inMatch: tick=0 pad=0            # 辅助单位比 MatchStarted 晚一两帧，插件有界重试
+match: tick=9 slot0Units=3 types={commandCenter=1, swDeployPad=1, swDeployHelper=1}
+deployHelper: id=209 actions=[csw1..csw10]
+submit csw3  -> tanks 3  (+3)
+submit csw1  -> tanks 4  (+1)
+submit csw5  -> tanks 9  (+5)
+submit csw10 -> tanks 19 (+10)
+settlement-query: {commandCenter=1, swDeployPad=1, swDeployHelper=1, c_tank=19, extractorT1=2} mines=2
+```
+
+配套改动：
+- 插件默认 `deployTypeKey=swDeployHelper`，`gameplay.unit_actions` / `gameplay.server_only_actions`
+  都登记 `swDeployHelper/csw1..csw10`。
+- `deploy()` 增加有界重试（10 次 × 50ms）：辅助单位由基地在开局首帧生成，可能晚于 `MatchStarted`。
+- 辅助单位由 `spawnSource=self` + `offsetRandomXY=32` 生成在建造者旁边，不会压在基地位置。
+
+仍未验证：双端 checksum、客户端画面（辅助单位是否真的完全不可见）、辅助单位在基地被摧毁后的清理。
 ## 6. 仍未验收
 
 1. 双端单位数量一致、周期 checksum 无脱同步。
