@@ -48,8 +48,10 @@ import tserver.plugins.extraction.room.SettlementJournal
 import tserver.plugins.extraction.shared.AccountStore
 import tserver.plugins.extraction.shared.ExtractionConfig
 import tserver.plugins.extraction.shared.RegisterResult
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.logging.Logger
@@ -206,6 +208,57 @@ class ExtractionRoomPluginTest {
             assertEquals(1L, store.account("second")?.pending)
             assertEquals(0, store.account("second")?.winsInRank)
             assertEquals("", journal.records().single().reason)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `prepared write failure keeps terminal facts and retries after storage recovers`() {
+        val data = directory.resolve("plugins").resolve("tserver-search-withdraw")
+        writeConfig(data, startingCoins = 10, matchMinutes = 1, warnMinutes = "", countdownSeconds = 0)
+        val config = ExtractionConfig.load(data, Logger.getLogger("test"))
+        val store = AccountStore(data, config)
+        requireNotNull(store.ensurePlayer("uuid-tester", "Tester"))
+        store.setSpend("tester", 3)
+
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        var now = 0L
+        var failWrites = false
+        plugin.timeSource = { now }
+        plugin.settlementJournalFactory = { path ->
+            SettlementJournal(path, writeMove = { source, target ->
+                if (failWrites) throw IOException("injected")
+                Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            })
+        }
+        plugin.onEnable(fixture.context)
+        try {
+            fixture.listener.onEvent(RoomEvent.MatchStarted(
+                fixture.scope,
+                1,
+                listOf(member("player-1", "Tester", "uuid-tester")),
+            ))
+
+            failWrites = true
+            now = TimeUnit.MINUTES.toNanos(1)
+            fixture.tick()
+
+            assertEquals(0, fixture.returnCalls)
+            assertEquals(0L, store.account("tester")?.pending, "PREPARED 未落盘时不能开始发奖")
+            assertTrue(fixture.fakeMessages.roomTexts.any { "本局事实已保留并自动重试" in it })
+
+            failWrites = false
+            now += TimeUnit.SECONDS.toNanos(2)
+            fixture.tick()
+            assertEquals(2L, store.account("tester")?.pending)
+            assertEquals(0, fixture.returnCalls, "返厅应在结算完成后的下一轮回调提交")
+
+            fixture.tick()
+            assertEquals(1, fixture.returnCalls)
+            val journal = SettlementJournal(data.resolve("settlement-journal"))
+            assertEquals(SettlementJournal.State.COMPLETE, journal.find("sw:session-1:1:1")?.state)
         } finally {
             plugin.onDisable()
         }

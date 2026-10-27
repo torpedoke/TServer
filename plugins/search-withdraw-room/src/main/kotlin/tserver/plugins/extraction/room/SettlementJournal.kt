@@ -12,7 +12,12 @@ import java.util.Properties
 import java.util.UUID
 
 /** 实验插件的终局快照。OPEN/REVIEW 不提供足够证据自动发奖。 */
-internal class SettlementJournal(private val directory: Path) {
+internal class SettlementJournal(
+    private val directory: Path,
+    private val writeMove: (Path, Path) -> Unit = { source, target ->
+        Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    },
+) {
     enum class State { OPEN, PREPARED, COMPLETE, REVIEW }
     data class Member(val username: String, val participantId: String, val slot: Int, val name: String,
                       val reward: Long = 0, val won: Boolean = false)
@@ -97,7 +102,7 @@ internal class SettlementJournal(private val directory: Path) {
                 while (buffer.hasRemaining()) channel.write(buffer)
                 channel.force(true)
             }
-            Files.move(temporary, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            writeMove(temporary, destination)
         } finally { Files.deleteIfExists(temporary) }
     }
 
