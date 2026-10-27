@@ -17,6 +17,8 @@ data class ExtractionConfig(
     val startingCoins: Long,
     val maxSpend: Int,
     val mineRewardCoins: Long,
+    /** 新账号默认投入；0..maxSpend，且不超过开局资金。 */
+    val defaultSpend: Int,
     val extractorTypes: Set<String>,
     val deployTypeKey: String,
     val actionPrefix: String,
@@ -33,6 +35,7 @@ data class ExtractionConfig(
         require(startingCoins in 0..MAX_COINS) { "startingCoins 越界" }
         require(maxSpend in 0..HARD_MAX_SPEND) { "maxSpend 必须为 0..$HARD_MAX_SPEND" }
         require(mineRewardCoins in 0..MAX_COINS) { "mineRewardCoins 越界" }
+        require(defaultSpend in 0..maxSpend) { "defaultSpend 必须为 0..maxSpend" }
         require(extractorTypes.isNotEmpty() && extractorTypes.size <= 32) { "extractorTypes 数量无效" }
         require(extractorTypes.all { it.isNotBlank() && it.length <= 128 }) { "extractorTypes 含无效类型" }
         require(deployTypeKey.isNotBlank() && deployTypeKey.length <= 128) { "deployTypeKey 无效" }
@@ -61,6 +64,7 @@ data class ExtractionConfig(
 
     companion object {
         const val HARD_MAX_SPEND = 10
+        const val DEFAULT_SPEND = 3
         const val MAX_COINS = 1_000_000_000_000L
         private const val FILE_NAME = "search-withdraw.properties"
 
@@ -83,10 +87,12 @@ data class ExtractionConfig(
             fun int(key: String, default: Int): Int =
                 text(key, default.toString()).toIntOrNull()
                     ?: error("$FILE_NAME 的 $key 必须是整数")
+            val maxSpend = int("maxSpend", HARD_MAX_SPEND).coerceAtMost(HARD_MAX_SPEND)
             val config = ExtractionConfig(
                 startingCoins = long("startingCoins", 10),
-                maxSpend = int("maxSpend", HARD_MAX_SPEND).coerceAtMost(HARD_MAX_SPEND),
+                maxSpend = maxSpend,
                 mineRewardCoins = long("mineRewardCoins", 1),
+                defaultSpend = int("defaultSpend", DEFAULT_SPEND).coerceIn(0, maxSpend),
                 extractorTypes = text(
                     "extractorTypes",
                     // 原版基础采矿建筑的 INI 是 units/extractor/extractor.ini，但 [core] name 是 extractorT1，
@@ -115,6 +121,8 @@ data class ExtractionConfig(
                 startingCoins=10
                 maxSpend=10
                 mineRewardCoins=1
+                # 新账号默认投入；0..maxSpend，且不超过开局资金
+                defaultSpend=3
                 extractorTypes=extractor,extractorT1,extractorT2,extractorT3,extractorT3_overclocked,extractorT3_reinforced
                 deployTypeKey=swDeployHelper
                 actionPrefix=csw
