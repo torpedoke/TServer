@@ -162,7 +162,15 @@ class SessionNotifications(
         if (scope.phase == RoomPhase.IN_MATCH && startedGeneration != snapshot.generation) {
             startedGeneration = snapshot.generation
             matchNumber += 1
-            pending += RoomEvent.MatchStarted(scope, matchNumber, matchMembers(snapshot, room.recipients))
+            val members = matchMembers(snapshot, room.recipients)
+            if (members.isEmpty()) {
+                // 插件靠这份名册扣款和部署；空名册会让整局静默不记账，必须明确告警。
+                logger.warning(
+                    "MatchStarted 名册为空：players=${snapshot.players.size} recipients=${room.recipients.size} " +
+                        "generation=${snapshot.generation}；插件将收不到开局成员",
+                )
+            }
+            pending += RoomEvent.MatchStarted(scope, matchNumber, members)
         }
         declared.forEach { event ->
             if (event is MatchEvent.Finished) observeFinished(event, snapshot, scope, pending)

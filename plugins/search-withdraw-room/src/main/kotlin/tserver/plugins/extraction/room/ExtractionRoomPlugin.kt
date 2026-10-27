@@ -582,6 +582,10 @@ class ExtractionRoomPlugin : Plugin {
     private fun infoBlock(account: AccountView, config: ExtractionConfig, source: String?): String = buildString {
         append("| 资金: ").append(account.coins).append('/').append(account.capacity)
             .append(", 待结算: ").append(account.pending)
+        // 客户端把多行私聊按倒序渲染，所以这行写在「资金」之后、胜利行之前，才显示在两者中间。
+        append('\n').append("| 投入: ").append(account.matchSpend).append('/').append(config.maxSpend)
+            .append(" 资金，预计 ").append(account.matchSpend).append(" 辆小坦；用 .spend <数量> 改变投入，最多 ")
+            .append(config.maxSpend)
         if (account.winsNeeded > 0) {
             append('\n').append("| 你还有 (").append(account.winsInRank).append('/').append(account.winsNeeded)
                 .append(") 胜")
@@ -623,8 +627,13 @@ class ExtractionRoomPlugin : Plugin {
         val matchKey = matchKey(event.scope, event.number)
         rounds.clear()
         roundParticipants.clear()
+        logger?.info("搜打撤开局 #${event.number}：名册 ${event.players.size} 人，matchKey=$matchKey")
         event.players.forEach { member ->
             val account = resolveMemberAccount(store, event.scope, member) ?: return@forEach
+            logger?.info(
+                "搜打撤开局成员：${member.name} slot=${member.slot} uuid=${member.clientFingerprint} " +
+                    "账号=${account.username} 投入=${account.matchSpend} 资金=${account.coins}/${account.capacity}",
+            )
             val participantId = member.participantId
             if (participantId.isNullOrBlank()) {
                 logger?.warning("搜打撤跳过缺少参赛身份的账号：${account.username} player=${member.target.playerId}")

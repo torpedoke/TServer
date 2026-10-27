@@ -166,6 +166,7 @@ class AccountStore(
                     coins = minOf(config.startingCoins, config.capacityOf(Ranks.GUEST_INDEX)),
                     salt = ByteArray(0),
                     passwordHash = ByteArray(0),
+                    matchSpend = defaultSpendFor(config),
                 )
                 accounts[identity] = account
                 account.view(config)
@@ -194,6 +195,7 @@ class AccountStore(
                     coins = minOf(config.startingCoins, config.capacityOf(Ranks.GUEST_INDEX)),
                     salt = ByteArray(0),
                     passwordHash = ByteArray(0),
+                    matchSpend = defaultSpendFor(config),
                 ).also { accounts[identity] = it }
             }
             if (account.passwordHash.isNotEmpty()) return@update RegisterResult.AlreadyExists
@@ -883,4 +885,10 @@ private class StoredAccount(
             )
         }
     }
+}
+
+/** 新账号默认投入：不超过单局上限，也不超过开局资金。 */
+private fun defaultSpendFor(config: ExtractionConfig): Int {
+    val coins = minOf(config.startingCoins, config.capacityOf(Ranks.GUEST_INDEX))
+    return minOf(config.defaultSpend, config.maxSpend, coins.toInt())
 }

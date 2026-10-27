@@ -243,8 +243,9 @@ class ExtractionRoomPluginTest {
             val account = requireNotNull(store.accountByUuid("uuid-late"))
             assertEquals("late", account.username)
             assertEquals("游民", account.rank)
-            // 新账号还没设投入，本局按 0 投入，但账号已经存在，后续结算能记账。
-            assertTrue(fixture.fakeGameplay.submitted.isEmpty())
+            // 新账号默认投入 3（不超过开局资金），所以本局会真的扣款并提交部署。
+            assertEquals(3, account.matchSpend)
+            assertEquals(listOf(10L to "csw3"), fixture.fakeGameplay.submitted)
         } finally {
             plugin.onDisable()
         }
@@ -269,6 +270,7 @@ class ExtractionRoomPluginTest {
             assertEquals(ReplyStatus.SUCCESS, info.status, info.text)
             assertTrue(info.text.contains("| 资金: 3/3, 待结算: 0"), info.text)
             assertTrue(info.text.contains("| 你还有 (0/3) 胜"), info.text)
+            assertTrue(info.text.contains("| 投入: 3/10 资金，预计 3 辆小坦；用 .spend <数量> 改变投入，最多 10"), info.text)
             assertTrue(info.text.contains(".login <密码> 验证 以结算入账"), info.text)
             assertTrue(!info.text.contains("欢迎"), info.text)
         } finally {
