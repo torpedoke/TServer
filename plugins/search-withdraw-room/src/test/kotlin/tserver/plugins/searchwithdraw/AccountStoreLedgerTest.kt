@@ -11,14 +11,17 @@ import org.junit.jupiter.api.io.TempDir
 import tserver.plugins.extraction.shared.AccountLedgerFullException
 import tserver.plugins.extraction.shared.AccountStore
 import tserver.plugins.extraction.shared.AwardResult
+import tserver.plugins.extraction.shared.BoundPlayer
 import tserver.plugins.extraction.shared.ChargeResult
 import tserver.plugins.extraction.shared.ExtractionConfig
 import tserver.plugins.extraction.shared.MatchOutcomeResult
 import tserver.plugins.extraction.shared.RefundResult
 import java.nio.charset.StandardCharsets
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Base64
+import java.time.Instant
 
 class AccountStoreLedgerTest {
     @TempDir
@@ -309,6 +312,80 @@ class AccountStoreLedgerTest {
         }
     }
 
+    @Test
+    fun `state commit fails closed when atomic replacement is unavailable`() {
+        val data = directory.resolve("atomic-failure").resolve("tserver-search-withdraw")
+        val store = AccountStore(data, config())
+        requireNotNull(store.ensurePlayer("uuid-before", "Before"))
+        val stateFile = sharedDirectory(data).resolve("accounts.state")
+        val before = Files.readAllBytes(stateFile)
+
+        val failing = AccountStore(
+            data,
+            config(),
+            atomicMove = { source, target ->
+                throw AtomicMoveNotSupportedException(source.toString(), target.toString(), "injected")
+            },
+        )
+        assertThrows(AtomicMoveNotSupportedException::class.java) {
+            failing.ensurePlayer("uuid-after", "After")
+        }
+
+        assertTrue(before.contentEquals(Files.readAllBytes(stateFile)))
+        val reopened = AccountStore(data, config())
+        assertNotNull(reopened.accountByUuid("uuid-before"))
+        assertEquals(null, reopened.accountByUuid("uuid-after"))
+    }
+
+    @Test
+    fun `TSW5 snapshot exports a TSW3 rollback file without changing live state`() {
+        val data = directory.resolve("rollback").resolve("tserver-search-withdraw")
+        val store = AccountStore(data, config(defaultSpend = 2), clock = { Instant.ofEpochSecond(1_700_000_000) })
+        requireNotNull(store.ensurePlayer("uuid-rollback", "Rollback"))
+        assertInstanceOf(
+            tserver.plugins.extraction.shared.RegisterResult.Created::class.java,
+            store.register("uuid-rollback", "Rollback", "secret1"),
+        )
+        assertInstanceOf(ChargeResult.Charged::class.java, store.charge("rollback", "match-a", 1))
+        assertInstanceOf(AwardResult.Awarded::class.java, store.award("rollback", "match-pending", 4))
+        store.recordWin("rollback", "match-a")
+        val bindingCode = requireNotNull(store.issueBindingCode("rollback"))
+        assertInstanceOf(
+            tserver.plugins.extraction.shared.BindResult.Bound::class.java,
+            store.bind(bindingCode, BoundPlayer("session-1", "player-1", "Rollback", 1)),
+        )
+
+        val liveState = sharedDirectory(data).resolve("accounts.state")
+        val liveBefore = Files.readAllBytes(liveState)
+        val exported = store.exportTsw3Snapshot()
+
+        assertTrue(exported.startsWith(sharedDirectory(data).resolve("exports")))
+        assertTrue(liveBefore.contentEquals(Files.readAllBytes(liveState)))
+        val lines = Files.readAllLines(exported, StandardCharsets.UTF_8)
+        assertEquals("TSW3", lines.first())
+        val exportedFields = lines[1].split('\t')
+        assertEquals(21, exportedFields.size)
+        assertEquals("rollback", decode(exportedFields[1]))
+        assertEquals("2", exportedFields[4])
+        assertEquals("4", exportedFields[5])
+        assertTrue(exportedFields[9].isNotEmpty(), "TSW3 必须保留密码摘要")
+        assertEquals("session-1", decode(exportedFields[12]))
+        assertEquals("player-1", decode(exportedFields[13]))
+        assertEquals("1", exportedFields[15])
+
+        val downgraded = directory.resolve("downgraded").resolve("tserver-search-withdraw")
+        Files.createDirectories(sharedDirectory(downgraded))
+        Files.copy(exported, sharedDirectory(downgraded).resolve("accounts.state"))
+        val reopened = AccountStore(downgraded, config())
+        val account = requireNotNull(reopened.account("rollback"))
+        assertEquals(2L, account.coins)
+        assertEquals(4L, account.pending)
+        assertEquals(1, account.winsInRank)
+        assertTrue(account.hasPassword)
+        assertEquals(BoundPlayer("session-1", "player-1", "Rollback", 1), account.boundPlayer)
+        assertInstanceOf(ChargeResult.AlreadyCharged::class.java, reopened.charge("rollback", "match-a", 1))
+    }
+
     private fun writeState(data: Path, header: String, fields: List<String>) {
         val directory = sharedDirectory(data)
         Files.createDirectories(directory)
@@ -323,6 +400,9 @@ class AccountStoreLedgerTest {
 
     private fun encode(value: String): String = Base64.getUrlEncoder().withoutPadding()
         .encodeToString(value.toByteArray(StandardCharsets.UTF_8))
+
+    private fun decode(value: String): String =
+        String(Base64.getUrlDecoder().decode(value), StandardCharsets.UTF_8)
 
     private fun config(startingCoins: Long = 10, defaultSpend: Int = 0): ExtractionConfig = ExtractionConfig(
         startingCoins = startingCoins,

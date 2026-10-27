@@ -1,6 +1,7 @@
 package tserver.plugins.searchwithdraw
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertInstanceOf
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -92,7 +93,7 @@ class ExtractionRoomPluginTest {
     }
 
     @Test
-    fun `missing account during recovery marks review and plugin remains enabled`() {
+    fun `missing account during recovery stays prepared and plugin remains enabled`() {
         val data = data()
         val journal = SettlementJournal(data.resolve("settlement-journal"))
         journal.put(SettlementJournal.Record("missing-account", SettlementJournal.State.PREPARED,
@@ -101,8 +102,110 @@ class ExtractionRoomPluginTest {
         val plugin = ExtractionRoomPlugin()
         plugin.onEnable(fixture.context)
         try {
-            assertEquals(SettlementJournal.State.REVIEW, journal.records().single().state)
+            assertEquals(SettlementJournal.State.PREPARED, journal.records().single().state)
+            val status = fixture.command("settlement-status").execute(call(emptyMap(), actor(fixture.scope)))
+            assertEquals(ReplyStatus.SUCCESS, status.status, status.text)
+            assertTrue("PREPARED=1" in status.text, status.text)
+            assertTrue("missing-account" in status.text, status.text)
             fixture.command("spend")
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `offline web login window is not settled during startup recovery`() {
+        val data = data()
+        val config = ExtractionConfig.load(data, Logger.getLogger("test"))
+        val store = AccountStore(data, config.copy(startingCoins = 0))
+        assertInstanceOf(
+            RegisterResult.Created::class.java,
+            store.register("uuid-web", "Web", "secret1"),
+        )
+        requireNotNull(store.markWebLogin("web"))
+        val journal = SettlementJournal(data.resolve("settlement-journal"))
+        journal.put(SettlementJournal.Record(
+            "match-web-recovery",
+            SettlementJournal.State.PREPARED,
+            listOf(SettlementJournal.Member("web", "p1", 1, "Web", 5, true)),
+        ))
+
+        val plugin = ExtractionRoomPlugin()
+        plugin.onEnable(Fixture(data).context)
+        try {
+            val account = requireNotNull(store.account("web"))
+            assertEquals(0L, account.coins, "离线网页登录窗口不能在启动恢复时自动入账")
+            assertEquals(5L, account.pending)
+            assertEquals(1, account.winsInRank)
+            assertEquals(SettlementJournal.State.COMPLETE, journal.records().single().state)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `corrupt settlement record does not disable plugin or status command`() {
+        val data = data()
+        val journalDirectory = data.resolve("settlement-journal")
+        val journal = SettlementJournal(journalDirectory)
+        journal.put(SettlementJournal.Record(
+            "match-valid-open",
+            SettlementJournal.State.OPEN,
+            listOf(SettlementJournal.Member("tester", "p1", 1, "Tester")),
+        ))
+        Files.writeString(journalDirectory.resolve("bad.properties"), "version=1\n", Charsets.UTF_8)
+
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        plugin.onEnable(fixture.context)
+        try {
+            val status = fixture.command("settlement-status").execute(call(emptyMap(), actor(fixture.scope)))
+            assertEquals(ReplyStatus.SUCCESS, status.status, status.text)
+            assertTrue("CORRUPT=1" in status.text, status.text)
+            assertTrue("bad.properties" in status.text, status.text)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `prepared settlement retry resumes partial accounts without double reward`() {
+        val data = data()
+        val config = ExtractionConfig.load(data, Logger.getLogger("test"))
+        val store = AccountStore(data, config)
+        requireNotNull(store.ensurePlayer("uuid-first", "First"))
+        val journal = SettlementJournal(data.resolve("settlement-journal"))
+        val record = SettlementJournal.Record(
+            "match-manual-retry",
+            SettlementJournal.State.PREPARED,
+            listOf(
+                SettlementJournal.Member("first", "p1", 1, "First", 2, true),
+                SettlementJournal.Member("second", "p2", 2, "Second", 1, false),
+            ),
+        )
+        journal.put(record)
+
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        plugin.onEnable(fixture.context)
+        try {
+            val firstTry = fixture.command("settlement-retry")
+                .execute(call(mapOf("matchKey" to record.key), actor(fixture.scope)))
+            assertEquals(ReplyStatus.REJECTED, firstTry.status, firstTry.text)
+            assertEquals(SettlementJournal.State.PREPARED, journal.records().single().state)
+            assertTrue("second" in journal.records().single().reason, journal.records().single().reason)
+            assertEquals(2L, store.account("first")?.pending)
+
+            requireNotNull(store.ensurePlayer("uuid-second", "Second"))
+            val secondTry = fixture.command("settlement-retry")
+                .execute(call(mapOf("matchKey" to record.key), actor(fixture.scope)))
+            assertEquals(ReplyStatus.SUCCESS, secondTry.status, secondTry.text)
+            assertEquals(SettlementJournal.State.COMPLETE, journal.records().single().state)
+            assertEquals(2L, store.account("first")?.pending)
+            assertEquals(1, store.account("first")?.winsInRank)
+            assertEquals(1L, store.account("second")?.pending)
+            assertEquals(0, store.account("second")?.winsInRank)
+            assertEquals("", journal.records().single().reason)
         } finally {
             plugin.onDisable()
         }

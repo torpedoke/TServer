@@ -17,12 +17,42 @@ internal class SettlementJournal(private val directory: Path) {
     data class Member(val username: String, val participantId: String, val slot: Int, val name: String,
                       val reward: Long = 0, val won: Boolean = false)
     data class Record(val key: String, val state: State, val members: List<Member>, val reason: String = "")
+    data class CorruptRecord(val file: Path, val reason: String)
+    data class Scan(val records: List<Record>, val corrupt: List<CorruptRecord>)
 
     init { Files.createDirectories(directory) }
 
     fun records(): List<Record> = Files.list(directory).use { files ->
         files.filter { it.fileName.toString().endsWith(".properties") }
             .sorted().map(::read).toList()
+    }
+
+    /** 恢复和诊断入口：单条坏文件不能遮蔽其它可处理记录。 */
+    fun scan(): Scan {
+        val records = mutableListOf<Record>()
+        val corrupt = mutableListOf<CorruptRecord>()
+        Files.list(directory).use { files ->
+            files.filter { it.fileName.toString().endsWith(".properties") }
+                .sorted()
+                .forEach { file ->
+                    try {
+                        records += read(file)
+                    } catch (error: Exception) {
+                        corrupt += CorruptRecord(
+                            file = file,
+                            reason = error.message ?: error.javaClass.simpleName,
+                        )
+                    }
+                }
+        }
+        return Scan(records, corrupt)
+    }
+
+    fun find(key: String): Record? {
+        require(key.isNotBlank() && key.length <= 1024)
+        val file = path(key)
+        if (Files.notExists(file)) return null
+        return read(file).also { require(it.key == key) { "结算记录键冲突" } }
     }
 
     fun put(record: Record) {
@@ -34,9 +64,10 @@ internal class SettlementJournal(private val directory: Path) {
             val old = read(destination)
             require(old.key == record.key) { "结算记录键冲突" }
             if (old.state != State.OPEN) {
-                require(old == record || old.state == State.PREPARED &&
-                    (record == old.copy(state = State.COMPLETE) ||
-                        record.state == State.REVIEW && record.copy(state = old.state, reason = old.reason) == old)) {
+                require(
+                    old == record || old.state == State.PREPARED && sameFacts(old, record) &&
+                        record.state in setOf(State.PREPARED, State.COMPLETE, State.REVIEW),
+                ) {
                     "结算记录已冻结，不能覆盖"
                 }
             }
@@ -91,6 +122,9 @@ internal class SettlementJournal(private val directory: Path) {
             .joinToString("") { "%02x".format(it) }
         return directory.resolve("$hash.properties")
     }
+
+    private fun sameFacts(left: Record, right: Record): Boolean =
+        left.key == right.key && left.members == right.members
 
     private companion object { const val MAX_BYTES = 1024 * 1024 }
 }

@@ -184,6 +184,9 @@ class AccountStore(
     private val config: ExtractionConfig,
     private val clock: () -> Instant = Instant::now,
     private val random: SecureRandom = SecureRandom(),
+    private val atomicMove: (Path, Path) -> Unit = { source, target ->
+        Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    },
 ) {
     private val directory = ExtractionConfig.sharedDirectory(dataDirectory)
     private val stateFile = directory.resolve("accounts.state")
@@ -450,6 +453,29 @@ class AccountStore(
                 LedgerStatus(it.ledger.size(), LEDGER_MAX_ENTRIES)
             }
         }
+    }
+
+    /**
+     * 导出一份可由主线旧插件读取的 TSW3 回滚快照。
+     *
+     * TSW3 只能表达旧版单键幂等字段，既没有网页登录有效期，也不能表达
+     * [LEDGER_MAX_ENTRIES] 个历史键。导出因此保留账号资金、待结算、胜场、密码、绑定和
+     * 最近一次旧键；回滚后旧版本不再具备完整历史重放保护。文件写入插件自己的 `exports`
+     * 目录，不覆盖线上状态。
+     */
+    fun exportTsw3Snapshot(): Path {
+        val destination = directory.resolve("exports")
+            .resolve("accounts-TSW3-${clock().epochSecond}-${UUID.randomUUID()}.state")
+        locked(false) { accounts ->
+            Files.createDirectories(destination.parent)
+            writeStateFile(
+                accounts = accounts,
+                destination = destination,
+                header = OLD_PREVIOUS_HEADER,
+                serialize = { account -> account.serialize(::encode).dropLast(2) },
+            )
+        }
+        return destination
     }
 
     fun setSpend(username: String, coins: Int): AccountView? {
@@ -761,14 +787,28 @@ class AccountStore(
     }
 
     private fun writeState(accounts: Map<String, StoredAccount>) {
+        writeStateFile(
+            accounts = accounts,
+            destination = stateFile,
+            header = STATE_HEADER,
+            serialize = { account -> account.serialize(::encode) },
+        )
+    }
+
+    private fun writeStateFile(
+        accounts: Map<String, StoredAccount>,
+        destination: Path,
+        header: String,
+        serialize: (StoredAccount) -> List<String>,
+    ) {
         val text = buildString {
-            append(STATE_HEADER).append('\n')
+            append(header).append('\n')
             accounts.values.sortedBy { it.username }.forEach { account ->
-                append(account.serialize(::encode).joinToString("\t")).append('\n')
+                append(serialize(account).joinToString("\t")).append('\n')
                 if (length > MAX_STATE_BYTES) error("账号文件超过大小上限")
             }
         }
-        val temporary = directory.resolve("accounts.state.tmp-${UUID.randomUUID()}")
+        val temporary = destination.parent.resolve(".${destination.fileName}.tmp-${UUID.randomUUID()}")
         try {
             FileChannel.open(
                 temporary,
@@ -780,11 +820,7 @@ class AccountStore(
                 while (buffer.hasRemaining()) channel.write(buffer)
                 channel.force(true)
             }
-            try {
-                Files.move(temporary, stateFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            } catch (_: Exception) {
-                Files.move(temporary, stateFile, StandardCopyOption.REPLACE_EXISTING)
-            }
+            atomicMove(temporary, destination)
         } finally {
             Files.deleteIfExists(temporary)
         }

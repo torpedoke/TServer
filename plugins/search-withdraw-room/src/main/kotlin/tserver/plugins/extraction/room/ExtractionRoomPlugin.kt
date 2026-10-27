@@ -344,6 +344,43 @@ class ExtractionRoomPlugin : Plugin {
             ),
             examples = listOf("rank tester 队长"),
         )) { call -> rank(store, call) }
+
+        registrations += commands.register(PluginCommand(
+            name = "sw-export-tsw3",
+            description = "控制台：导出可由主线 TSW3 插件读取的回滚快照，不覆盖当前账号文件",
+            access = CommandAccess.CONSOLE,
+            phases = setOf(RoomPhase.LOBBY, RoomPhase.IN_MATCH),
+            examples = listOf("sw-export-tsw3"),
+        )) {
+            try {
+                val path = store.exportTsw3Snapshot()
+                success("已导出 TSW3 回滚快照：$path。回滚后会丢失网页登录有效期和较旧的账本键，请先停服并备份当前文件。")
+            } catch (error: Exception) {
+                logger?.log(Level.SEVERE, "搜打撤：导出 TSW3 回滚快照失败", error)
+                rejected("导出失败：${error.message ?: error.javaClass.simpleName}")
+            }
+        }
+
+        registrations += commands.register(PluginCommand(
+            name = "settlement-status",
+            description = "控制台：查看终局记录状态与待恢复的 matchKey",
+            access = CommandAccess.CONSOLE,
+            phases = setOf(RoomPhase.LOBBY, RoomPhase.IN_MATCH),
+            examples = listOf("settlement-status"),
+        )) { settlementStatus() }
+
+        registrations += commands.register(PluginCommand(
+            name = "settlement-retry",
+            description = "控制台：按 matchKey 重试 PREPARED 终局结算",
+            access = CommandAccess.CONSOLE,
+            phases = setOf(RoomPhase.LOBBY, RoomPhase.IN_MATCH),
+            arguments = listOf(TextArgument(
+                name = "matchKey",
+                purpose = "settlement-status 中显示的待恢复键",
+                example = "sw:session:1:7",
+            )),
+            examples = listOf("settlement-retry sw:session:1:7"),
+        )) { call -> settlementRetry(store, call) }
     }
 
     private fun register(store: AccountStore, call: CommandCall): CommandResponse {
@@ -705,14 +742,15 @@ class ExtractionRoomPlugin : Plugin {
     }
 
     private fun onlineAuthenticated(account: AccountView): Boolean =
-        account.username in authenticated || account.webAuthenticated(clockNow())
+        account.username in authenticated &&
+            players.values.any { it.username == account.username && it.authenticated }
 
     private fun matchStarted(event: RoomEvent.MatchStarted) {
         val store = store ?: return
         val config = config
         val matchKey = matchKey(event.scope, event.number)
         val journal = settlementJournal ?: return
-        if (journal.records().any { it.key == matchKey }) {
+        if (journal.find(matchKey) != null) {
             logger?.warning("搜打撤：已有本局记录，拒绝重复开局处理：$matchKey")
             return
         }
@@ -985,27 +1023,68 @@ class ExtractionRoomPlugin : Plugin {
         }
         val record = SettlementJournal.Record(matchKey, SettlementJournal.State.PREPARED, frozen)
         journal.put(record)
-        val report = mutableListOf<String>()
-        participants.distinctBy { it.username }.forEach { member ->
-            val account = checkNotNull(store.account(member.username)) { "结算账号不存在：${member.username}" }
-            val won = member.username in winners
-            val mineCount = if (zeroLoserMines && !won) 0 else mines[member.slot] ?: 0
-            val reward = mineCount.toLong() * config.mineRewardCoins
-            when (val result = store.recordWinAndAward(account.username, matchKey, won, reward)) {
+        val report = try {
+            applySettlementRecord(record, store, config, zeroLoserMines).also {
+                journal.put(record.copy(state = SettlementJournal.State.COMPLETE, reason = ""))
+            }
+        } catch (error: Exception) {
+            val reason = persistPreparedFailure(journal, record, error)
+            logger?.log(
+                Level.SEVERE,
+                "搜打撤：结算未完成，记录保持 PREPARED；matchKey=$matchKey，账号数=${frozen.size}。" +
+                    "原因=$reason。使用 settlement-status / settlement-retry 恢复。",
+                error,
+            )
+            throw error
+        }
+        room(
+            scope,
+            if (report.isEmpty()) "$headline：本局没有已绑定账号的玩家参与结算。"
+            else "$headline：\n" + report.joinToString("\n"),
+            MessageColor.CYAN,
+        )
+        clearRound()
+    }
+
+    /**
+     * 应用冻结的终局事实。账号操作按 matchKey 幂等，所以部分失败后可以安全重放；
+     * 只有全部账号都成功，调用方才允许把记录推进到 COMPLETE。
+     */
+    private fun applySettlementRecord(
+        record: SettlementJournal.Record,
+        accountStore: AccountStore,
+        config: ExtractionConfig,
+        zeroLoserMines: Boolean = false,
+    ): List<String> {
+        require(record.state == SettlementJournal.State.PREPARED) { "只能应用 PREPARED 结算记录" }
+        return record.members.map { member ->
+            val account = accountStore.account(member.username)
+                ?: error("结算账号不存在：${member.username}")
+            when (val result = accountStore.recordWinAndAward(
+                account.username,
+                record.key,
+                member.won,
+                member.reward,
+            )) {
                 is MatchOutcomeResult.Applied -> {
-                    if (!result.awardRecorded) return@forEach
-                    // 已登录的玩家当场入账，未登录的先攒在待结算。
-                    val settledNow = if (onlineAuthenticated(account)) {
-                        store.settle(account.username)
+                    // 已登录玩家恢复后立即尝试入账；重复调用不会二次搬动待结算。
+                    val settledNow = if (onlineAuthenticated(result.account)) {
+                        accountStore.settle(result.account.username)
                     } else {
                         null
                     }
                     val after = (settledNow as? SettleResult.Settled)?.account ?: result.account
-                    report += buildString {
+                    buildString {
                         append(member.name).append('：')
-                        if (won) append("胜利，")
-                        append("占据 ").append(mineCount).append(" 个矿井，获得 ").append(reward).append(" 金币")
-                        if (zeroLoserMines && !won) append("（战败，矿井作废）")
+                        if (member.won) append("胜利，")
+                        val mineCount = if (config.mineRewardCoins > 0) {
+                            member.reward / config.mineRewardCoins
+                        } else {
+                            0
+                        }
+                        append("占据 ").append(mineCount).append(" 个矿井，获得 ")
+                            .append(member.reward).append(" 金币")
+                        if (zeroLoserMines && !member.won) append("（战败，矿井作废）")
                         append("（").append(after.rank).append(" 资金 ").append(after.coins).append('/')
                             .append(after.capacity).append("，待结算 ").append(after.pending)
                         if (after.canPromote) append("，胜场已够可 .login 升级")
@@ -1016,14 +1095,6 @@ class ExtractionRoomPlugin : Plugin {
                 MatchOutcomeResult.Missing -> error("结算账号不存在：${member.username}")
             }
         }
-        journal.put(record.copy(state = SettlementJournal.State.COMPLETE))
-        room(
-            scope,
-            if (report.isEmpty()) "$headline：本局没有已绑定账号的玩家参与结算。"
-            else "$headline：\n" + report.joinToString("\n"),
-            MessageColor.CYAN,
-        )
-        clearRound()
     }
 
     /**
@@ -1194,9 +1265,92 @@ class ExtractionRoomPlugin : Plugin {
         logger?.warning("搜打撤：$key 需要人工核对：$reason")
     }
 
+    private fun settlementStatus(): CommandResponse {
+        val scan = try {
+            settlementJournal?.scan() ?: SettlementJournal.Scan(emptyList(), emptyList())
+        } catch (error: Exception) {
+            logger?.log(Level.WARNING, "搜打撤：读取结算记录状态失败", error)
+            return rejected("读取结算记录失败：${error.message ?: error.javaClass.simpleName}")
+        }
+        val records = scan.records
+        val counts = SettlementJournal.State.entries.associateWith { state ->
+            records.count { it.state == state }
+        }
+        val prepared = records.filter { it.state == SettlementJournal.State.PREPARED }
+        val review = records.filter { it.state == SettlementJournal.State.REVIEW }
+        return success(buildString {
+            append("结算记录：")
+            append(SettlementJournal.State.entries.joinToString("，") { "${it.name}=${counts[it] ?: 0}" })
+            append("，CORRUPT=").append(scan.corrupt.size)
+            if (prepared.isNotEmpty()) {
+                append("\n待恢复 PREPARED：")
+                prepared.take(MAX_SETTLEMENT_STATUS_ITEMS).forEach {
+                    append("\n- ").append(it.key).append("（").append(it.members.size).append(" 个账号）")
+                    if (it.reason.isNotBlank()) append("：").append(safeText(it.reason))
+                }
+                if (prepared.size > MAX_SETTLEMENT_STATUS_ITEMS) {
+                    append("\n- 另有 ").append(prepared.size - MAX_SETTLEMENT_STATUS_ITEMS).append(" 条")
+                }
+            }
+            if (review.isNotEmpty()) {
+                append("\n需人工核对 REVIEW：")
+                review.take(MAX_SETTLEMENT_STATUS_ITEMS).forEach {
+                    append("\n- ").append(it.key).append("：").append(safeText(it.reason).replace('\n', ' '))
+                }
+            }
+            if (scan.corrupt.isNotEmpty()) {
+                append("\n损坏的记录：")
+                scan.corrupt.take(MAX_SETTLEMENT_STATUS_ITEMS).forEach {
+                    append("\n- ").append(it.file.fileName).append("：")
+                        .append(safeText(it.reason).replace('\n', ' '))
+                }
+                if (scan.corrupt.size > MAX_SETTLEMENT_STATUS_ITEMS) {
+                    append("\n- 另有 ").append(scan.corrupt.size - MAX_SETTLEMENT_STATUS_ITEMS).append(" 条")
+                }
+            }
+        })
+    }
+
+    private fun settlementRetry(store: AccountStore, call: CommandCall): CommandResponse {
+        val key = call.argument("matchKey")?.trim().orEmpty()
+        if (key.isEmpty()) return rejected("请输入 settlement-status 中显示的 matchKey。")
+        val journal = settlementJournal ?: return rejected("结算记录尚未初始化。")
+        val record = try {
+            journal.find(key)
+        } catch (error: Exception) {
+            logger?.log(Level.WARNING, "搜打撤：读取结算记录失败：$key", error)
+            return rejected("读取结算记录失败：${error.message ?: error.javaClass.simpleName}")
+        } ?: return rejected("找不到结算记录：$key")
+        if (record.state != SettlementJournal.State.PREPARED) {
+            return rejected("结算记录当前状态为 ${record.state}，只有 PREPARED 可以重试。")
+        }
+        val config = config ?: return rejected("插件配置尚未初始化。")
+        return try {
+            val reports = applySettlementRecord(record, store, config)
+            journal.put(record.copy(state = SettlementJournal.State.COMPLETE, reason = ""))
+            logger?.info("搜打撤：手工重试完成终局结算 $key")
+            success(
+                "已恢复 ${record.key}。\n" + reports.joinToString("\n").ifEmpty { "没有需要发放的账号。" },
+            )
+        } catch (error: Exception) {
+            val reason = persistPreparedFailure(journal, record, error)
+            logger?.log(
+                Level.SEVERE,
+                "搜打撤：手工重试终局结算失败 $key；记录保持 PREPARED。原因=$reason",
+                error,
+            )
+            rejected("重试失败，记录仍为 PREPARED：${error.message ?: error.javaClass.simpleName}")
+        }
+    }
+
     /** 只重放已冻结的事实；未取得终局快照的对局不能推断奖励。 */
     private fun recoverSettlements(journal: SettlementJournal, accountStore: AccountStore) {
-        journal.records().forEach { record ->
+        val config = config ?: return
+        val scan = journal.scan()
+        scan.corrupt.forEach {
+            logger?.warning("搜打撤：忽略损坏的终局记录 ${it.file.fileName}：${it.reason}")
+        }
+        scan.records.forEach { record ->
             when (record.state) {
                 SettlementJournal.State.OPEN -> {
                     journal.put(record.copy(state = SettlementJournal.State.REVIEW, reason = "插件中断，缺少终局快照"))
@@ -1204,16 +1358,17 @@ class ExtractionRoomPlugin : Plugin {
                 }
                 SettlementJournal.State.PREPARED -> {
                     try {
-                    record.members.forEach { member ->
-                        check(accountStore.recordWinAndAward(member.username, record.key, member.won, member.reward) is MatchOutcomeResult.Applied) {
-                            "待恢复结算账号不存在：${member.username}"
-                        }
-                    }
-                    journal.put(record.copy(state = SettlementJournal.State.COMPLETE))
-                    logger?.info("搜打撤：已恢复终局结算 ${record.key}；奖励保存在待结算中。")
+                        applySettlementRecord(record, accountStore, config)
+                        journal.put(record.copy(state = SettlementJournal.State.COMPLETE, reason = ""))
+                        logger?.info("搜打撤：已恢复终局结算 ${record.key}；奖励保存在待结算中。")
                     } catch (error: Exception) {
-                        logger?.log(Level.SEVERE, "搜打撤：恢复结算失败，需人工核对 ${record.key}", error)
-                        journal.put(record.copy(state = SettlementJournal.State.REVIEW, reason = "恢复结算失败，详见服务日志"))
+                        val reason = persistPreparedFailure(journal, record, error)
+                        logger?.log(
+                            Level.SEVERE,
+                            "搜打撤：恢复结算失败，记录保持 PREPARED：${record.key}；" +
+                                "原因=$reason；使用 settlement-status / settlement-retry 处理。",
+                            error,
+                        )
                     }
                 }
                 SettlementJournal.State.REVIEW -> logger?.warning("搜打撤：${record.key} 需人工核对：${record.reason}")
@@ -1221,6 +1376,26 @@ class ExtractionRoomPlugin : Plugin {
             }
         }
     }
+
+    private fun persistPreparedFailure(
+        journal: SettlementJournal,
+        record: SettlementJournal.Record,
+        error: Exception,
+    ): String {
+        val reason = settlementFailureReason(error)
+        try {
+            journal.put(record.copy(reason = reason))
+        } catch (persistError: Exception) {
+            error.addSuppressed(persistError)
+            logger?.log(Level.WARNING, "搜打撤：保存 PREPARED 失败原因失败：${record.key}", persistError)
+        }
+        return reason
+    }
+
+    private fun settlementFailureReason(error: Exception): String =
+        safeText("结算失败：" + (error.message ?: error.javaClass.simpleName))
+            .replace('\n', ' ')
+            .take(1024)
 
     private fun memberFor(participant: ResultParticipant): RoundMember? =
         roundMembers.values.firstOrNull { it.participantId == participant.participantId }
@@ -1388,5 +1563,6 @@ class ExtractionRoomPlugin : Plugin {
         /** 返厅失败后的重试上限与间隔；避免无限刷日志，也避免一次失败就卡死房间。 */
         const val MAX_RETURN_ATTEMPTS = 3
         const val RETURN_RETRY_DELAY_SECONDS = 2L
+        const val MAX_SETTLEMENT_STATUS_ITEMS = 20
     }
 }
