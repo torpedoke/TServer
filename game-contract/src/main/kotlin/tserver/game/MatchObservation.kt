@@ -24,6 +24,12 @@ data class PlayerView(
     /** 对局内的官方玩家状态；战役室或未支持的实现为 null。 */
     val matchState: PlayerMatchState? = null,
     val participantId: MatchParticipantId? = null,
+    /**
+     * packet 110 携带的客户端指纹（客户端 preferences 里的 networkClientId）。
+     * 只用作**账号标识**：同机重装会变，改过的客户端也能伪造，不能当作认证凭据或权限依据。
+     * AI、内部宿主、旧客户端或未采样时为 null。
+     */
+    val clientFingerprint: String? = null,
 )
 
 /** 单次游戏线程采样的玩家结果字段，不包含任何官方引擎对象。 */

@@ -525,6 +525,7 @@ class Official115Adapter internal constructor(
                     ai = record.ai,
                     spectator = record.spectator,
                     matchState = record.matchState,
+                    clientFingerprint = record.fingerprint,
                 )
             }
         }
@@ -561,6 +562,7 @@ class Official115Adapter internal constructor(
                         spectator = record.spectator,
                         matchState = state,
                         participantId = participantId,
+                        clientFingerprint = record.fingerprint,
                     )
                 }
                 matchParticipants.values.toList()

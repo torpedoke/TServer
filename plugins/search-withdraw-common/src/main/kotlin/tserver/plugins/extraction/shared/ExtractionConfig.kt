@@ -1,0 +1,139 @@
+package tserver.plugins.extraction.shared
+
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.util.Properties
+import java.util.logging.Logger
+
+/**
+ * Web JAR 与房间 JAR 共用的测试模式配置。
+ *
+ * 两个插件使用各自的数据目录，但实际账号和配置放在插件目录旁的隐藏目录，
+ * 由 [sharedDirectory] 唯一决定。插件是宿主信任的同 JVM 扩展，文件访问仍限定该目录。
+ */
+data class ExtractionConfig(
+    val startingCoins: Long,
+    val maxSpend: Int,
+    val mineRewardCoins: Long,
+    val extractorTypes: Set<String>,
+    val deployTypeKey: String,
+    val actionPrefix: String,
+    val bindingCodeMinutes: Int,
+    val sessionMinutes: Int,
+    val maxAccounts: Int,
+    val passwordIterations: Int,
+    /** 军衔档位，索引即晋升顺序；容量是余额上限。 */
+    val ranks: List<Rank> = Ranks.defaults,
+    /** 「待结算」上限；0 表示不设上限。待结算只能通过登录结算入账。 */
+    val pendingCap: Long = 0,
+) {
+    init {
+        require(startingCoins in 0..MAX_COINS) { "startingCoins 越界" }
+        require(maxSpend in 0..HARD_MAX_SPEND) { "maxSpend 必须为 0..$HARD_MAX_SPEND" }
+        require(mineRewardCoins in 0..MAX_COINS) { "mineRewardCoins 越界" }
+        require(extractorTypes.isNotEmpty() && extractorTypes.size <= 32) { "extractorTypes 数量无效" }
+        require(extractorTypes.all { it.isNotBlank() && it.length <= 128 }) { "extractorTypes 含无效类型" }
+        require(deployTypeKey.isNotBlank() && deployTypeKey.length <= 128) { "deployTypeKey 无效" }
+        require(actionPrefix.matches(Regex("[A-Za-z0-9_.:-]{1,32}"))) { "actionPrefix 无效" }
+        require(bindingCodeMinutes in 1..120) { "bindingCodeMinutes 必须在 1..120" }
+        require(sessionMinutes in 1..10_080) { "sessionMinutes 必须在 1..10080" }
+        require(maxAccounts in 1..50_000) { "maxAccounts 必须在 1..50000" }
+        require(passwordIterations in 1_000..2_000_000) { "passwordIterations 必须在 1000..2000000" }
+        require(ranks.size in 2..16) { "军衔档位数量必须在 2..16" }
+        require(pendingCap in 0..MAX_COINS) { "pendingCap 越界" }
+    }
+
+    val guestRank: Rank get() = ranks[Ranks.GUEST_INDEX]
+
+    val memberRank: Rank get() = ranks[Ranks.MEMBER_INDEX]
+
+    fun rankAt(index: Int): Rank = ranks[index.coerceIn(0, ranks.lastIndex)]
+
+    fun rankNamed(name: String): Rank? =
+        ranks.firstOrNull { it.name.equals(name.trim(), ignoreCase = true) }
+
+    fun indexOf(rank: Rank): Int = ranks.indexOfFirst { it.name == rank.name }.coerceAtLeast(0)
+
+    /** 某个军衔索引对应的余额上限。 */
+    fun capacityOf(rankIndex: Int): Long = rankAt(rankIndex).capacity
+
+    companion object {
+        const val HARD_MAX_SPEND = 10
+        const val MAX_COINS = 1_000_000_000_000L
+        private const val FILE_NAME = "search-withdraw.properties"
+
+        /** 单个隐藏目录，不能使用任一插件自己的 dataDirectory，否则两 JAR 不共享。 */
+        fun sharedDirectory(dataDirectory: Path): Path =
+            dataDirectory.toAbsolutePath().normalize().parent.resolve(".tserver-search-withdraw")
+
+        fun load(dataDirectory: Path, logger: Logger): ExtractionConfig {
+            val directory = sharedDirectory(dataDirectory)
+            Files.createDirectories(directory)
+            val file = directory.resolve(FILE_NAME)
+            if (Files.notExists(file)) writeDefaults(file)
+            val properties = Properties()
+            Files.newBufferedReader(file, StandardCharsets.UTF_8).use(properties::load)
+            fun text(key: String, default: String): String =
+                properties.getProperty(key, default).trim().ifEmpty { default }
+            fun long(key: String, default: Long): Long =
+                text(key, default.toString()).toLongOrNull()
+                    ?: error("$FILE_NAME 的 $key 必须是整数")
+            fun int(key: String, default: Int): Int =
+                text(key, default.toString()).toIntOrNull()
+                    ?: error("$FILE_NAME 的 $key 必须是整数")
+            val config = ExtractionConfig(
+                startingCoins = long("startingCoins", 10),
+                maxSpend = int("maxSpend", HARD_MAX_SPEND).coerceAtMost(HARD_MAX_SPEND),
+                mineRewardCoins = long("mineRewardCoins", 1),
+                extractorTypes = text(
+                    "extractorTypes",
+                    // 原版基础采矿建筑的 INI 是 units/extractor/extractor.ini，但 [core] name 是 extractorT1，
+                    // 引擎上报的 typeKey 用 [core] name，所以必须列 extractorT1 才数得到最低级矿井。
+                    "extractor,extractorT1,extractorT2,extractorT3,extractorT3_overclocked,extractorT3_reinforced",
+                ).split(',').map(String::trim).filter(String::isNotEmpty).toSet(),
+                deployTypeKey = text("deployTypeKey", "swDeployPad"),
+                actionPrefix = text("actionPrefix", "csw"),
+                bindingCodeMinutes = int("bindingCodeMinutes", 10),
+                sessionMinutes = int("sessionMinutes", 720),
+                maxAccounts = int("maxAccounts", 5_000),
+                passwordIterations = int("passwordIterations", 210_000),
+                ranks = Ranks.parse(text("ranks", Ranks.format(Ranks.defaults))),
+                pendingCap = long("pendingCap", 0),
+            )
+            logger.info(
+                "搜打撤配置：共享目录=$directory，初始金币=${config.startingCoins}，单局上限=${config.maxSpend}" +
+                    "，军衔档位=${config.ranks.size}，待结算上限=${config.pendingCap}",
+            )
+            return config
+        }
+
+        private fun writeDefaults(file: Path) {
+            val defaults = """
+                # 搜打撤测试插件。两个 JAR 都读取此文件；修改后重启 worker。
+                startingCoins=10
+                maxSpend=10
+                mineRewardCoins=1
+                extractorTypes=extractor,extractorT1,extractorT2,extractorT3,extractorT3_overclocked,extractorT3_reinforced
+                deployTypeKey=swDeployPad
+                actionPrefix=csw
+                bindingCodeMinutes=10
+                sessionMinutes=720
+                maxAccounts=5000
+                passwordIterations=210000
+                ranks=游民:3:3,士兵:10:5,队长:15:7,排长:20:10,营长:30:13,连长:40:17,旅长:50:22,师长:64:28,将军:100:35,铁锈元帅:200:0
+                pendingCap=0
+            """.trimIndent() + "\n"
+            val temporary = file.resolveSibling("${file.fileName}.tmp-${System.nanoTime()}")
+            Files.writeString(temporary, defaults, StandardCharsets.UTF_8)
+            try {
+                Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: Exception) {
+                Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                Files.deleteIfExists(temporary)
+            }
+        }
+    }
+}

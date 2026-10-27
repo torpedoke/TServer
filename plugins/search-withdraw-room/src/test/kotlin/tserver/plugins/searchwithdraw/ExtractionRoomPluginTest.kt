@@ -1,0 +1,388 @@
+package tserver.plugins.searchwithdraw
+
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import tserver.api.CommandActor
+import tserver.api.CommandCall
+import tserver.api.MessageScope
+import tserver.api.MessageTarget
+import tserver.api.PluginCommand
+import tserver.api.PluginCommandHandler
+import tserver.api.PluginCommands
+import tserver.api.PluginContext
+import tserver.api.PluginEvents
+import tserver.api.PluginMessageReport
+import tserver.api.PluginMessageStatus
+import tserver.api.PluginMessageSubmission
+import tserver.api.PluginMessages
+import tserver.api.Registration
+import tserver.api.ReplyStatus
+import tserver.api.ResultParticipant
+import tserver.api.RoomActions
+import tserver.api.RoomEvent
+import tserver.api.RoomEventListener
+import tserver.api.RoomMember
+import tserver.api.RoomMessage
+import tserver.api.RoomPhase
+import tserver.api.RoomResultSource
+import tserver.api.gameplay.GameplayContext
+import tserver.api.gameplay.PluginGameplay
+import tserver.api.gameplay.UnitActionSubmission
+import tserver.api.gameplay.UnitQuery
+import tserver.api.gameplay.UnitQueryResult
+import tserver.api.gameplay.UnitRef
+import tserver.api.gameplay.UnitSnapshot
+import tserver.api.gameplay.UnitView
+import tserver.plugins.extraction.room.ExtractionRoomPlugin
+import tserver.plugins.extraction.shared.AccountStore
+import tserver.plugins.extraction.shared.ExtractionConfig
+import tserver.plugins.extraction.shared.RegisterResult
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.CompletableFuture
+import java.util.logging.Logger
+
+class ExtractionRoomPluginTest {
+    @TempDir
+    lateinit var directory: Path
+
+    @Test
+    fun `bind spend deploy and mine settlement update the shared account`() {
+        val data = data()
+        val config = ExtractionConfig.load(data, Logger.getLogger("test"))
+        val store = AccountStore(data, config)
+        requireNotNull(store.ensurePlayer("uuid-tester", "Tester"))
+        store.setSpend("tester", 3)
+        val code = requireNotNull(store.issueBindingCode("tester"))
+
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        plugin.onEnable(fixture.context)
+        try {
+            val bind = fixture.command("bind").execute(call(mapOf("绑定码" to code), actor(fixture.scope)))
+            assertEquals(ReplyStatus.ACCEPTED, bind.status, bind.text)
+            val spend = fixture.command("spend").execute(call(mapOf("金币" to "3"), actor(fixture.scope)))
+            assertEquals(ReplyStatus.SUCCESS, spend.status, spend.text)
+
+            fixture.listener.onEvent(RoomEvent.MatchStarted(
+                fixture.scope,
+                1,
+                listOf(member("player-1", "Tester", null)),
+            ))
+            assertEquals(listOf("csw3"), fixture.fakeGameplay.submitted.map { it.second })
+            assertTrue(fixture.fakeMessages.playerTexts.any { "已请求部署 3 辆小坦克" in it })
+            assertEquals(0L, store.account("tester")?.coins)
+
+            fixture.listener.onEvent(RoomEvent.MatchFinished(
+                fixture.scope,
+                number = 1,
+                source = RoomResultSource.INFERRED_STANDARD_ELIMINATION,
+                winners = listOf(ResultParticipant("participant-1", "Tester", 1, 1)),
+                losers = emptyList(),
+            ))
+            // 绑定过就等于本次会话已认证，奖励当场入账，同时记一场胜利。
+            assertEquals(2L, store.account("tester")?.coins)
+            assertEquals(0L, store.account("tester")?.pending)
+            assertEquals(1, store.account("tester")?.winsInRank)
+            assertTrue(fixture.fakeMessages.roomTexts.any { "2 个矿井" in it || "2 座" in it })
+
+            // 重复终局事件不会二次入队或二次发奖。
+            fixture.listener.onEvent(RoomEvent.MatchFinished(
+                fixture.scope,
+                number = 1,
+                source = RoomResultSource.INFERRED_STANDARD_ELIMINATION,
+                winners = listOf(ResultParticipant("participant-1", "Tester", 1, 1)),
+                losers = emptyList(),
+            ))
+            assertEquals(1, fixture.fakeGameplay.submitted.size)
+            assertEquals(2L, store.account("tester")?.coins)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `spend above balance is rejected and a stale spend starts with zero deployment`() {
+        val data = data()
+        writeConfig(data, startingCoins = 0)
+        val config = ExtractionConfig.load(data, Logger.getLogger("test"))
+        val store = AccountStore(data, config)
+        assertTrue(store.register("uuid-poor", "PoorPlayer", "abc123") is RegisterResult.Created)
+        val code = requireNotNull(store.issueBindingCode("poorplayer"))
+
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        plugin.onEnable(fixture.context)
+        try {
+            assertTrue(fixture.command("bind").execute(
+                call(mapOf("绑定码" to code), actor(fixture.scope)),
+            ).status == ReplyStatus.ACCEPTED)
+            val rejectedSpend = fixture.command("spend").execute(
+                call(mapOf("金币" to "2"), actor(fixture.scope)),
+            )
+            assertEquals(ReplyStatus.REJECTED, rejectedSpend.status, rejectedSpend.text)
+            assertTrue(rejectedSpend.text.contains("资金不足"), rejectedSpend.text)
+
+            // 资金在「设投入」和「开局」之间被别处花掉时，开局仍要按 0 投入并明确告知。
+            store.setSpend("poorplayer", 2)
+            fixture.listener.onEvent(RoomEvent.MatchStarted(
+                fixture.scope,
+                1,
+                listOf(member("player-1", "Tester", null)),
+            ))
+            assertTrue(fixture.fakeGameplay.submitted.isEmpty())
+            assertTrue(fixture.fakeMessages.playerTexts.any { "资金不足" in it && "按 0 投入" in it })
+            assertEquals(0L, store.account("poorplayer")?.coins)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `join greets with the account block and register only sets the password`() {
+        val data = data()
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        plugin.onEnable(fixture.context)
+        try {
+            fixture.listener.onEvent(RoomEvent.PlayerJoined(
+                fixture.scope,
+                member("player-1", "Tester", "uuid-guest"),
+            ))
+            val welcome = fixture.fakeMessages.playerTexts.single { it.contains("介入战局") }
+            assertTrue(welcome.startsWith("欢迎 游民 Tester 介入战局!"), welcome)
+            assertTrue(welcome.contains("| 资金: 3/3, 待结算: 0"), welcome)
+            assertTrue(welcome.contains("| 你还有 (0/3) 胜"), welcome)
+            assertTrue(welcome.contains(".register <密码>"), welcome)
+
+            val registered = fixture.command("register").execute(
+                call(mapOf("密码" to "abc123"), actor(fixture.scope, "uuid-guest")),
+            )
+            assertEquals(ReplyStatus.ACCEPTED, registered.status, registered.text)
+            assertTrue(registered.text.contains("已设置密码"), registered.text)
+
+            val account = requireNotNull(
+                AccountStore(data, ExtractionConfig.load(data, Logger.getLogger("t"))).accountByUuid("uuid-guest"),
+            )
+            assertTrue(account.hasPassword)
+            assertEquals("游民", account.rank)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `earnings stay pending until login settles them`() {
+        val data = data()
+        val store = AccountStore(data, ExtractionConfig.load(data, Logger.getLogger("test")))
+        assertTrue(store.register("uuid-member", "Member", "abc123") is RegisterResult.Created)
+
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        plugin.onEnable(fixture.context)
+        try {
+            fixture.listener.onEvent(RoomEvent.PlayerJoined(
+                fixture.scope,
+                member("player-1", "Member", "uuid-member"),
+            ))
+            val welcome = fixture.fakeMessages.playerTexts.single { it.contains("介入战局") }
+            assertTrue(welcome.contains(".login <密码> 验证 以结算入账"), welcome)
+
+            // 未登录也能打、也能设投入：进服 10 秒就开局的场景不该被注册拦下。
+            val spend = fixture.command("spend").execute(
+                call(mapOf("金币" to "3"), actor(fixture.scope, "uuid-member")),
+            )
+            assertEquals(ReplyStatus.SUCCESS, spend.status, spend.text)
+
+            fixture.listener.onEvent(RoomEvent.MatchStarted(
+                fixture.scope,
+                1,
+                listOf(member("player-1", "Member", "uuid-member")),
+            ))
+            assertEquals(listOf("csw3"), fixture.fakeGameplay.submitted.map { it.second })
+            assertEquals(0L, store.account("member")?.coins)
+
+            fixture.listener.onEvent(RoomEvent.MatchFinished(
+                fixture.scope,
+                number = 1,
+                source = RoomResultSource.INFERRED_STANDARD_ELIMINATION,
+                winners = listOf(ResultParticipant("participant-1", "Member", 1, 1)),
+                losers = emptyList(),
+            ))
+            assertEquals(0L, store.account("member")?.coins)
+            assertEquals(2L, store.account("member")?.pending)
+
+            val login = fixture.command("login").execute(
+                call(mapOf("密码" to "abc123"), actor(fixture.scope, "uuid-member")),
+            )
+            assertEquals(ReplyStatus.ACCEPTED, login.status, login.text)
+            assertTrue(login.text.contains("已入账 2 金币"), login.text)
+            assertEquals(2L, store.account("member")?.coins)
+            assertEquals(0L, store.account("member")?.pending)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `match start provisions an account even when the join event never arrived`() {
+        // 人满自动开会让「进服」和「开局」几乎同时发生，这里模拟 PlayerJoined 还没到就 MatchStarted。
+        val data = data()
+        val store = AccountStore(data, ExtractionConfig.load(data, Logger.getLogger("test")))
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        plugin.onEnable(fixture.context)
+        try {
+            fixture.listener.onEvent(RoomEvent.MatchStarted(
+                fixture.scope,
+                1,
+                listOf(member("player-1", "Late", "uuid-late")),
+            ))
+            val account = requireNotNull(store.accountByUuid("uuid-late"))
+            assertEquals("late", account.username)
+            assertEquals("游民", account.rank)
+            // 新账号还没设投入，本局按 0 投入，但账号已经存在，后续结算能记账。
+            assertTrue(fixture.fakeGameplay.submitted.isEmpty())
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    private fun data(): Path = directory.resolve("plugins").resolve("tserver-search-withdraw").also {
+        writeConfig(it, startingCoins = 10)
+    }
+
+    private fun writeConfig(data: Path, startingCoins: Int) {
+        val shared = ExtractionConfig.sharedDirectory(data)
+        Files.createDirectories(shared)
+        Files.writeString(shared.resolve("search-withdraw.properties"), """
+            startingCoins=$startingCoins
+            maxSpend=10
+            mineRewardCoins=1
+            extractorTypes=extractor,extractorT1,extractorT2
+            deployTypeKey=swDeployPad
+            actionPrefix=csw
+            bindingCodeMinutes=10
+            sessionMinutes=60
+            maxAccounts=100
+            passwordIterations=1000
+        """.trimIndent() + "\n", Charsets.UTF_8)
+    }
+
+    private fun member(playerId: String, name: String, fingerprint: String?): RoomMember = RoomMember(
+        target = MessageTarget("session-1", "instance-1", playerId),
+        name = name,
+        slot = 1,
+        team = 1,
+        controller = false,
+        participantId = "participant-1",
+        clientFingerprint = fingerprint,
+    )
+
+    private fun actor(scope: MessageScope, fingerprint: String? = null): CommandActor = CommandActor(
+        playerId = "player-1",
+        name = "Tester",
+        slot = 1,
+        team = 1,
+        controller = false,
+        target = MessageTarget(scope.sessionId, scope.instanceId, "player-1"),
+        participantId = "participant-1",
+        clientFingerprint = fingerprint,
+    )
+
+    private fun call(arguments: Map<String, String>, actor: CommandActor): CommandCall =
+        object : CommandCall {
+            override fun argument(name: String): String? = arguments[name]
+            override val room: RoomActions = object : RoomActions {
+                override fun requestReturnToLobby(delaySeconds: Int) =
+                    tserver.api.RoomReturnResult.UNAVAILABLE
+            }
+            override val actor: CommandActor = actor
+        }
+
+    private class Fixture(data: Path) {
+        val scope = MessageScope("session-1", "instance-1", 1, RoomPhase.IN_MATCH)
+        private val handlers = LinkedHashMap<String, PluginCommandHandler>()
+        val fakeMessages = FakeMessages()
+        val fakeGameplay = FakeGameplay(scope)
+        var listener: RoomEventListener = RoomEventListener { }
+
+        val context: PluginContext = object : PluginContext {
+            override val dataDirectory: Path = data
+            override val logger: Logger = Logger.getLogger("test.searchwithdraw")
+            override val commands: PluginCommands = object : PluginCommands {
+                override fun register(command: PluginCommand, handler: PluginCommandHandler): Registration {
+                    handlers[command.name] = handler
+                    return Registration { handlers.remove(command.name) }
+                }
+            }
+            override val messages: PluginMessages get() = fakeMessages
+            override val events: PluginEvents = object : PluginEvents {
+                override fun subscribe(listener: RoomEventListener): Registration {
+                    this@Fixture.listener = listener
+                    return Registration { }
+                }
+            }
+            override val gameplay: PluginGameplay get() = fakeGameplay
+        }
+
+        fun command(name: String): PluginCommandHandler = requireNotNull(handlers[name])
+    }
+
+    private class FakeGameplay(scope: MessageScope) : PluginGameplay {
+        private val context = GameplayContext(scope.sessionId, scope.generation, 0)
+        val submitted = mutableListOf<Pair<Long, String>>()
+
+        override fun readUnits(query: UnitQuery): UnitQueryResult {
+            val deploy = UnitView(
+                UnitRef(context, 10),
+                "swDeployPad",
+                1,
+                1,
+                100.0,
+                100.0,
+                10.0,
+                10.0,
+                false,
+                actionIds = listOf("csw1", "csw2", "csw3"),
+            )
+            if (query.typeKey == "swDeployPad") {
+                return UnitQueryResult.Available(UnitSnapshot(context, 200, listOf(deploy.copy(ownerSlot = 1))))
+            }
+            val mines = listOf(
+                // 原版基础采矿建筑的 [core] name 是 extractorT1，typeKey 按它上报。
+                UnitView(UnitRef(context, 20), "extractorT1", 1, 1, 50.0, 50.0, 20.0, 20.0, false),
+                UnitView(UnitRef(context, 21), "extractorT2", 1, 1, 50.0, 50.0, 30.0, 30.0, false),
+                UnitView(UnitRef(context, 22), "tank", 0, 1, 10.0, 10.0, 5.0, 5.0, false),
+            )
+            return UnitQueryResult.Available(UnitSnapshot(context, 300, mines))
+        }
+
+        override fun submit(operationId: String, target: UnitRef, actionId: String): UnitActionSubmission {
+            submitted += target.id to actionId
+            return UnitActionSubmission.Queued(context, 300)
+        }
+    }
+
+    private class FakeMessages : PluginMessages {
+        val playerTexts = mutableListOf<String>()
+        val roomTexts = mutableListOf<String>()
+
+        override fun toPlayer(target: MessageTarget, message: RoomMessage): PluginMessageSubmission {
+            playerTexts += message.text
+            return accepted()
+        }
+
+        override fun toRoom(message: RoomMessage): PluginMessageSubmission {
+            roomTexts += message.text
+            return accepted()
+        }
+
+        private fun accepted(): PluginMessageSubmission.Accepted =
+            PluginMessageSubmission.Accepted(1, CompletableFuture.completedFuture(
+                PluginMessageReport(1, PluginMessageStatus.SUBMITTED, emptyList()),
+            ))
+    }
+}

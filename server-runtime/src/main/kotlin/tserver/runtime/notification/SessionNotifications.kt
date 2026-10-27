@@ -162,7 +162,7 @@ class SessionNotifications(
         if (scope.phase == RoomPhase.IN_MATCH && startedGeneration != snapshot.generation) {
             startedGeneration = snapshot.generation
             matchNumber += 1
-            pending += RoomEvent.MatchStarted(scope, matchNumber)
+            pending += RoomEvent.MatchStarted(scope, matchNumber, matchMembers(snapshot, room.recipients))
         }
         declared.forEach { event ->
             if (event is MatchEvent.Finished) observeFinished(event, snapshot, scope, pending)
@@ -314,7 +314,20 @@ class SessionNotifications(
             slot = player.slot,
             team = (player.team as? LobbyTeam.Fixed)?.index,
             controller = snapshot.controller == player.id,
+            participantId = player.participantId?.value,
+            clientFingerprint = player.clientFingerprint,
         )
+
+    private fun matchMembers(
+        snapshot: MatchSnapshot,
+        recipients: List<MessageConnectionRef>,
+    ): List<RoomMember> = snapshot.players.asSequence()
+        .filter { it.connected && it.remoteHuman && it.generation == snapshot.generation }
+        .mapNotNull { player ->
+            recipients.firstOrNull { it.player == player.id }?.let { member(it, player, snapshot) }
+        }
+        .distinctBy { it.target }
+        .toList()
 
     private fun connectionKey(ref: MessageConnectionRef): String =
         "${ref.sessionId.value}\u0000${ref.instanceId}\u0000${ref.player.value}"
