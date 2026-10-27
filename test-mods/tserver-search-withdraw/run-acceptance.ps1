@@ -138,8 +138,12 @@ if (!(Test-Path -LiteralPath (Join-Path $GameDir 'game-lib.jar'))) {
     throw "找不到原版引擎：$GameDir"
 }
 foreach ($port in @($GamePort, $WebPort)) {
-    $busy = Get-NetTCPConnection -LocalPort $port -ErrorAction SilentlyContinue
-    if ($busy) { throw "端口 $port 已被占用（pid=$($busy[0].OwningProcess)）；先 -Stop 或换端口" }
+    # 只看 Listen：上一次运行留下的 TIME_WAIT / ESTABLISHED 不该挡住重启。
+    $busy = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
+    if ($busy) {
+        $ownerPid = $busy[0].OwningProcess
+        throw "端口 $port 已被占用（pid=$ownerPid）；先 -Stop 或换端口"
+    }
 }
 
 # 1) 隔离安装：mods / plugins / config 全部在独立数据根下。
