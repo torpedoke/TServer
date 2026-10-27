@@ -70,7 +70,7 @@ repairBay / turret / antiAirTurret / laserDefence / experimentalLandFactory / an
 | --- | --- |
 | 服务器直接提交 `hiddenAction_投入N` / `c投入N` 等候选 id | **不可行**。白名单显式点名后 `actionIds` 仍只有 `csw1..csw10`，hiddenAction 永远不进宿主可见动作列表 |
 | 可见动作改 `displayType:none` | **可行**。动作不进操作栏、玩家点不到，但仍留在 `actionIds` 中，服务器提交照常生效 |
-| `copyFrom: builder` 复制原版建造者 | **不可行**。原版 `builder` 不是独立 INI 文件，而是 `combat_engineer.ini` 里的 `[core] name: builder`，`copyFrom` 直接报 `Could not find asset:units/builder` |
+| `copyFrom: builder` 复制原版建造者 | **不可行**。原版 `builder` 是引擎代码里硬编码的内置单位类型（`UnitType.java` 里 `new cj("builder")`），`assets/units` 下没有 `builder.ini`，`copyFrom` 直接报 `Could not find asset:units/builder` |
 | 以官方 `builtin_mods/mega_builders/mega_builder/mega_builder.ini` 为底 | **可行**。它就是官方「替换建造者」的范式，自带 `builder.png` / `builder_dead.png`，外观与建造菜单都是原版 |
 
 最终结构：
