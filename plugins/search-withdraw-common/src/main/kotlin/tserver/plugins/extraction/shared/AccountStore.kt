@@ -50,9 +50,13 @@ data class AccountView(
     val nextRank: String,
     val matchSpend: Int,
     val hasPassword: Boolean,
+    /** 网页登录过的有效截止时刻（epoch 秒，0 表示没有）；有效期内视同已登录。 */
+    val webAuthUntil: Long,
     val boundPlayer: BoundPlayer?,
 ) {
     val canPromote: Boolean get() = winsNeeded > 0 && winsInRank >= winsNeeded
+
+    fun webAuthenticated(nowEpochSecond: Long): Boolean = webAuthUntil > nowEpochSecond
 }
 
 sealed interface RegisterResult {
@@ -107,6 +111,9 @@ sealed interface BindResult {
     data object InvalidCode : BindResult
     data object ExpiredCode : BindResult
 }
+
+/** `accounts.state` 每行的列数；两个类（AccountStore / StoredAccount）共用。 */
+private const val ACCOUNT_FIELD_COUNT = 22
 
 /**
  * 两个插件进程内实例共享的小型账号文件。
@@ -212,6 +219,32 @@ class AccountStore(
     fun hasPassword(uuid: String): Boolean {
         val identity = normalizeUuid(uuid) ?: return false
         return read { accounts -> accounts[identity]?.passwordHash?.isNotEmpty() == true }
+    }
+
+    /**
+     * 网页登录成功也算一次凭证验证：在 `sessionMinutes` 内进游戏视同已登录，
+     * 这样玩家可以先在网页登录、再直接进服，不必在游戏里再敲一次 `.login`。
+     */
+    fun markWebLogin(username: String): AccountView? {
+        val normalized = normalizeUsername(username) ?: return null
+        return update { accounts ->
+            accounts.values.firstOrNull { it.username == normalized && it.passwordHash.isNotEmpty() }?.let {
+                it.webAuthUntil =
+                    clock().epochSecond + config.sessionMinutes.toLong() * 60L
+                it.view(config)
+            }
+        }
+    }
+
+    /** 游戏内 `.logout` 同时让网页登录失效，避免「登出后仍是已登录」。 */
+    fun clearWebLogin(username: String): AccountView? {
+        val normalized = normalizeUsername(username) ?: return null
+        return update { accounts ->
+            accounts.values.firstOrNull { it.username == normalized }?.let {
+                it.webAuthUntil = 0
+                it.view(config)
+            }
+        }
     }
 
     /**
@@ -518,9 +551,9 @@ class AccountStore(
         if (lines.isEmpty()) return LinkedHashMap()
         val accounts = LinkedHashMap<String, StoredAccount>()
         when (val header = lines.first()) {
-            STATE_HEADER -> lines.drop(1).forEach { line ->
+            STATE_HEADER, PREVIOUS_HEADER -> lines.drop(1).forEach { line ->
                 val fields = line.split('\t')
-                require(fields.size == FIELD_COUNT) { "账号文件列数无效" }
+                require(fields.size in ACCOUNT_FIELD_COUNT - 1..ACCOUNT_FIELD_COUNT) { "账号文件列数无效" }
                 val account = StoredAccount.restore(fields, ::decode)
                 require(account.username.matches(USERNAME_PATTERN)) { "账号文件含无效用户名" }
                 require(account.rankIndex in config.ranks.indices) { "账号文件含无效军衔" }
@@ -630,10 +663,11 @@ class AccountStore(
     }
 
     private companion object {
-        const val STATE_HEADER = "TSW3"
+        const val STATE_HEADER = "TSW4"
+        /** TSW3 与 TSW4 只差末尾新增的列，右补空串即可读。 */
+        const val PREVIOUS_HEADER = "TSW3"
         const val OLD_HEADER = "TSW2"
         const val LEGACY_HEADER = "TSW1"
-        const val FIELD_COUNT = 21
         const val OLD_FIELD_COUNT = 19
         const val LEGACY_FIELD_COUNT = 15
         const val MAX_STATE_BYTES = 16 * 1024 * 1024
@@ -697,6 +731,8 @@ private class StoredAccount(
     var lastChargeState: String? = null,
     var lastSettledMatch: String? = null,
     var lastWinMatch: String? = null,
+    /** 网页登录有效期（epoch 秒）。 */
+    var webAuthUntil: Long = 0,
 ) {
     fun clearBinding() {
         boundSessionId = null
@@ -721,6 +757,7 @@ private class StoredAccount(
             nextRank = next.name,
             matchSpend = matchSpend,
             hasPassword = passwordHash.isNotEmpty(),
+            webAuthUntil = webAuthUntil,
             boundPlayer = if (
                 boundSessionId != null && boundPlayerId != null && boundPlayerName != null && boundSlot != null
             ) {
@@ -753,6 +790,7 @@ private class StoredAccount(
         encode(lastChargeState),
         encode(lastSettledMatch),
         encode(lastWinMatch),
+        webAuthUntil.toString(),
     )
 
     companion object {
@@ -762,7 +800,16 @@ private class StoredAccount(
         private fun optional(fields: List<String>, position: Int, decode: (String) -> String): String? =
             fields[position].takeIf(String::isNotEmpty)?.let(decode)
 
-        fun restore(fields: List<String>, decode: (String) -> String): StoredAccount = StoredAccount(
+        /**
+         * 只追加列，所以旧版本行（少几列）直接右补空串即可，后续列取默认值。
+         * 这样 TSW3 的行不需要单独的迁移分支。
+         */
+        fun restore(rows: List<String>, decode: (String) -> String): StoredAccount {
+            val fields = if (rows.size >= ACCOUNT_FIELD_COUNT) rows else rows + List(ACCOUNT_FIELD_COUNT - rows.size) { "" }
+            return decodeRestored(fields, decode)
+        }
+
+        private fun decodeRestored(fields: List<String>, decode: (String) -> String): StoredAccount = StoredAccount(
             uuid = decode(fields[0]),
             username = decode(fields[1]),
             displayName = decode(fields[2]),
@@ -784,6 +831,7 @@ private class StoredAccount(
             lastChargeState = optional(fields, 18, decode),
             lastSettledMatch = optional(fields, 19, decode),
             lastWinMatch = optional(fields, 20, decode),
+            webAuthUntil = fields[21].takeIf(String::isNotEmpty)?.toLong() ?: 0,
         )
 
         /** TSW2：待结算列当时叫 overflow（不可消费），升级后直接当作待结算。 */

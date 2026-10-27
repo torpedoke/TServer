@@ -250,6 +250,67 @@ class ExtractionRoomPluginTest {
         }
     }
 
+    @Test
+    fun `info repeats the account block without the welcome line`() {
+        val data = data()
+        val store = AccountStore(data, ExtractionConfig.load(data, Logger.getLogger("test")))
+        assertTrue(store.register("uuid-info", "Info", "abc123") is RegisterResult.Created)
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        plugin.onEnable(fixture.context)
+        try {
+            fixture.listener.onEvent(RoomEvent.PlayerJoined(
+                fixture.scope,
+                member("player-1", "Info", "uuid-info"),
+            ))
+            val info = fixture.command("info").execute(
+                call(emptyMap(), actor(fixture.scope, "uuid-info")),
+            )
+            assertEquals(ReplyStatus.SUCCESS, info.status, info.text)
+            assertTrue(info.text.contains("| 资金: 3/3, 待结算: 0"), info.text)
+            assertTrue(info.text.contains("| 你还有 (0/3) 胜"), info.text)
+            assertTrue(info.text.contains(".login <密码> 验证 以结算入账"), info.text)
+            assertTrue(!info.text.contains("欢迎"), info.text)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `web login auth is honoured on join and settles pending coins`() {
+        val data = data()
+        val store = AccountStore(data, ExtractionConfig.load(data, Logger.getLogger("test")))
+        assertTrue(store.register("uuid-web", "Webby", "abc123") is RegisterResult.Created)
+        assertTrue(store.promote("webby", "士兵") is tserver.plugins.extraction.shared.PromoteResult.Promoted)
+        store.award("webby", "previous-match", 5)
+        assertEquals(5L, store.account("webby")?.pending)
+        // 玩家先在网页登录，再进游戏。
+        requireNotNull(store.markWebLogin("webby"))
+
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        plugin.onEnable(fixture.context)
+        try {
+            fixture.listener.onEvent(RoomEvent.PlayerJoined(
+                fixture.scope,
+                member("player-1", "Webby", "uuid-web"),
+            ))
+            val account = requireNotNull(store.account("webby"))
+            assertEquals(0L, account.pending, "进服时应把待结算搬进资金")
+            assertEquals(8L, account.coins)
+            assertTrue(
+                fixture.fakeMessages.playerTexts.any { "已登录（网页）" in it },
+                fixture.fakeMessages.playerTexts.toString(),
+            )
+            assertTrue(
+                fixture.fakeMessages.playerTexts.any { "检测到网页登录" in it },
+                fixture.fakeMessages.playerTexts.toString(),
+            )
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
     private fun data(): Path = directory.resolve("plugins").resolve("tserver-search-withdraw").also {
         writeConfig(it, startingCoins = 10)
     }
