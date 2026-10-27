@@ -17,6 +17,7 @@ interface PluginContext {
     val messages: PluginMessages get() = error("宿主未提供插件消息服务")
     val events: PluginEvents get() = error("宿主未提供房间事件服务")
     val announcements: PluginAnnouncements get() = error("宿主未提供返厅提示接管服务")
+    val roomAutomation: PluginRoomAutomation get() = error("宿主未提供房间自动化服务")
 
     /**
      * 对局单位读写。宿主未装配该能力时，默认实现只返回 UNSUPPORTED。

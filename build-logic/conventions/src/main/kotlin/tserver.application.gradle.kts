@@ -31,6 +31,7 @@ dependencies {
     add(bundledPlugins.name, project(":plugin-room-messages"))
     add(bundledPlugins.name, project(":plugin-unit-commands"))
     add(bundledPlugins.name, project(":plugin-admin-panel"))
+    add(bundledPlugins.name, project(":plugin-auto-start"))
 }
 
 // 每个内置插件按项目名映射到发行包内的固定文件名。
@@ -40,6 +41,7 @@ val bundledPluginFileNames = mapOf(
     "plugin-room-messages" to "tserver-room-messages.jar",
     "plugin-unit-commands" to "tserver-unit-commands.jar",
     "plugin-admin-panel" to "tserver-admin.jar",
+    "plugin-auto-start" to "tserver-auto-start.jar",
 )
 
 distributions {
