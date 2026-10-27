@@ -680,7 +680,7 @@ class ExtractionRoomPlugin : Plugin {
             val anchor = deployAnchor(slot)
             if (anchor == null) {
                 refund(store, account.username, matchKey, target, scope,
-                    "找不到该玩家的基地位置，无法生成部署单位，本局按 0 投入")
+                    "开局读不到该玩家的单位（可能还没落地），无法生成部署单位，本局按 0 投入")
                 return
             }
             when (val spawned = gameplay.spawnUnit(slot, config.deployTypeKey, anchor.x, anchor.y)) {
@@ -739,7 +739,8 @@ class ExtractionRoomPlugin : Plugin {
                 actions = true,
                 limit = 64,
             ))) {
-                is UnitQueryResult.Rejected -> return null
+                // 查询限流不算“没有”，退一步重试；其它拒绝才放弃。
+                is UnitQueryResult.Rejected -> if (result.reason != UnitGameplayFailure.RATE_LIMITED) return null
                 is UnitQueryResult.Available -> result.snapshot.units.firstOrNull {
                     !it.dead && it.ownerSlot == slot && it.typeKey == config.deployTypeKey
                 }?.let { return it }
@@ -748,14 +749,22 @@ class ExtractionRoomPlugin : Plugin {
         return null
     }
 
-    /** 生成位置：优先该玩家的指挥基地，其次任意存活单位。 */
+    /**
+     * 生成位置：优先该玩家的指挥基地，其次任意存活单位。
+     * MatchStarted 那一刻单位表可能还没建好，查询也可能被限流，所以要有界重试。
+     */
     private fun deployAnchor(slot: Int): UnitView? {
-        val snapshot = when (val result = gameplay.readUnits(UnitQuery(ownerSlot = slot, limit = 256))) {
-            is UnitQueryResult.Available -> result.snapshot
-            is UnitQueryResult.Rejected -> return null
+        repeat(DEPLOY_ANCHOR_ATTEMPTS) { attempt ->
+            if (attempt > 0) Thread.sleep(DEPLOY_LOOKUP_DELAY_MILLIS)
+            when (val result = gameplay.readUnits(UnitQuery(ownerSlot = slot, limit = 256))) {
+                is UnitQueryResult.Rejected -> if (result.reason != UnitGameplayFailure.RATE_LIMITED) return null
+                is UnitQueryResult.Available -> {
+                    val alive = result.snapshot.units.filter { !it.dead && it.ownerSlot == slot }
+                    (alive.firstOrNull { it.typeKey == "commandCenter" } ?: alive.firstOrNull())?.let { return it }
+                }
+            }
         }
-        val alive = snapshot.units.filter { !it.dead && it.ownerSlot == slot }
-        return alive.firstOrNull { it.typeKey == "commandCenter" } ?: alive.firstOrNull()
+        return null
     }
 
     private fun refund(
@@ -986,10 +995,12 @@ class ExtractionRoomPlugin : Plugin {
         const val LOGIN_BLOCK_SECONDS = 60L
 
         /** 部署辅助单位由基地 autoTrigger 在开局首帧生成，给一点有界等待。 */
-        const val DEPLOY_LOOKUP_ATTEMPTS = 4
-        const val DEPLOY_LOOKUP_DELAY_MILLIS = 50L
+        /** 查询每隔 120ms 一次，保证不超过宿主每插件 10 次/秒的查询限流。 */
+        const val DEPLOY_LOOKUP_ATTEMPTS = 5
+        const val DEPLOY_LOOKUP_DELAY_MILLIS = 120L
+        const val DEPLOY_ANCHOR_ATTEMPTS = 5
 
         /** 宿主生成后再等一点：锁步命令要一两个 tick 才落地。 */
-        const val DEPLOY_SPAWN_LOOKUP_ATTEMPTS = 20
+        const val DEPLOY_SPAWN_LOOKUP_ATTEMPTS = 6
     }
 }
