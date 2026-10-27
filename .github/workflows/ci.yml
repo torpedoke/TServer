@@ -17,6 +17,7 @@ concurrency:
 jobs:
   build:
     name: Gradle test and distribution
+    # The official 1.15 adapter and local validation paths target supported Windows hosts.
     runs-on: windows-latest
     timeout-minutes: 30
 
