@@ -1,6 +1,8 @@
 package tserver.headless.official115
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -158,7 +160,7 @@ class Official115AdapterTest {
     }
 
     @Test
-    fun `native kick binds identities and only enqueues while sampled ai uses original removal`(@TempDir dir: Path) {
+    fun `native kick binds identities and only enqueues human kicks and ai removals`(@TempDir dir: Path) {
         val engine = KickEngine()
         val adapter = kickAdapter(dir, engine)
         try {
@@ -173,7 +175,9 @@ class Official115AdapterTest {
             repeat(40) { assertEquals(false, engine.callbacks.chat(engine.guest, "host nickname", "-kick 1")) }
             assertEquals(false, engine.callbacks.chat(engine.guest, "host nickname", "-kick 3"))
             assertTrue(adapter.drainKickRequests().isEmpty())
-            assertTrue(engine.callbacks.chat(engine.host, "ignored", "-kick 3"))
+            assertFalse(engine.callbacks.chat(engine.host, "ignored", "-qc -kick 3"))
+            val aiRequest = adapter.drainLobbyRequests().single()
+            assertEquals(LobbyAction.RemovePlayer(roster.players.single { it.ai == true }.id), aiRequest.action)
             listOf("-kick", "-kick 0", "-kick -1", "-kick nope", "-kick\t2", "-kick 2 extra", "-kick 2147483648", "-kick 9").forEach {
                 assertEquals(false, engine.callbacks.chat(engine.host, "ignored", it))
             }
@@ -190,6 +194,10 @@ class Official115AdapterTest {
             assertTrue(engine.kicks.single().first === engine.guest)
             assertTrue(engine.kicks.single().second === engine.host)
             assertEquals(queued.reason, engine.kicks.single().third)
+            assertEquals(OperationResult.Accepted, adapter.applyLobbyAction(aiRequest))
+            assertEquals(1, engine.removals.size)
+            assertTrue(engine.removals.single().first.ai)
+            assertSame(engine.host, engine.removals.single().second)
             // 采样确认 AI 已离开后，旧缓存不能继续让同槽命令落入原版路径。
             engine.records = engine.records.filterNot { it.ai }
             adapter.snapshot()
@@ -501,6 +509,44 @@ class Official115AdapterTest {
         assertEquals(guest, admitted.target)
     }
 
+    @Test
+    fun `ai removal rejects stale identities humans unauthorized actors and in match requests`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        try {
+            val roster = adapter.snapshot()
+            val ai = roster.players.single { it.ai == true }.id
+            val guest = roster.players.single { it.slot == 1 }.id
+            val host = roster.players.single { it.slot == 0 }.id
+            val request = LobbyRequest(RoomActor.Server, roster.generation, LobbyAction.RemovePlayer(ai))
+            assertEquals(OperationResult.Rejected(RejectReason.NOT_AUTHORIZED),
+                adapter.applyLobbyAction(request.copy(actor = RoomActor.Player(guest))))
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT),
+                adapter.applyLobbyAction(request.copy(action = LobbyAction.RemovePlayer(host))))
+            assertEquals(OperationResult.Rejected(RejectReason.STALE_GENERATION),
+                adapter.applyLobbyAction(request.copy(generation = MatchGeneration(99))))
+            // 目标换位仍绑定同一个 AI；若旧槽出现新 AI，旧请求不能移除替代者。
+            val original = engine.records.single { it.ai }
+            engine.records = engine.records.map { if (it.ai) it.copy(slot = 3) else it }
+            val replacement = Official115Connection(Any(), Any(), 2, true, false, ai = true)
+            engine.records = engine.records + replacement
+            assertEquals(OperationResult.Accepted, adapter.applyLobbyAction(request))
+            assertSame(original.connection, engine.removals.single().first.connection)
+            assertEquals(3, engine.removals.single().first.slot)
+            assertTrue(engine.records.any { it === replacement })
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT), adapter.applyLobbyAction(request))
+            val next = adapter.snapshot().players.single { it.ai == true }.id
+            val nextRequest = request.copy(action = LobbyAction.RemovePlayer(next))
+            engine.removalResult = OperationResult.Rejected(RejectReason.INVALID_STATE)
+            assertEquals(engine.removalResult, adapter.applyLobbyAction(nextRequest))
+            engine.removalError = IllegalStateException("official removal failed")
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), adapter.applyLobbyAction(nextRequest))
+            assertEquals(OperationResult.Accepted, adapter.startMatch())
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), adapter.applyLobbyAction(nextRequest))
+            assertTrue(engine.kicks.isEmpty())
+        } finally { adapter.destroy() }
+    }
+
     private fun kickAdapter(dir: Path, engine: KickEngine): Official115Adapter {
         prepareDirectory(dir)
         val adapter = Official115Adapter(dir) { _, _ -> engine }
@@ -560,6 +606,9 @@ class Official115AdapterTest {
         var onAssignController: ((Any?) -> Unit)? = null
         var onKick: (() -> Unit)? = null
         val kicks = mutableListOf<Triple<Any, Any?, String>>()
+        val removals = mutableListOf<Pair<Official115Connection, Any?>>()
+        var removalResult: OperationResult = OperationResult.Accepted
+        var removalError: Exception? = null
         var returnComplete = false
         private var hosting = false
         private var matching = false
@@ -596,6 +645,12 @@ class Official115AdapterTest {
             onKick?.invoke()
             kicks += Triple(target, actor, reason)
             return kickResult
+        }
+        override fun removeAi(target: Official115Connection, actor: Any?): OperationResult {
+            removalError?.let { throw it }
+            removals += target to actor
+            if (removalResult == OperationResult.Accepted) records = records.filterNot { it.connection === target.connection }
+            return removalResult
         }
         override fun close() { hosting = false; matching = false }
     }

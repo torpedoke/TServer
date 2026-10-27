@@ -50,7 +50,8 @@ class SessionCommands private constructor(
                 online && when (permission) {
                     "tserver.command.help", "tserver.room.view", "tserver.room.map.list",
                     "tserver.room.players.view" -> true
-                    "tserver.room.map.set", "tserver.room.kick" -> snapshot.controller == source.id
+                    "tserver.room.map.set", "tserver.room.kick", "tserver.room.removeai" ->
+                        snapshot.controller == source.id
                     else -> when (pluginPermissions[permission]) {
                         tserver.api.CommandAccess.EVERYONE -> true
                         tserver.api.CommandAccess.ROOM_CONTROLLER -> snapshot.controller == source.id

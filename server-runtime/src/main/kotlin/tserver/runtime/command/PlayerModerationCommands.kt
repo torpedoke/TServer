@@ -1,6 +1,8 @@
 package tserver.runtime.command
 
 import tserver.game.EnginePhase
+import tserver.game.LobbyAction
+import tserver.game.LobbyRequest
 import tserver.game.OperationResult
 import tserver.game.PlayerId
 import tserver.game.PlayerKickRequest
@@ -13,8 +15,26 @@ import tserver.runtime.GameSession
 private const val PLAYERS_PER_PAGE = 5
 private const val UNKNOWN_SLOT = "未知"
 
+/** players 列表里的编号属于同一份 joinSequence 序列；不同命令只接受各自的在线目标。 */
+private enum class JoinTarget(private val label: String) {
+    /** kick 仍只认远程真人，AI 与内部宿主不可踢。 */
+    HUMAN("在线真人玩家") {
+        override fun matches(player: PlayerView): Boolean = player.remoteHuman && player.ai != true
+    },
+    /** removeai 只认 AI，明确排除远程真人，避免误删同名/同号真人。 */
+    AI("在线 AI") {
+        override fun matches(player: PlayerView): Boolean = player.ai == true && !player.remoteHuman
+    },
+    ;
+
+    abstract fun matches(player: PlayerView): Boolean
+
+    fun missingMessage(sequence: Long): String = "找不到$label #$sequence，请先输入 players 查看"
+}
+
 internal fun registerPlayerModerationCommands(registry: CommandRegistry, session: GameSession) {
-    val playerNumber = joinSequencePlayer(session)
+    val playerNumber = joinSequencePlayer(session, JoinTarget.HUMAN)
+    val aiNumber = joinSequencePlayer(session, JoinTarget.AI)
     val kickReason = kickReasonText()
 
     registry.register("tserver", command("players") {
@@ -22,7 +42,7 @@ internal fun registerPlayerModerationCommands(registry: CommandRegistry, session
         sources = setOf(CommandSourceKind.CONSOLE, CommandSourceKind.PLAYER)
         phases = setOf(EnginePhase.LOBBY, EnginePhase.IN_MATCH)
         text = "在线玩家"
-        description = "列出在线真人玩家及其加入编号"
+        description = "列出在线真人玩家与 AI 及其加入编号"
         permission = "tserver.room.players.view"
         examples("players 2", "players")
         val page = optional("页码", CommandTypes.integer(1), default = 1,
@@ -41,8 +61,7 @@ internal fun registerPlayerModerationCommands(registry: CommandRegistry, session
                 .filter {
                     it.generation == scope.generation &&
                         it.connected &&
-                        it.remoteHuman &&
-                        it.ai != true
+                        (it.remoteHuman || it.ai == true)
                 }
                 .sortedBy { it.joinSequence }
                 .toList()
@@ -62,12 +81,59 @@ internal fun registerPlayerModerationCommands(registry: CommandRegistry, session
                     append('\n')
                     append('#').append(player.joinSequence)
                     append(' ').append(displayName(player))
+                    if (player.ai == true) append(" [AI]")
                     if (player.id == controller) append(" [管理员]")
                     if (player.spectator == true) append(" [观战]")
                     append(" 槽位：").append(if (player.slot >= 0) player.slot + 1 else UNKNOWN_SLOT)
                 }
-                if (players.isEmpty()) append("\n当前没有在线真人玩家。")
+                if (players.isEmpty()) append("\n当前没有在线真人玩家或 AI。")
             })
+        }
+    })
+
+    registry.register("tserver", command("removeai") {
+        domain = CommandDomain.ROOM
+        sources = setOf(CommandSourceKind.CONSOLE, CommandSourceKind.PLAYER)
+        phases = setOf(EnginePhase.LOBBY)
+        text = "移除 AI"
+        description = "按 players 列表中的加入编号移除一名在线 AI（仅战役室）"
+        permission = "tserver.room.removeai"
+        examples("removeai 4", "removeai #4")
+        val target = required("编号", aiNumber,
+            purpose = "players 列表中标有 [AI] 的加入编号，可省略 #；不是槽位",
+            example = "4")
+
+        execute { context ->
+            val scope = context.invocation.scope
+                ?: return@execute CommandMessage(CommandStatus.STALE, "移除 AI 请求已过期，请重新输入。")
+            val snapshot = session.snapshot()
+            if (snapshot.sessionId != scope.sessionId || snapshot.generation != scope.generation) {
+                return@execute CommandMessage(CommandStatus.STALE, "移除 AI 请求已过期，请重新查看 players。")
+            }
+            val targetId = context[target]
+            // 排队期间目标可能被替换：解析只绑定入队时的 AI，执行前再用同一份快照复查。
+            val stillRemovableAi = snapshot.players.any {
+                it.id == targetId &&
+                    it.generation == scope.generation &&
+                    it.connected &&
+                    JoinTarget.AI.matches(it)
+            }
+            if (!stillRemovableAi) {
+                return@execute CommandMessage(
+                    CommandStatus.INVALID_ARGUMENT,
+                    "移除 AI 失败：目标已离线或不再是可移除的在线 AI。",
+                )
+            }
+            val actor = when (val source = context.invocation.source) {
+                CommandSource.Console -> RoomActor.Server
+                is CommandSource.Player -> RoomActor.Player(source.id)
+            }
+            val request = LobbyRequest(
+                actor = actor,
+                generation = scope.generation,
+                action = LobbyAction.RemovePlayer(targetId),
+            )
+            removeAiReply(session.applyLobbyAction(request))
         }
     })
 
@@ -109,7 +175,10 @@ internal fun registerPlayerModerationCommands(registry: CommandRegistry, session
     })
 }
 
-private fun joinSequencePlayer(session: GameSession): CommandArgumentType<PlayerId> =
+private fun joinSequencePlayer(
+    session: GameSession,
+    target: JoinTarget,
+): CommandArgumentType<PlayerId> =
     object : CommandArgumentType<PlayerId> {
         override val label = "正整数编号"
         override val example = "2"
@@ -128,12 +197,12 @@ private fun joinSequencePlayer(session: GameSession): CommandArgumentType<Player
             val matches = snapshot.players.filter {
                 it.generation == scope.generation &&
                     it.connected &&
-                    it.remoteHuman &&
+                    target.matches(it) &&
                     it.joinSequence == sequence
             }
             return when (matches.size) {
                 1 -> ArgumentResult.Value(matches.single().id)
-                0 -> ArgumentResult.Invalid("找不到在线玩家 #$sequence，请先输入 players 查看")
+                0 -> ArgumentResult.Invalid(target.missingMessage(sequence))
                 else -> ArgumentResult.Invalid("加入编号 #$sequence 不唯一，请先输入 players 查看")
             }
         }
@@ -180,5 +249,28 @@ private fun kickReply(result: OperationResult): CommandMessage = when (result) {
         RejectReason.RELEASE_FAILED,
         RejectReason.OPEN_FAILED ->
             CommandMessage(CommandStatus.FAILED, "踢出失败：当前游戏未就绪。")
+    }
+}
+
+private fun removeAiReply(result: OperationResult): CommandMessage = when (result) {
+    OperationResult.Accepted -> CommandMessage(CommandStatus.ACCEPTED, "已提交移除 AI 请求。")
+    is OperationResult.Rejected -> when (result.reason) {
+        RejectReason.NOT_AUTHORIZED ->
+            CommandMessage(CommandStatus.DENIED, "移除 AI 失败：当前身份无权移除该 AI。")
+        RejectReason.STALE_GENERATION ->
+            CommandMessage(CommandStatus.STALE, "移除 AI 失败：会话或对局代次已过期，请重新输入。")
+        RejectReason.INVALID_ARGUMENT ->
+            CommandMessage(CommandStatus.INVALID_ARGUMENT, "移除 AI 失败：目标已离线或不再是可移除的在线 AI。")
+        RejectReason.INVALID_STATE ->
+            CommandMessage(CommandStatus.DENIED, "移除 AI 失败：当前房间状态不允许移除 AI。")
+        RejectReason.DESTROYED ->
+            CommandMessage(CommandStatus.STALE, "移除 AI 失败：服务端已关闭。")
+        RejectReason.UNSUPPORTED ->
+            CommandMessage(CommandStatus.FAILED, "移除 AI 失败：当前游戏适配器不支持移除 AI。")
+        RejectReason.INVALID_CONFIGURATION,
+        RejectReason.LOAD_FAILED,
+        RejectReason.RELEASE_FAILED,
+        RejectReason.OPEN_FAILED ->
+            CommandMessage(CommandStatus.FAILED, "移除 AI 失败：当前游戏未就绪。")
     }
 }

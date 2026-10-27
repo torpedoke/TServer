@@ -18,6 +18,12 @@ class Official115LobbyMemberBindingsTest {
                 Class.forName("com.corrodinggames.rts.game.n", false, loader),
                 Class.forName("com.corrodinggames.rts.gameFramework.j.c", false, loader),
             )
+            Official115AiRemoval(
+                Class.forName("com.corrodinggames.rts.gameFramework.j.ad", false, loader),
+                Class.forName("com.corrodinggames.rts.game.n", false, loader),
+                Class.forName("com.corrodinggames.rts.gameFramework.j.c", false, loader),
+                Class.forName("com.corrodinggames.rts.game.a.a", false, loader),
+            )
         }
     }
 }
