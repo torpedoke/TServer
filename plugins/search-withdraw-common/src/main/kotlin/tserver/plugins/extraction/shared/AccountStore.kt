@@ -171,7 +171,7 @@ class AccountStore(
         val identity = normalizeUuid(uuid)
             ?: return RegisterResult.Invalid("服务器无法识别该客户端身份，暂时不能设置密码。")
         try {
-            validatePassword(password)
+            PasswordPolicy.validate(password)
         } catch (error: IllegalArgumentException) {
             return RegisterResult.Invalid(error.message ?: "密码无效")
         }
@@ -644,8 +644,6 @@ class AccountStore(
         const val USERNAME_MIN_LENGTH = 3
         const val USERNAME_MAX_LENGTH = 24
         const val DISPLAY_NAME_MAX_LENGTH = 32
-        const val PASSWORD_MIN_LENGTH = 6
-        const val PASSWORD_MAX_LENGTH = 256
         val BIND_CODE_PATTERN = Regex("[A-Z2-9]{10}")
         val USERNAME_PATTERN = Regex("[a-z0-9_]{$USERNAME_MIN_LENGTH,$USERNAME_MAX_LENGTH}")
         const val CHARGE_CHARGED = "CHARGED"
@@ -664,14 +662,16 @@ class AccountStore(
             return trimmed
         }
 
-        fun validatePassword(password: String) {
-            require(password.length in PASSWORD_MIN_LENGTH..PASSWORD_MAX_LENGTH) {
-                "密码长度必须为 $PASSWORD_MIN_LENGTH..$PASSWORD_MAX_LENGTH"
-            }
-            require(password.none { Character.isISOControl(it) }) { "密码不能包含控制字符" }
-            // 游戏内命令按空白切分参数，带空格的密码无法在 `.register` 输入。
-            require(password.none { it.isWhitespace() }) { "密码不能包含空格" }
-        }
+    }
+}
+
+/** 注册和 Web 登录共用；两端不能各自缩窄可用密码范围。 */
+internal object PasswordPolicy {
+    fun validate(password: String) {
+        require(password.length in 6..256) { "密码长度必须为 6..256" }
+        require(password.none { Character.isISOControl(it) }) { "密码不能包含控制字符" }
+        // 游戏内命令按空白切分参数，带空格的密码无法在 `.register` 输入。
+        require(password.none { it.isWhitespace() }) { "密码不能包含空格" }
     }
 }
 

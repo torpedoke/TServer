@@ -41,6 +41,38 @@ class ExtractionWebPluginTest {
     lateinit var directory: Path
 
     @Test
+    fun `web login accepts both game password length boundaries`() {
+        val data = directory.resolve("plugins").resolve("tserver-search-withdraw-web")
+        writeConfig(data)
+        val store = AccountStore(data, ExtractionConfig.load(data, Logger.getLogger("test")))
+        val passwords = listOf("abc123", "x".repeat(256))
+        passwords.forEachIndexed { index, password ->
+            assertTrue(store.register("uuid-boundary-$index", "boundary$index", password)
+                is tserver.plugins.extraction.shared.RegisterResult.Created)
+        }
+        val web = FakeWeb()
+        val plugin = ExtractionWebPlugin()
+        plugin.onEnable(context(web))
+        try {
+            passwords.forEachIndexed { index, password ->
+                val response = web.call(WebMethod.POST, "/login", body(
+                    "username" to WebJson.String("boundary$index"),
+                    "password" to WebJson.String(password),
+                ))
+                assertEquals(200, response.status, "游戏内合法的 ${password.length} 位密码必须可网页登录")
+            }
+            for (password in listOf("short", "x".repeat(257))) {
+                assertEquals(400, web.call(WebMethod.POST, "/login", body(
+                    "username" to WebJson.String("boundary0"),
+                    "password" to WebJson.String(password),
+                )).status)
+            }
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
     fun `web login spend binding and logout follow the plugin session contract`() {
         val data = directory.resolve("plugins").resolve("tserver-search-withdraw-web")
         writeConfig(data)

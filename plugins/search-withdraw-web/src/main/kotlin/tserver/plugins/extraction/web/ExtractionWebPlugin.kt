@@ -233,9 +233,8 @@ class ExtractionWebPlugin : ApplicationPlugin {
             ?: throw IllegalArgumentException("username 必须是字符串")
         val password = (root.fields["password"] as? WebJson.String)?.value
             ?: throw IllegalArgumentException("password 必须是字符串")
-        if (username.length !in 3..24 || password.length !in 8..128) {
-            throw IllegalArgumentException("用户名需 3..24 字符，密码需 8..128 字符")
-        }
+        require(username.length in 3..24) { "用户名需 3..24 字符" }
+        tserver.plugins.extraction.shared.PasswordPolicy.validate(password)
         return username to password
     }
 
