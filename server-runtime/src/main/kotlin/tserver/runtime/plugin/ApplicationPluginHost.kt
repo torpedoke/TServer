@@ -28,6 +28,7 @@ class ApplicationPluginHost(
     private val directory: Path,
     private val catalog: PluginCatalog,
     private val serviceFactory: ApplicationPluginServiceFactory,
+    private val nativeServices: tserver.runtime.io.PluginNativeServices? = null,
 ) : AutoCloseable {
     private val logger = Logger.getLogger(ApplicationPluginHost::class.java.name)
     private val callbackTiming = tserver.runtime.CallbackTiming(logger)
@@ -47,7 +48,7 @@ class ApplicationPluginHost(
         check(!started) { "应用插件宿主已经启动" }
         started = true
         Files.createDirectories(directory)
-        catalog.forLifecycle(PluginLifecycle.APPLICATION).forEach(::enable)
+        catalog.forLifecycle(PluginLifecycle.APPLICATION).filter { nativeServices?.ready(it) != false }.forEach(::enable)
     }
 
     private fun enable(descriptor: PluginDescriptor) {
@@ -69,10 +70,12 @@ class ApplicationPluginHost(
             owned.markEnableStarted()
             callbackTiming.measure("application plugin ${descriptor.id} onEnable") { plugin.onEnable(owned.context) }
             owned.markEnableSucceeded()
+            catalog.diagnostics.enabled(descriptor)
             logger.info("应用插件已启用：${descriptor.name} ${descriptor.version}，作者=${descriptor.author}，ID=${descriptor.id}")
         } catch (error: Throwable) {
             // 反射构造与静态初始化可能包装插件抛出的错误，先解包再判定 JVM 致命错误。
             val cause = pluginFailureCause(error)
+            catalog.diagnostics.failed(descriptor, error)
             val fatal = cause.takeIf { isFatalPluginError(it) }
             val failed = lease
             try {
@@ -140,6 +143,7 @@ class ApplicationPluginHost(
         private var disableCalled = false
         private var services: ApplicationPluginServices? = null
         private val scope = PluginResourceScope()
+        private val ioOwner = nativeServices?.owner(true, { active })
 
         /**
          * 租约内的资源入口：撤销后（含 onDisable 与启用失败回滚）拒绝接管新资源，
@@ -175,6 +179,8 @@ class ApplicationPluginHost(
         }
 
         val context: ApplicationPluginContext = object : ApplicationPluginContext {
+            override val io get() = ioOwner ?: tserver.api.io.PluginIo.Unsupported
+            override val storage get() = ioOwner?.let { nativeServices!!.storage(descriptor, it) } ?: tserver.api.storage.PluginStorage.Unsupported
             override val pluginId: String get() = descriptor.id
             override val dataDirectory: Path by lazy {
                 directory.resolve(descriptor.id).also { Files.createDirectories(it) }
@@ -188,8 +194,10 @@ class ApplicationPluginHost(
         @Synchronized
         override fun close() {
             if (fullyClosed) return
+            catalog.diagnostics.closing(descriptor)
             // 先撤销租约，防止 onDisable 与清理期间产生新的路由、操作或资源登记。
             active = false
+            ioOwner?.close()
             if (enableStarted && !disableCalled) {
                 disableCalled = true
                 try {
@@ -223,10 +231,12 @@ class ApplicationPluginHost(
             }
             // 服务关闭可能持续失败；资源和服务的清理是独立进度，不能被另一项失败挡住。
             // 只有两者都确认完成后才关闭加载器，避免把仍可重试的服务和插件对象一并丢弃。
+            if (ioOwner?.isDrained() == false) throw tserver.runtime.io.PluginWorkDrainingException()
             if (services == null && scope.isEmpty()) {
                 try {
                     loader.close()
                     fullyClosed = true
+                    catalog.diagnostics.closing(descriptor, true)
                 } catch (error: Throwable) {
                     rethrowFatalPluginError(pluginFailureCause(error))
                     logger.log(Level.WARNING, "应用插件类加载器关闭失败：${descriptor.id}", error)

@@ -79,6 +79,7 @@ internal class WebApplicationRuntime(
     private val pluginDirectory: Path?,
     catalog: PluginCatalog?,
     private val transportFactory: WebTransportFactory = PluginHttpTransportFactory,
+    private val nativeServices: tserver.runtime.io.PluginNativeServices? = null,
 ) : AutoCloseable {
     private val logger = Logger.getLogger(WebApplicationRuntime::class.java.name)
     private val registry = WebRouteRegistry()
@@ -90,6 +91,7 @@ internal class WebApplicationRuntime(
         executionTimeout = Duration.ofSeconds(30),
         clock = Clock.systemUTC(),
         nanoTime = System::nanoTime,
+        pluginHealth = { catalog?.diagnostics?.snapshot().orEmpty() },
     )
 
     /** 按真实 [WebOwnerLease] 实例绑定，不按可复用的插件 ID 查找。 */
@@ -120,7 +122,7 @@ internal class WebApplicationRuntime(
 
     private val plugins: ApplicationPluginHost? =
         if (pluginDirectory != null && catalog != null) {
-            ApplicationPluginHost(pluginDirectory, catalog, ApplicationPluginServiceFactory(::createServices))
+            ApplicationPluginHost(pluginDirectory, catalog, ApplicationPluginServiceFactory(::createServices), nativeServices)
         } else {
             null
         }

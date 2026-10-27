@@ -31,6 +31,7 @@ include(
     "game-headless",
     "server-api",
     "server-runtime",
+    "server-storage-jdbc",
     "server-web",
     "server-launcher",
     "plugin-room-commands",

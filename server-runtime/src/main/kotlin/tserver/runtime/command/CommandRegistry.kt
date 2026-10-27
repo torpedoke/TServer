@@ -11,6 +11,9 @@ internal class RegisteredCommand(
     val active = AtomicBoolean(true)
 }
 
+class CommandConflictException(val registeringOwner: String, val existingOwner: String, val path: String) :
+    IllegalArgumentException("命令名称或别名冲突：$path（注册者 $registeringOwner，占用者 $existingOwner）")
+
 /** 宿主内部的注册表；未来插件只拿绑定归属的注册器，不自行指定 owner。 */
 class CommandRegistry {
     private val entries = mutableListOf<RegisteredCommand>()
@@ -29,7 +32,11 @@ class CommandRegistry {
         require(paths.indices.none { i -> paths.indices.any { j -> i != j && overlaps(paths[i], paths[j]) } }) {
             "命令与别名路径存在歧义"
         }
-        require(paths.none { path -> existing.any { overlaps(path, it) } }) { "命令名称或别名冲突" }
+        paths.forEach { path ->
+            entries.firstOrNull { entry -> entry.paths.any { overlaps(path, it) } }?.let {
+                throw CommandConflictException(owner, it.owner, path.joinToString(" "))
+            }
+        }
         val entry = RegisteredCommand(owner, definition, paths)
         entries += entry
         return AutoCloseable { synchronized(this) { entry.active.set(false); entries.remove(entry) } }

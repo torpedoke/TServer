@@ -34,7 +34,11 @@ data class ApplicationSnapshot(
     val state: ApplicationState,
     val room: RoomSnapshot?,
     val problem: ApplicationProblem? = null,
-)
+    val plugins: List<PluginHealth> = emptyList(),
+) {
+    constructor(context: HostContext, state: ApplicationState, room: RoomSnapshot?, problem: ApplicationProblem?) :
+        this(context, state, room, problem, emptyList())
+}
 
 /** 返回宿主已发布的不可变快照，调用不得同步采样引擎或等待会话线程。 */
 interface ServerView {

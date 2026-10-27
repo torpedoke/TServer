@@ -23,6 +23,11 @@ internal object AdminJson {
         "state" to WebJson.String(snapshot.state.name),
         "room" to (snapshot.room?.let { room(it) } ?: WebJson.Null),
         "problem" to (snapshot.problem?.let { problem(it) } ?: WebJson.Null),
+        "plugins" to WebJson.Array(snapshot.plugins.map {
+            obj("id" to (it.id?.let(WebJson::String) ?: WebJson.Null),
+                "file" to WebJson.String(it.file), "lifecycle" to (it.lifecycle?.let(WebJson::String) ?: WebJson.Null),
+                "state" to WebJson.String(it.state.name), "code" to WebJson.String(it.code), "detail" to WebJson.String(it.detail))
+        }),
     )
 
     fun host(context: HostContext): WebJson.Object = obj(

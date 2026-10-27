@@ -11,6 +11,25 @@ import tserver.runtime.RoomHostPolicyMode
 
 class ServerConfigurationTest {
     @Test
+    fun `plugin actions are server reserved by default with explicit legacy opt out`(@TempDir root: Path) {
+        write(root, "mods.enabled=demo\ngameplay.unit_actions=pad/cdeploy\n")
+        assertEquals(setOf("pad/cdeploy"), ServerConfiguration.load(root).serverOnlyUnitActions)
+        write(root, "mods.enabled=demo\ngameplay.unit_actions=pad/cdeploy\ngameplay.server_only_actions=\n")
+        assertTrue(ServerConfiguration.load(root).serverOnlyUnitActions.isEmpty())
+        write(root, "gameplay.server_only_actions=pad/cdeploy\n")
+        assertThrows(IllegalArgumentException::class.java) { ServerConfiguration.load(root) }
+    }
+
+    @Test
+    fun `required plugins cannot be disabled or have malformed identifiers`(@TempDir root: Path) {
+        write(root, "plugins.required=wallet,admin\n")
+        assertEquals(setOf("wallet", "admin"), ServerConfiguration.load(root).requiredPlugins)
+        write(root, "plugins.required=wallet\nplugins.disabled=wallet\n")
+        assertThrows(IllegalArgumentException::class.java) { ServerConfiguration.load(root) }
+        write(root, "plugins.required=../wallet\n")
+        assertThrows(IllegalArgumentException::class.java) { ServerConfiguration.load(root) }
+    }
+    @Test
     fun `controller debug access is disabled unless explicitly enabled`(@TempDir root: Path) {
         assertEquals(false, ServerConfiguration.load(root).debugAllowRoomController)
         write(root, "debug.allow_room_controller=true\n")
