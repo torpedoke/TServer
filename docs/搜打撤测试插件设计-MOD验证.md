@@ -55,50 +55,50 @@ python -X utf8 tools/lint_ini.py --mod "<TServer>/test-mods/tserver-search-withd
 修复：沿用官方 `mega_builder.ini` 的完整 `canBuild_1..15`（reclaim / extractor / 三系工厂 / fabricator /
 repairBay / turret / antiAirTurret / laserDefence / experimentalLandFactory / antiNukeLaucher / mechFactory）。
 
-## 5. 2026-10-27 修正：原版外观 + 部署动作不可点
+## 5. 2026-10-27 修正：还原原版数值 + 「服务器专用动作」不可行
 
-真机反馈两个缺陷，均已修完并在真实引擎复验：
+### 5.1 建造者外观与数值
 
-1. **建造者变成锤子占位图标**。原因：旧 INI 只有 `overrideAndReplace:builder` 与极简 core，
-   没有任何 `[graphics]`/贴图，引擎只能用占位图。
-2. **玩家能自己点动作免费刷小坦克**。原因：`sw1..sw10` 是普通可见动作，玩家点一下就走
-   `alsoTriggerAction` → `spawnUnits`，完全绕过服务器扣款。
+真机反馈「建造者变成锤子图标」：旧 INI 只有 `overrideAndReplace:builder` 与极简 core，没有任何
+`[graphics]`/贴图。改为以官方 `builtin_mods/mega_builders/mega_builder/mega_builder.ini` 为底，
+附带 `builder.png` / `builder_dead.png`，再把数值按引擎 `units/land/BuilderUnit` 还原：
 
-处理过程与实测结论：
+| 项 | 原版 `BuilderUnit` | 现在 INI |
+| --- | --- | --- |
+| 生命 | 170（`cx = cw = 170`） | `maxHp: 170` |
+| 半径 | 10（`cl = 10`、`cm = 12`） | `radius: 10` / `displayRadius: 12` |
+| 攻击 | 无 | `canAttack: false`，只保留 `turret_1` 建造光束 |
+| 建造菜单 | `BuilderUnit.b()`：extractor / turret / antiAirTurret / landFactory / airFactory / seaFactory / laserDefence / repairBay / fabricator / experimentalLandFactory / NukeLaucher / AntiNukeLaucher | 同名同位置（`canBuild_2..13`） |
 
-| 方案 | 结果 |
+`copyFrom: builder` 不可用：原版 `builder` 是引擎代码里硬编码的内置类型（`UnitType.java` 里
+`new cj("builder")`），`assets/units` 下没有 `builder.ini`，`copyFrom` 直接报 `Could not find asset:units/builder`。
+
+### 5.2 「只有服务器能点」在 MOD 层无解（四组实测）
+
+目标：宿主能提交、玩家点不到。逐条实测（真实 1.15 引擎，`.testlab/sw-lab3/exp/results/sw-actions.txt` 同批日志）：
+
+| 尝试 | 结果 |
 | --- | --- |
-| 服务器直接提交 `hiddenAction_投入N` / `c投入N` 等候选 id | **不可行**。白名单显式点名后 `actionIds` 仍只有 `csw1..csw10`，hiddenAction 永远不进宿主可见动作列表 |
-| 可见动作改 `displayType:none` | **可行**。动作不进操作栏、玩家点不到，但仍留在 `actionIds` 中，服务器提交照常生效 |
-| `copyFrom: builder` 复制原版建造者 | **不可行**。原版 `builder` 是引擎代码里硬编码的内置单位类型（`UnitType.java` 里 `new cj("builder")`），`assets/units` 下没有 `builder.ini`，`copyFrom` 直接报 `Could not find asset:units/builder` |
-| 以官方 `builtin_mods/mega_builders/mega_builder/mega_builder.ini` 为底 | **可行**。它就是官方「替换建造者」的范式，自带 `builder.png` / `builder_dead.png`，外观与建造菜单都是原版 |
+| `displayType:none` | 真机操作栏**照样显示按钮**（`displayType` 只写 UI 绘制样式） |
+| 直接提交 `[hiddenAction_投入N]`（给隐藏动作加 `id: swN`） | 白名单放开后宿主能列出 `csw1..csw10`，但提交只返回 `Queued`，实际 **+0 辆** |
+| `[action_swN]` + `isVisible:false` | `actionIds` 正常、提交 `Queued`，实际 **+0 辆** |
+| `[action_swN]` + `isLocked:true` | `actionIds` 直接为空（连宿主都列不出来） |
+| `[action_swN]`（可见，默认） | 正常：`csw3/csw1/csw5/csw10` → **+3/+1/+5/+10 辆** |
 
-最终结构：
+结论：可见性（`isVisible`）同时被客户端 UI 和引擎执行路径使用，`isLocked` 更早一步把动作剔出列表，
+`displayType` 完全不参与显隐判断。**引擎里不存在「宿主能提交、玩家点不到」的动作**——
+所以 MOD 层堵不住「玩家自己点按钮白拿坦克」。
 
-```text
-units/swDeployPad/
-  swDeployPad.ini     # 以 mega_builder.ini 为底，overrideAndReplace: builder
-  builder.png         # 拷自官方 mega_builders
-  builder_dead.png
-```
+根治方向只有两条，都属于宿主能力：
 
-动作段：
+1. 服务端直接生成单位（游戏线程内、可锁步复现的生成路径）；
+2. 宿主拦截玩家发起的动作指令，只放行自己发出的那一条。
 
-- `[action_swN]`：`id:swN`、`displayType:none`、`alsoTriggerAction:投入N`
-- `[hiddenAction_投入N]`：`spawnUnits:tank*N(spawnSource=self,offsetRandomXY=48)`
+### 5.3 当前形态
 
-真实引擎证据（`.testlab/sw-lab3/exp/results/sw-actions.txt`）：
+- `[action_swN]`（可见）`→ alsoTriggerAction → [hiddenAction_投入N] → spawnUnits:tank*N`。
+- 玩家在操作栏里能看到并点这 10 个按钮，测试期属已知限制，需按 5.2 的方向在宿主侧解决。
 
-```text
-at-first-inMatch: tick=0 pad=1 actions=[csw1, csw2, csw3, csw4, csw5, csw6, csw7, csw8, csw9, csw10]
-submit csw3  -> tanks-after-csw3:  3  delta=3
-submit csw1  -> tanks-after-csw1:  4  delta=1
-submit csw5  -> tanks-after-csw5:  9  delta=5
-submit csw10 -> tanks-after-csw10: 19 delta=10
-settlement-query: slot0={commandCenter=1, swDeployPad=1, c_tank=19, extractorT1=2} mines=2
-```
-
-日志无 `Error while loading unit`；宿主侧 `enableAll: TServer 搜打撤测试(unitCount: 1)`。
 
 ## 6. 仍未验收
 
