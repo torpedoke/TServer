@@ -242,9 +242,16 @@ class Official115Adapter internal constructor(
                                 if (!admitted) return false
                                 val target = identities.values.singleOrNull {
                                     it.slot == position - 1 && it.connected && it.generation == actor.generation
-                                } ?: return false
-                                // 已采样的 AI 保留原版 removeAI；未知类型绝不能落入真人踢人旁路。
-                                if (target.ai && !target.remoteHuman) return true
+                                } ?: run {
+                                    LOG.info("踢出目标不存在或名册尚未更新，请刷新玩家列表后重试")
+                                    return false
+                                }
+                                // -qc 的管理命令不能放回原版解析器；绑定 AI 身份，排队后走官方 f(Player)。
+                                if (target.ai && !target.remoteHuman) {
+                                    lobbyRequests.offer(LobbyRequest(RoomActor.Player(actor.id), actor.generation,
+                                        LobbyAction.RemovePlayer(target.id)))
+                                    return false
+                                }
                                 if (!target.remoteHuman || target.ai) return false
                                 kickRequests.offer(PlayerKickRequest(
                                     RoomActor.Player(actor.id), sessionId, actor.generation, target.id,
@@ -900,6 +907,39 @@ class Official115Adapter internal constructor(
             return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
         }
         return when (action) {
+            is LobbyAction.RemovePlayer -> {
+                // 真人有独立的 kickPlayer 连接关闭流程；这里仅移除大厅 AI。
+                val target = roster.players.singleOrNull {
+                    it.id == action.player && it.generation == request.generation &&
+                        it.connected && it.ai == true && !it.remoteHuman
+                } ?: return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+                val references = synchronized(identities) {
+                    val identity = identities.entries.singleOrNull {
+                        it.value.id == target.id && it.value.generation == request.generation &&
+                            it.value.connected && it.value.ai && !it.value.remoteHuman
+                    }?.key
+                    val source = if (actor is RoomActor.Player) identities.entries.singleOrNull {
+                        it.value.id == actor.id && it.value.connected && it.value.remoteHuman &&
+                            !it.value.ai && it.value.generation == request.generation && it.key !in callbackClosed
+                    }?.key else null
+                    identity to source
+                }
+                if (actor is RoomActor.Player && references.second == null) {
+                    return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+                }
+                try {
+                    val runtime = engine ?: return OperationResult.Rejected(RejectReason.INVALID_STATE)
+                    val record = runtime.connections().singleOrNull {
+                        it.connection === references.first && it.connected && it.ai && !it.remoteHuman &&
+                            it.slot == target.slot
+                    } ?: return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+                    runtime.removeAi(record, references.second)
+                } catch (error: Exception) {
+                    if (error is InterruptedException) Thread.currentThread().interrupt()
+                    LOG.warning("官方 AI 移除失败：${error.javaClass.name}")
+                    OperationResult.Rejected(RejectReason.INVALID_STATE)
+                }
+            }
             is LobbyAction.MovePlayer, is LobbyAction.SetTeam -> {
                 val expectedSlot = when (action) {
                     is LobbyAction.MovePlayer -> action.expectedSlot
@@ -949,7 +989,6 @@ class Official115Adapter internal constructor(
                 else OperationResult.Rejected(RejectReason.INVALID_STATE)
             }
 
-            else -> OperationResult.Rejected(RejectReason.UNSUPPORTED)
         }
     }
 

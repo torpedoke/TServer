@@ -36,6 +36,10 @@ internal interface Official115Engine : AutoCloseable {
     /** 官方 {@code NetworkEngine.ap()}；成功与否由槽位差集判定，不看是否抛异常。 */
     fun addAi(): Boolean = false
 
+    /** 大厅 AI 移除：官方 f(Player) + Q()；按当前玩家对象复查，禁止进入真人断开分支。 */
+    fun removeAi(target: Official115Connection, actor: Any?): tserver.game.OperationResult =
+        tserver.game.OperationResult.Rejected(tserver.game.RejectReason.UNSUPPORTED)
+
     /** 按稳定键名批量写房间规则，写后回读确认；成功后回播 SERVER_INFO + TEAM_LIST。 */
     fun applyRoomRules(rules: Map<String, String>): Boolean = false
     fun selectMap(entry: Official115MapEntry, connection: Any?): Boolean = false
@@ -222,6 +226,7 @@ internal class Official115EngineRuntime(
     private var returnCompleted = false
     @Volatile private var returnAnnouncementsManaged = false
     private val aiPlayerClass = Class.forName("com.corrodinggames.rts.game.a.a", false, loader)
+    private val aiRemoval = Official115AiRemoval(networkType, playerType, connectionType, aiPlayerClass)
     private val mapField = bindings.engineClass.getField("bL")
     private val tickField = bindings.engineClass.getField("bx")
     private val currentMapPathField = bindings.engineClass.getField("dl")
@@ -633,6 +638,15 @@ internal class Official115EngineRuntime(
             val before = aiSlots()
             addAiMethod.invoke(net)
             aiSlots().size > before.size
+        }
+    }
+
+    override fun removeAi(target: Official115Connection, actor: Any?): tserver.game.OperationResult = withLoader {
+        onGameThread {
+            if (!lobbyOpen || startPending || simulationLoaded) {
+                return@onGameThread tserver.game.OperationResult.Rejected(tserver.game.RejectReason.INVALID_STATE)
+            }
+            aiRemoval.apply(requireNotNull(network), target, actor, assignedController)
         }
     }
 
