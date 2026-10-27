@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111820">
+  <title>搜打撤账号</title>
+  <link rel="stylesheet" href="panel.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+<main>
+  <header class="masthead">
+    <h1>搜打撤 <span>账号</span></h1>
+    <p class="lede">
+      服务器按客户端身份自动记人，进服就能打。游戏内 <code>.register &lt;密码&gt;</code> 设凭证，
+      <code>.login</code> 或在本页登录后，把「待结算」入账并在胜场够时晋级。
+    </p>
+  </header>
+
+  <p id="notice" class="notice" role="status" data-tone="quiet" hidden></p>
+
+  <section id="login-view" class="card">
+    <h2>登录</h2>
+    <form id="login-form">
+      <label for="username">账号别名<small>游戏内 <code>.info</code> 第一行显示的那个</small></label>
+      <input id="username" name="username" maxlength="24" autocomplete="username" placeholder="例如 hex" required>
+      <label for="password">密码<small>与游戏内 <code>.register</code> 设置的一致</small></label>
+      <input id="password" name="password" type="password" maxlength="256" autocomplete="current-password" placeholder="至少 6 位" required>
+      <div class="actions">
+        <button type="submit" class="primary">登录</button>
+      </div>
+    </form>
+  </section>
+
+  <section id="account-view" class="card" hidden>
+    <div class="card-head">
+      <h2>账号 <span id="account-name" class="who"></span></h2>
+      <button id="logout" type="button" class="quiet">退出</button>
+    </div>
+
+    <dl class="stats">
+      <div><dt>军衔</dt><dd id="stat-rank">-</dd></div>
+      <div><dt>资金 / 容量</dt><dd id="stat-coins">-</dd></div>
+      <div><dt>待结算</dt><dd id="stat-pending">-</dd></div>
+      <div><dt>晋升进度</dt><dd id="stat-wins">-</dd></div>
+      <div><dt>每局投入</dt><dd id="stat-spend">-</dd></div>
+      <div><dt>绑定</dt><dd id="stat-bound">-</dd></div>
+    </dl>
+
+    <hr class="divider">
+
+    <h3>设置每局投入</h3>
+    <p class="hint" id="spend-hint">1 金币 = 1 辆小坦克，开局时从资金扣除。</p>
+    <form id="spend-form" class="inline">
+      <input id="spend" name="spend" type="number" min="0" max="10" step="1" inputmode="numeric" aria-label="每局投入金币">
+      <button type="submit" class="primary">保存投入</button>
+      <button id="refresh" type="button" class="quiet">刷新</button>
+    </form>
+
+    <hr class="divider">
+
+    <h3>绑定游戏连接</h3>
+    <p class="hint">客户端身份（uuid）变了以后，用一次性绑定码把当前连接指到这个账号。绑定码 10 分钟内有效、只能用一次。</p>
+    <button id="new-code" type="button" class="quiet">生成绑定码</button>
+    <output id="code" class="code" hidden></output>
+    <p class="hint" id="code-hint"></p>
+  </section>
+</main>
+</body>
+</html>
