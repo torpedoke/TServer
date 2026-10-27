@@ -741,6 +741,7 @@ internal class ModSyncService(
         e.responseHeaders.set("Content-Type", "application/json; charset=utf-8")
         e.responseHeaders.set("Cache-Control", "no-store")
         e.responseHeaders.set("X-Content-Type-Options", "nosniff")
+        e.responseHeaders.set("Connection", "close")
         val bytes = gson.toJson(data).toByteArray(Charsets.UTF_8)
         e.sendResponseHeaders(status, bytes.size.toLong())
         e.responseBody.use { it.write(bytes) }
@@ -769,6 +770,7 @@ internal class ModSyncService(
         e.responseHeaders.set("Accept-Ranges", "bytes")
         e.responseHeaders.set("ETag", "\"${mod.sha256}\"")
         e.responseHeaders.set("X-Content-Type-Options", "nosniff")
+        e.responseHeaders.set("Connection", "close")
         val size = last - first + 1
         if (range != null) e.responseHeaders.set("Content-Range", "bytes $first-$last/${mod.size}")
         if (e.requestMethod == "HEAD") {
