@@ -16,6 +16,7 @@ import java.util.jar.JarFile
 internal class Official115ClassLoader private constructor(
     urls: Array<URL>,
     parent: ClassLoader,
+    private val serverOnlyActions: Set<String>,
 ) : URLClassLoader(urls, parent) {
 
     override fun findClass(name: String): Class<*> {
@@ -24,7 +25,8 @@ internal class Official115ClassLoader private constructor(
         // jar: URL 默认缓存的 JarFile 不归 URLClassLoader.close 管理，Windows 会因此无法替换 JAR。
         val connection = resource.openConnection().apply { useCaches = false }
         val original = connection.getInputStream().use { it.readBytes() }
-        val patched = Official115NetworkEnginePatch.patch(original)
+        val patched = Official115ClientActionPatch.patch(Official115NetworkEnginePatch.patch(original),
+            required = serverOnlyActions.isNotEmpty())
         return defineClass(name, patched, 0, patched.size)
     }
 
@@ -46,6 +48,7 @@ internal class Official115ClassLoader private constructor(
         fun open(
             gameDir: Path,
             parent: ClassLoader = Official115ClassLoader::class.java.classLoader,
+            serverOnlyActions: Set<String> = emptySet(),
         ): Official115ClassLoader {
             val directory = gameDir.toAbsolutePath().normalize()
             val gameJar = directory.resolve("game-lib.jar")
@@ -61,7 +64,13 @@ internal class Official115ClassLoader private constructor(
             val jars = listOf(gameJar) + dependencies
             // 提前发现损坏或伪装成 JAR 的文件，避免加载深处才报错。
             jars.forEach { jar -> JarFile(jar.toFile()).use { } }
-            return Official115ClassLoader(jars.map { it.toUri().toURL() }.toTypedArray(), parent)
+            return Official115ClassLoader(jars.map { it.toUri().toURL() }.toTypedArray(), parent, serverOnlyActions.toSet()).also {
+                Official115ClientActions.register(it, serverOnlyActions)
+            }
         }
+    }
+
+    override fun close() {
+        try { super.close() } finally { Official115ClientActions.unregister(this) }
     }
 }

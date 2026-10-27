@@ -25,6 +25,7 @@
 | 插件加载、默认返厅命令及配置 | [插件框架与返厅插件](插件框架与返厅插件.md) |
 | 默认单位命令插件 `units` / `unit show` / `unit action` | [Unit Commands](../plugins/unit-commands/README.md) |
 | 官方人满自动开插件 `autostart` | [Auto Start](../plugins/auto-start/README.md) |
+| 原生 P0 IO、事务存储、插件诊断与动作授权 | [实施与验收](原生P0能力实施与验收-2026-10-27.md) |
 | 2026-10-26 API 自动回归与真实引擎插件 smoke | [单位读写 API 验收记录](单位读写API验收记录-2026-10-26.md) |
 | 官方映射的积累与校验 | [官方映射与验证记录](知识库/官方映射与验证记录.md) |
 | 插件查询单位、标签、Memory 和提交 Mod action | [单位读写插件 API](单位读写插件API.md) |
