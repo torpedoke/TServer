@@ -111,6 +111,14 @@ class ExtractionRoomPlugin : Plugin {
         var settled: Boolean = false
     }
 
+    private data class PendingSettlement(
+        val scope: MessageScope,
+        val record: SettlementJournal.Record,
+        val zeroLoserMines: Boolean,
+        val headline: String,
+        val prepared: Boolean = false,
+    )
+
     @Volatile
     private var active = false
     private var store: AccountStore? = null
@@ -135,9 +143,13 @@ class ExtractionRoomPlugin : Plugin {
     private val settled = LinkedHashSet<String>()
     private val loginAttempts = LinkedHashMap<String, Attempts>()
     private val authenticated = LinkedHashSet<String>()
+    private var pendingSettlement: PendingSettlement? = null
+    private var pendingSettlementNotBeforeNanos = 0L
+    private var pendingSettlementAttempts = 0
 
     /** 对局计时用的单调时钟；测试可替换成受控时间源。 */
     internal var timeSource: () -> Long = System::nanoTime
+    internal var settlementJournalFactory: (java.nio.file.Path) -> SettlementJournal = ::SettlementJournal
 
     override fun onEnable(context: PluginContext) {
         val loaded = ExtractionConfig.load(context.dataDirectory, context.logger)
@@ -147,7 +159,7 @@ class ExtractionRoomPlugin : Plugin {
         gameplay = context.gameplay
         logger = context.logger
         try {
-            val journal = SettlementJournal(context.dataDirectory.resolve("settlement-journal"))
+            val journal = settlementJournalFactory(context.dataDirectory.resolve("settlement-journal"))
             settlementJournal = journal
             recoverSettlements(journal, accountStore)
             // 先订阅，避免插件启用期间错过已经发生的连接事实；命令随后登记。
@@ -184,6 +196,16 @@ class ExtractionRoomPlugin : Plugin {
 
     override fun onDisable() {
         active = false
+        pendingSettlement?.takeUnless { it.prepared }?.let { pending ->
+            try {
+                settlementJournal?.put(pending.record)
+            } catch (error: Exception) {
+                logger?.log(Level.SEVERE, "搜打撤：停用时仍无法保存终局记录：${pending.record.key}", error)
+            }
+        }
+        pendingSettlement = null
+        pendingSettlementNotBeforeNanos = 0L
+        pendingSettlementAttempts = 0
         automationSubscription?.close()
         automationSubscription = null
         roomAutomation = null
@@ -750,6 +772,10 @@ class ExtractionRoomPlugin : Plugin {
         val config = config
         val matchKey = matchKey(event.scope, event.number)
         val journal = settlementJournal ?: return
+        if (pendingSettlement != null) {
+            logger?.severe("搜打撤：上一局仍有未完成结算，拒绝处理新局：$matchKey")
+            return
+        }
         if (journal.find(matchKey) != null) {
             logger?.warning("搜打撤：已有本局记录，拒绝重复开局处理：$matchKey")
             return
@@ -1022,13 +1048,29 @@ class ExtractionRoomPlugin : Plugin {
                 mineCount.toLong() * config.mineRewardCoins, won)
         }
         val record = SettlementJournal.Record(matchKey, SettlementJournal.State.PREPARED, frozen)
-        journal.put(record)
+        val pending = PendingSettlement(scope, record, zeroLoserMines, headline)
+        pendingSettlement = pending
+        pendingSettlementNotBeforeNanos = 0L
+        pendingSettlementAttempts = 0
         val report = try {
+            journal.put(record)
             applySettlementRecord(record, store, config, zeroLoserMines).also {
                 journal.put(record.copy(state = SettlementJournal.State.COMPLETE, reason = ""))
             }
         } catch (error: Exception) {
             val reason = persistPreparedFailure(journal, record, error)
+            val state = try {
+                journal.find(record.key)?.state
+            } catch (_: Exception) {
+                null
+            }
+            pendingSettlement = if (state == SettlementJournal.State.COMPLETE) {
+                null
+            } else {
+                pending.copy(prepared = state == SettlementJournal.State.PREPARED)
+            }
+            pendingSettlementAttempts = 1
+            pendingSettlementNotBeforeNanos = timeSource() + SETTLEMENT_RETRY_DELAY_NANOS
             logger?.log(
                 Level.SEVERE,
                 "搜打撤：结算未完成，记录保持 PREPARED；matchKey=$matchKey，账号数=${frozen.size}。" +
@@ -1037,6 +1079,9 @@ class ExtractionRoomPlugin : Plugin {
             )
             throw error
         }
+        pendingSettlement = null
+        pendingSettlementNotBeforeNanos = 0L
+        pendingSettlementAttempts = 0
         room(
             scope,
             if (report.isEmpty()) "$headline：本局没有已绑定账号的玩家参与结算。"
@@ -1106,6 +1151,7 @@ class ExtractionRoomPlugin : Plugin {
     private fun onRoomTick(snapshot: AutomationSnapshot) {
         if (!active) return
         maybeRequestReturn(snapshot)
+        retryPendingSettlement()
         val clock = clock ?: return
         if (clock.settled || snapshot.scope != clock.scope) return
         val config = config ?: return
@@ -1161,14 +1207,105 @@ class ExtractionRoomPlugin : Plugin {
     }
 
     private inline fun finalizeRound(scope: MessageScope, action: () -> Unit) {
+        var keepRound = false
         try {
             action()
         } catch (error: Exception) {
-            logger?.log(Level.SEVERE, "搜打撤：结算未完成；保留已写入的记录供恢复或人工核对。", error)
-            room(scope, "搜打撤：结算未完成，请联系管理员核对。", MessageColor.RED)
+            keepRound = pendingSettlement?.prepared == false
+            logger?.log(
+                Level.SEVERE,
+                if (keepRound) {
+                    "搜打撤：终局快照尚未落盘；保留本局事实并自动重试。"
+                } else {
+                    "搜打撤：结算未完成；保留已写入的记录供恢复或人工核对。"
+                },
+                error,
+            )
+            room(
+                scope,
+                if (keepRound) {
+                    "搜打撤：结算快照暂时无法落盘，本局事实已保留并自动重试。"
+                } else {
+                    "搜打撤：结算未完成，请联系管理员核对。"
+                },
+                MessageColor.RED,
+            )
         } finally {
+            if (!keepRound) {
+                clearRound()
+                scheduleReturn(scope)
+            }
+        }
+    }
+
+    /** 首次 PREPARED 落盘失败时保留完整终局事实，由房间观察回调有界重试。 */
+    private fun retryPendingSettlement() {
+        val pending = pendingSettlement ?: return
+        val journal = settlementJournal ?: return
+        if (timeSource() < pendingSettlementNotBeforeNanos) return
+
+        val current = try {
+            journal.find(pending.record.key)
+        } catch (error: Exception) {
+            scheduleSettlementRetry(pending, error)
+            return
+        }
+        if (current?.state == SettlementJournal.State.COMPLETE) {
+            pendingSettlement = null
+            pendingSettlementAttempts = 0
+            pendingSettlementNotBeforeNanos = 0L
             clearRound()
-            scheduleReturn(scope)
+            scheduleReturn(pending.scope)
+            return
+        }
+
+        val store = store ?: return
+        val config = config ?: return
+        try {
+            journal.put(pending.record)
+            val report = applySettlementRecord(pending.record, store, config, pending.zeroLoserMines)
+            journal.put(pending.record.copy(state = SettlementJournal.State.COMPLETE, reason = ""))
+            pendingSettlement = null
+            pendingSettlementAttempts = 0
+            pendingSettlementNotBeforeNanos = 0L
+            room(
+                pending.scope,
+                if (report.isEmpty()) "${pending.headline}：本局没有已绑定账号的玩家参与结算。"
+                else "${pending.headline}：\n" + report.joinToString("\n"),
+                MessageColor.CYAN,
+            )
+            logger?.info("搜打撤：延迟落盘的终局结算已完成：${pending.record.key}")
+            clearRound()
+            scheduleReturn(pending.scope)
+        } catch (error: Exception) {
+            val reason = persistPreparedFailure(journal, pending.record, error)
+            val state = try {
+                journal.find(pending.record.key)?.state
+            } catch (_: Exception) {
+                null
+            }
+            logger?.log(
+                Level.WARNING,
+                "搜打撤：终局结算自动重试失败：${pending.record.key}；原因=$reason",
+                error,
+            )
+            scheduleSettlementRetry(
+                pending.copy(prepared = state == SettlementJournal.State.PREPARED),
+                error,
+            )
+        }
+    }
+
+    private fun scheduleSettlementRetry(
+        pending: PendingSettlement,
+        error: Exception,
+    ) {
+        pendingSettlement = pending
+        pendingSettlementAttempts += 1
+        val delay = SETTLEMENT_RETRY_DELAY_NANOS * pendingSettlementAttempts.coerceAtMost(6)
+        pendingSettlementNotBeforeNanos = timeSource() + delay
+        if (pendingSettlementAttempts == 1 || pendingSettlementAttempts % 10 == 0) {
+            logger?.log(Level.WARNING, "搜打撤：结算将在 ${delay / 1_000_000_000L} 秒后重试", error)
         }
     }
 
@@ -1354,6 +1491,7 @@ class ExtractionRoomPlugin : Plugin {
         return try {
             val reports = applySettlementRecord(record, store, config)
             journal.put(record.copy(state = SettlementJournal.State.COMPLETE, reason = ""))
+            if (pendingSettlement?.record?.key == key) pendingSettlement = null
             logger?.info("搜打撤：手工重试完成终局结算 $key")
             success(
                 "已恢复 ${record.key}。\n" + reports.joinToString("\n").ifEmpty { "没有需要发放的账号。" },
@@ -1592,6 +1730,9 @@ class ExtractionRoomPlugin : Plugin {
 
         /** 宿主生成后再等一点：锁步命令要一两个 tick 才落地。 */
         const val DEPLOY_SPAWN_LOOKUP_ATTEMPTS = 6
+
+        /** PREPARED 首次落盘失败后的基础重试间隔；连续失败线性退避。 */
+        val SETTLEMENT_RETRY_DELAY_NANOS = TimeUnit.SECONDS.toNanos(2)
 
         /** 返厅失败后的重试上限与间隔；避免无限刷日志，也避免一次失败就卡死房间。 */
         const val MAX_RETURN_ATTEMPTS = 3

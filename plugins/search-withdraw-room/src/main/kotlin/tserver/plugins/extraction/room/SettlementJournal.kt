@@ -18,6 +18,9 @@ internal class SettlementJournal(
         Files.createDirectories(target.parent)
         Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
     },
+    private val writeMove: (Path, Path) -> Unit = { source, target ->
+        Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    },
 ) {
     enum class State { OPEN, PREPARED, COMPLETE, REVIEW }
     data class Member(val username: String, val participantId: String, val slot: Int, val name: String,
@@ -183,7 +186,7 @@ internal class SettlementJournal(
                 while (buffer.hasRemaining()) channel.write(buffer)
                 channel.force(true)
             }
-            Files.move(temporary, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            writeMove(temporary, destination)
         } finally { Files.deleteIfExists(temporary) }
         if (record.state == State.COMPLETE) {
             archiveAtomically(destination, archived)
