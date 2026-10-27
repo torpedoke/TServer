@@ -11,10 +11,20 @@ import tserver.runtime.command.*
 internal class HostConsoleCommands<R : HostedRoom>(
     private val host: RoomHost<R>,
     private val restartServer: (() -> OperationResult)? = null,
+    private val pluginHealth: () -> List<tserver.api.application.PluginHealth> = { emptyList() },
     private val currentScope: () -> CommandScope?,
 ) : AutoCloseable {
     private val registry = CommandRegistry()
     private val definitions: List<CommandDefinition> = listOf(
+        hostCommand("plugins") {
+            description = "查看插件启用状态、失败原因和命令冲突"
+            permission = "tserver.host.control"
+            execute {
+                CommandMessage(CommandStatus.SUCCESS, pluginHealth().joinToString("\n", prefix = "插件状态\n") {
+                    "${it.id ?: it.file}：${it.state} [${it.code}] ${it.detail}"
+                })
+            }
+        },
         operation("room open", "创建新房", "旧房已关闭时，创建全新引擎与房间", host::open,
             availableWhen = { host.state == HostState.CLOSED }),
         operation("room close", "关闭当前房间", "断开连接并释放引擎，控制台继续运行", host::close),
@@ -138,8 +148,9 @@ internal class HostConsoleCommands<R : HostedRoom>(
                 OperationResult.Accepted -> CommandMessage(CommandStatus.SUCCESS,
                     if (name == "room close" && previous == HostState.CLOSED) "当前没有房间，无需重复关闭；宿主状态：无房间。"
                     else "$title：已完成；宿主状态：${host.state.chinese()}。")
-                is OperationResult.Rejected -> CommandMessage(CommandStatus.FAILED,
-                    if (name == "room open" && host.state == HostState.OPEN)
+                is OperationResult.Rejected -> CommandMessage(if (host.state == HostState.CLOSING) CommandStatus.ACCEPTED else CommandStatus.FAILED,
+                    if (host.state == HostState.CLOSING) "清理已受理，后台任务尚未结束；确认释放前禁止开新房。"
+                    else if (name == "room open" && host.state == HostState.OPEN)
                         "当前已有房间；重建请使用 room restart，或先 room close 再 room open。"
                     else "$title：未完成（${result.reason}）；宿主状态：${host.state.chinese()}。" +
                         if (host.state == HostState.CLEANUP_FAILED) "旧房资源尚未确认释放，可显式重试 room close 或 shutdown。" else "")
@@ -168,6 +179,7 @@ internal class HostConsoleCommands<R : HostedRoom>(
 private fun HostState.chinese(): String = when (this) {
     HostState.CLOSED -> "无房间"
     HostState.OPEN -> "房间运行中"
+    HostState.CLOSING -> "正在清理，等待后台任务结束"
     HostState.CLEANUP_FAILED -> "清理失败，禁止创建新房"
     HostState.STOPPED -> "已关服"
 }

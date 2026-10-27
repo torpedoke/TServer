@@ -14,7 +14,7 @@ import java.util.logging.Logger
  * 一次插件目录扫描的不可变结果，由房间宿主与应用宿主共享，避免同一目录被扫描出两套结论。
  *
  * - 每个 jar 的 `lifecycle` 缺省为 `room`，新增 `application`；其他值拒绝整个插件；
- * - `api-version` 仍只接受 `1`，其余元数据校验与旧 [PluginHost] 一致；
+ * - `api-version` 接受旧版 `1` 和提供原生 IO/Storage 的 `2`；
  * - 全目录按 ID 去重：同一 ID 出现在多个 jar（包括 room/application 交叉）时全部拒绝，
  *   不允许同一插件分别进入两个宿主；
  * - `server-access` 只记录插件请求的宿主能力（`server.read`、`room.manage`），未知项拒绝；
@@ -23,7 +23,7 @@ import java.util.logging.Logger
  *
  * 本类只描述发现结果，不加载入口、不创建类加载器，也不读取 jar 内其他资源。
  */
-class PluginCatalog private constructor(descriptors: List<PluginDescriptor>) {
+class PluginCatalog private constructor(descriptors: List<PluginDescriptor>, val diagnostics: PluginDiagnostics) {
     /** 按 jar 文件名排序的不可变描述列表。 */
     val descriptors: List<PluginDescriptor> = Collections.unmodifiableList(ArrayList(descriptors))
 
@@ -39,6 +39,7 @@ class PluginCatalog private constructor(descriptors: List<PluginDescriptor>) {
          * 目录不存在时创建空目录，返回空目录视图。
          */
         fun scan(directory: Path, disabled: Set<String> = emptySet()): PluginCatalog {
+            val diagnostics = PluginDiagnostics()
             Files.createDirectories(directory)
             val files = Files.list(directory).use { stream ->
                 stream.filter { Files.isRegularFile(it) && it.fileName.toString().endsWith(".jar") }
@@ -47,9 +48,13 @@ class PluginCatalog private constructor(descriptors: List<PluginDescriptor>) {
             }
             val parsed = files.mapNotNull { file ->
                 try {
-                    PluginDescriptorReader.read(file)
+                    PluginDescriptorReader.read(file).also {
+                        diagnostics.record(it, tserver.api.application.PluginState.DISCOVERED, "DISCOVERED", "等待启用")
+                    }
                 } catch (error: Exception) {
                     logger.log(Level.WARNING, "插件描述无效：${file.fileName}", error)
+                    diagnostics.record(file, null, null, tserver.api.application.PluginState.FAILED,
+                        "INVALID_DESCRIPTOR", "描述文件、API 版本或打包内容无效；详见服务端日志")
                     null
                 }
             }
@@ -58,12 +63,16 @@ class PluginCatalog private constructor(descriptors: List<PluginDescriptor>) {
             val accepted = ArrayList<PluginDescriptor>(parsed.size)
             for (descriptor in parsed) {
                 when {
-                    descriptor.id in duplicates -> Unit
-                    descriptor.id in disabled -> logger.info("插件已禁用：${descriptor.id}")
+                    descriptor.id in duplicates -> diagnostics.record(descriptor,
+                        tserver.api.application.PluginState.FAILED, "DUPLICATE_ID", "目录中存在重复插件 ID")
+                    descriptor.id in disabled -> {
+                        logger.info("插件已禁用：${descriptor.id}")
+                        diagnostics.record(descriptor, tserver.api.application.PluginState.DISABLED, "DISABLED", "已由配置禁用")
+                    }
                     else -> accepted += descriptor
                 }
             }
-            return PluginCatalog(accepted)
+            return PluginCatalog(accepted, diagnostics)
         }
     }
 }
@@ -98,7 +107,7 @@ internal object PluginDescriptorReader {
         fun value(key: String) = requireNotNull(properties.getProperty(key)?.trim()?.takeIf { it.isNotEmpty() }) {
             "缺少 $key"
         }
-        require(value("api-version") == "1") { "不支持的插件 API 版本" }
+        require(value("api-version") in setOf("1", "2")) { "不支持的插件 API 版本" }
         val id = value("id")
         require(id.matches(ID_PATTERN)) { "插件 ID 无效" }
         val main = value("main")
@@ -116,6 +125,15 @@ internal object PluginDescriptorReader {
             else -> throw IllegalArgumentException("未知的 lifecycle：$raw")
         }
         val serverAccess = parseServerAccess(properties.getProperty("server-access"))
+        val namespace = properties.getProperty("storage.namespace")?.trim()
+        val migrations = properties.getProperty("storage.migrations")?.trim()
+        require((namespace == null) == (migrations == null)) { "存储命名空间与迁移清单必须同时声明" }
+        if (namespace != null) {
+            require(value("api-version") == "2") { "存储插件需要 api-version=2" }
+            require(namespace == id) { "首版仅允许本插件 ID 作为存储命名空间" }
+            require(migrations!!.matches(Regex("[A-Za-z0-9_/-]+\\.properties")) &&
+                migrations.split('/').none { it == ".." || it.isEmpty() }) { "迁移清单路径无效" }
+        }
         require(jar.entries().asSequence().none { item ->
             item.name.endsWith(".class") && FORBIDDEN_PACKAGES.any(item.name::startsWith)
         }) { "插件不能打包宿主 API、实现或官方游戏类" }
@@ -129,6 +147,8 @@ internal object PluginDescriptorReader {
             lifecycle = lifecycle,
             messageAccess = messageAccess,
             serverAccess = serverAccess,
+            storageNamespace = namespace,
+            storageMigrations = migrations,
         )
     }
 

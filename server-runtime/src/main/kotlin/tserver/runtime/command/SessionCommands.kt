@@ -28,6 +28,13 @@ class SessionCommands private constructor(
     private val replies: MessageSender = messages.sender("core-commands", MessageGrants(direct = true), MessageLane.CORE)
     private val connectionReplies = mutableMapOf<MessageConnectionRef, MessageSender>()
     val registry = CommandRegistry()
+    internal fun pluginIoScope(): tserver.runtime.io.IoScope {
+        val report = session.report()
+        return tserver.runtime.io.IoScope(
+            room = report.sessionId.value.takeIf { report.phase != EnginePhase.DESTROYED },
+            generation = report.generation.value.takeIf { report.phase == EnginePhase.IN_MATCH },
+            epoch = report.epoch.value.takeIf { report.phase == EnginePhase.IN_MATCH })
+    }
     private val automation = mutableListOf<tserver.runtime.room.PluginRoomAutomationAdapter>()
 
     /** 在通知阶段之后使用同轮快照驱动插件，所有回调仍在唯一会话线程。 */

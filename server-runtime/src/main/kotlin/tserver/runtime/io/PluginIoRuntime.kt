@@ -1,0 +1,312 @@
+package tserver.runtime.io
+
+import tserver.api.io.*
+import java.util.IdentityHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.logging.Level
+import java.util.logging.Logger
+
+data class IoScope(val room: String? = null, val generation: Long? = null, val epoch: Long? = null)
+data class IoRuntimeStats(val outstanding: Int, val running: Int, val reservedBytes: Long, val owners: Int)
+class PluginWorkDrainingException : IllegalStateException("插件后台任务仍在清理；类加载器保持有效")
+
+/** 全应用一份有界执行器；worker 不调用游戏对象，回投只由编排线程 drain。 */
+class PluginIoRuntime(
+    private val workers: Int = 4,
+    private val maxTasks: Int = 256,
+    private val perOwner: Int = 32,
+    private val maxBytes: Long = 32L * 1024 * 1024,
+    private val nanoTime: () -> Long = System::nanoTime,
+) : AutoCloseable {
+    private val hostThread = Thread.currentThread()
+    private val lock = Object()
+    private val logger = Logger.getLogger(javaClass.name)
+    private val owners = linkedSetOf<Owner>()
+    private val tasks = linkedMapOf<Long, Task>()
+    private val history = linkedMapOf<Long, TaskSnapshot>()
+    private val busyLanes = hashSetOf<String>()
+    private var nextId = 0L
+    private var reservedBytes = 0L
+    private var closed = false
+    @Volatile private var fatalFailure: Throwable? = null
+    private var draining = false
+    private var lastOwner = 0L
+    private var nextOwner = 0L
+    private val threads: List<Thread>
+    init {
+        require(workers in 1..32 && maxTasks > 0 && perOwner > 0 && maxBytes > 0)
+        threads = listOf(false, true).flatMap { database ->
+            (1..if (database) 3 else workers).map { index ->
+                Thread({ worker(database) }, "tserver-${if (database) "db" else "io"}-$index")
+                    .apply { isDaemon = true; start() }
+            }
+        }
+    }
+
+    fun owner(application: Boolean, active: () -> Boolean, scope: () -> IoScope = { IoScope() }): Owner {
+        check(Thread.currentThread() === hostThread)
+        return synchronized(lock) {
+            check(!closed)
+            Owner(++nextOwner, application, active, scope).also { owners += it }
+        }
+    }
+
+    inner class Owner internal constructor(
+        internal val id: Long,
+        private val application: Boolean,
+        private val active: () -> Boolean,
+        private var scopeSource: (() -> IoScope)?,
+    ) : PluginIo, AutoCloseable {
+        @Volatile internal var revoked = false
+        @Volatile private var current = IoScope()
+        private val targetsByIdentity = IdentityHashMap<CallbackTarget, Target>()
+        init { refreshScope() }
+
+        override val targets: CallbackTargets = object : CallbackTargets() {
+            private fun capture(kind: Int): CallbackTargetResult {
+                if (Thread.currentThread() !== hostThread) return CallbackTargetResult.Rejected(CallbackTargetFailure.WRONG_THREAD)
+                refreshScope()
+                return synchronized(lock) {
+                    if (!live()) return@synchronized CallbackTargetResult.Rejected(CallbackTargetFailure.OWNER_CLOSED)
+                    if (kind == 0 && !application) return@synchronized CallbackTargetResult.Rejected(CallbackTargetFailure.UNAVAILABLE)
+                    if (kind > 0 && current.room == null) return@synchronized CallbackTargetResult.Rejected(CallbackTargetFailure.NO_ROOM)
+                    if (kind == 2 && current.generation == null) return@synchronized CallbackTargetResult.Rejected(CallbackTargetFailure.NO_MATCH)
+                    // 目标可以复用，每种作用域最多一份；过期目标清掉，避免长期开服堆积 token。
+                    targetsByIdentity.entries.removeIf { !it.value.valid() }
+                    val old = targetsByIdentity.entries.firstOrNull { it.value.kind == kind && it.value.valid() }
+                    if (old != null) return@synchronized CallbackTargetResult.Captured(old.key)
+                    val target = issueTarget()
+                    targetsByIdentity[target] = Target(kind, current, this@Owner)
+                    CallbackTargetResult.Captured(target)
+                }
+            }
+            override fun application() = capture(0)
+            override fun currentRoom() = capture(1)
+            override fun currentMatch() = capture(2)
+        }
+
+        internal fun live(): Boolean = !closed && !revoked && try { active() } catch (_: Exception) { false }
+        internal fun cachedScope(): IoScope = current
+        internal fun refreshScope() {
+            check(Thread.currentThread() === hostThread)
+            current = try { scopeSource?.invoke() ?: IoScope() } catch (_: Exception) { IoScope() }
+        }
+        override fun submit(options: IoOptions, sink: CompletionSink<IoResult>, work: IoWork): IoSubmission =
+            submitLane(options, sink, null, work)
+
+        /** lane 只给宿主存储适配器使用；插件公共 API 不能指定另一个库或租约。 */
+        fun submitLane(options: IoOptions, sink: CompletionSink<IoResult>, lane: String?, work: IoWork, inputBytes: Int = 0): IoSubmission {
+            if (options.timeoutMillis !in 1..60000 || options.maxResultBytes !in 1..4*1024*1024 || inputBytes !in 0..4*1024*1024) {
+                return IoSubmission.Rejected(IoFailure.INVALID_ARGUMENT)
+            }
+            return synchronized(lock) {
+                if (!live()) return@synchronized IoSubmission.Rejected(IoFailure.OWNER_CLOSED)
+                val target = targetsByIdentity[sink.target] ?: return@synchronized IoSubmission.Rejected(IoFailure.STALE_TARGET)
+                if (!target.valid()) return@synchronized IoSubmission.Rejected(IoFailure.STALE_TARGET)
+                if (tasks.size >= maxTasks || tasks.values.count { it.owner === this } >= perOwner ||
+                    reservedBytes + options.maxResultBytes + inputBytes > maxBytes ||
+                    tasks.values.filter { it.owner === this }.sumOf { it.options.maxResultBytes.toLong() + it.inputBytes } +
+                        options.maxResultBytes + inputBytes > 4L * 1024 * 1024 ||
+                    (lane != null && tasks.values.count { it.lane == lane } >= 64)) {
+                    return@synchronized IoSubmission.Rejected(IoFailure.QUEUE_FULL)
+                }
+                val task = Task(++nextId, this, target, sink, work, lane, options, nanoTime(), inputBytes)
+                tasks[task.id] = task
+                reservedBytes += options.maxResultBytes + inputBytes
+                lock.notifyAll()
+                IoSubmission.Accepted(Ticket(task.id))
+            }
+        }
+
+        override fun close() = synchronized(lock) {
+            revoked = true
+            scopeSource = null
+            targetsByIdentity.clear()
+            tasks.values.filter { it.owner === this }.toList().forEach {
+                it.cancelled.set(true)
+                if (it.execution == TaskExecution.QUEUED) { it.execution = TaskExecution.FINISHED; it.work = null }
+                it.delivery = TaskDelivery.DROPPED
+                it.sink = null
+                it.result = null
+                release(it)
+            }
+            if (tasks.values.none { it.owner === this }) owners.remove(this)
+            lock.notifyAll()
+        }
+        fun isDrained(): Boolean = synchronized(lock) { tasks.values.none { it.owner === this } }
+    }
+
+    private inner class Target(val kind: Int, val expected: IoScope, val owner: Owner) {
+        fun valid(): Boolean = owner.live() && when (kind) {
+            0 -> true
+            1 -> owner.cachedScope().room == expected.room
+            else -> owner.cachedScope() == expected
+        }
+    }
+
+    private inner class Task(val id: Long, val owner: Owner, val target: Target,
+        var sink: CompletionSink<IoResult>?, var work: IoWork?, val lane: String?, val options: IoOptions, val created: Long, val inputBytes: Int) {
+        val cancelled = AtomicBoolean()
+        var execution = TaskExecution.QUEUED
+        var delivery = TaskDelivery.RESERVED
+        var result: IoResult? = null
+        var delivered = false
+        var callbackRunning = false
+        fun snapshot() = TaskSnapshot(id, execution, delivery, cancelled.get())
+    }
+    private inner class Ticket(val id: Long) : TaskTicket {
+        override fun snapshot(): TaskSnapshot = synchronized(lock) {
+            tasks[id]?.snapshot() ?: history[id] ?: TaskSnapshot(id, TaskExecution.FINISHED, TaskDelivery.DROPPED, true)
+        }
+        override fun cancel(): Boolean = synchronized(lock) {
+            val task = tasks[id] ?: return@synchronized false
+            if (task.execution == TaskExecution.FINISHED) return@synchronized false
+            task.cancelled.set(true)
+            if (task.execution == TaskExecution.QUEUED) {
+                task.execution = TaskExecution.FINISHED
+                task.work = null
+                ready(task, IoResult.CancelledBeforeStart)
+            }
+            lock.notifyAll()
+            true
+        }
+    }
+
+    private fun ready(task: Task, result: IoResult) {
+        if (task.result != null || task.delivered || task.sink == null) return
+        task.result = result
+        task.delivery = TaskDelivery.READY
+    }
+    private fun expire() {
+        val now = nanoTime()
+        tasks.values.toList().forEach { task ->
+            if (!task.delivered && now - task.created >= task.options.timeoutMillis * 1_000_000) {
+                task.cancelled.set(true)
+                if (task.result is IoResult.Completed) task.result = IoResult.OutcomeUnknown(task.id)
+                if (task.result != null) return@forEach
+                if (task.execution == TaskExecution.QUEUED) {
+                    task.execution = TaskExecution.FINISHED; task.work = null
+                    ready(task, IoResult.CancelledBeforeStart)
+                } else if (task.execution == TaskExecution.RUNNING) ready(task, IoResult.OutcomeUnknown(task.id))
+            }
+        }
+    }
+
+    private fun worker(database: Boolean) {
+        while (true) {
+            val task = synchronized(lock) {
+                var selected: Task? = null
+                while (selected == null) {
+                    expire()
+                    tasks.values.filter { it.execution == TaskExecution.QUEUED && !it.target.valid() }.toList().forEach {
+                        it.execution = TaskExecution.FINISHED; it.work = null; it.sink = null
+                        it.delivery = TaskDelivery.DROPPED; release(it)
+                    }
+                    if (closed && tasks.values.none { it.execution == TaskExecution.QUEUED && (it.lane != null) == database }) return
+                    val eligible = tasks.values.filter { it.execution == TaskExecution.QUEUED &&
+                        (it.lane != null) == database &&
+                        (it.lane == null || it.lane !in busyLanes) }
+                    selected = eligible.firstOrNull { it.owner.id > lastOwner } ?: eligible.firstOrNull()
+                    if (selected == null) lock.wait(50)
+                }
+                lastOwner = selected.owner.id
+                selected.execution = TaskExecution.RUNNING
+                selected.lane?.let { busyLanes += it }
+                selected
+            }
+            var fatal: Throwable? = null
+            val result = try {
+                val value = task.work!!.run(CancellationSignal { task.cancelled.get() })
+                IoResult.Completed(IoValues.copy(value, task.options.maxResultBytes))
+            } catch (_: IoValueLimit) {
+                IoResult.Failed(IoFailure.RESULT_TOO_LARGE)
+            } catch (error: Throwable) {
+                if (error is VirtualMachineError || error is ThreadDeath) fatal = error
+                if (error is InterruptedException) Thread.currentThread().interrupt()
+                IoResult.Failed(IoFailure.EXECUTION_FAILED)
+            }
+            synchronized(lock) {
+                expire()
+                task.execution = TaskExecution.FINISHED
+                task.work = null
+                task.lane?.let { busyLanes -= it }
+                if (fatal != null) {
+                    fatalFailure = fatal
+                    task.delivery = TaskDelivery.DROPPED; task.sink = null; task.result = null
+                } else ready(task, result)
+                release(task)
+                lock.notifyAll()
+            }
+            if (fatal != null) throw fatal
+            // 插件自行设置的中断不能使 worker 的下一次 wait 永久失败。
+            Thread.interrupted()
+        }
+    }
+
+    /** 每轮最多 8 条/2ms，每个租约最多 2 条；不等待物理 IO。 */
+    fun drain(maxCallbacks: Int = 8, maxNanos: Long = 2_000_000): Int {
+        check(Thread.currentThread() === hostThread && !draining)
+        fatalFailure?.let { throw it }
+        draining = true
+        val started = nanoTime()
+        val deliveredByOwner = hashMapOf<Long, Int>()
+        var count = 0
+        try {
+            synchronized(lock) { owners.toList().forEach { it.refreshScope() }; expire() }
+            while (count < maxCallbacks && nanoTime() - started < maxNanos) {
+                val task = synchronized(lock) {
+                    tasks.values.firstOrNull { it.delivery == TaskDelivery.READY &&
+                        deliveredByOwner.getOrDefault(it.owner.id, 0) < 2 }?.also { it.delivered = true; it.callbackRunning = true }
+                } ?: break
+                val sink = task.sink
+                val result = task.result
+                var delivery = TaskDelivery.DROPPED
+                try {
+                    if (task.target.valid() && sink != null && result != null) {
+                        sink.handler.handle(result)
+                        delivery = TaskDelivery.EXECUTED
+                    }
+                } catch (error: Throwable) {
+                    delivery = TaskDelivery.FAILED
+                    if (error is VirtualMachineError || error is ThreadDeath) throw error
+                    logger.log(Level.WARNING, "后台结果回调失败；ticket=${task.id}", error)
+                } finally {
+                    synchronized(lock) {
+                        task.delivery = delivery; task.sink = null; task.result = null; task.callbackRunning = false
+                        release(task)
+                    }
+                }
+                deliveredByOwner.merge(task.owner.id, 1, Int::plus)
+                count++
+            }
+        } finally { draining = false }
+        return count
+    }
+
+    private fun release(task: Task) {
+        if (task.execution != TaskExecution.FINISHED || task.callbackRunning ||
+            task.delivery in setOf(TaskDelivery.RESERVED, TaskDelivery.READY)) return
+        if (tasks.remove(task.id) != null) {
+            reservedBytes -= task.options.maxResultBytes + task.inputBytes
+            history[task.id] = task.snapshot()
+            while (history.size > 1024) history.remove(history.keys.first())
+            if (task.owner.revoked && tasks.values.none { it.owner === task.owner }) owners.remove(task.owner)
+        }
+    }
+    fun stats(): IoRuntimeStats = synchronized(lock) {
+        IoRuntimeStats(tasks.size, tasks.values.count { it.execution == TaskExecution.RUNNING }, reservedBytes, owners.size)
+    }
+    /** 非阻塞撤销；运行中的闭包仍由后台线程持有，不能宣称已经终止。 */
+    override fun close() = synchronized(lock) {
+        if (!closed) { owners.toList().forEach { it.close() }; closed = true; lock.notifyAll() }
+    }
+    /** 仅供应用锁外最终收尾；共享一个总期限。 */
+    fun awaitTermination(timeoutMillis: Long): Boolean {
+        val deadline = System.nanoTime() + timeoutMillis.coerceAtLeast(0) * 1_000_000
+        threads.forEach {
+            val remaining = deadline - System.nanoTime()
+            if (remaining > 0) it.join((remaining / 1_000_000).coerceAtLeast(1))
+        }
+        return threads.none { it.isAlive }
+    }
+}

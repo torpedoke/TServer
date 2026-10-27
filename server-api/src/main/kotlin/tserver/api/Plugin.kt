@@ -11,6 +11,8 @@ interface Plugin {
 }
 
 interface PluginContext {
+    val io: tserver.api.io.PluginIo get() = tserver.api.io.PluginIo.Unsupported
+    val storage: tserver.api.storage.PluginStorage get() = tserver.api.storage.PluginStorage.Unsupported
     val dataDirectory: Path
     val logger: Logger
     val commands: PluginCommands

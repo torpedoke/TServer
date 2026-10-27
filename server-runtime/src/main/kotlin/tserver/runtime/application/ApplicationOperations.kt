@@ -52,6 +52,7 @@ class ApplicationOperations(
     private val executionTimeout: Duration = Duration.ofSeconds(30),
     private val clock: Clock = Clock.systemUTC(),
     private val nanoTime: () -> Long = System::nanoTime,
+    private val pluginHealth: () -> List<tserver.api.application.PluginHealth> = { emptyList() },
 ) : AutoCloseable, ServerView {
     init {
         require(maxPending > 0) { "maxPending 必须大于 0" }
@@ -97,7 +98,7 @@ class ApplicationOperations(
      */
     fun publish(): ApplicationSnapshot {
         requireOwnerThread("publish")
-        val sampled = backend.snapshot()
+        val sampled = backend.snapshot().copy(plugins = java.util.Collections.unmodifiableList(pluginHealth().toList()))
         published = sampled
         return sampled
     }

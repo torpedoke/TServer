@@ -22,6 +22,7 @@ export interface Snapshot {
   state: string;
   room: Room | null;
   problem: { kind: string; message: string } | null;
+  plugins: { id: string | null; file: string; state: string; code: string; detail: string }[];
 }
 
 export interface OperationAction {
@@ -114,6 +115,12 @@ export function parseSnapshot(value: unknown): Snapshot {
     state: text(root.state, "state"),
     room,
     problem,
+    plugins: Array.isArray(root.plugins) ? root.plugins.map(value => {
+      const plugin = object(value, "plugin");
+      return { id: typeof plugin.id === "string" ? plugin.id : null,
+        file: text(plugin.file, "plugin.file"), state: text(plugin.state, "plugin.state"),
+        code: text(plugin.code, "plugin.code"), detail: text(plugin.detail, "plugin.detail") };
+    }) : [],
   };
 }
 

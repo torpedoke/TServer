@@ -4,6 +4,7 @@ plugins {
 
 dependencies {
     implementation(project(":server-runtime"))
+    implementation(project(":server-storage-jdbc"))
     implementation(project(":game-headless"))
     implementation(project(":server-web"))
 }

@@ -90,6 +90,7 @@ class RoomHostApplicationBackend<R : ApplicationHostedRoom>(
         val room = when (host.state) {
             HostState.CLOSED, HostState.STOPPED -> null
             HostState.OPEN -> host.room?.roomSnapshot()
+            HostState.CLOSING -> host.room?.roomSnapshot()?.let { RoomSnapshot(it.context, RoomState.CLOSING, it.players) }
             // 未确认释放是显式状态，不能伪装成“没有房间”。
             HostState.CLEANUP_FAILED -> host.room?.roomSnapshot()?.let {
                 RoomSnapshot(it.context, RoomState.CLEANUP_FAILED, it.players)
@@ -142,6 +143,7 @@ class RoomHostApplicationBackend<R : ApplicationHostedRoom>(
 
     private fun closeRoom(): BackendExecution {
         val result = host.close()
+        if (host.state == HostState.CLOSING) return closePoll(false)
         if (result is OperationResult.Rejected) {
             // RoomHost 只有确认释放才返回成功，因此失败即清理未完成。
             problem = ApplicationProblem(ApplicationProblemKind.ROOM_CLEANUP, CLEANUP_UNCONFIRMED)
@@ -153,6 +155,7 @@ class RoomHostApplicationBackend<R : ApplicationHostedRoom>(
 
     private fun restartRoom(): BackendExecution {
         val result = host.restart()
+        if (host.state == HostState.CLOSING) return closePoll(true)
         if (result is OperationResult.Rejected) {
             problem = if (host.state == HostState.CLEANUP_FAILED) {
                 ApplicationProblem(ApplicationProblemKind.ROOM_CLEANUP, CLEANUP_UNCONFIRMED)
@@ -166,6 +169,19 @@ class RoomHostApplicationBackend<R : ApplicationHostedRoom>(
         problem = null
         return completed("房间已重建并开放")
     }
+
+    private fun closePoll(restart: Boolean): BackendExecution = BackendExecution.Pending(PendingApplicationOperation {
+        requireOwnerThread()
+        host.pollClose()
+        when (host.state) {
+            HostState.CLOSING -> null
+            HostState.CLOSED -> if (!restart) BackendResult(OperationState.COMPLETED, detail = "房间已关闭并确认释放")
+                else BackendResult(OperationState.FAILED, OperationFailure.EXECUTION_FAILED, "旧房已关闭，新房未开放")
+            HostState.OPEN -> if (restart) BackendResult(OperationState.COMPLETED, detail = "房间已重建并开放")
+                else BackendResult(OperationState.UNKNOWN, OperationFailure.OUTCOME_UNKNOWN, "关闭上下文已改变")
+            else -> BackendResult(OperationState.UNKNOWN, OperationFailure.OUTCOME_UNKNOWN, "清理结果未确认；保留旧资源，禁止自动重发")
+        }
+    })
 
     private fun returnToLobby(action: ServerAction.ReturnToLobby): BackendExecution {
         val room = host.room

@@ -22,11 +22,14 @@ class PluginHost(
      * 共享目录已按生命周期与禁用集合过滤，本宿主只加载 room 项。
      */
     private val catalog: PluginCatalog? = null,
+    private val requiredPlugins: Set<String> = emptySet(),
+    private val nativeServices: tserver.runtime.io.PluginNativeServices? = null,
     private val returnAnnouncementsChanged: (Boolean) -> Unit = {},
 ) : AutoCloseable {
     private val logger = Logger.getLogger(PluginHost::class.java.name)
     private val loaded = mutableListOf<Lease>()
     private var started = false
+    private var diagnostics: PluginDiagnostics? = null
     private val timing = tserver.runtime.CallbackTiming(logger)
     private val announcements = tserver.runtime.notification.ReturnAnnouncementRegistry(returnAnnouncementsChanged)
 
@@ -39,12 +42,15 @@ class PluginHost(
         started = true
         Files.createDirectories(directory)
         val shared = catalog ?: PluginCatalog.scan(directory, disabled)
+        diagnostics = shared.diagnostics
         shared.forLifecycle(PluginLifecycle.ROOM).forEach { descriptor ->
             when {
                 descriptor.id in disabled -> logger.info("插件已禁用：${descriptor.id}")
+                nativeServices?.ready(descriptor) == false -> Unit
                 else -> enable(descriptor)
             }
         }
+        shared.diagnostics.requireEnabled(requiredPlugins, enabledPluginIds())
     }
 
     private fun enable(descriptor: PluginDescriptor) {
@@ -58,11 +64,13 @@ class PluginHost(
             lease = owned
             timing.measure("plugin ${descriptor.id} onEnable") { plugin.onEnable(owned.context) }
             loaded += owned
+            diagnostics?.enabled(descriptor)
             logger.info("插件已启用：${descriptor.name} ${descriptor.version}，作者=${descriptor.author}，ID=${descriptor.id}")
         } catch (error: Throwable) {
             // 反射构造/静态初始化可能把插件错误包在包装异常里；先清理再按致命性决定是否上抛，
             // 避免致命错误时跳过关闭类加载器而泄漏 jar 句柄。清理失败不覆盖 fatal。
             val cause = pluginFailureCause(error)
+            diagnostics?.failed(descriptor, error)
             val fatal = cause.takeIf { isFatalPluginError(it) }
             try {
                 if (lease == null) {
@@ -92,6 +100,7 @@ class PluginHost(
     private inner class Lease(val descriptor: PluginDescriptor, val plugin: Plugin, val loader: URLClassLoader) : AutoCloseable {
         @Volatile var active = true
         val ownerThread = Thread.currentThread()
+        private val ioOwner = nativeServices?.owner(false, { active }, commands::pluginIoScope)
         private val registrations = PluginResourceScope()
         private val announcementRegistrations = PluginResourceScope()
         private var disableCalled = false
@@ -100,6 +109,8 @@ class PluginHost(
         val isFullyClosed: Boolean get() = fullyClosed
 
         private val baseContext: PluginContext = object : PluginContext {
+            override val io get() = ioOwner ?: tserver.api.io.PluginIo.Unsupported
+            override val storage get() = ioOwner?.let { nativeServices!!.storage(descriptor, it) } ?: tserver.api.storage.PluginStorage.Unsupported
             override val dataDirectory = directory.resolve(descriptor.id).also { Files.createDirectories(it) }
             override val logger: Logger = Logger.getLogger("tserver.plugin.${descriptor.id}")
             override val roomAutomation: PluginRoomAutomation =
@@ -166,7 +177,9 @@ class PluginHost(
         @Synchronized
         override fun close() {
             if (fullyClosed) return
+            diagnostics?.closing(descriptor)
             active = false
+            ioOwner?.close()
             var fatal: Throwable? = null
             var failure: Throwable? = null
             // 先恢复官方提示，再执行可信插件的 onDisable；失败引用保留到 close 重试。
@@ -213,10 +226,12 @@ class PluginHost(
                 }
             }
 
+            if (ioOwner?.isDrained() == false) throw tserver.runtime.io.PluginWorkDrainingException()
             if (registrations.isEmpty() && announcementRegistrations.isEmpty() && pluginServices == null) {
                 try {
                     loader.close()
                     fullyClosed = true
+                    diagnostics?.closing(descriptor, true)
                 } catch (error: Throwable) {
                     val cause = pluginFailureCause(error)
                     if (isFatalPluginError(cause)) throw combineFatal(fatal, cause)

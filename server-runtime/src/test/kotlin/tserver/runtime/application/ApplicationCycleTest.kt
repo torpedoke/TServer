@@ -14,11 +14,11 @@ class ApplicationCycleTest {
             stepRoom = { stages += "room" }, publish = { stages += "publish" },
         )
         cycle.step()
-        assertEquals(listOf("scope", "operations", "scope", "input", "controls", "scope", "room", "publish"), stages)
+        assertEquals(listOf("scope", "operations", "scope", "input", "controls", "scope", "scope", "scope", "room", "publish"), stages)
         val failure = AtomicReference<Throwable>()
         Thread { try { cycle.step() } catch (error: Throwable) { failure.set(error) } }.apply { start(); join(2000) }
         assertTrue(failure.get() is IllegalStateException)
-        assertEquals(8, stages.size)
+        assertEquals(10, stages.size)
     }
 
     @Test
@@ -32,5 +32,12 @@ class ApplicationCycleTest {
         assertThrows(IllegalStateException::class.java) { cycle.step() }
         fail = false
         cycle.step()
+    }
+
+    @Test fun `lifecycle cleanup and IO callbacks run with no open room before publication`() {
+        val stages = mutableListOf<String>()
+        ApplicationCycle({}, {}, {}, {}, { stages += "room" }, { stages += "publish" },
+            advanceRuntimeLifecycle = { stages += "cleanup" }, drainIoCallbacks = { stages += "io" }).step()
+        assertEquals(listOf("cleanup", "io", "room", "publish"), stages)
     }
 }

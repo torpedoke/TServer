@@ -57,6 +57,7 @@ class Official115Adapter internal constructor(
     commandPrefixes: List<String> = listOf(".", "/"),
     private val modsDir: Path? = null,
     private val enabledMods: Set<String> = emptySet(),
+    private val serverOnlyActions: Set<String> = emptySet(),
     private val createEngine: (Official115ClassLoader, Official115Bindings) -> Official115Engine,
 ) :
     //主机生命周期    // 观察匹配
@@ -66,8 +67,9 @@ class Official115Adapter internal constructor(
     /** @param listenPort 官方房主监听端口；TCP 与 UDP 共用，校验后才交给运行时。 */
     constructor(gameDir: Path? = null, publicInfoQueryEnabled: Boolean = false, customMapsDir: Path? = null,
         commandPrefixes: List<String> = listOf(".", "/"), listenPort: Int = 5123,
-        modsDir: Path? = null, enabledMods: Set<String> = emptySet(), allowedUnitActions: Set<String> = emptySet()) : this(
-        gameDir, customMapsDir, commandPrefixes, modsDir, enabledMods, { loader, checked ->
+        modsDir: Path? = null, enabledMods: Set<String> = emptySet(), allowedUnitActions: Set<String> = emptySet(),
+        serverOnlyActions: Set<String> = allowedUnitActions) : this(
+        gameDir, customMapsDir, commandPrefixes, modsDir, enabledMods, serverOnlyActions, { loader, checked ->
             Official115EngineRuntime(loader, checked, requireNotNull(gameDir).toAbsolutePath().normalize(),
                 publicInfoQueryEnabled, customMapsDir, listenPort,
                 Official115Mods(loader, checked, modsDir, enabledMods), allowedUnitActions)
@@ -192,7 +194,7 @@ class Official115Adapter internal constructor(
             return OperationResult.Rejected(RejectReason.INVALID_CONFIGURATION)
         }
         return try {
-            val loader = Official115ClassLoader.open(dir)
+            val loader = Official115ClassLoader.open(dir, serverOnlyActions = serverOnlyActions)
             // 先登记所有权，后续任一步失败都由 releaseResources() 清理。
             gameLoader = loader
             val checked = Official115Bindings.inspect(loader)
