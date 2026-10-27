@@ -36,8 +36,9 @@ import tserver.api.gameplay.UnitQueryResult
 import tserver.api.gameplay.UnitSpawnSubmission
 import tserver.api.gameplay.UnitView
 import tserver.plugins.extraction.shared.AccountStore
+import tserver.plugins.extraction.shared.AccountLedgerFullException
 import tserver.plugins.extraction.shared.AccountView
-import tserver.plugins.extraction.shared.AwardResult
+import tserver.plugins.extraction.shared.MatchOutcomeResult
 import tserver.plugins.extraction.shared.BindResult
 import tserver.plugins.extraction.shared.BoundPlayer
 import tserver.plugins.extraction.shared.ChargeResult
@@ -113,6 +114,7 @@ class ExtractionRoomPlugin : Plugin {
     @Volatile
     private var active = false
     private var store: AccountStore? = null
+    private var settlementJournal: SettlementJournal? = null
     private var config: ExtractionConfig? = null
     private var gameplay: PluginGameplay = PluginGameplay.Unsupported
     private var messages: PluginMessages? = null
@@ -145,6 +147,9 @@ class ExtractionRoomPlugin : Plugin {
         gameplay = context.gameplay
         logger = context.logger
         try {
+            val journal = SettlementJournal(context.dataDirectory.resolve("settlement-journal"))
+            settlementJournal = journal
+            recoverSettlements(journal, accountStore)
             // 先订阅，避免插件启用期间错过已经发生的连接事实；命令随后登记。
             subscription = context.events.subscribe(RoomEventListener(::onEvent))
             messages = context.messages
@@ -207,6 +212,7 @@ class ExtractionRoomPlugin : Plugin {
         messages = null
         gameplay = PluginGameplay.Unsupported
         store = null
+        settlementJournal = null
         config = null
     }
 
@@ -705,6 +711,12 @@ class ExtractionRoomPlugin : Plugin {
         val store = store ?: return
         val config = config
         val matchKey = matchKey(event.scope, event.number)
+        val journal = settlementJournal ?: return
+        if (journal.records().any { it.key == matchKey }) {
+            logger?.warning("搜打撤：已有本局记录，拒绝重复开局处理：$matchKey")
+            return
+        }
+        journal.put(SettlementJournal.Record(matchKey, SettlementJournal.State.OPEN, emptyList()))
         rounds.clear()
         roundMembers.clear()
         pendingReturnScope = null
@@ -741,12 +753,21 @@ class ExtractionRoomPlugin : Plugin {
                 return@forEach
             }
             roundMembers[account.username] = RoundMember(account.username, participantId, member.slot, member.name)
+            journal.put(SettlementJournal.Record(matchKey, SettlementJournal.State.OPEN, journalMembers()))
             val target = member.target
             if (account.matchSpend <= 0) {
                 rounds[account.username] = RoundDeployment(account.username, 0, "未投入")
                 return@forEach
             }
-            when (val charge = store.charge(account.username, matchKey, account.matchSpend)) {
+            val charge = try {
+                store.charge(account.username, matchKey, account.matchSpend)
+            } catch (error: AccountLedgerFullException) {
+                logger?.warning("搜打撤：账号账本已满，拒绝本局扣款：${account.username}")
+                rounds[account.username] = RoundDeployment(account.username, 0, "账本已满，需人工核对")
+                direct(target, event.scope, "搜打撤：账号账本已满，本局未扣款，请联系管理员核对。", MessageColor.RED)
+                return@forEach
+            }
+            when (charge) {
                 is ChargeResult.Insufficient -> {
                     rounds[account.username] = RoundDeployment(account.username, 0, "资金不足，按 0 投入")
                     direct(target, event.scope,
@@ -797,8 +818,12 @@ class ExtractionRoomPlugin : Plugin {
                 }
             }
             if (trigger == null) {
-                refund(store, account.username, matchKey, target, scope,
-                    "生成 ${config.deployTypeKey} 后仍未出现，本局按 0 投入")
+                // 入队成功不代表失败：单位可能在查询超时后才落地，不能退款并再次投入。
+                rounds[account.username] = RoundDeployment(account.username, coins, "部署单位生成结果未知")
+                logger?.warning("搜打撤：生成部署单位已入队但未观察到，matchKey=$matchKey，账号=${account.username}，slot=$slot；需人工核对。")
+                direct(target, scope,
+                    "搜打撤：部署单位生成结果未知，金币暂不退回，请联系管理员核对。",
+                    MessageColor.YELLOW)
                 return
             }
         }
@@ -894,14 +919,24 @@ class ExtractionRoomPlugin : Plugin {
         val key = "finished:${matchKey(event.scope, event.number)}"
         if (!settled.add(key)) return
         // 只接管本插件亲自跟踪的那一局；旧 clock 或别的 scope 不能触发自动返厅。
-        val tracked = clock?.scope == event.scope
+        val tracked = clock?.scope == event.scope && clock?.matchKey == matchKey(event.scope, event.number)
+        if (!tracked) {
+            logger?.warning("搜打撤：忽略未跟踪对局的结束事件：$key")
+            return
+        }
         clock?.settled = true
+        finalizeRound(event.scope) {
+        val results = event.winners + event.losers
+        if (roundMembers.values.any { member -> results.none { it.participantId == member.participantId } }) {
+            markSettlementReview(matchKey(event.scope, event.number), "终局结果缺少已登记参赛者")
+            room(event.scope, "搜打撤：终局参赛者不完整，本局需人工核对。", MessageColor.RED)
+            return@finalizeRound
+        }
         val mines = readMines(config)
         if (mines == null) {
+            markSettlementReview(matchKey(event.scope, event.number), "终局矿井读取失败")
             room(event.scope, "搜打撤：无法读取矿井归属，本局未发放金币。", MessageColor.RED)
-            clearRound()
-            if (tracked) scheduleReturn(event.scope)
-            return
+            return@finalizeRound
         }
         settleRound(
             scope = event.scope,
@@ -912,7 +947,7 @@ class ExtractionRoomPlugin : Plugin {
             zeroLoserMines = event.winners.isNotEmpty(),
             headline = "搜打撤结算",
         )
-        if (tracked) scheduleReturn(event.scope)
+        }
     }
 
     /** 读不到矿井就返回 null：宁可本局不发金币，也不猜归属。 */
@@ -941,15 +976,24 @@ class ExtractionRoomPlugin : Plugin {
     ) {
         val store = store ?: return
         val config = config ?: return
+        val journal = settlementJournal ?: return
+        val frozen = participants.distinctBy { it.username }.map { member ->
+            val won = member.username in winners
+            val mineCount = if (zeroLoserMines && !won) 0 else mines[member.slot] ?: 0
+            SettlementJournal.Member(member.username, member.participantId.orEmpty(), member.slot, member.name,
+                mineCount.toLong() * config.mineRewardCoins, won)
+        }
+        val record = SettlementJournal.Record(matchKey, SettlementJournal.State.PREPARED, frozen)
+        journal.put(record)
         val report = mutableListOf<String>()
         participants.distinctBy { it.username }.forEach { member ->
-            val account = store.account(member.username) ?: return@forEach
+            val account = checkNotNull(store.account(member.username)) { "结算账号不存在：${member.username}" }
             val won = member.username in winners
-            if (won) store.recordWin(account.username, matchKey)
             val mineCount = if (zeroLoserMines && !won) 0 else mines[member.slot] ?: 0
             val reward = mineCount.toLong() * config.mineRewardCoins
-            when (val result = store.award(account.username, matchKey, reward)) {
-                is AwardResult.Awarded -> {
+            when (val result = store.recordWinAndAward(account.username, matchKey, won, reward)) {
+                is MatchOutcomeResult.Applied -> {
+                    if (!result.awardRecorded) return@forEach
                     // 已登录的玩家当场入账，未登录的先攒在待结算。
                     val settledNow = if (onlineAuthenticated(account)) {
                         store.settle(account.username)
@@ -968,10 +1012,11 @@ class ExtractionRoomPlugin : Plugin {
                         append("）")
                     }
                 }
-                is AwardResult.AlreadySettled -> Unit
-                AwardResult.Missing -> Unit
+                is MatchOutcomeResult.LedgerFull -> error("结算账号账本已满：${member.username}")
+                MatchOutcomeResult.Missing -> error("结算账号不存在：${member.username}")
             }
         }
+        journal.put(record.copy(state = SettlementJournal.State.COMPLETE))
         room(
             scope,
             if (report.isEmpty()) "$headline：本局没有已绑定账号的玩家参与结算。"
@@ -1025,12 +1070,12 @@ class ExtractionRoomPlugin : Plugin {
     private fun finishByTime(clock: MatchClock, config: ExtractionConfig) {
         if (!claimSettlement(clock)) return
         val scope = clock.scope
+        finalizeRound(scope) {
         val mines = readMines(config)
         if (mines == null) {
+            markSettlementReview(clock.matchKey, "时间到时矿井读取失败")
             room(scope, "搜打撤：时间到，但无法读取矿井归属，本局未发放金币。", MessageColor.RED)
-            clearRound()
-            scheduleReturn(scope)
-            return
+            return@finalizeRound
         }
         settleRound(
             scope = scope,
@@ -1041,7 +1086,19 @@ class ExtractionRoomPlugin : Plugin {
             zeroLoserMines = false,
             headline = "搜打撤时间到（${config.matchMinutes} 分钟）",
         )
-        scheduleReturn(scope)
+        }
+    }
+
+    private inline fun finalizeRound(scope: MessageScope, action: () -> Unit) {
+        try {
+            action()
+        } catch (error: Exception) {
+            logger?.log(Level.SEVERE, "搜打撤：结算未完成；保留已写入的记录供恢复或人工核对。", error)
+            room(scope, "搜打撤：结算未完成，请联系管理员核对。", MessageColor.RED)
+        } finally {
+            clearRound()
+            scheduleReturn(scope)
+        }
     }
 
     /** 结算完成后记下待返厅；真正提交发生在后续房间观察回调（MatchFinished 同轮即可）。 */
@@ -1128,9 +1185,45 @@ class ExtractionRoomPlugin : Plugin {
         clock = null
     }
 
+    private fun journalMembers(): List<SettlementJournal.Member> = roundMembers.values.map {
+        SettlementJournal.Member(it.username, it.participantId.orEmpty(), it.slot, it.name)
+    }
+
+    private fun markSettlementReview(key: String, reason: String) {
+        settlementJournal?.put(SettlementJournal.Record(key, SettlementJournal.State.REVIEW, journalMembers(), reason))
+        logger?.warning("搜打撤：$key 需要人工核对：$reason")
+    }
+
+    /** 只重放已冻结的事实；未取得终局快照的对局不能推断奖励。 */
+    private fun recoverSettlements(journal: SettlementJournal, accountStore: AccountStore) {
+        journal.records().forEach { record ->
+            when (record.state) {
+                SettlementJournal.State.OPEN -> {
+                    journal.put(record.copy(state = SettlementJournal.State.REVIEW, reason = "插件中断，缺少终局快照"))
+                    logger?.warning("搜打撤：${record.key} 中断，缺少终局快照，需人工核对。")
+                }
+                SettlementJournal.State.PREPARED -> {
+                    try {
+                    record.members.forEach { member ->
+                        check(accountStore.recordWinAndAward(member.username, record.key, member.won, member.reward) is MatchOutcomeResult.Applied) {
+                            "待恢复结算账号不存在：${member.username}"
+                        }
+                    }
+                    journal.put(record.copy(state = SettlementJournal.State.COMPLETE))
+                    logger?.info("搜打撤：已恢复终局结算 ${record.key}；奖励保存在待结算中。")
+                    } catch (error: Exception) {
+                        logger?.log(Level.SEVERE, "搜打撤：恢复结算失败，需人工核对 ${record.key}", error)
+                        journal.put(record.copy(state = SettlementJournal.State.REVIEW, reason = "恢复结算失败，详见服务日志"))
+                    }
+                }
+                SettlementJournal.State.REVIEW -> logger?.warning("搜打撤：${record.key} 需人工核对：${record.reason}")
+                SettlementJournal.State.COMPLETE -> Unit
+            }
+        }
+    }
+
     private fun memberFor(participant: ResultParticipant): RoundMember? =
         roundMembers.values.firstOrNull { it.participantId == participant.participantId }
-            ?: roundMembers.values.firstOrNull { it.slot == participant.slot }
 
     private fun countMines(units: List<UnitView>, extractorTypes: Set<String>): Map<Int, Int> {
         val counts = LinkedHashMap<Int, Int>()

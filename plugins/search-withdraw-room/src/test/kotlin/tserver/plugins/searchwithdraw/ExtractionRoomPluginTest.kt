@@ -40,8 +40,10 @@ import tserver.api.gameplay.UnitQuery
 import tserver.api.gameplay.UnitQueryResult
 import tserver.api.gameplay.UnitRef
 import tserver.api.gameplay.UnitSnapshot
+import tserver.api.gameplay.UnitSpawnSubmission
 import tserver.api.gameplay.UnitView
 import tserver.plugins.extraction.room.ExtractionRoomPlugin
+import tserver.plugins.extraction.room.SettlementJournal
 import tserver.plugins.extraction.shared.AccountStore
 import tserver.plugins.extraction.shared.ExtractionConfig
 import tserver.plugins.extraction.shared.RegisterResult
@@ -54,6 +56,80 @@ import java.util.logging.Logger
 class ExtractionRoomPluginTest {
     @TempDir
     lateinit var directory: Path
+
+    @Test
+    fun `prepared settlement resumes after restart without repeating prior account award`() {
+        val data = data()
+        val config = ExtractionConfig.load(data, Logger.getLogger("test"))
+        val store = AccountStore(data, config)
+        requireNotNull(store.ensurePlayer("uuid-tester", "Tester"))
+        val journal = SettlementJournal(data.resolve("settlement-journal"))
+        val record = SettlementJournal.Record("match-recovery", SettlementJournal.State.PREPARED,
+            listOf(SettlementJournal.Member("tester", "participant-1", 1, "Tester", 2, true)))
+        journal.put(record)
+        store.recordWin("tester", record.key)
+        store.award("tester", record.key, 2)
+        repeat(2) {
+            val plugin = ExtractionRoomPlugin()
+            plugin.onEnable(Fixture(data).context)
+            plugin.onDisable()
+        }
+        assertEquals(2L, store.account("tester")?.pending)
+        assertEquals(1, store.account("tester")?.winsInRank)
+        assertEquals(SettlementJournal.State.COMPLETE, journal.records().single().state)
+    }
+
+    @Test
+    fun `interrupted round without terminal facts is marked for review`() {
+        val data = data()
+        val journal = SettlementJournal(data.resolve("settlement-journal"))
+        journal.put(SettlementJournal.Record("match-interrupted", SettlementJournal.State.OPEN,
+            listOf(SettlementJournal.Member("tester", "p1", 1, "Tester"))))
+        val plugin = ExtractionRoomPlugin()
+        plugin.onEnable(Fixture(data).context)
+        plugin.onDisable()
+        assertEquals(SettlementJournal.State.REVIEW, journal.records().single().state)
+    }
+
+    @Test
+    fun `missing account during recovery marks review and plugin remains enabled`() {
+        val data = data()
+        val journal = SettlementJournal(data.resolve("settlement-journal"))
+        journal.put(SettlementJournal.Record("missing-account", SettlementJournal.State.PREPARED,
+            listOf(SettlementJournal.Member("missing", "p1", 1, "Missing", 1, false))))
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        plugin.onEnable(fixture.context)
+        try {
+            assertEquals(SettlementJournal.State.REVIEW, journal.records().single().state)
+            fixture.command("spend")
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `queued helper that is not observed does not refund the charge`() {
+        val data = data()
+        val config = ExtractionConfig.load(data, Logger.getLogger("test"))
+        val store = AccountStore(data, config)
+        requireNotNull(store.ensurePlayer("uuid-tester", "Tester"))
+        store.setSpend("tester", 3)
+        val fixture = Fixture(data)
+        fixture.fakeGameplay.helperMissing = true
+        val plugin = ExtractionRoomPlugin()
+        plugin.onEnable(fixture.context)
+        try {
+            fixture.listener.onEvent(RoomEvent.MatchStarted(
+                fixture.scope, 1, listOf(member("player-1", "Tester", "uuid-tester")),
+            ))
+            assertEquals(0L, store.account("tester")?.coins)
+            assertEquals(1, fixture.fakeGameplay.spawnCalls)
+            assertTrue(fixture.fakeMessages.playerTexts.any { "生成结果未知" in it })
+        } finally {
+            plugin.onDisable()
+        }
+    }
 
     @Test
     fun `bind spend deploy and mine settlement update the shared account`() {
@@ -725,6 +801,8 @@ class ExtractionRoomPluginTest {
     private class FakeGameplay(scope: MessageScope) : PluginGameplay {
         private val context = GameplayContext(scope.sessionId, scope.generation, 0)
         val submitted = mutableListOf<Pair<Long, String>>()
+        var helperMissing = false
+        var spawnCalls = 0
 
         /** 当前地图上的单位；测试可直接改写，用来模拟战损与矿井易主。 */
         var units: List<UnitView> = listOf(
@@ -736,6 +814,7 @@ class ExtractionRoomPluginTest {
 
         override fun readUnits(query: UnitQuery): UnitQueryResult {
             if (query.typeKey == "swDeployPad") {
+                if (helperMissing) return UnitQueryResult.Available(UnitSnapshot(context, 200, emptyList()))
                 val slot = query.ownerSlot ?: 1
                 val deploy = UnitView(
                     UnitRef(context, 10L + slot),
@@ -757,6 +836,11 @@ class ExtractionRoomPluginTest {
         override fun submit(operationId: String, target: UnitRef, actionId: String): UnitActionSubmission {
             submitted += target.id to actionId
             return UnitActionSubmission.Queued(context, 300)
+        }
+
+        override fun spawnUnit(ownerSlot: Int, typeKey: String, x: Double, y: Double): UnitSpawnSubmission {
+            spawnCalls++
+            return UnitSpawnSubmission.Queued(300)
         }
     }
 
