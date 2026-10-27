@@ -1273,6 +1273,14 @@ class ExtractionRoomPlugin : Plugin {
             return rejected("读取结算记录失败：${error.message ?: error.javaClass.simpleName}")
         }
         val records = scan.records
+        val archive = try {
+            settlementJournal?.inspectArchive(MAX_SETTLEMENT_STATUS_ITEMS)
+                ?: SettlementJournal.ArchiveInspection(0, emptyList(), false)
+        } catch (error: Exception) {
+            logger?.log(Level.WARNING, "搜打撤：抽样检查结算归档失败", error)
+            return rejected("检查结算归档失败：${error.message ?: error.javaClass.simpleName}")
+        }
+        val archiveIssues = settlementJournal?.archiveIssues().orEmpty()
         val counts = SettlementJournal.State.entries.associateWith { state ->
             records.count { it.state == state }
         }
@@ -1282,6 +1290,10 @@ class ExtractionRoomPlugin : Plugin {
             append("结算记录：")
             append(SettlementJournal.State.entries.joinToString("，") { "${it.name}=${counts[it] ?: 0}" })
             append("，CORRUPT=").append(scan.corrupt.size)
+            append("，ARCHIVE_SAMPLE=").append(archive.sampled)
+                .append(if (archive.truncated) "+" else "")
+                .append("，ARCHIVE_CORRUPT=").append(archive.corrupt.size)
+                .append("，ARCHIVE_FAILED=").append(archiveIssues.size)
             if (prepared.isNotEmpty()) {
                 append("\n待恢复 PREPARED：")
                 prepared.take(MAX_SETTLEMENT_STATUS_ITEMS).forEach {
@@ -1306,6 +1318,20 @@ class ExtractionRoomPlugin : Plugin {
                 }
                 if (scan.corrupt.size > MAX_SETTLEMENT_STATUS_ITEMS) {
                     append("\n- 另有 ").append(scan.corrupt.size - MAX_SETTLEMENT_STATUS_ITEMS).append(" 条")
+                }
+            }
+            if (archive.corrupt.isNotEmpty()) {
+                append("\n归档抽样发现损坏：")
+                archive.corrupt.take(MAX_SETTLEMENT_STATUS_ITEMS).forEach {
+                    append("\n- ").append(it.file.fileName).append("：")
+                        .append(safeText(it.reason).replace('\n', ' '))
+                }
+            }
+            if (archiveIssues.isNotEmpty()) {
+                append("\n归档移动失败：")
+                archiveIssues.take(MAX_SETTLEMENT_STATUS_ITEMS).forEach {
+                    append("\n- ").append(it.file).append("：")
+                        .append(safeText(it.reason).replace('\n', ' '))
                 }
             }
         })
@@ -1346,6 +1372,13 @@ class ExtractionRoomPlugin : Plugin {
     /** 只重放已冻结的事实；未取得终局快照的对局不能推断奖励。 */
     private fun recoverSettlements(journal: SettlementJournal, accountStore: AccountStore) {
         val config = config ?: return
+        val archived = journal.archiveCompleted()
+        if (archived > 0) {
+            logger?.info("搜打撤：已归档 $archived 条 COMPLETE 终局记录。")
+        }
+        journal.archiveIssues().take(MAX_SETTLEMENT_STATUS_ITEMS).forEach {
+            logger?.warning("搜打撤：终局记录归档失败 ${it.file}：${it.reason}")
+        }
         val scan = journal.scan()
         scan.corrupt.forEach {
             logger?.warning("搜打撤：忽略损坏的终局记录 ${it.file.fileName}：${it.reason}")
