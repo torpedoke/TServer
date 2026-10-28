@@ -34,9 +34,26 @@ import tserver.api.RoomResultSource
 import tserver.api.RoomReturnFailure
 import tserver.api.RoomReturnResult
 import tserver.api.RoomStartResult
+import tserver.api.io.CallbackTarget
+import tserver.api.io.CallbackTargetResult
+import tserver.api.io.CallbackTargets
+import tserver.api.io.PluginIo
+import tserver.api.schedule.PluginScheduler
+import tserver.api.schedule.ScheduleFailure
+import tserver.api.schedule.ScheduleSubmission
+import tserver.api.schedule.ScheduledCallback
+import tserver.api.schedule.ScheduledFire
+import tserver.api.schedule.ScheduledTaskSnapshot
+import tserver.api.schedule.ScheduledTaskState
+import tserver.api.schedule.ScheduledTicket
 import tserver.api.gameplay.GameplayContext
 import tserver.api.gameplay.PluginGameplay
+import tserver.api.gameplay.PluginUnitOperations
 import tserver.api.gameplay.UnitActionSubmission
+import tserver.api.gameplay.UnitCount
+import tserver.api.gameplay.UnitCountQuery
+import tserver.api.gameplay.UnitCountResult
+import tserver.api.gameplay.UnitCountSnapshot
 import tserver.api.gameplay.UnitQuery
 import tserver.api.gameplay.UnitQueryResult
 import tserver.api.gameplay.UnitRef
@@ -600,14 +617,14 @@ class ExtractionRoomPluginTest {
                 1,
                 listOf(member("player-1", "Tester", "uuid-tester")),
             ))
-            fixture.tick()
+            fixture.fireTimer()
             assertTrue(
                 fixture.fakeMessages.roomTexts.any { "本局时长 2 分钟" in it },
                 fixture.fakeMessages.roomTexts.toString(),
             )
 
             now = TimeUnit.SECONDS.toNanos(60)
-            fixture.tick()
+            fixture.fireTimer()
             assertTrue(
                 fixture.fakeMessages.roomTexts.any { "对局剩余 1 分钟" in it },
                 fixture.fakeMessages.roomTexts.toString(),
@@ -615,17 +632,18 @@ class ExtractionRoomPluginTest {
 
             // 最后 3 秒逐秒读秒，同一秒重复回调不会重复播。
             now = TimeUnit.SECONDS.toNanos(117)
-            fixture.tick()
-            fixture.tick()
+            fixture.fireTimer()
+            fixture.fireTimer()
             now = TimeUnit.SECONDS.toNanos(118)
-            fixture.tick()
+            fixture.fireTimer()
             now = TimeUnit.SECONDS.toNanos(119)
-            fixture.tick()
+            fixture.fireTimer()
             assertEquals(1, fixture.fakeMessages.roomTexts.count { "剩余 3 秒" in it })
             assertTrue(fixture.fakeMessages.roomTexts.any { "剩余 2 秒" in it })
             assertTrue(fixture.fakeMessages.roomTexts.any { "剩余 1 秒" in it })
 
             now = TimeUnit.SECONDS.toNanos(120)
+            fixture.fireTimer()
             fixture.tick()
             assertTrue(
                 fixture.fakeMessages.roomTexts.any { "搜打撤时间到（2 分钟）" in it },
@@ -643,6 +661,89 @@ class ExtractionRoomPluginTest {
                 losers = emptyList(),
             ))
             assertEquals(2L, requireNotNull(store.account("tester")).pending)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `timer target expiry falls back to room tick for deadline settlement`() {
+        val data = directory.resolve("plugins").resolve("tserver-search-withdraw")
+        writeConfig(data, startingCoins = 10, matchMinutes = 1, warnMinutes = "", countdownSeconds = 0)
+        val config = ExtractionConfig.load(data, Logger.getLogger("test"))
+        val store = AccountStore(data, config)
+        requireNotNull(store.ensurePlayer("uuid-tester", "Tester"))
+        store.setSpend("tester", 3)
+
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        var now = 0L
+        plugin.timeSource = { now }
+        plugin.onEnable(fixture.context)
+        try {
+            fixture.listener.onEvent(RoomEvent.MatchStarted(
+                fixture.scope,
+                1,
+                listOf(member("player-1", "Tester", "uuid-tester")),
+            ))
+            fixture.fakeScheduler.expire()
+            now = TimeUnit.MINUTES.toNanos(1)
+            fixture.tick()
+
+            assertTrue(fixture.fakeMessages.roomTexts.any { "搜打撤时间到（1 分钟）" in it })
+            assertEquals(2L, store.account("tester")?.pending)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `deadline does not override match finished winner in the same room step`() {
+        val data = directory.resolve("plugins").resolve("tserver-search-withdraw")
+        writeConfig(data, startingCoins = 10, matchMinutes = 1, warnMinutes = "", countdownSeconds = 0)
+        val config = ExtractionConfig.load(data, Logger.getLogger("test"))
+        val store = AccountStore(data, config)
+        requireNotNull(store.ensurePlayer("uuid-a", "Alpha"))
+        requireNotNull(store.ensurePlayer("uuid-b", "Beta"))
+
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        var now = 0L
+        plugin.timeSource = { now }
+        plugin.onEnable(fixture.context)
+        try {
+            val context = GameplayContext(fixture.scope.sessionId, fixture.scope.generation, 0)
+            fun unit(id: Long, typeKey: String, slot: Int) =
+                UnitView(UnitRef(context, id), typeKey, slot, 1, 10.0, 10.0, 1.0, 1.0, false)
+            fixture.fakeGameplay.units = listOf(
+                unit(31, "extractorT1", 1),
+                unit(33, "extractorT1", 2),
+                unit(34, "extractorT2", 2),
+            )
+
+            fixture.listener.onEvent(RoomEvent.MatchStarted(
+                fixture.scope,
+                1,
+                listOf(
+                    member("player-1", "Alpha", "uuid-a", slot = 1, participantId = "participant-1"),
+                    member("player-2", "Beta", "uuid-b", slot = 2, participantId = "participant-2"),
+                ),
+            ))
+            now = TimeUnit.MINUTES.toNanos(1)
+            fixture.fireTimer()
+            fixture.listener.onEvent(RoomEvent.MatchFinished(
+                fixture.scope,
+                number = 1,
+                source = RoomResultSource.INFERRED_STANDARD_ELIMINATION,
+                winners = listOf(ResultParticipant("participant-2", "Beta", 2, 1)),
+                losers = listOf(ResultParticipant("participant-1", "Alpha", 1, 1)),
+            ))
+            fixture.tick()
+
+            assertEquals(2L, store.account("beta")?.pending)
+            assertEquals(1, store.account("beta")?.winsInRank)
+            assertEquals(0L, store.account("alpha")?.pending)
+            assertEquals(0, store.account("alpha")?.winsInRank)
         } finally {
             plugin.onDisable()
         }
@@ -725,8 +826,9 @@ class ExtractionRoomPluginTest {
                 listOf(member("player-1", "Tester", "uuid-tester")),
             ))
             now = TimeUnit.MINUTES.toNanos(1)
+            fixture.fireTimer()
             fixture.tick()
-            // 结算发生在本轮观察回调；返厅在下一轮回调提交，确保结算消息先入队。
+            // 截止判断在 MatchFinished 之后的房间回调执行；返厅再晚一轮提交，确保结算消息先入队。
             assertEquals(0, fixture.returnCalls)
             // 跨代次的回调不能触发旧局的返厅。
             fixture.tick(fixture.scope.copy(generation = 2))
@@ -931,6 +1033,9 @@ class ExtractionRoomPluginTest {
         private val handlers = LinkedHashMap<String, PluginCommandHandler>()
         val fakeMessages = FakeMessages()
         val fakeGameplay = FakeGameplay(scope)
+        val fakeIo = FakeIo()
+        val fakeScheduler = FakeScheduler()
+        val fakeUnitOperations = FakeUnitOperations(fakeGameplay, scope)
         var listener: RoomEventListener = RoomEventListener { }
         var automationListener: RoomAutomationListener? = null
         var returnCalls = 0
@@ -969,6 +1074,9 @@ class ExtractionRoomPluginTest {
                     return returnResults.removeFirstOrNull() ?: returnResult
                 }
             }
+            override val io: PluginIo get() = fakeIo
+            override val scheduler: PluginScheduler get() = fakeScheduler
+            override val unitOperations: PluginUnitOperations get() = fakeUnitOperations
             override val gameplay: PluginGameplay get() = fakeGameplay
         }
 
@@ -980,6 +1088,8 @@ class ExtractionRoomPluginTest {
                 AutomationSnapshot(scope, emptyList()),
             )
         }
+
+        fun fireTimer() = fakeScheduler.fire()
     }
 
     private class FakeGameplay(scope: MessageScope) : PluginGameplay {
@@ -1025,6 +1135,77 @@ class ExtractionRoomPluginTest {
         override fun spawnUnit(ownerSlot: Int, typeKey: String, x: Double, y: Double): UnitSpawnSubmission {
             spawnCalls++
             return UnitSpawnSubmission.Queued(300)
+        }
+    }
+
+    private class FakeIo : PluginIo {
+        private val matchTargets = object : CallbackTargets() {
+            private val matchTarget = issueTarget()
+            override fun application() =
+                CallbackTargetResult.Rejected(tserver.api.io.CallbackTargetFailure.UNAVAILABLE)
+            override fun currentRoom() =
+                CallbackTargetResult.Rejected(tserver.api.io.CallbackTargetFailure.UNAVAILABLE)
+            override fun currentMatch() = CallbackTargetResult.Captured(matchTarget)
+        }
+
+        override val targets: CallbackTargets get() = matchTargets
+
+        override fun submit(
+            options: tserver.api.io.IoOptions,
+            sink: tserver.api.io.CompletionSink<tserver.api.io.IoResult>,
+            work: tserver.api.io.IoWork,
+        ): tserver.api.io.IoSubmission =
+            tserver.api.io.IoSubmission.Rejected(tserver.api.io.IoFailure.UNAVAILABLE)
+    }
+
+    private class FakeScheduler : PluginScheduler {
+        private var everyCallback: ScheduledCallback? = null
+        private var state = ScheduledTaskState.FINISHED
+
+        override fun after(target: CallbackTarget, delayMillis: Long, callback: ScheduledCallback) =
+            ScheduleSubmission.Rejected(ScheduleFailure.UNSUPPORTED)
+
+        override fun every(
+            target: CallbackTarget,
+            intervalMillis: Long,
+            callback: ScheduledCallback,
+        ): ScheduleSubmission {
+            everyCallback = callback
+            state = ScheduledTaskState.SCHEDULED
+            return ScheduleSubmission.Accepted(object : ScheduledTicket {
+                override fun snapshot() = ScheduledTaskSnapshot(1, state)
+                override fun close() {
+                    state = ScheduledTaskState.CANCELLED
+                }
+            })
+        }
+
+        fun fire() {
+            if (state == ScheduledTaskState.SCHEDULED) everyCallback?.run(ScheduledFire(0, 0, 0))
+        }
+
+        fun expire() { state = ScheduledTaskState.TARGET_EXPIRED }
+    }
+
+    private class FakeUnitOperations(
+        private val gameplay: FakeGameplay,
+        private val scope: MessageScope,
+    ) : PluginUnitOperations {
+        override fun count(query: UnitCountQuery): UnitCountResult {
+            val context = GameplayContext(scope.sessionId, scope.generation, 0)
+            val counts = LinkedHashMap<Pair<Int?, String>, Long>()
+            gameplay.units.asSequence()
+                .filter { query.includeDead || !it.dead }
+                .filter { query.ownerSlots == null || it.ownerSlot in query.ownerSlots!! }
+                .filter { it.typeKey in query.typeKeys }
+                .forEach { unit ->
+                    val key = unit.ownerSlot to unit.typeKey
+                    counts[key] = (counts[key] ?: 0) + 1
+                }
+            val snapshot = UnitCountSnapshot(context, 300, counts.map { (key, count) ->
+                UnitCount(key.first, key.second, count)
+            })
+            return UnitCountResult.Available(snapshot)
         }
     }
 
