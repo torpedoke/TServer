@@ -172,6 +172,8 @@ private const val CHARGE_INSUFFICIENT = "INSUFFICIENT"
  *
  * 每次事务都在 `.lock` 上加 OS 文件锁，重新读取完整状态并以临时文件 + 原子替换提交。
  * 这样 Web 线程和房间事件线程即使来自不同类加载器，也不会互相覆盖金币。
+ * TSW6 尾部绑定记录数、原始字节长度和 SHA-256；已有文件校验失败时拒绝读写。
+ * 旧格式首次写回前保存原始字节备份；备份失败时不覆盖旧文件，不自动回滚陈旧备份。
  *
  * 幂等不再只依赖「上一局」的一个键：每个账号带一份有界持久账本，按 matchKey 记录
  * 最多 [LEDGER_MAX_ENTRIES] 个不同对局的扣款、奖励和胜场标记。扣款/退款、发奖、胜场
@@ -700,9 +702,12 @@ class AccountStore(
         FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { channel ->
             val lock = acquire(channel)
             try {
-                val accounts = readState()
-                val result = block(accounts)
-                if (write) writeState(accounts)
+                val loaded = readState()
+                val result = block(loaded.accounts)
+                if (write) {
+                    loaded.legacyBytes?.let(::backupLegacyState)
+                    writeState(loaded.accounts)
+                }
                 return result
             } finally {
                 lock.release()
@@ -727,63 +732,105 @@ class AccountStore(
         }
     }
 
-    private fun readState(): MutableMap<String, StoredAccount> {
-        if (Files.notExists(stateFile)) return LinkedHashMap()
-        val bytes = Files.readAllBytes(stateFile)
-        val text = StandardCharsets.UTF_8.newDecoder()
-            .onMalformedInput(CodingErrorAction.REPORT)
-            .onUnmappableCharacter(CodingErrorAction.REPORT)
-            .decode(ByteBuffer.wrap(bytes)).toString()
-        val lines = text.lineSequence().filter(String::isNotBlank).toList()
-        if (lines.isEmpty()) return LinkedHashMap()
-        val accounts = LinkedHashMap<String, StoredAccount>()
-        when (val header = lines.first()) {
-            STATE_HEADER -> lines.drop(1).forEach { line ->
-                val fields = line.split('\t')
-                require(fields.size == ACCOUNT_FIELD_COUNT) { "账号文件列数无效" }
-                val account = StoredAccount.restore(fields, ::decode)
-                account.importLegacyLedger()
-                require(account.username.matches(USERNAME_PATTERN)) { "账号文件含无效用户名" }
-                require(account.rankIndex in config.ranks.indices) { "账号文件含无效军衔" }
-                require(accounts.put(account.uuid, account) == null) { "账号文件含重复客户端身份" }
+    private data class LoadedState(
+        val accounts: MutableMap<String, StoredAccount>,
+        val legacyBytes: ByteArray? = null,
+    )
+
+    private fun readBounded(path: Path): ByteArray = Files.newInputStream(path).use { input ->
+        input.readNBytes(MAX_STATE_BYTES + 1).also {
+            require(it.size <= MAX_STATE_BYTES) { "账号文件超过大小上限" }
+        }
+    }
+
+    private fun decodeUtf8(bytes: ByteArray): String = StandardCharsets.UTF_8.newDecoder()
+        .onMalformedInput(CodingErrorAction.REPORT)
+        .onUnmappableCharacter(CodingErrorAction.REPORT)
+        .decode(ByteBuffer.wrap(bytes)).toString()
+
+    private fun readState(): LoadedState {
+        if (Files.notExists(stateFile)) return LoadedState(LinkedHashMap())
+        val bytes = readBounded(stateFile)
+        require(bytes.isNotEmpty()) { "账号文件为空，拒绝按新存档覆盖" }
+        val text = decodeUtf8(bytes)
+        var header = text.substringBefore('\n').removeSuffix("\r")
+        val rows: List<String>
+        if (header == STATE_HEADER) {
+            require(text.endsWith('\n') && '\r' !in text) { "账号文件换行或结束标记无效" }
+            // 除字节数外也限制对象数量；损坏文件不能靠数百万分隔符耗尽 worker 内存。
+            val lines = text.dropLast(1).split('\n', limit = MAX_STATE_ACCOUNTS + 3)
+            require(lines.size in 2..MAX_STATE_ACCOUNTS + 2) { "账号文件缺少完整性尾部或记录过多" }
+            val trailer = lines.last().split('\t', limit = 5)
+            require(trailer.size == 4 && trailer[0] == "END") { "账号文件缺少完整性尾部" }
+            rows = lines.subList(1, lines.lastIndex)
+            val payload = (lines.dropLast(1).joinToString("\n") + "\n").toByteArray(StandardCharsets.UTF_8)
+            require(trailer[1] == rows.size.toString() && trailer[2] == payload.size.toString()) {
+                "账号文件数量或字节长度不符"
             }
-            PREVIOUS_HEADER -> lines.drop(1).forEach { line ->
-                val fields = line.split('\t')
-                require(fields.size == PREVIOUS_FIELD_COUNT) { "上一版账号文件列数无效" }
-                val account = StoredAccount.restore(fields, ::decode)
-                account.importLegacyLedger()
-                require(account.username.matches(USERNAME_PATTERN)) { "账号文件含无效用户名" }
-                require(account.rankIndex in config.ranks.indices) { "账号文件含无效军衔" }
-                require(accounts.put(account.uuid, account) == null) { "账号文件含重复客户端身份" }
-            }
-            OLD_PREVIOUS_HEADER -> lines.drop(1).forEach { line ->
-                val fields = line.split('\t')
-                require(fields.size == OLD_PREVIOUS_FIELD_COUNT) { "旧账号文件列数无效" }
-                val account = StoredAccount.restore(fields, ::decode)
-                account.importLegacyLedger()
-                require(account.username.matches(USERNAME_PATTERN)) { "账号文件含无效用户名" }
-                require(account.rankIndex in config.ranks.indices) { "账号文件含无效军衔" }
-                require(accounts.put(account.uuid, account) == null) { "账号文件含重复客户端身份" }
-            }
-            OLD_HEADER -> lines.drop(1).forEach { line ->
-                val fields = line.split('\t')
-                require(fields.size == OLD_FIELD_COUNT) { "旧账号文件列数无效" }
-                val account = StoredAccount.restoreOld(fields, ::decode)
-                account.importLegacyLedger()
-                require(account.username.matches(USERNAME_PATTERN)) { "账号文件含无效用户名" }
-                require(accounts.put(account.uuid, account) == null) { "账号文件含重复客户端身份" }
-            }
-            LEGACY_HEADER -> lines.drop(1).forEach { line ->
-                val fields = line.split('\t')
-                require(fields.size == LEGACY_FIELD_COUNT) { "旧账号文件列数无效" }
-                val account = StoredAccount.restoreLegacy(fields, ::decode)
-                account.importLegacyLedger()
-                require(account.username.matches(USERNAME_PATTERN)) { "账号文件含无效用户名" }
-                require(accounts.put(account.uuid, account) == null) { "账号文件含重复用户名" }
-            }
+            val metadata = trailer.take(3).joinToString("\t")
+            require(trailer[3] == stateDigest(payload, metadata)) { "账号文件摘要不符" }
+        } else {
+            // 旧文件没有摘要，不能证明是否丢失整行；禁止把只有头部的文件当作合法空库。
+            val normalized = text.replace("\r\n", "\n")
+            require('\r' !in normalized) { "旧账号文件换行无效" }
+            // 保留旧读入器忽略空白行的兼容行为，但不得由此绕过 TSW6 的原始字节校验。
+            val lines = normalized.lineSequence().filter(String::isNotBlank)
+                .take(MAX_STATE_ACCOUNTS + 2).toList()
+            require(lines.size in 2..MAX_STATE_ACCOUNTS + 1) { "旧账号文件缺少账号记录或记录过多" }
+            header = lines.first()
+            require(header != STATE_HEADER) { "TSW6 头部位置或换行无效" }
+            rows = lines.drop(1)
+        }
+        require(rows.size <= MAX_STATE_ACCOUNTS && rows.none(String::isBlank)) { "账号文件记录数或空行无效" }
+        val fieldCount = when (header) {
+            STATE_HEADER, LEDGER_HEADER -> ACCOUNT_FIELD_COUNT
+            PREVIOUS_HEADER -> PREVIOUS_FIELD_COUNT
+            OLD_PREVIOUS_HEADER -> OLD_PREVIOUS_FIELD_COUNT
+            OLD_HEADER -> OLD_FIELD_COUNT
+            LEGACY_HEADER -> LEGACY_FIELD_COUNT
             else -> error("账号文件版本不受支持：$header")
         }
-        return accounts
+        val accounts = LinkedHashMap<String, StoredAccount>()
+        val usernames = HashSet<String>()
+        rows.forEach { line ->
+            val fields = line.split('\t', limit = fieldCount + 1)
+            require(fields.size == fieldCount) { "账号文件列数无效" }
+            val account = when (header) {
+                OLD_HEADER -> StoredAccount.restoreOld(fields, ::decode)
+                LEGACY_HEADER -> StoredAccount.restoreLegacy(fields, ::decode)
+                else -> StoredAccount.restore(fields, ::decode)
+            }
+            require(normalizeUuid(account.uuid) == account.uuid) { "账号文件含无效客户端身份" }
+            require(account.username.matches(USERNAME_PATTERN)) { "账号文件含无效用户名" }
+            require(account.rankIndex in config.ranks.indices) { "账号文件含无效军衔" }
+            require(account.coins in 0..ExtractionConfig.MAX_COINS && account.pending >= 0) { "账号文件含无效资金" }
+            require(account.winsInRank in 0..MAX_WINS_IN_RANK) { "账号文件含无效胜场" }
+            require(account.matchSpend in 0..ExtractionConfig.HARD_MAX_SPEND &&
+                account.lastChargeAmount in 0..ExtractionConfig.HARD_MAX_SPEND) { "账号文件含无效投入" }
+            require(usernames.add(account.username)) { "账号文件含重复用户名" }
+            require(accounts.put(account.uuid, account) == null) { "账号文件含重复客户端身份" }
+            account.importLegacyLedger()
+        }
+        return LoadedState(accounts, bytes.takeUnless { header == STATE_HEADER })
+    }
+
+    private fun stateDigest(payload: ByteArray, metadata: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        digest.update(payload)
+        return digest.digest(metadata.toByteArray(StandardCharsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    }
+
+    /** 升级前在同一文件锁内保存原始字节，失败时不得替换旧存档。备份不自动回滚。 */
+    private fun backupLegacyState(bytes: ByteArray) {
+        val backups = directory.resolve("backups")
+        Files.createDirectories(backups)
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        val backup = backups.resolve("accounts-pre-tsw6-$digest.state")
+        if (Files.exists(backup)) {
+            require(readBounded(backup).contentEquals(bytes)) { "账号升级备份内容不符" }
+        } else {
+            writeAtomically(backup, bytes)
+        }
     }
 
     private fun writeState(accounts: Map<String, StoredAccount>) {
@@ -801,13 +848,22 @@ class AccountStore(
         header: String,
         serialize: (StoredAccount) -> List<String>,
     ) {
-        val text = buildString {
+        val payload = buildString {
             append(header).append('\n')
             accounts.values.sortedBy { it.username }.forEach { account ->
                 append(serialize(account).joinToString("\t")).append('\n')
                 if (length > MAX_STATE_BYTES) error("账号文件超过大小上限")
             }
-        }
+        }.toByteArray(StandardCharsets.UTF_8)
+        val bytes = if (header == STATE_HEADER) {
+            val metadata = "END\t${accounts.size}\t${payload.size}"
+            payload + "$metadata\t${stateDigest(payload, metadata)}\n".toByteArray(StandardCharsets.UTF_8)
+        } else payload
+        require(bytes.size <= MAX_STATE_BYTES) { "账号文件超过大小上限" }
+        writeAtomically(destination, bytes)
+    }
+
+    private fun writeAtomically(destination: Path, bytes: ByteArray) {
         val temporary = destination.parent.resolve(".${destination.fileName}.tmp-${UUID.randomUUID()}")
         try {
             FileChannel.open(
@@ -815,8 +871,7 @@ class AccountStore(
                 StandardOpenOption.CREATE_NEW,
                 StandardOpenOption.WRITE,
             ).use { channel ->
-                val bytes = text.toByteArray(StandardCharsets.UTF_8)
-                var buffer = ByteBuffer.wrap(bytes)
+                val buffer = ByteBuffer.wrap(bytes)
                 while (buffer.hasRemaining()) channel.write(buffer)
                 channel.force(true)
             }
@@ -845,7 +900,7 @@ class AccountStore(
     private fun encode(value: String?): String =
         value?.let { encoder.encodeToString(it.toByteArray(StandardCharsets.UTF_8)) } ?: ""
 
-    private fun decode(value: String): String = String(decoder.decode(value), StandardCharsets.UTF_8)
+    private fun decode(value: String): String = decodeUtf8(decoder.decode(value))
 
     private fun uniqueSlug(accounts: Map<String, StoredAccount>, displayName: String, uuid: String): String {
         val taken = accounts.values.map(StoredAccount::username).toHashSet()
@@ -881,7 +936,8 @@ class AccountStore(
     }
 
     private companion object {
-        const val STATE_HEADER = "TSW5"
+        const val STATE_HEADER = "TSW6"
+        const val LEDGER_HEADER = "TSW5"
         /** TSW4：22 列，没有持久账本；读入时把单键字段迁移进账本。 */
         const val PREVIOUS_HEADER = "TSW4"
         const val PREVIOUS_FIELD_COUNT = 22
@@ -893,6 +949,7 @@ class AccountStore(
         const val OLD_FIELD_COUNT = 19
         const val LEGACY_FIELD_COUNT = 15
         const val MAX_STATE_BYTES = 16 * 1024 * 1024
+        const val MAX_STATE_ACCOUNTS = 50_000
         const val SALT_BYTES = 16
         const val HASH_BITS = 256
         const val BIND_CODE_LENGTH = 10
@@ -1001,7 +1058,12 @@ private class MatchLedger(
         fun parse(serialized: String): MatchLedger {
             val ledger = MatchLedger()
             if (serialized.isEmpty()) return ledger
-            serialized.split(',').forEach { row ->
+            require(serialized.length <= LEDGER_MAX_ENTRIES * (LEDGER_RECORD_LENGTH + 1) - 1) {
+                "账号账本长度超过上限"
+            }
+            val rows = serialized.split(',', limit = LEDGER_MAX_ENTRIES + 1)
+            require(rows.size <= LEDGER_MAX_ENTRIES) { "账号账本条目过多" }
+            rows.forEach { row ->
                 require(row.length == LEDGER_RECORD_LENGTH) { "账号账本行长度无效" }
                 val keyHash = row.substring(0, KEY_HASH_LENGTH)
                 require(keyHash.all(::isBase64Url)) { "账号账本键摘要无效" }

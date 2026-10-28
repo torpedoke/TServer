@@ -698,6 +698,166 @@ class ExtractionRoomPluginTest {
     }
 
     @Test
+    fun `resync recaptures the timer target without extending the original deadline`() {
+        val data = directory.resolve("plugins").resolve("tserver-search-withdraw")
+        writeConfig(data, startingCoins = 10, matchMinutes = 1, warnMinutes = "", countdownSeconds = 0)
+        val store = AccountStore(data, ExtractionConfig.load(data, Logger.getLogger("test")))
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        var now = 0L
+        plugin.timeSource = { now }
+        plugin.onEnable(fixture.context)
+        try {
+            fixture.listener.onEvent(RoomEvent.MatchStarted(
+                fixture.scope, 1, listOf(member("player-1", "Tester", "uuid-tester")),
+            ))
+            val oldTarget = fixture.fakeScheduler.targets.single()
+            now = TimeUnit.SECONDS.toNanos(30)
+            fixture.fakeIo.resync()
+            fixture.fakeScheduler.expire()
+            fixture.tick()
+            assertEquals(2, fixture.fakeScheduler.targets.size)
+            assertTrue(oldTarget !== fixture.fakeScheduler.targets.last())
+            repeat(3) { fixture.tick() }
+            assertEquals(2, fixture.fakeScheduler.targets.size, "do not create multiple live periodic tickets")
+            now = TimeUnit.MINUTES.toNanos(1)
+            fixture.fireTimer()
+            fixture.tick()
+            assertEquals(2L, store.account("tester")?.pending, "deadline remains relative to the original start")
+            assertEquals(0, fixture.fakeScheduler.activeTickets)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `failed timer recapture backs off while room ticks retain deadline and disable cancels callbacks`() {
+        val data = directory.resolve("plugins").resolve("tserver-search-withdraw")
+        writeConfig(data, startingCoins = 10, matchMinutes = 1, warnMinutes = "", countdownSeconds = 3)
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        val timerWarnings = mutableListOf<String>()
+        val logHandler = object : java.util.logging.Handler() {
+            override fun publish(record: java.util.logging.LogRecord) {
+                if ("计时任务创建被拒绝" in record.message) timerWarnings.add(record.message)
+            }
+            override fun flush() = Unit
+            override fun close() = Unit
+        }
+        fixture.context.logger.addHandler(logHandler)
+        var now = 0L
+        plugin.timeSource = { now }
+        plugin.onEnable(fixture.context)
+        try {
+            fixture.listener.onEvent(RoomEvent.MatchStarted(
+                fixture.scope, 1, listOf(member("player-1", "Tester", "uuid-tester")),
+            ))
+            now = TimeUnit.SECONDS.toNanos(30)
+            fixture.fakeIo.resync()
+            fixture.fakeScheduler.expire()
+            fixture.fakeScheduler.reject = true
+            fixture.tick()
+            repeat(10) { fixture.tick() }
+            assertEquals(2, fixture.fakeScheduler.attempts, "failed registration must not spin every room tick")
+            for (seconds in listOf(32L, 36L)) {
+                now = TimeUnit.SECONDS.toNanos(seconds)
+                fixture.tick()
+            }
+            assertEquals(4, fixture.fakeScheduler.attempts)
+            assertEquals(1, timerWarnings.size, "persistent failure should log once while recovery keeps retrying")
+            now = TimeUnit.SECONDS.toNanos(57)
+            fixture.fakeScheduler.reject = false
+            fixture.tick()
+            assertEquals(1, fixture.fakeScheduler.activeTickets)
+            now = TimeUnit.SECONDS.toNanos(58)
+            fixture.fakeScheduler.expire()
+            fixture.fakeScheduler.reject = true
+            fixture.tick()
+            assertEquals(2, timerWarnings.size, "a new failure after recovery should be reported again")
+            plugin.onDisable()
+            val before = fixture.fakeMessages.roomTexts.toList()
+            now = TimeUnit.MINUTES.toNanos(1)
+            fixture.fireTimer()
+            assertEquals(before, fixture.fakeMessages.roomTexts)
+            assertEquals(0, fixture.fakeScheduler.activeTickets)
+        } finally {
+            plugin.onDisable()
+            fixture.context.logger.removeHandler(logHandler)
+        }
+    }
+
+    @Test
+    fun `untracked finish cannot reserve the key of a later tracked match`() {
+        val data = data()
+        val store = AccountStore(data, ExtractionConfig.load(data, Logger.getLogger("test")))
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        plugin.onEnable(fixture.context)
+        val finished = RoomEvent.MatchFinished(
+            fixture.scope, 1, RoomResultSource.INFERRED_STANDARD_ELIMINATION,
+            listOf(ResultParticipant("participant-1", "Tester", 1, 1)), emptyList(),
+        )
+        try {
+            fixture.listener.onEvent(finished)
+            fixture.listener.onEvent(RoomEvent.MatchStarted(
+                fixture.scope, 1, listOf(member("player-1", "Tester", "uuid-tester")),
+            ))
+            fixture.listener.onEvent(finished)
+            fixture.listener.onEvent(finished)
+            assertEquals(2L, store.account("tester")?.pending)
+            assertEquals(1, store.account("tester")?.winsInRank)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `victory first observed in the next step cannot replace a completed time limit`() {
+        val data = directory.resolve("plugins").resolve("tserver-search-withdraw")
+        writeConfig(data, startingCoins = 10, matchMinutes = 1, warnMinutes = "", countdownSeconds = 0)
+        val store = AccountStore(data, ExtractionConfig.load(data, Logger.getLogger("test")))
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        var now = 0L
+        plugin.timeSource = { now }
+        plugin.onEnable(fixture.context)
+        try {
+            val context = GameplayContext(fixture.scope.sessionId, fixture.scope.generation, 0)
+            fixture.fakeGameplay.units = listOf(
+                UnitView(UnitRef(context, 31), "extractorT1", 1, 1, 10.0, 10.0, 1.0, 1.0, false),
+                UnitView(UnitRef(context, 32), "extractorT1", 2, 2, 10.0, 10.0, 1.0, 1.0, false),
+            )
+            fixture.listener.onEvent(RoomEvent.MatchStarted(
+                fixture.scope, 1, listOf(
+                    member("player-1", "Alpha", "uuid-a", slot = 1, participantId = "participant-1"),
+                    member("player-2", "Beta", "uuid-b", slot = 2, participantId = "participant-2"),
+                ),
+            ))
+            now = TimeUnit.MINUTES.toNanos(1)
+            fixture.fireTimer()
+            fixture.tick()
+            val lateVictory = RoomEvent.MatchFinished(
+                fixture.scope, 1, RoomResultSource.INFERRED_STANDARD_ELIMINATION,
+                listOf(ResultParticipant("participant-2", "Beta", 2, 2)),
+                listOf(ResultParticipant("participant-1", "Alpha", 1, 1)),
+            )
+            fixture.listener.onEvent(lateVictory)
+            fixture.tick()
+            fixture.listener.onEvent(lateVictory)
+            fixture.fireTimer()
+            fixture.tick()
+            for (name in listOf("alpha", "beta")) {
+                assertEquals(1L, store.account(name)?.pending)
+                assertEquals(0, store.account(name)?.winsInRank)
+            }
+            assertEquals(1, fixture.fakeMessages.roomTexts.count { "搜打撤时间到（1 分钟）" in it })
+            assertEquals(1, fixture.returnCalls)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
     fun `deadline does not override match finished winner in the same room step`() {
         val data = directory.resolve("plugins").resolve("tserver-search-withdraw")
         writeConfig(data, startingCoins = 10, matchMinutes = 1, warnMinutes = "", countdownSeconds = 0)
@@ -1140,7 +1300,8 @@ class ExtractionRoomPluginTest {
 
     private class FakeIo : PluginIo {
         private val matchTargets = object : CallbackTargets() {
-            private val matchTarget = issueTarget()
+            private var matchTarget = issueTarget()
+            fun resync() { matchTarget = issueTarget() }
             override fun application() =
                 CallbackTargetResult.Rejected(tserver.api.io.CallbackTargetFailure.UNAVAILABLE)
             override fun currentRoom() =
@@ -1149,6 +1310,7 @@ class ExtractionRoomPluginTest {
         }
 
         override val targets: CallbackTargets get() = matchTargets
+        fun resync() = matchTargets.resync()
 
         override fun submit(
             options: tserver.api.io.IoOptions,
@@ -1159,32 +1321,31 @@ class ExtractionRoomPluginTest {
     }
 
     private class FakeScheduler : PluginScheduler {
-        private var everyCallback: ScheduledCallback? = null
-        private var state = ScheduledTaskState.FINISHED
+        private class Task(val id: Long, val callback: ScheduledCallback) : ScheduledTicket {
+            var state = ScheduledTaskState.SCHEDULED
+            override fun snapshot() = ScheduledTaskSnapshot(id, state)
+            override fun close() { state = ScheduledTaskState.CANCELLED }
+        }
+        private val tasks = mutableListOf<Task>()
+        val targets = mutableListOf<CallbackTarget>()
+        var attempts = 0
+        var reject = false
+        val activeTickets get() = tasks.count { it.state == ScheduledTaskState.SCHEDULED }
 
         override fun after(target: CallbackTarget, delayMillis: Long, callback: ScheduledCallback) =
             ScheduleSubmission.Rejected(ScheduleFailure.UNSUPPORTED)
 
-        override fun every(
-            target: CallbackTarget,
-            intervalMillis: Long,
-            callback: ScheduledCallback,
-        ): ScheduleSubmission {
-            everyCallback = callback
-            state = ScheduledTaskState.SCHEDULED
-            return ScheduleSubmission.Accepted(object : ScheduledTicket {
-                override fun snapshot() = ScheduledTaskSnapshot(1, state)
-                override fun close() {
-                    state = ScheduledTaskState.CANCELLED
-                }
-            })
+        override fun every(target: CallbackTarget, intervalMillis: Long, callback: ScheduledCallback): ScheduleSubmission {
+            attempts++
+            if (reject) return ScheduleSubmission.Rejected(ScheduleFailure.QUEUE_FULL)
+            targets += target
+            return ScheduleSubmission.Accepted(Task(attempts.toLong(), callback).also { tasks += it })
         }
 
         fun fire() {
-            if (state == ScheduledTaskState.SCHEDULED) everyCallback?.run(ScheduledFire(0, 0, 0))
+            tasks.filter { it.state == ScheduledTaskState.SCHEDULED }.forEach { it.callback.run(ScheduledFire(0, 0, 0)) }
         }
-
-        fun expire() { state = ScheduledTaskState.TARGET_EXPIRED }
+        fun expire() { tasks.last().state = ScheduledTaskState.TARGET_EXPIRED }
     }
 
     private class FakeUnitOperations(

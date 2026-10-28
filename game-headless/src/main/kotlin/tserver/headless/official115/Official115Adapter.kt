@@ -646,6 +646,8 @@ class Official115Adapter internal constructor(
         if (!ready || destroyed || returning || runtime == null) {
             return tserver.game.UnitCountResult.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
         }
+        // context 回调在真实采样任务内同步更新 volatile epoch，早于 Future.get 返回；
+        // 会话的后置校验不能改成比较调用前的 report，也不能为了 resync 放行过期结果。
         return try { runtime.countUnits(query, ::gameplayContext) } catch (error: Exception) {
             handleUnitFailure(error)
             tserver.game.UnitCountResult.Rejected(tserver.game.UnitGameplayFailure.ENGINE_FAILURE)

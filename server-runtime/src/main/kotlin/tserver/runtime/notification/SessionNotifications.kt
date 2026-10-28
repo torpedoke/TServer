@@ -105,6 +105,12 @@ class SessionNotifications(
         null
     }
 
+    /** 同轮通知已确认的消息实例；仅给宿主编排复用，不额外读取连接，也不对插件借出目标。 */
+    internal fun observedMessageScope(): MessageScope? {
+        check(Thread.currentThread() === ownerThread)
+        return currentScope.takeUnless { closed.get() }
+    }
+
     /**
      * 发布本轮新增事实。[matchEvents] 只消费当前会话与代次的 [MatchEvent.Finished]，
      * 相同事实不会在后续轮次或后续对局重播。[lifecycle] 默认取当前结束操作状态。

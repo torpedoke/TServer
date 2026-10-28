@@ -219,6 +219,124 @@ class PluginRoomAutomationAdapterTest {
     }
 
     @Test
+    fun `known match keeps fresh callbacks and return capability while messages are unavailable`() {
+        for (throws in listOf(false, true)) {
+            val game = game().apply { phase = EnginePhase.IN_MATCH; deferReturn = true }
+            var unavailable = false
+            val room = object : tserver.game.RoomControl by game {
+                override fun messageSnapshot(): tserver.game.MessageRoomSnapshot? {
+                    if (!unavailable) return game.messageSnapshot()
+                    if (throws) error("message sample failed")
+                    return null
+                }
+            }
+            val adapter = PluginRoomAutomationAdapter(GameSession(game.ports().copy(room = room))) { true }
+            val samples = mutableListOf<AutomationSnapshot>()
+            var result: RoomReturnResult? = null
+            adapter.subscribe {
+                samples += it
+                if (unavailable) result = adapter.requestReturnToLobby(it, 2)
+            }
+            adapter.observe(game.snapshot())
+            unavailable = true
+            game.players = game.players.map { it.copy(connected = false) }
+            repeat(3) { assertDoesNotThrow { adapter.observe(game.snapshot()) } }
+            assertEquals(4, samples.size)
+            assertEquals(samples.first().scope, samples.last().scope)
+            assertFalse(samples.last().players.single().connected, "must not reuse the cached roster")
+            assertEquals(RoomReturnResult.ACCEPTED, result)
+            assertEquals(1, game.returnCalls)
+            assertEquals(RoomReturnResult.STALE, adapter.requestReturnToLobby(samples.last()))
+        }
+    }
+
+    @Test
+    fun `missing messages cannot grant a first scope or reuse a lobby or different match scope`() {
+        val game = game()
+        var unavailable = true
+        val room = object : tserver.game.RoomControl by game {
+            override fun messageSnapshot() = if (unavailable) null else game.messageSnapshot()
+        }
+        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports().copy(room = room))) { true }
+        var callbacks = 0
+        adapter.subscribe { callbacks++ }
+        adapter.observe(game.snapshot())
+        assertEquals(0, callbacks)
+        unavailable = false
+        adapter.observe(game.snapshot())
+        assertEquals(1, callbacks)
+        unavailable = true
+        game.phase = EnginePhase.IN_MATCH
+        adapter.observe(game.snapshot())
+        assertEquals(1, callbacks, "lobby identity must not authorize an unseen match")
+        unavailable = false
+        adapter.observe(game.snapshot())
+        assertEquals(2, callbacks)
+        unavailable = true
+        game.generation = tserver.game.MatchGeneration(2)
+        adapter.observe(game.snapshot())
+        assertEquals(2, callbacks)
+        unavailable = false
+        adapter.observe(game.snapshot())
+        assertEquals(3, callbacks)
+        unavailable = true
+        adapter.observe(game.snapshot())
+        assertEquals(4, callbacks)
+        adapter.close()
+        adapter.observe(game.snapshot())
+        assertEquals(4, callbacks)
+    }
+
+    @Test
+    fun `inconsistent message context revokes fallback until a fresh scope is established`() {
+        val game = game().apply { phase = EnginePhase.IN_MATCH }
+        var mode = 0
+        val room = object : tserver.game.RoomControl by game {
+            override fun messageSnapshot() = when (mode) {
+                1 -> game.messageSnapshot()!!.copy(generation = tserver.game.MatchGeneration(99))
+                2 -> null
+                else -> game.messageSnapshot()
+            }
+        }
+        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports().copy(room = room))) { true }
+        var callbacks = 0
+        adapter.subscribe { callbacks++ }
+        adapter.observe(game.snapshot())
+        mode = 1
+        adapter.observe(game.snapshot())
+        mode = 2
+        adapter.observe(game.snapshot())
+        assertEquals(1, callbacks)
+        mode = 0
+        adapter.observe(game.snapshot())
+        mode = 2
+        adapter.observe(game.snapshot())
+        assertEquals(3, callbacks)
+    }
+
+    @Test
+    fun `missing lobby messages never allow automatic start from cached scope`() {
+        val game = game()
+        var unavailable = false
+        val room = object : tserver.game.RoomControl by game {
+            override fun messageSnapshot() = if (unavailable) null else game.messageSnapshot()
+        }
+        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports().copy(room = room))) { true }
+        var result: RoomStartResult? = null
+        var callbacks = 0
+        adapter.subscribe {
+            callbacks++
+            unavailable = true
+            result = adapter.requestStart(it)
+        }
+        adapter.observe(game.snapshot())
+        adapter.observe(game.snapshot())
+        assertEquals(1, callbacks)
+        assertEquals(RoomStartResult.STALE, result)
+        assertEquals(0, game.startCalls)
+    }
+
+    @Test
     fun `server automation return is not blocked by controller return config`() {
         val game = game().apply { phase = EnginePhase.IN_MATCH }
         val session = GameSession(game.ports(), allowControllerReturn = false)

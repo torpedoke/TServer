@@ -38,8 +38,8 @@ class SessionCommands private constructor(
     private val automation = mutableListOf<tserver.runtime.room.PluginRoomAutomationAdapter>()
 
     /** 在通知阶段之后使用同轮快照驱动插件，所有回调仍在唯一会话线程。 */
-    fun observePlugins(snapshot: tserver.game.MatchSnapshot) {
-        automation.toList().forEach { it.observe(snapshot) }
+    fun observePlugins(snapshot: tserver.game.MatchSnapshot, confirmedScope: tserver.api.MessageScope? = null) {
+        automation.toList().forEach { it.observe(snapshot, confirmedScope) }
     }
 
     internal fun pluginRoomAutomation(active: () -> Boolean): tserver.api.PluginRoomAutomation =

@@ -33,6 +33,7 @@ import tserver.api.io.PluginIo
 import tserver.api.schedule.PluginScheduler
 import tserver.api.schedule.ScheduleSubmission
 import tserver.api.schedule.ScheduledCallback
+import tserver.api.schedule.ScheduledTaskState
 import tserver.api.schedule.ScheduledTicket
 import tserver.api.gameplay.PluginGameplay
 import tserver.api.gameplay.PluginUnitOperations
@@ -153,6 +154,8 @@ class ExtractionRoomPlugin : Plugin {
     private val roundMembers = LinkedHashMap<String, RoundMember>()
     private var clock: MatchClock? = null
     private var timerTicket: ScheduledTicket? = null
+    private var timerRetryNotBeforeNanos = 0L
+    private var timerRetryAttempts = 0
     private val settled = LinkedHashSet<String>()
     private val loginAttempts = LinkedHashMap<String, Attempts>()
     private val authenticated = LinkedHashSet<String>()
@@ -1005,14 +1008,14 @@ class ExtractionRoomPlugin : Plugin {
     private fun matchFinished(event: RoomEvent.MatchFinished) {
         val config = config ?: return
         val key = "finished:${matchKey(event.scope, event.number)}"
-        if (!settled.add(key)) return
-        // 只接管本插件亲自跟踪的那一局；旧 clock 或别的 scope 不能触发自动返厅。
-        val tracked = clock?.scope == event.scope && clock?.matchKey == matchKey(event.scope, event.number)
-        if (!tracked) {
+        if (key in settled) return
+        // 先验证本插件确实跟踪这一局，再占用幂等键；拒绝的事件不能污染后续有效结算。
+        val current = clock
+        if (current == null || current.scope != event.scope || current.matchKey != matchKey(event.scope, event.number)) {
             logger?.warning("搜打撤：忽略未跟踪对局的结束事件：$key")
             return
         }
-        clock?.settled = true
+        if (!claimSettlement(current)) return
         finalizeRound(event.scope) {
         val results = event.winners + event.losers
         if (roundMembers.values.any { member -> results.none { it.participantId == member.participantId } }) {
@@ -1174,7 +1177,7 @@ class ExtractionRoomPlugin : Plugin {
         }
     }
 
-    /** 房间观察回调只负责返厅和结算重试；计时由原生调度器独立驱动。 */
+    /** 宿主已处理本轮胜负事件；这里裁决截止并推进返厅/结算重试。迟到胜负不能覆盖已结算的时间到。 */
     private fun onRoomTick(snapshot: AutomationSnapshot) {
         if (!active) return
         maybeRequestReturn(snapshot)
@@ -1184,31 +1187,47 @@ class ExtractionRoomPlugin : Plugin {
         val config = config ?: return
         // 调度器只负责更准时的播报；截止判断仍在 MatchFinished 之后的房间回调执行。
         onMatchTimer()
-        if (!clock.settled) {
-            val remainingMillis = remainingMillis(clock, timeSource())
-            if (clock.durationMillis > 0 && remainingMillis <= 0) finishByTime(clock, config)
+        if (!clock.settled && clock.durationMillis > 0) {
+            val now = timeSource()
+            if (remainingMillis(clock, now) <= 0) {
+                finishByTime(clock, config)
+            } else if (timerTicket?.snapshot()?.state !in setOf(ScheduledTaskState.SCHEDULED, ScheduledTaskState.RUNNING) &&
+                now >= timerRetryNotBeforeNanos) {
+                // quick resync 撤销 epoch 目标，但不是新对局；只换票据，不重置 startedAt。
+                startTimer(clock)
+            }
         }
     }
 
-    /** 用原生调度器做对局时钟：只驱动计时、播报、读秒与时间到，不采样单位存活。 */
+    /** 原生调度器只驱动播报与读秒；截止在事件之后的房间回调裁决，不采样单位存活。 */
     private fun startTimer(clock: MatchClock) {
-        if (clock.durationMillis <= 0) return
+        if (clock.durationMillis <= 0 || clock.settled || this.clock !== clock) return
+        timerTicket?.close()
+        timerTicket = null
+        timerRetryAttempts = (timerRetryAttempts + 1).coerceAtMost(6)
+        timerRetryNotBeforeNanos = timeSource() + TIMER_RETRY_DELAY_NANOS * timerRetryAttempts
         val target = when (val captured = io.targets.currentMatch()) {
             is CallbackTargetResult.Captured -> captured.target
             is CallbackTargetResult.Rejected -> {
-                logger?.warning("搜打撤：宿主未提供对局调度目标，计时回退到房间循环")
+                if (timerRetryAttempts == 1) {
+                    logger?.warning("搜打撤：宿主未提供对局调度目标，计时回退到房间循环并退避重试")
+                }
                 return
             }
         }
-        timerTicket?.close()
         timerTicket = when (val submission = scheduler.every(
             target,
             TIMER_TICK_MILLIS,
             ScheduledCallback { onMatchTimer() },
         )) {
-            is ScheduleSubmission.Accepted -> submission.ticket
+            is ScheduleSubmission.Accepted -> submission.ticket.also {
+                timerRetryAttempts = 0
+                timerRetryNotBeforeNanos = 0L
+            }
             is ScheduleSubmission.Rejected -> {
-                logger?.warning("搜打撤：计时任务创建被拒绝（${submission.reason}），计时回退到房间循环")
+                if (timerRetryAttempts == 1) {
+                    logger?.warning("搜打撤：计时任务创建被拒绝（${submission.reason}），计时回退到房间循环并退避重试")
+                }
                 null
             }
         }
@@ -1445,7 +1464,7 @@ class ExtractionRoomPlugin : Plugin {
         }
     }
 
-    /** 一局只结算一次：时间到与 MatchFinished 共用这把键。 */
+    /** 两条路径在宿主线程串行裁决；时间到已占键时，下一轮的胜负不追溯覆盖原结果。 */
     private fun claimSettlement(clock: MatchClock): Boolean {
         if (clock.settled) return false
         clock.settled = true
@@ -1455,6 +1474,8 @@ class ExtractionRoomPlugin : Plugin {
     private fun clearRound() {
         timerTicket?.close()
         timerTicket = null
+        timerRetryAttempts = 0
+        timerRetryNotBeforeNanos = 0L
         roundMembers.clear()
         rounds.clear()
         clock = null
@@ -1792,6 +1813,7 @@ class ExtractionRoomPlugin : Plugin {
 
         /** 对局计时回调间隔；读秒以秒为单位，1 秒足够。 */
         const val TIMER_TICK_MILLIS = 1_000L
+        const val TIMER_RETRY_DELAY_NANOS = 2_000_000_000L
 
         /** PREPARED 首次落盘失败后的基础重试间隔；连续失败线性退避。 */
         val SETTLEMENT_RETRY_DELAY_NANOS = TimeUnit.SECONDS.toNanos(2)

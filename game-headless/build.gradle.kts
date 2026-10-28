@@ -6,6 +6,8 @@ dependencies {
     api(project(":game-contract"))
     implementation(libs.asm)
     implementation(libs.asm.tree)
+    // 验证官方适配器与会话后置校验的组合；生产依赖仍只指向 game-contract。
+    testImplementation(project(":server-runtime"))
 }
 
 // @TempDir 默认落在用户 %TEMP%（Windows 上常被安全软件占用），清理时会 AccessDenied。

@@ -74,6 +74,51 @@ class Official115AdapterTest {
     }
 
     @Test
+    fun `session accepts new count epoch before asynchronous report observation runs`(@TempDir dir: Path) {
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val engine = KickEngine().apply { countExecutor = executor }
+        val adapter = kickAdapter(dir, engine)
+        try {
+            assertEquals(OperationResult.Accepted, adapter.startMatch())
+            val session = tserver.runtime.GameSession(adapter.ports())
+            val query = tserver.game.UnitCountQuery(setOf("extractor"))
+            val first = (session.countUnits(query) as tserver.game.UnitCountResult.Available).snapshot
+            engine.deferAsyncResync = true
+            // 模拟会话前置 report 之后、游戏线程真正采样之前发生重同步。
+            engine.beforeCount = { engine.resyncs++ }
+            val second = (session.countUnits(query) as tserver.game.UnitCountResult.Available).snapshot
+            assertEquals(first.context.epoch.value + 1, second.context.epoch.value)
+            assertEquals(second.context.epoch, adapter.report().epoch)
+            assertEquals(2L, second.counts.single().count)
+        } finally {
+            adapter.destroy()
+            executor.shutdownNow()
+            assertTrue(executor.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS))
+        }
+    }
+
+    @Test
+    fun `session still rejects a count whose context changes after capture`(@TempDir dir: Path) {
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val engine = KickEngine().apply { countExecutor = executor }
+        val adapter = kickAdapter(dir, engine)
+        try {
+            assertEquals(OperationResult.Accepted, adapter.startMatch())
+            val session = tserver.runtime.GameSession(adapter.ports())
+            val query = tserver.game.UnitCountQuery(setOf("extractor"))
+            assertTrue(session.countUnits(query) is tserver.game.UnitCountResult.Available)
+            engine.deferAsyncResync = true
+            engine.afterCount = { context -> context(++engine.resyncs) }
+            assertEquals(tserver.game.UnitCountResult.Rejected(tserver.game.UnitGameplayFailure.STALE_CONTEXT),
+                session.countUnits(query))
+        } finally {
+            adapter.destroy()
+            executor.shutdownNow()
+            assertTrue(executor.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS))
+        }
+    }
+
+    @Test
     fun `unit API uses final game thread epoch and returns unknown on uncertain writes`(@TempDir dir: Path) {
         val engine = KickEngine()
         val adapter = kickAdapter(dir, engine)
@@ -631,10 +676,18 @@ class Official115AdapterTest {
         override fun readUnits(query: tserver.game.UnitQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitQueryResult =
             if (!inMatch) tserver.game.UnitQueryResult.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
             else tserver.game.UnitQueryResult.Available(tserver.game.UnitSnapshot(context(resyncs), 100, emptyList()))
-        override fun countUnits(query: tserver.game.UnitCountQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitCountResult =
-            if (!inMatch) tserver.game.UnitCountResult.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
-            else tserver.game.UnitCountResult.Available(tserver.game.UnitCountSnapshot(context(resyncs), 100,
-                listOf(tserver.game.UnitCount(0, "extractor", 2))))
+        var countExecutor: java.util.concurrent.ExecutorService? = null
+        var beforeCount: () -> Unit = {}
+        var afterCount: ((Int) -> tserver.game.GameplayContext) -> Unit = {}
+        override fun countUnits(query: tserver.game.UnitCountQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitCountResult {
+            val sample = java.util.concurrent.Callable<tserver.game.UnitCountResult> {
+                beforeCount()
+                if (!inMatch) tserver.game.UnitCountResult.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
+                else tserver.game.UnitCountResult.Available(tserver.game.UnitCountSnapshot(context(resyncs), 100,
+                    listOf(tserver.game.UnitCount(0, "extractor", 2)))).also { afterCount(context) }
+            }
+            return countExecutor?.submit(sample)?.get(5, java.util.concurrent.TimeUnit.SECONDS) ?: sample.call()
+        }
         override fun submitUnitAction(request: tserver.game.UnitActionRequest, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitActionSubmission {
             if (!inMatch) return tserver.game.UnitActionSubmission.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
             val current = context(resyncs)
