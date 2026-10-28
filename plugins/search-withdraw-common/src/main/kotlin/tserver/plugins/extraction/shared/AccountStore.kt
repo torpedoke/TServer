@@ -106,6 +106,47 @@ sealed interface AwardResult {
     data object Missing : AwardResult
 }
 
+/**
+ * 终局快照里「胜场 + 奖励」的原子写入结果。
+ *
+ * 两个 *Recorded 字段表示**本次调用实际写入**了什么；重放时都为 false。
+ * 这样调用方既能安全重放，也能区分「首次结算」与「已结算」。
+ */
+sealed interface MatchOutcomeResult {
+    data class Applied(
+        val account: AccountView,
+        val won: Boolean,
+        val winRecorded: Boolean,
+        val awardRecorded: Boolean,
+        val awardedAmount: Long,
+    ) : MatchOutcomeResult
+
+    /** 账号账本已满，且这是账本里没有的新 matchKey；本次胜场和奖励都没有写入。 */
+    data class LedgerFull(val account: AccountView) : MatchOutcomeResult
+
+    data object Missing : MatchOutcomeResult
+}
+
+/**
+ * 账号账本达到配额后，对**新** matchKey 的扣款/发奖/记胜会抛这个异常。
+ *
+ * 已有键仍可正常重放（返回 Already*）或在缺项时补齐，不会因为账本满而拒绝。
+ * 不自动淘汰旧键：宁可显式失败，也不能让旧对局恢复后重新发奖。
+ */
+class AccountLedgerFullException(
+    val username: String,
+    val capacity: Int,
+) : IllegalStateException("账号 $username 的对局账本已满（$capacity 个不同对局键），拒绝新的 matchKey")
+
+/** 账号账本配额用量；用于运维监控，不会因为查询而修改数据。 */
+data class LedgerStatus(
+    val used: Int,
+    val capacity: Int,
+) {
+    val remaining: Int get() = (capacity - used).coerceAtLeast(0)
+    val full: Boolean get() = used >= capacity
+}
+
 sealed interface BindResult {
     data class Bound(val account: AccountView, val previousAccount: String?) : BindResult
     data object InvalidCode : BindResult
@@ -113,7 +154,14 @@ sealed interface BindResult {
 }
 
 /** `accounts.state` 每行的列数；两个类（AccountStore / StoredAccount）共用。 */
-private const val ACCOUNT_FIELD_COUNT = 22
+private const val ACCOUNT_FIELD_COUNT = 23
+/** 单账号账本最多保留的不同对局键数；满后拒绝新键，绝不淘汰旧键。 */
+private const val LEDGER_MAX_ENTRIES = 128
+/** 胜场是 Int，且每档晋升都会清零；这个上限只防异常数据溢出。 */
+private const val MAX_WINS_IN_RANK = 1_000_000
+private const val CHARGE_CHARGED = "CHARGED"
+private const val CHARGE_REFUNDED = "REFUNDED"
+private const val CHARGE_INSUFFICIENT = "INSUFFICIENT"
 
 /**
  * 两个插件进程内实例共享的小型账号文件。
@@ -124,6 +172,11 @@ private const val ACCOUNT_FIELD_COUNT = 22
  *
  * 每次事务都在 `.lock` 上加 OS 文件锁，重新读取完整状态并以临时文件 + 原子替换提交。
  * 这样 Web 线程和房间事件线程即使来自不同类加载器，也不会互相覆盖金币。
+ *
+ * 幂等不再只依赖「上一局」的一个键：每个账号带一份有界持久账本，按 matchKey 记录
+ * 最多 [LEDGER_MAX_ENTRIES] 个不同对局的扣款、奖励和胜场标记。扣款/退款、发奖、胜场
+ * 以及终局「胜场+奖励」都在同一份状态文件的单次事务中提交，重放旧键不会重复记账。
+ * 账本满后拒绝新键，不淘汰旧键（见 [AccountLedgerFullException]）。
  * 这是测试插件存储，不是未来正式数据库 SPI；账号规模、事务大小均有硬上限。
  */
 class AccountStore(
@@ -131,6 +184,9 @@ class AccountStore(
     private val config: ExtractionConfig,
     private val clock: () -> Instant = Instant::now,
     private val random: SecureRandom = SecureRandom(),
+    private val atomicMove: (Path, Path) -> Unit = { source, target ->
+        Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    },
 ) {
     private val directory = ExtractionConfig.sharedDirectory(dataDirectory)
     private val stateFile = directory.resolve("accounts.state")
@@ -272,15 +328,76 @@ class AccountStore(
         }
     }
 
-    /** 记录一场胜利；同一 matchKey 只记一次。 */
+    /**
+     * 记录一场胜利；同一 matchKey 在账号账本保留期内只记一次。
+     *
+     * 旧版本只记住「上一局」的键，A、B、A 会重复记胜；现在每个账号保留最近
+     * [LEDGER_MAX_ENTRIES] 个不同对局键，重放旧键同样会被拒绝。账本满时不淘汰
+     * 旧键，而是对新键抛 [AccountLedgerFullException]。
+     */
     fun recordWin(username: String, matchKey: String): AccountView? {
         val normalized = normalizeUsername(username) ?: return null
         return update { accounts ->
             val account = accounts.values.firstOrNull { it.username == normalized } ?: return@update null
-            if (account.lastWinMatch == matchKey) return@update account.view(config)
+            requireLedgerRoom(account, matchKey, normalized)
+            val entry = account.ledger.find(matchKey)
+            if (entry?.winRecorded == true) return@update account.view(config)
+            account.ledger.recordWin(matchKey)
             account.lastWinMatch = matchKey
-            account.winsInRank += 1
+            account.winsInRank = (account.winsInRank + 1).coerceAtMost(MAX_WINS_IN_RANK)
             account.view(config)
+        }
+    }
+
+    /**
+     * 终局快照的原子入口：对**同一账号**在同一个文件事务里记录胜场和奖励。
+     *
+     * - 胜场、奖励分别按 [matchKey] 去重；二者要么一起提交，要么都不提交。
+     * - 兼容旧调用顺序：如果此前已经单独调用过 [recordWin] 或 [award]，这里只补未记录的一半。
+     * - 奖励仍进「待结算」；登录后才由 [settle] 入账，本方法不改变登录态。
+     *
+     * [won] 为 false 时只写奖励，不会隐式记胜。重放同一 key 不会重复加胜场或奖励。
+     * 账本满且 key 不在账本里时返回 [MatchOutcomeResult.LedgerFull]，不写入任何一部分。
+     */
+    fun recordWinAndAward(
+        username: String,
+        matchKey: String,
+        won: Boolean,
+        reward: Long,
+    ): MatchOutcomeResult {
+        require(reward in 0..ExtractionConfig.MAX_COINS) { "奖励金额越界" }
+        val normalized = normalizeUsername(username) ?: return MatchOutcomeResult.Missing
+        return update { accounts ->
+            val account = accounts.values.firstOrNull { it.username == normalized }
+                ?: return@update MatchOutcomeResult.Missing
+            if (account.ledger.needsNewRecord(matchKey) && account.ledger.isFull()) {
+                return@update MatchOutcomeResult.LedgerFull(account.view(config))
+            }
+            val entry = account.ledger.find(matchKey)
+            var winRecorded = false
+            var awardRecorded = false
+
+            if (entry?.awardRecorded != true) ensureRewardFits(account, reward)
+
+            if (won && entry?.winRecorded != true) {
+                account.ledger.recordWin(matchKey)
+                account.lastWinMatch = matchKey
+                account.winsInRank = (account.winsInRank + 1).coerceAtMost(MAX_WINS_IN_RANK)
+                winRecorded = true
+            }
+            if (entry?.awardRecorded != true) {
+                creditPending(account, reward)
+                account.ledger.recordAward(matchKey)
+                account.lastSettledMatch = matchKey
+                awardRecorded = true
+            }
+            MatchOutcomeResult.Applied(
+                account = account.view(config),
+                won = won,
+                winRecorded = winRecorded,
+                awardRecorded = awardRecorded,
+                awardedAmount = if (awardRecorded) reward else 0,
+            )
         }
     }
 
@@ -327,6 +444,39 @@ class AccountStore(
         }
 
     internal fun accountCountForTest(): Int = read { it.size }
+
+    /** 当前账号账本用量；不存在的账号返回 null。 */
+    fun ledgerStatus(username: String): LedgerStatus? {
+        val normalized = normalizeUsername(username) ?: return null
+        return read { accounts ->
+            accounts.values.firstOrNull { it.username == normalized }?.let {
+                LedgerStatus(it.ledger.size(), LEDGER_MAX_ENTRIES)
+            }
+        }
+    }
+
+    /**
+     * 导出一份可由主线旧插件读取的 TSW3 回滚快照。
+     *
+     * TSW3 只能表达旧版单键幂等字段，既没有网页登录有效期，也不能表达
+     * [LEDGER_MAX_ENTRIES] 个历史键。导出因此保留账号资金、待结算、胜场、密码、绑定和
+     * 最近一次旧键；回滚后旧版本不再具备完整历史重放保护。文件写入插件自己的 `exports`
+     * 目录，不覆盖线上状态。
+     */
+    fun exportTsw3Snapshot(): Path {
+        val destination = directory.resolve("exports")
+            .resolve("accounts-TSW3-${clock().epochSecond}-${UUID.randomUUID()}.state")
+        locked(false) { accounts ->
+            Files.createDirectories(destination.parent)
+            writeStateFile(
+                accounts = accounts,
+                destination = destination,
+                header = OLD_PREVIOUS_HEADER,
+                serialize = { account -> account.serialize(::encode).dropLast(2) },
+            )
+        }
+        return destination
+    }
 
     fun setSpend(username: String, coins: Int): AccountView? {
         require(coins in 0..config.maxSpend) { "投入金币必须在 0..${config.maxSpend}" }
@@ -404,15 +554,21 @@ class AccountStore(
         }
     }
 
-    /** 同一 matchKey 只扣一次；不足、已扣和已退款各有明确结果。只扣资金，不动待结算。 */
+    /**
+     * 同一 matchKey 在账号账本保留期内只扣一次；不足、已扣和已退款各有明确结果。只扣资金，不动待结算。
+     *
+     * 账本已满且 matchKey 不在账本里时抛 [AccountLedgerFullException]；已有键仍可重放或补齐扣款。
+     */
     fun charge(username: String, matchKey: String, amount: Int): ChargeResult {
         require(amount in 0..config.maxSpend) { "扣款金额越界" }
         val normalized = normalizeUsername(username) ?: return ChargeResult.Missing
         return update { accounts ->
             val account = accounts.values.firstOrNull { it.username == normalized }
                 ?: return@update ChargeResult.Missing
-            if (account.lastChargeMatch == matchKey) {
-                return@update when (account.lastChargeState) {
+            requireLedgerRoom(account, matchKey, normalized)
+            val existing = account.ledger.find(matchKey)?.charge
+            if (existing != null) {
+                return@update when (existing.state) {
                     CHARGE_CHARGED -> ChargeResult.AlreadyCharged(account.view(config))
                     CHARGE_REFUNDED -> ChargeResult.AlreadyRefunded(account.view(config))
                     else -> ChargeResult.Insufficient(account.view(config))
@@ -420,13 +576,18 @@ class AccountStore(
             }
             account.lastChargeMatch = matchKey
             account.lastChargeAmount = amount
-            if (account.coins < amount) {
-                account.lastChargeState = CHARGE_INSUFFICIENT
-                return@update ChargeResult.Insufficient(account.view(config))
+            val state = if (account.coins < amount) {
+                CHARGE_INSUFFICIENT
+            } else {
+                account.coins -= amount
+                CHARGE_CHARGED
             }
-            account.coins -= amount
-            account.lastChargeState = CHARGE_CHARGED
-            ChargeResult.Charged(account.view(config), amount)
+            account.ledger.recordCharge(matchKey, amount, state)
+            account.lastChargeState = state
+            when (state) {
+                CHARGE_CHARGED -> ChargeResult.Charged(account.view(config), amount)
+                else -> ChargeResult.Insufficient(account.view(config))
+            }
         }
     }
 
@@ -435,27 +596,38 @@ class AccountStore(
         return update { accounts ->
             val account = accounts.values.firstOrNull { it.username == normalized }
                 ?: return@update RefundResult.NotRefundable(null)
-            if (account.lastChargeMatch != matchKey || account.lastChargeState != CHARGE_CHARGED) {
+            val charge = account.ledger.find(matchKey)?.charge
+            if (charge?.state != CHARGE_CHARGED) {
                 return@update RefundResult.NotRefundable(account.view(config))
             }
-            val amount = account.lastChargeAmount
+            val amount = charge.amount
             account.coins += amount
+            account.ledger.recordCharge(matchKey, amount, CHARGE_REFUNDED)
+            account.lastChargeMatch = matchKey
+            account.lastChargeAmount = amount
             account.lastChargeState = CHARGE_REFUNDED
             RefundResult.Refunded(account.view(config), amount)
         }
     }
 
-    /** 结算奖励一律进「待结算」，登录后才入账；同一 matchKey 只记一次。 */
+    /**
+     * 结算奖励一律进「待结算」，登录后才入账；同一 matchKey 在账号账本保留期内只记一次。
+     *
+     * 账本已满且 matchKey 不在账本里时抛 [AccountLedgerFullException]；已有键仍可重放或补发。
+     */
     fun award(username: String, matchKey: String, amount: Long): AwardResult {
         require(amount in 0..ExtractionConfig.MAX_COINS) { "奖励金额越界" }
         val normalized = normalizeUsername(username) ?: return AwardResult.Missing
         return update { accounts ->
             val account = accounts.values.firstOrNull { it.username == normalized }
                 ?: return@update AwardResult.Missing
-            if (account.lastSettledMatch == matchKey) {
+            requireLedgerRoom(account, matchKey, normalized)
+            if (account.ledger.find(matchKey)?.awardRecorded == true) {
                 return@update AwardResult.AlreadySettled(account.view(config))
             }
+            ensureRewardFits(account, amount)
             creditPending(account, amount)
+            account.ledger.recordAward(matchKey)
             account.lastSettledMatch = matchKey
             AwardResult.Awarded(account.view(config), amount)
         }
@@ -477,6 +649,19 @@ class AccountStore(
         if (amount <= 0) return
         account.pending += amount
         if (config.pendingCap > 0) account.pending = account.pending.coerceAtMost(config.pendingCap)
+    }
+
+    private fun ensureRewardFits(account: StoredAccount, amount: Long) {
+        check(account.pending >= 0 && amount <= Long.MAX_VALUE - account.pending) { "待结算金额溢出" }
+        check(config.pendingCap == 0L || account.pending + amount <= config.pendingCap) {
+            "待结算达到配置上限，拒绝部分发奖"
+        }
+    }
+
+    private fun requireLedgerRoom(account: StoredAccount, matchKey: String, username: String) {
+        if (account.ledger.needsNewRecord(matchKey) && account.ledger.isFull()) {
+            throw AccountLedgerFullException(username, LEDGER_MAX_ENTRIES)
+        }
     }
 
     /** 把待结算搬进资金，返回实际入账数量。 */
@@ -553,10 +738,29 @@ class AccountStore(
         if (lines.isEmpty()) return LinkedHashMap()
         val accounts = LinkedHashMap<String, StoredAccount>()
         when (val header = lines.first()) {
-            STATE_HEADER, PREVIOUS_HEADER -> lines.drop(1).forEach { line ->
+            STATE_HEADER -> lines.drop(1).forEach { line ->
                 val fields = line.split('\t')
-                require(fields.size in ACCOUNT_FIELD_COUNT - 1..ACCOUNT_FIELD_COUNT) { "账号文件列数无效" }
+                require(fields.size == ACCOUNT_FIELD_COUNT) { "账号文件列数无效" }
                 val account = StoredAccount.restore(fields, ::decode)
+                account.importLegacyLedger()
+                require(account.username.matches(USERNAME_PATTERN)) { "账号文件含无效用户名" }
+                require(account.rankIndex in config.ranks.indices) { "账号文件含无效军衔" }
+                require(accounts.put(account.uuid, account) == null) { "账号文件含重复客户端身份" }
+            }
+            PREVIOUS_HEADER -> lines.drop(1).forEach { line ->
+                val fields = line.split('\t')
+                require(fields.size == PREVIOUS_FIELD_COUNT) { "上一版账号文件列数无效" }
+                val account = StoredAccount.restore(fields, ::decode)
+                account.importLegacyLedger()
+                require(account.username.matches(USERNAME_PATTERN)) { "账号文件含无效用户名" }
+                require(account.rankIndex in config.ranks.indices) { "账号文件含无效军衔" }
+                require(accounts.put(account.uuid, account) == null) { "账号文件含重复客户端身份" }
+            }
+            OLD_PREVIOUS_HEADER -> lines.drop(1).forEach { line ->
+                val fields = line.split('\t')
+                require(fields.size == OLD_PREVIOUS_FIELD_COUNT) { "旧账号文件列数无效" }
+                val account = StoredAccount.restore(fields, ::decode)
+                account.importLegacyLedger()
                 require(account.username.matches(USERNAME_PATTERN)) { "账号文件含无效用户名" }
                 require(account.rankIndex in config.ranks.indices) { "账号文件含无效军衔" }
                 require(accounts.put(account.uuid, account) == null) { "账号文件含重复客户端身份" }
@@ -565,6 +769,7 @@ class AccountStore(
                 val fields = line.split('\t')
                 require(fields.size == OLD_FIELD_COUNT) { "旧账号文件列数无效" }
                 val account = StoredAccount.restoreOld(fields, ::decode)
+                account.importLegacyLedger()
                 require(account.username.matches(USERNAME_PATTERN)) { "账号文件含无效用户名" }
                 require(accounts.put(account.uuid, account) == null) { "账号文件含重复客户端身份" }
             }
@@ -572,6 +777,7 @@ class AccountStore(
                 val fields = line.split('\t')
                 require(fields.size == LEGACY_FIELD_COUNT) { "旧账号文件列数无效" }
                 val account = StoredAccount.restoreLegacy(fields, ::decode)
+                account.importLegacyLedger()
                 require(account.username.matches(USERNAME_PATTERN)) { "账号文件含无效用户名" }
                 require(accounts.put(account.uuid, account) == null) { "账号文件含重复用户名" }
             }
@@ -581,14 +787,28 @@ class AccountStore(
     }
 
     private fun writeState(accounts: Map<String, StoredAccount>) {
+        writeStateFile(
+            accounts = accounts,
+            destination = stateFile,
+            header = STATE_HEADER,
+            serialize = { account -> account.serialize(::encode) },
+        )
+    }
+
+    private fun writeStateFile(
+        accounts: Map<String, StoredAccount>,
+        destination: Path,
+        header: String,
+        serialize: (StoredAccount) -> List<String>,
+    ) {
         val text = buildString {
-            append(STATE_HEADER).append('\n')
+            append(header).append('\n')
             accounts.values.sortedBy { it.username }.forEach { account ->
-                append(account.serialize(::encode).joinToString("\t")).append('\n')
+                append(serialize(account).joinToString("\t")).append('\n')
                 if (length > MAX_STATE_BYTES) error("账号文件超过大小上限")
             }
         }
-        val temporary = directory.resolve("accounts.state.tmp-${UUID.randomUUID()}")
+        val temporary = destination.parent.resolve(".${destination.fileName}.tmp-${UUID.randomUUID()}")
         try {
             FileChannel.open(
                 temporary,
@@ -600,11 +820,7 @@ class AccountStore(
                 while (buffer.hasRemaining()) channel.write(buffer)
                 channel.force(true)
             }
-            try {
-                Files.move(temporary, stateFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            } catch (_: Exception) {
-                Files.move(temporary, stateFile, StandardCopyOption.REPLACE_EXISTING)
-            }
+            atomicMove(temporary, destination)
         } finally {
             Files.deleteIfExists(temporary)
         }
@@ -665,9 +881,13 @@ class AccountStore(
     }
 
     private companion object {
-        const val STATE_HEADER = "TSW4"
-        /** TSW3 与 TSW4 只差末尾新增的列，右补空串即可读。 */
-        const val PREVIOUS_HEADER = "TSW3"
+        const val STATE_HEADER = "TSW5"
+        /** TSW4：22 列，没有持久账本；读入时把单键字段迁移进账本。 */
+        const val PREVIOUS_HEADER = "TSW4"
+        const val PREVIOUS_FIELD_COUNT = 22
+        /** TSW3：21 列，只差末尾的网页登录有效期。 */
+        const val OLD_PREVIOUS_HEADER = "TSW3"
+        const val OLD_PREVIOUS_FIELD_COUNT = 21
         const val OLD_HEADER = "TSW2"
         const val LEGACY_HEADER = "TSW1"
         const val OLD_FIELD_COUNT = 19
@@ -682,9 +902,6 @@ class AccountStore(
         const val DISPLAY_NAME_MAX_LENGTH = 32
         val BIND_CODE_PATTERN = Regex("[A-Z2-9]{10}")
         val USERNAME_PATTERN = Regex("[a-z0-9_]{$USERNAME_MIN_LENGTH,$USERNAME_MAX_LENGTH}")
-        const val CHARGE_CHARGED = "CHARGED"
-        const val CHARGE_REFUNDED = "REFUNDED"
-        const val CHARGE_INSUFFICIENT = "INSUFFICIENT"
 
         fun normalizeUsername(value: String?): String? {
             val normalized = value?.trim()?.lowercase(Locale.ROOT) ?: return null
@@ -711,6 +928,139 @@ internal object PasswordPolicy {
     }
 }
 
+private data class ChargeLedgerRecord(
+    val amount: Int,
+    val state: String,
+)
+
+private class LedgerRecord(
+    val keyHash: String,
+    var charge: ChargeLedgerRecord? = null,
+    var awardRecorded: Boolean = false,
+    var winRecorded: Boolean = false,
+)
+
+/**
+ * 单账号的最近对局操作表。
+ *
+ * 每个 matchKey 只占一行，行内分别记录扣款状态、奖励标记和胜场标记。
+ * 条目数达到 [LEDGER_MAX_ENTRIES] 后拒绝新键；文件里只保存
+ * key 的 SHA-256 前 12 字节，因此同一行可以同时覆盖一个对局的开局与终局事件，
+ * 同时把状态文件增长控制在常数级。
+ */
+private class MatchLedger(
+    private val records: MutableList<LedgerRecord> = mutableListOf(),
+) {
+    fun isEmpty(): Boolean = records.isEmpty()
+
+    fun size(): Int = records.size
+
+    fun isFull(): Boolean = records.size >= LEDGER_MAX_ENTRIES
+
+    fun needsNewRecord(matchKey: String): Boolean = find(matchKey) == null
+
+    fun find(matchKey: String): LedgerRecord? =
+        records.firstOrNull { it.keyHash == ledgerKeyHash(matchKey) }
+
+    fun recordCharge(matchKey: String, amount: Int, state: String) {
+        require(state == CHARGE_CHARGED || state == CHARGE_REFUNDED || state == CHARGE_INSUFFICIENT) {
+            "扣款状态无效"
+        }
+        require(amount in 0..ExtractionConfig.HARD_MAX_SPEND) { "账号账本扣款金额无效" }
+        getOrCreate(matchKey).charge = ChargeLedgerRecord(amount, state)
+    }
+
+    fun recordAward(matchKey: String) {
+        getOrCreate(matchKey).awardRecorded = true
+    }
+
+    fun recordWin(matchKey: String) {
+        getOrCreate(matchKey).winRecorded = true
+    }
+
+    private fun getOrCreate(matchKey: String): LedgerRecord {
+        val hash = ledgerKeyHash(matchKey)
+        records.firstOrNull { it.keyHash == hash }?.let { return it }
+        check(records.size < LEDGER_MAX_ENTRIES) { "账号账本已满" }
+        return LedgerRecord(hash).also(records::add)
+    }
+
+    /** 格式：`<16位key哈希><扣款状态码><2位36进制金额><奖励位><胜场位>`，行间用逗号。 */
+    fun serialize(): String = records.joinToString(",") { record ->
+        val charge = record.charge
+        buildString(LEDGER_RECORD_LENGTH) {
+            append(record.keyHash)
+            append(chargeCode(charge?.state))
+            append((charge?.amount ?: 0).toString(36).padStart(2, '0'))
+            append(if (record.awardRecorded) '1' else '0')
+            append(if (record.winRecorded) '1' else '0')
+        }
+    }
+
+    companion object {
+        fun parse(serialized: String): MatchLedger {
+            val ledger = MatchLedger()
+            if (serialized.isEmpty()) return ledger
+            serialized.split(',').forEach { row ->
+                require(row.length == LEDGER_RECORD_LENGTH) { "账号账本行长度无效" }
+                val keyHash = row.substring(0, KEY_HASH_LENGTH)
+                require(keyHash.all(::isBase64Url)) { "账号账本键摘要无效" }
+                val state = when (row[KEY_HASH_LENGTH]) {
+                    'C' -> CHARGE_CHARGED
+                    'R' -> CHARGE_REFUNDED
+                    'I' -> CHARGE_INSUFFICIENT
+                    '-' -> null
+                    else -> error("账号账本扣款状态无效")
+                }
+                val amount = row.substring(KEY_HASH_LENGTH + 1, KEY_HASH_LENGTH + 3).toInt(36)
+                require(amount in 0..ExtractionConfig.HARD_MAX_SPEND) { "账号账本扣款金额无效" }
+                val award = when (row[KEY_HASH_LENGTH + 3]) {
+                    '1' -> true
+                    '0' -> false
+                    else -> error("账号账本奖励标记无效")
+                }
+                val win = when (row[KEY_HASH_LENGTH + 4]) {
+                    '1' -> true
+                    '0' -> false
+                    else -> error("账号账本胜场标记无效")
+                }
+                require(state != null || award || win) { "账号账本含空记录" }
+                require(ledger.records.none { it.keyHash == keyHash }) { "账号账本含重复键" }
+                ledger.records += LedgerRecord(
+                    keyHash = keyHash,
+                    charge = state?.let { ChargeLedgerRecord(amount, it) },
+                    awardRecorded = award,
+                    winRecorded = win,
+                )
+            }
+            require(ledger.records.size <= LEDGER_MAX_ENTRIES) { "账号账本条目过多" }
+            return ledger
+        }
+
+        private fun chargeCode(state: String?): Char = when (state) {
+            null -> '-'
+            CHARGE_CHARGED -> 'C'
+            CHARGE_REFUNDED -> 'R'
+            CHARGE_INSUFFICIENT -> 'I'
+            else -> error("扣款状态无效")
+        }
+
+        private const val KEY_HASH_LENGTH = 16
+        private const val LEDGER_RECORD_LENGTH = KEY_HASH_LENGTH + 1 + 2 + 1 + 1
+
+        private fun isBase64Url(character: Char): Boolean =
+            character in 'A'..'Z' || character in 'a'..'z' || character in '0'..'9' ||
+                character == '-' || character == '_'
+    }
+}
+
+/** 12 字节 SHA-256 前缀，base64url 后固定 16 字符；账本只存这个摘要。 */
+private fun ledgerKeyHash(matchKey: String): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+        .digest(matchKey.toByteArray(StandardCharsets.UTF_8))
+    return Base64.getUrlEncoder().withoutPadding().encodeToString(digest.copyOf(12))
+}
+
 private class StoredAccount(
     val uuid: String,
     val username: String,
@@ -735,7 +1085,22 @@ private class StoredAccount(
     var lastWinMatch: String? = null,
     /** 网页登录有效期（epoch 秒）。 */
     var webAuthUntil: Long = 0,
+    /**
+     * 有界对局操作账本。持有最多 [LEDGER_MAX_ENTRIES] 个不同 matchKey 的
+     * 扣款/奖励/胜场标记；满后拒绝新键，不淘汰旧记录。
+     */
+    val ledger: MatchLedger = MatchLedger(),
 ) {
+    /** 从 TSW4 及更早版本的单键字段迁移出账本记录。 */
+    fun importLegacyLedger() {
+        if (!ledger.isEmpty()) return
+        lastChargeMatch?.let {
+            ledger.recordCharge(it, lastChargeAmount, lastChargeState ?: CHARGE_INSUFFICIENT)
+        }
+        lastSettledMatch?.let(ledger::recordAward)
+        lastWinMatch?.let(ledger::recordWin)
+    }
+
     fun clearBinding() {
         boundSessionId = null
         boundPlayerId = null
@@ -793,6 +1158,7 @@ private class StoredAccount(
         encode(lastSettledMatch),
         encode(lastWinMatch),
         webAuthUntil.toString(),
+        ledger.serialize(),
     )
 
     companion object {
@@ -834,6 +1200,7 @@ private class StoredAccount(
             lastSettledMatch = optional(fields, 19, decode),
             lastWinMatch = optional(fields, 20, decode),
             webAuthUntil = fields[21].takeIf(String::isNotEmpty)?.toLong() ?: 0,
+            ledger = MatchLedger.parse(fields[22]),
         )
 
         /** TSW2：待结算列当时叫 overflow（不可消费），升级后直接当作待结算。 */
