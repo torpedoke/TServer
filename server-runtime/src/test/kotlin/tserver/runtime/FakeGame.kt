@@ -68,6 +68,7 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
     var rejectReturn: Boolean = false
     var deferDestroy: Boolean = false
     var rejectDestroy: Boolean = false
+    var returnCalls: Int = 0
     override fun messageSnapshot(): MessageRoomSnapshot? {
         if (phase != EnginePhase.LOBBY && phase != EnginePhase.IN_MATCH) return null
         val sessionId = SessionId("fake")
@@ -150,6 +151,7 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
     }
 
     override fun returnToLobby(delaySeconds: Int): OperationResult {
+        returnCalls += 1
         if (phase != EnginePhase.IN_MATCH) {
             return OperationResult.Rejected(RejectReason.INVALID_STATE)
         }

@@ -30,6 +30,8 @@ import tserver.api.RoomMember
 import tserver.api.RoomMessage
 import tserver.api.RoomPhase
 import tserver.api.RoomResultSource
+import tserver.api.RoomReturnFailure
+import tserver.api.RoomReturnResult
 import tserver.api.RoomStartResult
 import tserver.api.gameplay.GameplayContext
 import tserver.api.gameplay.PluginGameplay
@@ -432,6 +434,164 @@ class ExtractionRoomPluginTest {
             assertEquals(1, requireNotNull(store.account("beta")).winsInRank)
             assertEquals(0L, requireNotNull(store.account("alpha")).pending, "败者矿井作废")
             assertEquals(0, requireNotNull(store.account("alpha")).winsInRank)
+
+            // 最后一人结算后，下一轮房间观察回调提交返厅；延迟取配置默认值。
+            fixture.tick()
+            assertEquals(1, fixture.returnCalls)
+            assertEquals(10, fixture.lastReturnDelay)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `time up settles and asks the host to return to lobby`() {
+        val data = directory.resolve("plugins").resolve("tserver-search-withdraw")
+        writeConfig(data, startingCoins = 10, matchMinutes = 1, warnMinutes = "", countdownSeconds = 0)
+        val config = ExtractionConfig.load(data, Logger.getLogger("test"))
+        val store = AccountStore(data, config)
+        requireNotNull(store.ensurePlayer("uuid-tester", "Tester"))
+        store.setSpend("tester", 1)
+
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        var now = 0L
+        plugin.timeSource = { now }
+        plugin.onEnable(fixture.context)
+        try {
+            fixture.listener.onEvent(RoomEvent.MatchStarted(
+                fixture.scope,
+                1,
+                listOf(member("player-1", "Tester", "uuid-tester")),
+            ))
+            now = TimeUnit.MINUTES.toNanos(1)
+            fixture.tick()
+            // 结算发生在本轮观察回调；返厅在下一轮回调提交，确保结算消息先入队。
+            assertEquals(0, fixture.returnCalls)
+            // 跨代次的回调不能触发旧局的返厅。
+            fixture.tick(fixture.scope.copy(generation = 2))
+            assertEquals(0, fixture.returnCalls)
+            fixture.tick()
+            assertEquals(1, fixture.returnCalls)
+            assertEquals(10, fixture.lastReturnDelay)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `return failure is retried with backoff and then accepted`() {
+        val data = directory.resolve("plugins").resolve("tserver-search-withdraw")
+        writeConfig(data, startingCoins = 10, returnDelaySeconds = 7)
+        val config = ExtractionConfig.load(data, Logger.getLogger("test"))
+        val store = AccountStore(data, config)
+        requireNotNull(store.ensurePlayer("uuid-tester", "Tester"))
+        store.setSpend("tester", 1)
+
+        val fixture = Fixture(data)
+        fixture.returnResults += RoomReturnResult.FAILED
+        val plugin = ExtractionRoomPlugin()
+        var now = 0L
+        plugin.timeSource = { now }
+        plugin.onEnable(fixture.context)
+        try {
+            fixture.listener.onEvent(RoomEvent.MatchStarted(
+                fixture.scope,
+                1,
+                listOf(member("player-1", "Tester", "uuid-tester")),
+            ))
+            fixture.listener.onEvent(RoomEvent.MatchFinished(
+                fixture.scope,
+                number = 1,
+                source = RoomResultSource.INFERRED_STANDARD_ELIMINATION,
+                winners = listOf(ResultParticipant("participant-1", "Tester", 1, 1)),
+                losers = emptyList(),
+            ))
+            fixture.tick()
+            assertEquals(1, fixture.returnCalls)
+            assertEquals(7, fixture.lastReturnDelay)
+
+            // 退避期内重复 tick 不重发。
+            fixture.tick()
+            assertEquals(1, fixture.returnCalls)
+
+            now = TimeUnit.SECONDS.toNanos(2)
+            fixture.tick()
+            assertEquals(2, fixture.returnCalls)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `rejected return event schedules another attempt only for this plugin`() {
+        val data = directory.resolve("plugins").resolve("tserver-search-withdraw")
+        writeConfig(data, startingCoins = 10)
+        val config = ExtractionConfig.load(data, Logger.getLogger("test"))
+        val store = AccountStore(data, config)
+        requireNotNull(store.ensurePlayer("uuid-tester", "Tester"))
+        store.setSpend("tester", 1)
+
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        plugin.timeSource = { 0L }
+        plugin.onEnable(fixture.context)
+        try {
+            fixture.listener.onEvent(RoomEvent.MatchStarted(
+                fixture.scope,
+                1,
+                listOf(member("player-1", "Tester", "uuid-tester")),
+            ))
+            fixture.listener.onEvent(RoomEvent.MatchFinished(
+                fixture.scope,
+                number = 1,
+                source = RoomResultSource.INFERRED_STANDARD_ELIMINATION,
+                winners = listOf(ResultParticipant("participant-1", "Tester", 1, 1)),
+                losers = emptyList(),
+            ))
+            fixture.tick()
+            assertEquals(1, fixture.returnCalls)
+
+            fixture.listener.onEvent(RoomEvent.ReturnStarted(fixture.scope, 42, 10))
+            fixture.listener.onEvent(RoomEvent.ReturnFailed(
+                fixture.scope, 42, RoomReturnFailure.REJECTED,
+            ))
+            fixture.tick()
+            assertEquals(2, fixture.returnCalls)
+
+            // 其他来源的返厅失败不应触发本插件的自动返厅。
+            fixture.listener.onEvent(RoomEvent.ReturnFailed(
+                fixture.scope, 99, RoomReturnFailure.REJECTED,
+            ))
+            fixture.tick()
+            assertEquals(2, fixture.returnCalls)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `untracked match finished does not request return`() {
+        val data = directory.resolve("plugins").resolve("tserver-search-withdraw")
+        writeConfig(data, startingCoins = 10)
+        val config = ExtractionConfig.load(data, Logger.getLogger("test"))
+        val store = AccountStore(data, config)
+        requireNotNull(store.ensurePlayer("uuid-tester", "Tester"))
+
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        plugin.onEnable(fixture.context)
+        try {
+            // 插件启用前已开局的场景：没有 MatchStarted，clock 为空。
+            fixture.listener.onEvent(RoomEvent.MatchFinished(
+                fixture.scope,
+                number = 1,
+                source = RoomResultSource.INFERRED_STANDARD_ELIMINATION,
+                winners = listOf(ResultParticipant("participant-1", "Tester", 1, 1)),
+                losers = emptyList(),
+            ))
+            fixture.tick()
+            assertEquals(0, fixture.returnCalls)
         } finally {
             plugin.onDisable()
         }
@@ -447,6 +607,7 @@ class ExtractionRoomPluginTest {
         matchMinutes: Int = 30,
         warnMinutes: String = "10,5",
         countdownSeconds: Int = 60,
+        returnDelaySeconds: Int = 10,
     ) {
         val shared = ExtractionConfig.sharedDirectory(data)
         Files.createDirectories(shared)
@@ -464,6 +625,7 @@ class ExtractionRoomPluginTest {
             matchMinutes=$matchMinutes
             warnMinutes=$warnMinutes
             countdownSeconds=$countdownSeconds
+            returnDelaySeconds=$returnDelaySeconds
         """.trimIndent() + "\n", Charsets.UTF_8)
     }
 
@@ -511,6 +673,10 @@ class ExtractionRoomPluginTest {
         val fakeGameplay = FakeGameplay(scope)
         var listener: RoomEventListener = RoomEventListener { }
         var automationListener: RoomAutomationListener? = null
+        var returnCalls = 0
+        var lastReturnDelay: Int? = null
+        var returnResult = RoomReturnResult.ACCEPTED
+        val returnResults = ArrayDeque<RoomReturnResult>()
 
         val context: PluginContext = object : PluginContext {
             override val dataDirectory: Path = data
@@ -536,6 +702,12 @@ class ExtractionRoomPluginTest {
 
                 override fun requestStart(snapshot: AutomationSnapshot): RoomStartResult =
                     RoomStartResult.UNAVAILABLE
+
+                override fun requestReturnToLobby(snapshot: AutomationSnapshot, delaySeconds: Int): RoomReturnResult {
+                    returnCalls++
+                    lastReturnDelay = delaySeconds
+                    return returnResults.removeFirstOrNull() ?: returnResult
+                }
             }
             override val gameplay: PluginGameplay get() = fakeGameplay
         }

@@ -36,6 +36,8 @@ data class ExtractionConfig(
     val warnMinutes: List<Int> = listOf(10, 5),
     /** 最后 N 秒逐秒读秒；0 表示关闭读秒。 */
     val countdownSeconds: Int = 60,
+    /** 结算完成后请求返回战役室的延迟秒数；0 表示立即返厅。 */
+    val returnDelaySeconds: Int = 10,
 ) {
     init {
         require(startingCoins in 0..MAX_COINS) { "startingCoins 越界" }
@@ -58,6 +60,9 @@ data class ExtractionConfig(
         require(countdownSeconds in 0..MAX_COUNTDOWN_SECONDS) {
             "countdownSeconds 必须在 0..$MAX_COUNTDOWN_SECONDS"
         }
+        require(returnDelaySeconds in 0..MAX_RETURN_DELAY_SECONDS) {
+            "returnDelaySeconds 必须在 0..$MAX_RETURN_DELAY_SECONDS"
+        }
     }
 
     val guestRank: Rank get() = ranks[Ranks.GUEST_INDEX]
@@ -79,6 +84,7 @@ data class ExtractionConfig(
         const val DEFAULT_SPEND = 3
         const val MAX_MATCH_MINUTES = 600
         const val MAX_COUNTDOWN_SECONDS = 600
+        const val MAX_RETURN_DELAY_SECONDS = 3600
         const val MAX_COINS = 1_000_000_000_000L
         private const val FILE_NAME = "search-withdraw.properties"
 
@@ -129,12 +135,13 @@ data class ExtractionConfig(
                     .distinct()
                     .sortedDescending(),
                 countdownSeconds = int("countdownSeconds", 60).coerceIn(0, MAX_COUNTDOWN_SECONDS),
+                returnDelaySeconds = int("returnDelaySeconds", 10).coerceIn(0, MAX_RETURN_DELAY_SECONDS),
             )
             logger.info(
                 "搜打撤配置：共享目录=$directory，初始金币=${config.startingCoins}，单局上限=${config.maxSpend}" +
                     "，军衔档位=${config.ranks.size}，待结算上限=${config.pendingCap}" +
                     "，对局时长=${config.matchMinutes} 分钟，播报=${config.warnMinutes.joinToString("/")} 分钟" +
-                    "，读秒=${config.countdownSeconds} 秒",
+                    "，读秒=${config.countdownSeconds} 秒，结算后返厅=${config.returnDelaySeconds} 秒",
             )
             return config
         }
@@ -162,6 +169,8 @@ data class ExtractionConfig(
                 warnMinutes=10,5
                 # 最后 N 秒逐秒读秒；0 表示关闭
                 countdownSeconds=60
+                # 结算完成后等待多少秒返回战役室；0 表示立即返厅
+                returnDelaySeconds=10
             """.trimIndent() + "\n"
             val temporary = file.resolveSibling("${file.fileName}.tmp-${System.nanoTime()}")
             Files.writeString(temporary, defaults, StandardCharsets.UTF_8)

@@ -77,6 +77,31 @@ internal class PluginRoomAutomationAdapter(
         }
     }
 
+    override fun requestReturnToLobby(snapshot: AutomationSnapshot, delaySeconds: Int): RoomReturnResult {
+        if (Thread.currentThread() !== ownerThread || closed || !active() || current !== snapshot) {
+            return RoomReturnResult.STALE
+        }
+        if (snapshot.scope.phase != RoomPhase.IN_MATCH) return RoomReturnResult.WRONG_PHASE
+        // 同一请求的重复提交由 SessionLifecycle 幂等吸收；这里不再另存一份去重状态，
+        // 否则失败后同一代次将永久无法重试。
+        return when (val result = session.requestReturnToLobby(
+            tserver.game.RoomActor.Server,
+            tserver.game.MatchGeneration(snapshot.scope.generation),
+            delaySeconds,
+        )) {
+            OperationResult.Accepted -> RoomReturnResult.ACCEPTED
+            is OperationResult.Rejected -> when (result.reason) {
+                // 与 RoomActions 的映射保持一致：INVALID_STATE 也可能表示已有结束操作在忙。
+                RejectReason.STALE_GENERATION -> RoomReturnResult.STALE
+                RejectReason.INVALID_STATE, RejectReason.DESTROYED -> RoomReturnResult.WRONG_PHASE
+                RejectReason.UNSUPPORTED -> RoomReturnResult.UNAVAILABLE
+                RejectReason.INVALID_ARGUMENT -> RoomReturnResult.INVALID_ARGUMENT
+                RejectReason.NOT_AUTHORIZED -> RoomReturnResult.NOT_ALLOWED
+                else -> RoomReturnResult.FAILED
+            }
+        }
+    }
+
     private fun sample(snapshot: MatchSnapshot): AutomationSnapshot? {
         val report = session.report()
         val room = session.messageSnapshot() ?: return null
