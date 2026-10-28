@@ -10,6 +10,8 @@ import tserver.api.RoomEventOrigin
 import tserver.api.RoomMessage
 import tserver.api.RoomPhase
 import tserver.api.RoomResultSource
+import tserver.api.room.RoomViewResult
+import tserver.api.room.RosterState
 import tserver.game.*
 import tserver.runtime.FakeGame
 import tserver.runtime.GameSession
@@ -57,6 +59,38 @@ class SessionNotificationsTest {
         }
     }
 
+    /** 只在本测试注入消息/阶段读取故障，其余能力全部委托给 FakeGame。 */
+    private class FaultyGame(private val inner: FakeGame) :
+        HostLifecycle by inner,
+        MatchObservation by inner,
+        LockstepSubmitter by inner,
+        UnitGameplay by inner,
+        RoomControl by inner {
+
+        var reportFailure: Exception? = null
+        var messageFailure: Exception? = null
+        var messageOverride: MessageRoomSnapshot? = null
+
+        override fun report(): EngineReport = reportFailure?.let { throw it } ?: inner.report()
+
+        override fun messageSnapshot(): MessageRoomSnapshot? =
+            messageFailure?.let { throw it } ?: messageOverride ?: inner.messageSnapshot()
+
+        fun ports(): GamePorts = GamePorts(this, this, this, this, this)
+    }
+
+    private class FaultyHarness(phase: EnginePhase = EnginePhase.LOBBY) {
+        val game = FakeGame().apply { this.phase = phase }
+        val faulty = FaultyGame(game)
+        val session = GameSession(faulty.ports())
+        val messages = SessionMessages(SessionMessageTransport(session))
+        val notifications = SessionNotifications(session, messages)
+
+        fun observe(delivered: List<MatchEvent> = emptyList()) {
+            notifications.observe(session.snapshot(), delivered)
+        }
+    }
+
     private fun player(
         id: String,
         slot: Int = 0,
@@ -66,6 +100,7 @@ class SessionNotificationsTest {
         spectator: Boolean = false,
         team: Int? = null,
         name: String = id,
+        participantId: String? = null,
     ) = PlayerView(
         id = PlayerId(id),
         generation = generation,
@@ -77,6 +112,7 @@ class SessionNotificationsTest {
         team = team?.let { LobbyTeam.Fixed(it) },
         ai = !human,
         spectator = spectator,
+        participantId = participantId?.let(::MatchParticipantId),
     )
 
     private fun finished(
@@ -577,5 +613,131 @@ class SessionNotificationsTest {
         thread.join()
         assertTrue(failure is IllegalStateException)
         harness.notifications.close()
+    }
+
+    @Test
+    fun `message snapshot outage keeps the engine roster and never invents leaves`() {
+        val harness = FaultyHarness(EnginePhase.IN_MATCH)
+        val seen = mutableListOf<RoomEvent>()
+        val services = harness.notifications.pluginServices("probe", MessageGrants(broadcast = true)) { true }
+        services.events.subscribe { seen += it }
+        harness.notifications.use {
+            harness.game.players = listOf(player("alice", 0, participantId = "p-alice"))
+            harness.observe()
+            val before = (services.roomView.snapshot() as RoomViewResult.Available).snapshot
+            assertEquals(listOf("p-alice"), before.roster!!.entries.map { it.participantId })
+            assertEquals(RosterState.COLLECTING, before.roster!!.state)
+            assertEquals("alice", before.connections.single().playerId)
+            assertNotNull(before.connections.single().target)
+
+            // 消息通道读不到收件人时，只失去 target，不能把名册整体下架或记成离开。
+            harness.faulty.messageFailure = IllegalStateException("transport offline")
+            repeat(4) { harness.observe() }
+            assertTrue(seen.filterIsInstance<RoomEvent.PlayerLeft>().isEmpty())
+            val during = (services.roomView.snapshot() as RoomViewResult.Available).snapshot
+            assertEquals(listOf("p-alice"), during.roster!!.entries.map { it.participantId })
+            // 没有 startParticipants 证据时仍停留在收集态，不能因为消息中断就宣称完整。
+            assertEquals(RosterState.COLLECTING, during.roster!!.state)
+            assertNull(during.connections.single().target)
+
+            // 名册继续跟随引擎快照；新参赛者不因没有消息收件人而被漏掉。
+            harness.game.players = listOf(
+                player("alice", 0, participantId = "p-alice"),
+                player("bob", 1, participantId = "p-bob"),
+            )
+            harness.observe()
+            val after = (services.roomView.snapshot() as RoomViewResult.Available).snapshot
+            assertEquals(listOf("p-alice", "p-bob"), after.roster!!.entries.map { it.participantId })
+        }
+    }
+
+    @Test
+    fun `start event waits for trusted message snapshot after transition`() {
+        val harness = FaultyHarness(EnginePhase.LOBBY)
+        val seen = mutableListOf<RoomEvent>()
+        harness.notifications.pluginServices("probe", MessageGrants()) { true }.events.subscribe { seen += it }
+        harness.notifications.use {
+            harness.game.players = listOf(player("alice", 0, participantId = "p-alice"))
+            harness.observe()
+            harness.game.phase = EnginePhase.IN_MATCH
+            harness.faulty.messageFailure = IllegalStateException("offline")
+            harness.observe()
+            assertTrue(seen.filterIsInstance<RoomEvent.MatchStarted>().isEmpty())
+            harness.faulty.messageFailure = null
+            harness.observe()
+            assertEquals(listOf("alice"), seen.filterIsInstance<RoomEvent.MatchStarted>().single().players.map { it.name })
+        }
+    }
+
+    @Test
+    fun `stale message snapshot drops the stage scope but keeps engine-only facts`() {
+        val harness = FaultyHarness(EnginePhase.IN_MATCH)
+        val seen = mutableListOf<RoomEvent>()
+        val services = harness.notifications.pluginServices("probe", MessageGrants(broadcast = true)) { true }
+        services.events.subscribe { seen += it }
+        harness.notifications.use {
+            val sessionId = harness.game.report().sessionId
+            val generation = harness.game.generation
+            harness.game.players = listOf(player("host", 0, generation = generation, participantId = "p-host"))
+            harness.observe()
+            assertTrue(services.messages.toRoom(RoomMessage("before", null)) is PluginMessageSubmission.Accepted)
+
+            // 消息快照仍停在旧代次：不能再承认旧阶段作用域，但结束事实只依赖引擎快照。
+            harness.faulty.messageOverride = harness.game.messageSnapshot()!!
+                .copy(generation = MatchGeneration(generation.value - 1))
+            harness.observe(listOf(finished(sessionId, generation)))
+            assertEquals(PluginMessageFailure.NOT_READY,
+                (services.messages.toRoom(RoomMessage("during", null)) as PluginMessageSubmission.Rejected).reason)
+            assertEquals(1, seen.filterIsInstance<RoomEvent.MatchFinished>().size)
+            assertTrue((services.roomView.snapshot() as RoomViewResult.Available).snapshot.roster != null)
+
+            // 快照恢复一致后阶段作用域重新可用。
+            harness.faulty.messageOverride = null
+            harness.observe()
+            assertTrue(services.messages.toRoom(RoomMessage("after", null)) is PluginMessageSubmission.Accepted)
+        }
+    }
+
+    @Test
+    fun `message snapshot outage does not swallow return lifecycle facts`() {
+        val harness = FaultyHarness(EnginePhase.IN_MATCH)
+        val seen = mutableListOf<RoomEvent>()
+        val services = harness.notifications.pluginServices("probe", MessageGrants()) { true }
+        services.events.subscribe { seen += it }
+        harness.notifications.use {
+            harness.game.players = listOf(player("host", 0))
+            harness.observe()
+            harness.faulty.messageFailure = IllegalStateException("transport offline")
+            harness.game.deferReturn = true
+            harness.session.returnToLobby(7)
+            harness.observe()
+            assertEquals(1, seen.filterIsInstance<RoomEvent.ReturnStarted>().size)
+
+            harness.game.completeDeferredReturn()
+            harness.session.pollLifecycle()
+            harness.observe()
+            assertEquals(1, seen.filterIsInstance<RoomEvent.ReturnedToLobby>().size)
+            assertTrue(seen.filterIsInstance<RoomEvent.ReturnFailed>().isEmpty())
+        }
+    }
+
+    @Test
+    fun `report read failure keeps the last published room view without inventing facts`() {
+        val harness = FaultyHarness(EnginePhase.IN_MATCH)
+        val services = harness.notifications.pluginServices("probe", MessageGrants(broadcast = true)) { true }
+        harness.notifications.use {
+            harness.game.players = listOf(player("alice", 0, participantId = "p-alice"))
+            harness.observe()
+            val before = (services.roomView.snapshot() as RoomViewResult.Available).snapshot
+
+            harness.faulty.reportFailure = IllegalStateException("engine offline")
+            assertDoesNotThrow { harness.observe() }
+            assertEquals(PluginMessageFailure.NOT_READY,
+                (services.messages.toRoom(RoomMessage("during", null)) as PluginMessageSubmission.Rejected).reason)
+            val after = (services.roomView.snapshot() as RoomViewResult.Available).snapshot
+            assertEquals(before.revision, after.revision)
+            assertEquals(before.roster!!.entries.map { it.participantId },
+                after.roster!!.entries.map { it.participantId })
+        }
     }
 }

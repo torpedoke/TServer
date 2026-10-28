@@ -42,6 +42,8 @@ import java.util.logging.Logger
  * [observe]；它只把已确认的事实转换成不可变 [RoomEvent]，不生成文案、不触发返厅、不推断胜负。
  *
  * 收件人事实取自已认证的消息接收快照：AI、离线参赛缓存和稳定连接都不会被当成新加入。
+ * 消息快照只决定“哪些连接可以发信”；读取失败时仍从引擎快照发布目录和只依赖会话/代次的
+ * 结束事实，不把“读不到消息收件人”当成“房间不可用”或“所有连接已离开”。
  * 订阅注册、订阅撤销与回调都在宿主构造线程执行；事件本身是多轮去重的，不提供历史回放。
  */
 class SessionNotifications(
@@ -116,30 +118,28 @@ class SessionNotifications(
         if (closed.get()) return
         val declared = Collections.unmodifiableList(ArrayList(matchEvents))
         val report = try { session.report() } catch (error: Exception) {
-            roomView.clear()
+            // 阶段报告读不到并不证明房间已消失：保留目录，但不能继续授予旧阶段消息作用域。
+            currentScope = null
             logger.log(Level.WARNING, "读取会话阶段失败，跳过本轮通知", error); return
         }
         if (report.sessionId.value != snapshot.sessionId.value ||
             report.generation != snapshot.generation
-        ) { roomView.clear(); return }
-        val room = try { session.messageSnapshot() } catch (error: Exception) {
+        ) {
+            // 引擎采样与阶段报告不是同一上下文，旧目录和旧阶段作用域都不能继续对外发布。
+            currentScope = null
             roomView.clear()
-            logger.log(Level.WARNING, "读取消息接收快照失败，跳过本轮通知", error); return
-        } ?: run { currentScope = null; roomView.clear(); return }
-        if (room.sessionId != snapshot.sessionId || room.generation != snapshot.generation || room.phase != report.phase) {
-            roomView.clear(); return
+            return
         }
-        val scope = when (room.phase) {
-            EnginePhase.LOBBY -> MessageScope(snapshot.sessionId.value, room.instanceId,
-                snapshot.generation.value, RoomPhase.LOBBY)
-            EnginePhase.IN_MATCH -> MessageScope(snapshot.sessionId.value, room.instanceId,
-                snapshot.generation.value, RoomPhase.IN_MATCH)
+        // 房间阶段以阶段报告为准；消息快照只补充实例与收件人，不能决定阶段是否存在。
+        val phase = when (report.phase) {
+            EnginePhase.LOBBY -> RoomPhase.LOBBY
+            EnginePhase.IN_MATCH -> RoomPhase.IN_MATCH
             else -> null
-        } ?: run { currentScope = null; roomView.clear(); return }
-        currentScope = scope
+        }
+        if (phase == null) { currentScope = null; roomView.clear(); return }
 
-        if (observedSessionId != scope.sessionId) {
-            observedSessionId = scope.sessionId
+        if (observedSessionId != snapshot.sessionId.value) {
+            observedSessionId = snapshot.sessionId.value
             observedInstanceId = null
             matchNumber = 0L
             startedGeneration = null
@@ -147,7 +147,32 @@ class SessionNotifications(
             returnStarted.clear()
             returnedToLobby.clear()
             returnFailed.clear()
+            online.clear()
+            pendingRegistrations.clear()
+            missedSamples.clear()
+            callbackClosed.clear()
+            roomView.clear()
         }
+
+        // 消息快照读取失败或与引擎快照不一致时，只跳过连接事实，不跳过引擎名册与结束事实。
+        val room = try { session.messageSnapshot() } catch (error: Exception) {
+            logger.log(Level.WARNING, "读取消息接收快照失败，本轮不发布连接事实", error)
+            null
+        }
+        val trustedRoom = room?.takeIf {
+            it.sessionId == snapshot.sessionId && it.generation == snapshot.generation &&
+                it.phase == report.phase
+        }
+        // 消息层暂不可用时沿用最后一个已确认实例，仅用于发布不带 target 的只读目录。
+        val instanceId = trustedRoom?.instanceId ?: observedInstanceId
+        if (instanceId == null) {
+            // 从未确认过消息实例：没有可发布的阶段作用域；保留已有目录，不伪造连接。
+            currentScope = null
+            return
+        }
+        val scope = MessageScope(snapshot.sessionId.value, instanceId, snapshot.generation.value, phase)
+        currentScope = trustedRoom?.let { scope }
+        val recipients = trustedRoom?.recipients ?: emptyList()
         // 适配器实例变化说明消息连接引用整体换代，旧连接不再在线。
         if (observedInstanceId != scope.instanceId) {
             observedInstanceId = scope.instanceId
@@ -163,16 +188,17 @@ class SessionNotifications(
         }
 
         val pending = ArrayList<RoomEvent>()
-        observeConnections(snapshot, room.recipients, scope, pending)
-        roomView.observe(snapshot, scope, room.recipients)
-        if (scope.phase == RoomPhase.IN_MATCH && startedGeneration != snapshot.generation) {
+        // 只有可信消息快照才能更新在线连接与遗漏计数；否则“读不到”会被误当成“都离开”。
+        if (trustedRoom != null) observeConnections(snapshot, recipients, scope, pending)
+        roomView.observe(snapshot, scope, recipients)
+        if (trustedRoom != null && scope.phase == RoomPhase.IN_MATCH && startedGeneration != snapshot.generation) {
             startedGeneration = snapshot.generation
             matchNumber += 1
-            val members = matchMembers(snapshot, room.recipients)
+            val members = matchMembers(snapshot, recipients)
             if (members.isEmpty()) {
                 // 插件靠这份名册扣款和部署；空名册会让整局静默不记账，必须明确告警。
                 logger.warning(
-                    "MatchStarted 名册为空：players=${snapshot.players.size} recipients=${room.recipients.size} " +
+                    "MatchStarted 名册为空：players=${snapshot.players.size} recipients=${recipients.size} " +
                         "generation=${snapshot.generation}；插件将收不到开局成员",
                 )
             }
