@@ -32,16 +32,22 @@ internal object CoreMethodAuthorization {
         CoreMethods.CHARGE_MATCH,
         CoreMethods.REFUND_MATCH,
     )
-    private val allMethods = roomMethods + setOf(
-        CoreMethods.CONFIGURE_CORE,
+    private val webMethods = setOf(
+        CoreMethods.ENSURE_ACCOUNT,
+        CoreMethods.GET_ACCOUNT,
         CoreMethods.REGISTER_ACCOUNT,
         CoreMethods.LOGIN,
         CoreMethods.SETTLE_PENDING,
     )
+    private val adminMethods = setOf(
+        CoreMethods.CONFIGURE_CORE,
+        CoreMethods.GET_ACCOUNT,
+    )
 
     fun allows(callerId: String, method: String): Boolean = when (callerId) {
         "tserver-search-withdraw" -> method in roomMethods
-        "tserver-search-withdraw-web" -> method in allMethods
+        "tserver-search-withdraw-web" -> method in webMethods
+        "tserver-search-withdraw-admin" -> method in adminMethods
         else -> false
     }
 }

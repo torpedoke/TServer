@@ -109,16 +109,16 @@ class ApplicationPluginHost(
     @Synchronized
     override fun close() {
         val failures = ArrayList<Throwable>()
-        val iterator = leases.iterator()
-        while (iterator.hasNext()) {
-            val lease = iterator.next()
+        for (index in leases.indices.reversed()) {
+            val lease = leases[index]
             try {
                 lease.close()
-                if (lease.isFullyClosed) iterator.remove()
+                if (lease.isFullyClosed) leases.removeAt(index)
             } catch (error: Throwable) {
                 rethrowFatalPluginError(error)
                 logger.log(Level.WARNING, "应用插件资源清理失败：${lease.descriptor.id}", error)
                 failures += error
+                if (lease.isFullyClosed) leases.removeAt(index)
             }
         }
         if (failures.isEmpty()) return
@@ -149,8 +149,8 @@ class ApplicationPluginHost(
         private var services: ApplicationPluginServices? = null
         private val scope = PluginResourceScope()
         private val ioOwner = nativeServices?.owner(true, { active })
-        private val servicePublisher = ioOwner?.let { nativeServices?.officialPublisher(descriptor.id, it) { active } }
-        private val serviceLookup = ioOwner?.let { nativeServices?.officialLookup(descriptor.id, it) { active } }
+        private val servicePublisher = ioOwner?.let { nativeServices?.officialPublisher(descriptor, it) { active } }
+        private val serviceLookup = ioOwner?.let { nativeServices?.officialLookup(descriptor, it) { active } }
         private val serviceRegistry = servicePublisher ?: object : tserver.api.service.PluginServiceRegistry {
             override fun find(id: tserver.api.service.PluginServiceId) = serviceLookup?.find(id)
             override fun publish(id: tserver.api.service.PluginServiceId, handler: tserver.api.service.PluginServiceHandler): tserver.api.Registration =

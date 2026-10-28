@@ -1,5 +1,6 @@
 package tserver.launcher
 
+import example.coree2e.CoreAdminCaller
 import example.coree2e.CoreSettlementCaller
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -13,7 +14,26 @@ import tserver.api.application.ApplicationState
 import tserver.api.application.HostContext
 import tserver.api.application.ServerView
 import tserver.api.web.PluginWeb
+import tserver.game.EnginePhase
+import tserver.game.EngineReport
+import tserver.game.GamePorts
+import tserver.game.HostLifecycle
+import tserver.game.LockstepSubmitter
+import tserver.game.MatchGeneration
+import tserver.game.MatchObservation
+import tserver.game.MatchSnapshot
+import tserver.game.OperationResult
+import tserver.game.RoomControl
+import tserver.game.SessionId
+import tserver.game.SimulationEpoch
+import tserver.game.UnitActionSubmission
+import tserver.game.UnitCountResult
+import tserver.game.UnitGameplay
+import tserver.game.UnitGameplayFailure
+import tserver.game.UnitQueryResult
 import tserver.plugins.extraction.core.SearchWithdrawCorePlugin
+import tserver.runtime.GameSession
+import tserver.runtime.command.SessionCommands
 import tserver.runtime.io.PluginNativeServices
 import tserver.runtime.plugin.ApplicationPluginHost
 import tserver.runtime.plugin.ApplicationPluginServiceFactory
@@ -21,8 +41,10 @@ import tserver.runtime.plugin.ApplicationPluginServices
 import tserver.runtime.plugin.PluginAssets
 import tserver.runtime.plugin.PluginCatalog
 import tserver.runtime.plugin.PluginDescriptor
+import tserver.runtime.plugin.PluginHost
 import tserver.storage.jdbc.SqliteStorageBackend
 import tserver.web.registry.WebRouteRegistry
+import java.lang.reflect.Proxy
 import java.nio.file.Files
 import java.nio.file.Path
 import java.sql.DriverManager
@@ -35,33 +57,54 @@ class SearchWithdrawCoreJarSettlementTest {
     @TempDir lateinit var root: Path
 
     @AfterEach fun clearProperties() {
+        System.clearProperty("tserver.core.admin.done")
+        System.clearProperty("tserver.core.admin.error")
         System.clearProperty("tserver.core.e2e.done")
         System.clearProperty("tserver.core.e2e.error")
-        (0..7).forEach { System.clearProperty("tserver.core.e2e.step.$it") }
+        (0..6).forEach { System.clearProperty("tserver.core.e2e.step.$it") }
     }
 
     @Test fun `real core jar persists and replays multi-account settlement`() {
         val plugins = Files.createDirectories(root.resolve("plugins"))
         writeJars(plugins)
         val catalog = PluginCatalog.scan(plugins)
-        assertEquals(setOf(CORE, CALLER), catalog.descriptors.map { it.id }.toSet())
+        assertEquals(setOf(CORE, ADMIN, ROOM), catalog.descriptors.map { it.id }.toSet())
         val native = PluginNativeServices(SqliteStorageBackend(root.resolve("storage")))
-        val host = ApplicationPluginHost(plugins, catalog, Services(), native)
+        val appHost = ApplicationPluginHost(plugins, catalog, Services(), native)
+        val commands = SessionCommands(GameSession(fakePorts()))
+        val roomHost = PluginHost(
+            plugins,
+            commands,
+            catalog = catalog,
+            requiredPlugins = setOf(ROOM),
+            nativeServices = native,
+        )
+        var roomClosed = false
+        var appClosed = false
         try {
             native.prepare(catalog)
-            host.start()
-            assertEquals(setOf(CORE, CALLER), host.enabledPluginIds())
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
-            while (System.getProperty("tserver.core.e2e.done") == null && System.nanoTime() < deadline) {
-                native.drain()
-                Thread.sleep(1)
-            }
+            appHost.start()
+            assertEquals(setOf(CORE, ADMIN), appHost.enabledPluginIds())
+            drainUntil(native, "tserver.core.admin.done")
+            assertNull(System.getProperty("tserver.core.admin.error"), System.getProperty("tserver.core.admin.error"))
+
+            roomHost.start()
+            assertEquals(setOf(ROOM), roomHost.enabledPluginIds())
+            drainUntil(native, "tserver.core.e2e.done")
             assertTrue(System.getProperty("tserver.core.e2e.done") == "true", "service chain timed out")
             assertNull(System.getProperty("tserver.core.e2e.error"), System.getProperty("tserver.core.e2e.error"))
-            assertEquals(listOf("OK", "OK", "OK", "PREPARED", "ALREADY_PREPARED", "APPLIED", "ALREADY_COMPLETE", "ALREADY_APPLIED"),
-                (0..7).map { System.getProperty("tserver.core.e2e.step.$it") })
+            assertEquals(listOf("OK", "OK", "PREPARED", "ALREADY_PREPARED", "APPLIED", "ALREADY_COMPLETE", "ALREADY_APPLIED"),
+                (0..6).map { System.getProperty("tserver.core.e2e.step.$it") })
+
+            roomHost.close()
+            roomClosed = true
+            appHost.close()
+            appClosed = true
         } finally {
-            try { host.close() } finally { assertTrue(native.finishClose(5000)) }
+            if (!roomClosed) runCatching { roomHost.close() }
+            if (!appClosed) runCatching { appHost.close() }
+            runCatching { commands.close() }
+            assertTrue(native.finishClose(5000))
         }
 
         DriverManager.getConnection("jdbc:sqlite:${root.resolve("storage/$CORE/plugin.sqlite")}").use { db ->
@@ -79,6 +122,14 @@ class SearchWithdrawCoreJarSettlementTest {
             assertEquals(listOf(listOf("a", "REWARD", "7"), listOf("a", "WIN", "1"), listOf("b", "REWARD", "11"), listOf("b", "WIN", "0")),
                 rows("SELECT account_id,operation,amount FROM match_ledger ORDER BY account_id,operation"))
             assertEquals(listOf(listOf("COMMITTED", "2")), rows("SELECT state,member_count FROM settlement_attempts"))
+            assertEquals(
+                listOf(listOf("4")),
+                rows("SELECT changed_rows FROM __tserver_host_commits WHERE key LIKE 'settlement.prepare:%'"),
+            )
+            assertEquals(
+                listOf(listOf("2")),
+                rows("SELECT changed_rows FROM __tserver_host_commits WHERE key LIKE 'settlement.attempt:%'"),
+            )
             // Config guard, two account updates, four ledger inserts, settlement and attempt updates share one receipt.
             assertEquals(listOf(listOf("9")), rows("SELECT changed_rows FROM __tserver_host_commits WHERE key LIKE 'settlement.apply:%'"))
             db.createStatement().use { it.execute("PRAGMA foreign_keys=ON") }
@@ -101,19 +152,76 @@ class SearchWithdrawCoreJarSettlementTest {
                 entry(jar, name, Files.readAllBytes(resources.resolve(name)))
             }
         }
-        JarOutputStream(Files.newOutputStream(directory.resolve("caller.jar"))).use { jar ->
-            copyClasses(jar, CoreSettlementCaller::class.java, "example/coree2e/", "CoreSettlementCaller")
+        JarOutputStream(Files.newOutputStream(directory.resolve("admin.jar"))).use { jar ->
+            copyClasses(jar, CoreAdminCaller::class.java, "example/coree2e/", "CoreAdminCaller")
             entry(jar, "tserver-plugin.properties", """
-                id=$CALLER
-                name=Core Settlement Test Caller
+                id=$ADMIN
+                name=Core Admin Test Caller
                 version=1
                 author=Tests
                 api-version=4
                 lifecycle=application
-                main=${CoreSettlementCaller::class.java.name}
-                storage.import=$CORE
+                main=${CoreAdminCaller::class.java.name}
             """.trimIndent().toByteArray(Charsets.UTF_8))
         }
+        JarOutputStream(Files.newOutputStream(directory.resolve("room.jar"))).use { jar ->
+            copyClasses(jar, CoreSettlementCaller::class.java, "example/coree2e/", "CoreSettlementCaller")
+            entry(jar, "tserver-plugin.properties", """
+                id=$ROOM
+                name=Core Settlement Test Caller
+                version=1
+                author=Tests
+                api-version=4
+                main=${CoreSettlementCaller::class.java.name}
+            """.trimIndent().toByteArray(Charsets.UTF_8))
+        }
+    }
+
+    private fun drainUntil(native: PluginNativeServices, property: String) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
+        while (System.getProperty(property) == null && System.nanoTime() < deadline) {
+            native.drain()
+            Thread.sleep(1)
+        }
+        assertTrue(System.getProperty(property) == "true", "$property timed out")
+    }
+
+    private fun fakePorts(): GamePorts {
+        fun <T : Any> fake(type: Class<T>): T {
+            val handler = java.lang.reflect.InvocationHandler { _, method, _ ->
+                when {
+                    method.name == "report" -> EngineReport(
+                        EnginePhase.LOBBY,
+                        SessionId("core-e2e"),
+                        MatchGeneration(1),
+                        null,
+                        SimulationEpoch(0),
+                    )
+                    method.name == "snapshot" ->
+                        MatchSnapshot(SessionId("core-e2e"), MatchGeneration(1), null, emptyList())
+                    method.returnType == OperationResult::class.java -> OperationResult.Accepted
+                    method.returnType == UnitQueryResult::class.java ->
+                        UnitQueryResult.Rejected(UnitGameplayFailure.UNSUPPORTED)
+                    method.returnType == UnitCountResult::class.java ->
+                        UnitCountResult.Rejected(UnitGameplayFailure.UNSUPPORTED)
+                    method.returnType == UnitActionSubmission::class.java ->
+                        UnitActionSubmission.Rejected(UnitGameplayFailure.UNSUPPORTED)
+                    method.returnType == Boolean::class.javaPrimitiveType -> false
+                    method.returnType == Int::class.javaPrimitiveType -> 0
+                    method.returnType == Long::class.javaPrimitiveType -> 0L
+                    method.returnType == List::class.java -> emptyList<Any>()
+                    else -> null
+                }
+            }
+            return Proxy.newProxyInstance(type.classLoader, arrayOf(type), handler) as T
+        }
+        return GamePorts(
+            fake(HostLifecycle::class.java),
+            fake(MatchObservation::class.java),
+            fake(LockstepSubmitter::class.java),
+            fake(RoomControl::class.java),
+            fake(UnitGameplay::class.java),
+        )
     }
 
     private fun copyClasses(jar: JarOutputStream, type: Class<*>, prefix: String, stem: String?) {
@@ -156,6 +264,7 @@ class SearchWithdrawCoreJarSettlementTest {
 
     private companion object {
         const val CORE = "tserver-search-withdraw-core"
-        const val CALLER = "tserver-search-withdraw-web"
+        const val ADMIN = "tserver-search-withdraw-admin"
+        const val ROOM = "tserver-search-withdraw"
     }
 }

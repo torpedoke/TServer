@@ -35,6 +35,107 @@ class SqliteStorageBackendTest {
         }
     }
 
+    @Test fun `database constraints are reported as deterministic invalid arguments`(@TempDir root: Path) {
+        SqliteStorageBackend(root.resolve("data")).use { backend ->
+            val db = backend.prepare(fixture(root))!!
+            val request = TransactionRequest(
+                MutationKey("constraint"),
+                listOf(TransactionStep(insert(1, -1), RowExpectation.Exactly(1))),
+            )
+
+            assertEquals(
+                TransactionResult.Failed(StorageFailure.INVALID_ARGUMENT),
+                db.transact(request, signal),
+            )
+            assertEquals(CommitState.MISSING, db.findCommit(request.key, signal).state)
+            assertEquals(
+                StorageWriteState.FAILED,
+                db.write(MutationKey("constraint-write"), listOf(insert(1, -1)), signal).state,
+            )
+        }
+    }
+
+    @Test
+    fun `settlement review guard cannot overwrite a persisted attempt in sqlite`(@TempDir root: Path) {
+        val schema = """
+            CREATE TABLE settlements(
+                match_key TEXT PRIMARY KEY NOT NULL,
+                state TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE settlement_attempts(match_key TEXT NOT NULL);
+        """.trimIndent()
+        SqliteStorageBackend(root.resolve("data")).use { backend ->
+            val db = backend.prepare(fixture(root, schema))!!
+            val seed = TransactionRequest(
+                MutationKey("seed-settlement-attempt"),
+                listOf(
+                    TransactionStep(
+                        SqlCommand(
+                            "INSERT INTO settlements(match_key,state,reason,updated_at) VALUES(?,?,?,?)",
+                            listOf(
+                                SqlValue.Text("match-1"),
+                                SqlValue.Text("PREPARED"),
+                                SqlValue.Text(""),
+                                SqlValue.Integer(1),
+                            ),
+                        ),
+                        RowExpectation.Exactly(1),
+                    ),
+                    TransactionStep(
+                        SqlCommand(
+                            "INSERT INTO settlement_attempts(match_key) VALUES(?)",
+                            listOf(SqlValue.Text("match-1")),
+                        ),
+                        RowExpectation.Exactly(1),
+                    ),
+                ),
+            )
+            assertInstanceOf(TransactionResult.Committed::class.java, db.transact(seed, signal))
+
+            val review = TransactionRequest(
+                MutationKey("review-with-attempt"),
+                listOf(
+                    TransactionStep(
+                        SqlCommand(
+                            """
+                            UPDATE settlements
+                            SET state = ?, reason = ?, updated_at = unixepoch()
+                            WHERE match_key = ? AND state IN (?, ?)
+                              AND NOT EXISTS (
+                                SELECT 1
+                                FROM settlement_attempts a
+                                WHERE a.match_key = ?
+                              )
+                            """.trimIndent(),
+                            listOf(
+                                SqlValue.Text("REVIEW"),
+                                SqlValue.Text("REVIEW_REQUIRED: persisted attempt exists"),
+                                SqlValue.Text("match-1"),
+                                SqlValue.Text("PREPARED"),
+                                SqlValue.Text("REVIEW"),
+                                SqlValue.Text("match-1"),
+                            ),
+                        ),
+                        RowExpectation.Exactly(1),
+                    ),
+                ),
+            )
+
+            assertEquals(
+                TransactionResult.PreconditionFailed(stepIndex = 0, actualRows = 0),
+                db.transact(review, signal),
+            )
+            val row = db.read(
+                QuerySpec("SELECT state,reason FROM settlements WHERE match_key = ?", listOf(SqlValue.Text("match-1"))),
+                signal,
+            ).rows!!.rows.single()
+            assertEquals(SqlValue.Text("PREPARED"), row[0])
+            assertEquals(SqlValue.Text(""), row[1])
+        }
+    }
+
     @Test fun `transaction receipts survive restart and distinguish assertions and legacy writes`(@TempDir root: Path) {
         val descriptor = fixture(root)
         val request = TransactionRequest(MutationKey("tx"), listOf(TransactionStep(insert(1, 7), RowExpectation.Exactly(1))))

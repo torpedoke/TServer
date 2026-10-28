@@ -84,7 +84,7 @@ class OfficialServiceNativeEndToEndTest {
     fun `official core provider completes room and real web worker transactions then leases expire`() {
         val plugins = root.resolve("plugins")
         OfficialServiceFixture.writeJars(plugins)
-        val catalog = PluginCatalog.scan(plugins)
+        val catalog = PluginCatalog.scan(plugins, storageImports = OfficialServiceFixture.storageImports())
         assertEquals(setOf(OfficialServiceFixture.CORE, OfficialServiceFixture.ROOM, OfficialServiceFixture.WEB),
             catalog.descriptors.mapTo(linkedSetOf()) { it.id })
 

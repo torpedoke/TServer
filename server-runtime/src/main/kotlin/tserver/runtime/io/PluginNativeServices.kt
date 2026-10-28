@@ -207,10 +207,25 @@ class PluginNativeServices(private val backend: StorageBackend? = null, val runt
             state == StorageOwnerState.ENABLED
         }
     }
-    internal fun officialPublisher(id: String, owner: PluginIoRuntime.Owner, active: () -> Boolean) =
-        if (id == "tserver-search-withdraw-core") serviceBroker.publisher(id, owner, active) else null
-    internal fun officialLookup(id: String, owner: PluginIoRuntime.Owner, active: () -> Boolean) =
-        if (id in setOf("tserver-search-withdraw", "tserver-search-withdraw-web")) serviceBroker.lookup(owner, id, active)
+    internal fun officialPublisher(
+        descriptor: PluginDescriptor,
+        owner: PluginIoRuntime.Owner,
+        active: () -> Boolean,
+    ) = if (descriptor.id == "tserver-search-withdraw-core" &&
+        descriptor.lifecycle == PluginLifecycle.APPLICATION &&
+        descriptor.storageNamespace == descriptor.id
+    ) {
+        serviceBroker.publisher(descriptor.id, owner, active)
+    } else null
+
+    internal fun officialLookup(
+        descriptor: PluginDescriptor,
+        owner: PluginIoRuntime.Owner,
+        active: () -> Boolean,
+    ) =
+        if (OFFICIAL_SERVICE_CALLERS[descriptor.id] == descriptor.lifecycle) {
+            serviceBroker.lookup(owner, descriptor.id, active)
+        }
         else tserver.api.service.PluginServiceLookup.Unsupported
     fun drain() { serviceBroker.drain(); runtime.drain() }
     /**
@@ -244,5 +259,13 @@ class PluginNativeServices(private val backend: StorageBackend? = null, val runt
             finalization = null
             false
         }
+    }
+
+    private companion object {
+        val OFFICIAL_SERVICE_CALLERS = mapOf(
+            "tserver-search-withdraw" to PluginLifecycle.ROOM,
+            "tserver-search-withdraw-web" to PluginLifecycle.APPLICATION,
+            "tserver-search-withdraw-admin" to PluginLifecycle.APPLICATION,
+        )
     }
 }

@@ -7,14 +7,18 @@ import tserver.api.io.IoOptions
 import tserver.api.io.PluginIo
 import tserver.api.io.IoSubmission
 import tserver.api.storage.CommitState
+import tserver.api.storage.MutationKey
 import tserver.api.storage.PluginStorage
 import tserver.api.storage.QuerySpec
+import tserver.api.storage.RowExpectation
+import tserver.api.storage.SqlCommand
 import tserver.api.storage.SqlRows
 import tserver.api.storage.SqlValue
 import tserver.api.storage.StorageFailure
 import tserver.api.storage.StorageReadResult
 import tserver.api.storage.TransactionRequest
 import tserver.api.storage.TransactionResult
+import tserver.api.storage.TransactionStep
 
 internal class DefaultSearchWithdrawCoreApi(
     private val storage: PluginStorage,
@@ -102,6 +106,7 @@ internal class DefaultSearchWithdrawCoreApi(
             onRows = { rows ->
                 val row = rows.rows.singleOrNull()
                 if (row != null) {
+                    val state = row.getOrNull(0)?.asTextRequired()
                     val storedDigest = row.getOrNull(1)?.asTextRequired()
                     val storedCount = row.getOrNull(2)?.asLongRequired()?.toInt()
                     if (storedDigest != factDigest || storedCount != request.copiedMembers.size) {
@@ -111,15 +116,29 @@ internal class DefaultSearchWithdrawCoreApi(
                                 "match key already has different frozen settlement facts",
                             ),
                         )
-                    } else {
-                        sink.handle(
-                            CoreResult.Success(
-                                PreparedSettlement(
-                                    matchKey = request.matchKey,
-                                    factDigest = factDigest,
-                                    memberCount = request.copiedMembers.size,
-                                    disposition = PrepareDisposition.ALREADY_PREPARED,
+                    } else when (state) {
+                        "PREPARED" -> {
+                            sink.handle(
+                                CoreResult.Success(
+                                    PreparedSettlement(
+                                        matchKey = request.matchKey,
+                                        factDigest = factDigest,
+                                        memberCount = request.copiedMembers.size,
+                                        disposition = PrepareDisposition.ALREADY_PREPARED,
+                                    ),
                                 ),
+                            )
+                        }
+                        "COMPLETE" -> sink.handle(
+                            CoreResult.Rejected(CoreErrorCode.SETTLEMENT_COMPLETE, "settlement is already complete"),
+                        )
+                        "REVIEW" -> sink.handle(
+                            CoreResult.Rejected(CoreErrorCode.REVIEW_REQUIRED, "settlement is already in review"),
+                        )
+                        else -> sink.handle(
+                            CoreResult.Rejected(
+                                CoreErrorCode.SETTLEMENT_NOT_PREPARED,
+                                "settlement state is ${state ?: "missing"}",
                             ),
                         )
                     }
@@ -138,6 +157,9 @@ internal class DefaultSearchWithdrawCoreApi(
                             SettlementPlanner.prepareRequest(request),
                             sink,
                             options,
+                            preconditionFailure = { stepIndex ->
+                                if (stepIndex == 0) CoreErrorCode.CONFIG_CONFLICT else CoreErrorCode.VERSION_CONFLICT
+                            },
                             onAccepted = { accepted ->
                                 val disposition =
                                     if (accepted) PrepareDisposition.PREPARED else PrepareDisposition.ALREADY_PREPARED
@@ -213,13 +235,25 @@ internal class DefaultSearchWithdrawCoreApi(
                     )
                     return@submitRead
                 }
+                if (snapshot.state != "PREPARED") {
+                    sink.handle(
+                        CoreResult.Rejected(
+                            CoreErrorCode.SETTLEMENT_NOT_PREPARED,
+                            "settlement state is ${snapshot.state}",
+                        ),
+                    )
+                    return@submitRead
+                }
                 economy.readConfig(sink, options) { storedConfig ->
                     if (storedConfig.version != snapshot.ruleVersion.toLong()) {
-                        sink.handle(
+                        persistSettlementReviewAndReject(
+                            request.matchKey,
                             CoreResult.Rejected(
                                 CoreErrorCode.REVIEW_REQUIRED,
                                 "active core configuration differs from the version frozen at preparation",
                             ),
+                            sink,
+                            options,
                         )
                         return@readConfig
                     }
@@ -230,7 +264,12 @@ internal class DefaultSearchWithdrawCoreApi(
                             storedConfig.config.pendingCap,
                         )
                     ) {
-                        is SettlementPlanResult.Rejected -> sink.handle(CoreResult.Rejected(planned.code, planned.detail))
+                        is SettlementPlanResult.Rejected -> persistSettlementReviewAndReject(
+                            request.matchKey,
+                            CoreResult.Rejected(planned.code, planned.detail),
+                            sink,
+                            options,
+                        )
                         is SettlementPlanResult.Ready -> {
                             val attemptRequest = SettlementPlanner.attemptInsertRequest(planned.plan)
                             submitTransaction(
@@ -312,7 +351,7 @@ internal class DefaultSearchWithdrawCoreApi(
                 options,
             ).also { submission ->
                 if (submission is IoSubmission.Rejected) {
-                    sink.handle(CoreResult.Rejected(CoreErrorCode.STORAGE_FAILED, submission.reason.name))
+                    sink.handle(CoreResult.Rejected(storageFailureCode(submission.reason), submission.reason.name))
                 }
             }
             else -> {
@@ -323,39 +362,235 @@ internal class DefaultSearchWithdrawCoreApi(
     }
 
     override fun listRecoverableAttempts(
-        sink: CompletionSink<CoreResult<List<AttemptQuery>>>,
+        after: RecoveryAttemptCursor?,
+        limit: Int,
+        sink: CompletionSink<CoreResult<List<RecoverableAttempt>>>,
         options: IoOptions,
-    ): IoSubmission = submitRead(
-        QuerySpec(
+    ): IoSubmission {
+        requireRecoveryLimit(limit)
+        val cursorPredicate = if (after == null) {
+            ""
+        } else {
             """
-            SELECT match_key, attempt_no
-            FROM settlement_attempts
-            WHERE state IN (?, ?)
-            ORDER BY updated_at, match_key, attempt_no
-            LIMIT 16
-            """.trimIndent(),
-            listOf(SqlValue.Text("PREPARED"), SqlValue.Text("UNKNOWN")),
-            maxRows = 16,
-            maxBytes = 32 * 1024,
-        ),
-        sink,
-        options,
-        onRows = { rows ->
-            val attempts = try {
-                rows.rows.map { row ->
-                    require(row.size == 2)
-                    AttemptQuery(
-                        matchKey = row[0].asTextRequired(),
-                        attemptNo = row[1].asLongRequired(),
-                    )
-                }
-            } catch (_: Exception) {
-                sink.handle(CoreResult.Rejected(CoreErrorCode.ATTEMPT_MISMATCH, "recoverable attempt row is invalid"))
-                return@submitRead
+            AND (
+                a.updated_at > ?
+                OR (a.updated_at = ? AND a.match_key > ?)
+                OR (a.updated_at = ? AND a.match_key = ? AND a.attempt_no > ?)
+            )
+            """.trimIndent()
+        }
+        val bindings = buildList {
+            add(SqlValue.Text("PREPARED"))
+            add(SqlValue.Text("UNKNOWN"))
+            if (after != null) {
+                add(SqlValue.Integer(after.updatedAt))
+                add(SqlValue.Integer(after.updatedAt))
+                add(SqlValue.Text(after.matchKey))
+                add(SqlValue.Integer(after.updatedAt))
+                add(SqlValue.Text(after.matchKey))
+                add(SqlValue.Integer(after.attemptNo))
             }
-            sink.handle(CoreResult.Success(attempts))
-        },
-    )
+            add(SqlValue.Integer(limit.toLong()))
+        }
+        return submitRead(
+            QuerySpec(
+                """
+                SELECT a.match_key, a.attempt_no, a.updated_at
+                FROM settlement_attempts a
+                WHERE a.state IN (?, ?)
+                $cursorPredicate
+                ORDER BY a.updated_at, a.match_key, a.attempt_no
+                LIMIT ?
+                """.trimIndent(),
+                bindings,
+                maxRows = limit,
+                maxBytes = 32 * 1024,
+            ),
+            sink,
+            options,
+            onRows = { rows ->
+                val attempts = try {
+                    rows.rows.map { row ->
+                        require(row.size == 3)
+                        RecoverableAttempt(
+                            query = AttemptQuery(
+                                matchKey = row[0].asTextRequired(),
+                                attemptNo = row[1].asLongRequired(),
+                            ),
+                            updatedAt = row[2].asLongRequired(),
+                        )
+                    }
+                } catch (_: Exception) {
+                    sink.handle(CoreResult.Rejected(CoreErrorCode.ATTEMPT_MISMATCH, "recoverable attempt row is invalid"))
+                    return@submitRead
+                }
+                sink.handle(CoreResult.Success(attempts))
+            },
+        )
+    }
+
+    override fun listPreparedSettlementsWithoutAttempts(
+        after: SettlementRecoveryCursor?,
+        limit: Int,
+        sink: CompletionSink<CoreResult<List<RecoverableSettlement>>>,
+        options: IoOptions,
+    ): IoSubmission {
+        requireRecoveryLimit(limit)
+        val cursorPredicate = if (after == null) {
+            ""
+        } else {
+            """
+            AND (
+                s.prepared_at > ?
+                OR (s.prepared_at = ? AND s.match_key > ?)
+            )
+            """.trimIndent()
+        }
+        val bindings = buildList {
+            add(SqlValue.Text("PREPARED"))
+            add(SqlValue.Integer(STALE_PREPARED_SECONDS))
+            if (after != null) {
+                repeat(2) { add(SqlValue.Integer(after.preparedAt)) }
+                add(SqlValue.Text(after.matchKey))
+            }
+            add(SqlValue.Integer(limit.toLong()))
+        }
+        return submitRead(
+            QuerySpec(
+                """
+                SELECT s.match_key, s.prepared_at
+                FROM settlements s
+                WHERE s.state = ?
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM settlement_attempts a
+                    WHERE a.match_key = s.match_key
+                  )
+                  AND s.prepared_at <= unixepoch() - ?
+                $cursorPredicate
+                ORDER BY s.prepared_at, s.match_key
+                LIMIT ?
+                """.trimIndent(),
+                bindings,
+                maxRows = limit,
+                maxBytes = 64 * 1024,
+            ),
+            sink,
+            options,
+            onRows = { rows ->
+                val settlements = try {
+                    rows.rows.map { row ->
+                        require(row.size == 2)
+                        RecoverableSettlement(
+                            matchKey = row[0].asTextRequired(),
+                            preparedAt = row[1].asLongRequired(),
+                        )
+                    }
+                } catch (_: Exception) {
+                    sink.handle(
+                        CoreResult.Rejected(
+                            CoreErrorCode.FACT_MISMATCH,
+                            "prepared settlement without attempt is invalid",
+                        ),
+                    )
+                    return@submitRead
+                }
+                sink.handle(CoreResult.Success(settlements))
+            },
+        )
+    }
+
+    override fun markAttemptReview(
+        request: AttemptQuery,
+        code: CoreErrorCode,
+        detail: String,
+        sink: CompletionSink<CoreResult<Unit>>,
+        options: IoOptions,
+    ): IoSubmission {
+        val transaction = TransactionRequest(
+            MutationKey(
+                "settlement.review:" +
+                    sha256(
+                        "${request.matchKey}:${request.attemptNo}:${code.name}:${detail.take(960)}"
+                            .toByteArray(Charsets.UTF_8),
+                    ),
+            ),
+            listOf(
+                TransactionStep(
+                    SqlCommand(
+                        """
+                        UPDATE settlement_attempts
+                        SET state = ?, last_error = ?, updated_at = unixepoch()
+                        WHERE match_key = ? AND attempt_no = ? AND state IN (?, ?, ?)
+                        """.trimIndent(),
+                        listOf(
+                            SqlValue.Text("REVIEW"),
+                            SqlValue.Text("${code.name}: ${detail.take(960)}"),
+                            SqlValue.Text(request.matchKey),
+                            SqlValue.Integer(request.attemptNo),
+                            SqlValue.Text("PREPARED"),
+                            SqlValue.Text("UNKNOWN"),
+                            SqlValue.Text("REVIEW"),
+                        ),
+                    ),
+                    RowExpectation.Exactly(1),
+                ),
+            ),
+        )
+        return submitTransaction(
+            transaction,
+            sink,
+            options,
+            onAccepted = { sink.handle(CoreResult.Success(Unit)) },
+        )
+    }
+
+    override fun markSettlementReview(
+        request: SettlementReviewRequest,
+        sink: CompletionSink<CoreResult<Unit>>,
+        options: IoOptions,
+    ): IoSubmission {
+        val transaction = TransactionRequest(
+            MutationKey(
+                "settlement.review.fact:" +
+                    sha256(
+                        "${request.matchKey}:${request.code.name}:${request.detail}"
+                            .toByteArray(Charsets.UTF_8),
+                    ),
+            ),
+            listOf(
+                TransactionStep(
+                    SqlCommand(
+                        """
+                        UPDATE settlements
+                        SET state = ?, reason = ?, updated_at = unixepoch()
+                        WHERE match_key = ? AND state IN (?, ?)
+                          AND NOT EXISTS (
+                            SELECT 1
+                            FROM settlement_attempts a
+                            WHERE a.match_key = ?
+                          )
+                        """.trimIndent(),
+                        listOf(
+                            SqlValue.Text("REVIEW"),
+                            SqlValue.Text("${request.code.name}: ${request.detail.take(960)}"),
+                            SqlValue.Text(request.matchKey),
+                            SqlValue.Text("PREPARED"),
+                            SqlValue.Text("REVIEW"),
+                            SqlValue.Text(request.matchKey),
+                        ),
+                    ),
+                    RowExpectation.Exactly(1),
+                ),
+            ),
+        )
+        return submitTransaction(
+            transaction,
+            sink,
+            options,
+            onAccepted = { sink.handle(CoreResult.Success(Unit)) },
+        )
+    }
 
     private fun applyStoredPlan(
         plan: SettlementApplyPlan,
@@ -402,7 +637,7 @@ internal class DefaultSearchWithdrawCoreApi(
                     ),
                 )
                 is TransactionResult.Failed -> sink.handle(
-                    CoreResult.Rejected(CoreErrorCode.STORAGE_FAILED, result.reason.name),
+                    CoreResult.Rejected(storageFailureCode(result.reason), result.reason.name),
                 )
                 TransactionResult.OutcomeUnknown -> sink.handle(
                     CoreResult.Rejected(CoreErrorCode.OUTCOME_UNKNOWN, "settlement outcome is unknown"),
@@ -412,7 +647,7 @@ internal class DefaultSearchWithdrawCoreApi(
         options,
     ).also { submission ->
         if (submission is IoSubmission.Rejected) {
-            sink.handle(CoreResult.Rejected(CoreErrorCode.STORAGE_FAILED, submission.reason.name))
+            sink.handle(CoreResult.Rejected(storageFailureCode(submission.reason), submission.reason.name))
         }
     }
 
@@ -599,10 +834,46 @@ internal class DefaultSearchWithdrawCoreApi(
         )
     }
 
+    private fun persistSettlementReviewAndReject(
+        matchKey: String,
+        rejection: CoreResult.Rejected,
+        sink: CompletionSink<CoreResult<SettlementOutcome>>,
+        options: IoOptions,
+    ) {
+        var callbackHandled = false
+        val submission = markSettlementReview(
+            SettlementReviewRequest(matchKey, rejection.code, rejection.detail.orEmpty().take(1024)),
+            callbackTarget.sink { reviewResult ->
+                callbackHandled = true
+                when (reviewResult) {
+                    is CoreResult.Success -> sink.handle(rejection)
+                    is CoreResult.Rejected -> sink.handle(
+                        CoreResult.Rejected(
+                            reviewResult.code,
+                            "failed to persist settlement review: ${reviewResult.detail.orEmpty()}; " +
+                                "original=${rejection.code} ${rejection.detail.orEmpty()}",
+                        ),
+                    )
+                }
+            },
+            options,
+        )
+        if (submission is IoSubmission.Rejected && !callbackHandled) {
+            sink.handle(
+                CoreResult.Rejected(
+                    storageFailureCode(submission.reason),
+                    "failed to submit settlement review: ${submission.reason.name}; " +
+                        "original=${rejection.code} ${rejection.detail.orEmpty()}",
+                ),
+            )
+        }
+    }
+
     private fun <T : Any> submitTransaction(
         request: TransactionRequest,
         sink: CompletionSink<CoreResult<T>>,
         options: IoOptions,
+        preconditionFailure: (Int) -> CoreErrorCode = { CoreErrorCode.VERSION_CONFLICT },
         onAccepted: (Boolean) -> Unit,
     ): IoSubmission {
         val submission = storage.transact(
@@ -616,12 +887,12 @@ internal class DefaultSearchWithdrawCoreApi(
                     )
                     is TransactionResult.PreconditionFailed -> sink.handle(
                         CoreResult.Rejected(
-                            CoreErrorCode.VERSION_CONFLICT,
+                            preconditionFailure(result.stepIndex),
                             "step ${result.stepIndex} expected a different affected-row count (${result.actualRows})",
                         ),
                     )
                     is TransactionResult.Failed -> sink.handle(
-                        CoreResult.Rejected(CoreErrorCode.STORAGE_FAILED, result.reason.name),
+                        CoreResult.Rejected(storageFailureCode(result.reason), result.reason.name),
                     )
                     TransactionResult.OutcomeUnknown -> sink.handle(
                         CoreResult.Rejected(CoreErrorCode.OUTCOME_UNKNOWN, "transaction outcome is unknown"),
@@ -631,7 +902,7 @@ internal class DefaultSearchWithdrawCoreApi(
             options,
         )
         if (submission is IoSubmission.Rejected) {
-            sink.handle(CoreResult.Rejected(CoreErrorCode.STORAGE_FAILED, submission.reason.name))
+            sink.handle(CoreResult.Rejected(storageFailureCode(submission.reason), submission.reason.name))
         }
         return submission
     }
@@ -649,7 +920,7 @@ internal class DefaultSearchWithdrawCoreApi(
                 if (rows == null) {
                     sink.handle(
                         CoreResult.Rejected(
-                            CoreErrorCode.STORAGE_FAILED,
+                            storageFailureCode(result.failure ?: StorageFailure.UNAVAILABLE),
                             result.failure?.name ?: StorageFailure.UNAVAILABLE.name,
                         ),
                     )
@@ -660,9 +931,24 @@ internal class DefaultSearchWithdrawCoreApi(
             options,
         )
         if (submission is IoSubmission.Rejected) {
-            sink.handle(CoreResult.Rejected(CoreErrorCode.STORAGE_FAILED, submission.reason.name))
+            sink.handle(CoreResult.Rejected(storageFailureCode(submission.reason), submission.reason.name))
         }
         return submission
+    }
+
+    private fun storageFailureCode(reason: IoFailure): CoreErrorCode = when (reason) {
+        IoFailure.INVALID_ARGUMENT, IoFailure.RESULT_TOO_LARGE -> CoreErrorCode.REVIEW_REQUIRED
+        else -> CoreErrorCode.STORAGE_FAILED
+    }
+
+    private fun storageFailureCode(reason: StorageFailure): CoreErrorCode = when (reason) {
+        StorageFailure.INVALID_ARGUMENT, StorageFailure.LIMIT_EXCEEDED -> CoreErrorCode.REVIEW_REQUIRED
+        StorageFailure.OUTCOME_UNKNOWN -> CoreErrorCode.OUTCOME_UNKNOWN
+        else -> CoreErrorCode.STORAGE_FAILED
+    }
+
+    private fun requireRecoveryLimit(limit: Int) {
+        require(limit in 1..64)
     }
 
     private data class StoredAttempt(
@@ -679,6 +965,8 @@ internal class DefaultSearchWithdrawCoreApi(
         const val SNAPSHOT_COLUMNS = 12
         const val MAX_ATTEMPT_PAYLOAD_BYTES = 1024 * 1024
         const val MAX_ATTEMPT_READ_BYTES = MAX_ATTEMPT_PAYLOAD_BYTES + 64 * 1024
+        /** prepare→settle 必须在此窗口内留下 attempt；更长等待需要显式 settlement intent。 */
+        const val STALE_PREPARED_SECONDS = 300L
         val ATTEMPT_STATES = setOf("PREPARED", "COMMITTED", "FAILED", "UNKNOWN", "REVIEW")
     }
 }

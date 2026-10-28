@@ -173,6 +173,38 @@ data class SettlementAttemptSnapshot(
     val updatedAt: Long,
 )
 
+data class SettlementReviewRequest(
+    val matchKey: String,
+    val code: CoreErrorCode,
+    val detail: String,
+) {
+    init {
+        require(matchKey.isNotBlank() && matchKey.length <= 256 && '\u0000' !in matchKey)
+        require(detail.length <= 1024 && '\u0000' !in detail)
+    }
+}
+
+data class RecoveryAttemptCursor(
+    val updatedAt: Long,
+    val matchKey: String,
+    val attemptNo: Long,
+)
+
+data class RecoverableAttempt(
+    val query: AttemptQuery,
+    val updatedAt: Long,
+)
+
+data class SettlementRecoveryCursor(
+    val preparedAt: Long,
+    val matchKey: String,
+)
+
+data class RecoverableSettlement(
+    val matchKey: String,
+    val preparedAt: Long,
+)
+
 data class RankPolicy(
     val name: String,
     val capacity: Long,
@@ -349,7 +381,30 @@ interface SearchWithdrawCoreApi {
     ): IoSubmission
 
     fun listRecoverableAttempts(
-        sink: CompletionSink<CoreResult<List<AttemptQuery>>>,
+        after: RecoveryAttemptCursor? = null,
+        limit: Int = 16,
+        sink: CompletionSink<CoreResult<List<RecoverableAttempt>>>,
+        options: IoOptions = IoOptions(),
+    ): IoSubmission
+
+    fun listPreparedSettlementsWithoutAttempts(
+        after: SettlementRecoveryCursor? = null,
+        limit: Int = 16,
+        sink: CompletionSink<CoreResult<List<RecoverableSettlement>>>,
+        options: IoOptions = IoOptions(),
+    ): IoSubmission
+
+    fun markAttemptReview(
+        request: AttemptQuery,
+        code: CoreErrorCode,
+        detail: String,
+        sink: CompletionSink<CoreResult<Unit>>,
+        options: IoOptions = IoOptions(),
+    ): IoSubmission
+
+    fun markSettlementReview(
+        request: SettlementReviewRequest,
+        sink: CompletionSink<CoreResult<Unit>>,
         options: IoOptions = IoOptions(),
     ): IoSubmission
 

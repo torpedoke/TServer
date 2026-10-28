@@ -22,6 +22,8 @@ import tserver.api.web.WebAccess
 import tserver.api.web.WebResponse
 import tserver.api.web.WebRoute
 import tserver.api.web.WebMethod
+import tserver.runtime.plugin.PluginLifecycle
+import tserver.runtime.plugin.StorageImportGrant
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
@@ -199,6 +201,11 @@ internal object OfficialServiceFixture {
     const val ROOM = "tserver-search-withdraw"
     const val WEB = "tserver-search-withdraw-web"
     val SERVICE_ID = PluginServiceId(CORE, apiVersion = 1)
+
+    fun storageImports() = mapOf(
+        ROOM to StorageImportGrant(CORE, PluginLifecycle.ROOM),
+        WEB to StorageImportGrant(CORE, PluginLifecycle.APPLICATION),
+    )
 
     const val KEY_PROVIDER_THREAD = "tserver.fixture.provider.thread"
     const val KEY_PROVIDER_CALLBACK_THREAD = "tserver.fixture.provider.callback.thread"

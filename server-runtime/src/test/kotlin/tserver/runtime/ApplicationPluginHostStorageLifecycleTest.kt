@@ -37,6 +37,8 @@ import tserver.runtime.plugin.ApplicationPluginServiceFactory
 import tserver.runtime.plugin.ApplicationPluginServices
 import tserver.runtime.plugin.PluginCatalog
 import tserver.runtime.plugin.PluginDescriptor
+import tserver.runtime.plugin.PluginLifecycle
+import tserver.runtime.plugin.StorageImportGrant
 import tserver.runtime.storage.StorageBackend
 import java.nio.file.Path
 
@@ -46,6 +48,7 @@ class ApplicationPluginHostStorageLifecycleTest {
     @AfterEach
     fun clearProperties() {
         System.clearProperty(StorageLifecycleFixturePlugin.FAIL)
+        System.clearProperty(StorageLifecycleFixturePlugin.DISABLE_ORDER)
         listOf(CORE, WEB).forEach { id ->
             listOf("enable-submission", "enable-result", "disable-submission").forEach { kind ->
                 System.clearProperty(StorageLifecycleFixturePlugin.property(id, kind))
@@ -100,6 +103,7 @@ class ApplicationPluginHostStorageLifecycleTest {
                     "OWNER_CLOSED",
                     System.getProperty(StorageLifecycleFixturePlugin.property(WEB, "disable-submission")),
                 )
+                assertEquals("$WEB,$CORE", System.getProperty(StorageLifecycleFixturePlugin.DISABLE_ORDER))
                 assertFalse(native.ready(catalog.descriptors.single { it.id == WEB }))
                 assertEquals(0, backend.closeCount)
             }
@@ -135,7 +139,12 @@ class ApplicationPluginHostStorageLifecycleTest {
             api = "4",
             storageImport = CORE,
         )
-        return PluginCatalog.scan(root)
+        return PluginCatalog.scan(
+            root,
+            storageImports = mapOf(
+                WEB to StorageImportGrant(CORE, PluginLifecycle.APPLICATION),
+            ),
+        )
     }
 
     private class RecordingBackend : StorageBackend {

@@ -90,8 +90,14 @@ class SettlementPlannerTest {
             SettlementPlanResult.Ready::class.java,
             SettlementPlanner.planApply(snapshot(), 3, 0),
         ).plan
+        val attempt = SettlementPlanner.attemptInsertRequest(firstApply)
 
         assertEquals(first, second)
+        assertEquals(4, first.steps.size)
+        assertTrue(first.steps.first().command.sql.contains("UPDATE core_config"))
+        assertEquals(SqlValue.Integer(2), first.steps.first().command.bindings.single())
+        assertEquals(RowExpectation.Exactly(1), first.steps.first().expect)
+        assertTrue(first.steps[1].command.sql.contains("INSERT INTO settlements"))
         assertArrayEquals(
             CanonicalTransactionCodec.encode(first),
             CanonicalTransactionCodec.encode(second),
@@ -101,10 +107,12 @@ class SettlementPlannerTest {
             CanonicalTransactionCodec.encode(secondApply.request),
         )
         assertArrayEquals(
-            CanonicalTransactionCodec.encode(SettlementPlanner.attemptInsertRequest(firstApply)),
+            CanonicalTransactionCodec.encode(attempt),
             CanonicalTransactionCodec.encode(SettlementPlanner.attemptInsertRequest(secondApply)),
         )
-        assertTrue(first.steps.first().command.sql.contains("unixepoch()"))
+        assertEquals(2, attempt.steps.size)
+        assertTrue(attempt.steps.first().command.sql.contains("UPDATE settlements"))
+        assertTrue(first.steps[1].command.sql.contains("unixepoch()"))
         assertTrue(firstApply.request.steps[1].command.sql.contains("unixepoch()"))
     }
 

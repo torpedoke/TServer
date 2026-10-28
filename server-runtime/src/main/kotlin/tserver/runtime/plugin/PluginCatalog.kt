@@ -10,6 +10,16 @@ import java.util.jar.JarFile
 import java.util.logging.Level
 import java.util.logging.Logger
 
+/** 宿主对 raw storage importer 的显式授权；默认扫描不授予任何 importer。 */
+data class StorageImportGrant(
+    val owner: String,
+    val lifecycle: PluginLifecycle,
+) {
+    init {
+        require(owner.matches(Regex("[a-z][a-z0-9_-]{0,63}")))
+    }
+}
+
 /**
  * 一次插件目录扫描的不可变结果，由房间宿主与应用宿主共享，避免同一目录被扫描出两套结论。
  *
@@ -38,8 +48,15 @@ class PluginCatalog private constructor(descriptors: List<PluginDescriptor>, val
         /**
          * 扫描目录中所有 `*.jar`。单个 jar 的元数据无效只跳过该插件；重复 ID 会拒绝所有同 ID 插件。
          * 目录不存在时创建空目录，返回空目录视图。
+         *
+         * [storageImports] 只能由宿主配置提供。grant 会让 importer 获得 owner 的完整
+         * [tserver.api.storage.PluginStorage]，不能用于代替业务服务的细粒度授权。
          */
-        fun scan(directory: Path, disabled: Set<String> = emptySet()): PluginCatalog {
+        fun scan(
+            directory: Path,
+            disabled: Set<String> = emptySet(),
+            storageImports: Map<String, StorageImportGrant> = emptyMap(),
+        ): PluginCatalog {
             val diagnostics = PluginDiagnostics()
             Files.createDirectories(directory)
             val files = Files.list(directory).use { stream ->
@@ -49,7 +66,7 @@ class PluginCatalog private constructor(descriptors: List<PluginDescriptor>, val
             }
             val parsed = files.mapNotNull { file ->
                 try {
-                    PluginDescriptorReader.read(file).also {
+                    PluginDescriptorReader.read(file, storageImports).also {
                         diagnostics.record(it, tserver.api.application.PluginState.DISCOVERED, "DISCOVERED", "等待启用")
                     }
                 } catch (error: Exception) {
@@ -117,23 +134,10 @@ internal object PluginDescriptorReader {
     /** 只允许宿主明确支持的请求权限；未知项拒绝整个插件，不做静默降级。 */
     private val KNOWN_SERVER_ACCESS = setOf("server.read", "room.manage")
 
-    /**
-     * 首期只授权两个官方入口导入应用级 core。描述符自报 import 不能扩大此表，
-     * 第三方共享数据库需要后续独立授权模型。这里只按精确 ID 授权，不能防 JAR 冒充；
-     * 该能力仅适用于受信任的官方插件目录。
-     */
-    private val OFFICIAL_STORAGE_IMPORTS = mapOf(
-        "tserver-search-withdraw" to StorageImportGrant(
-            owner = "tserver-search-withdraw-core",
-            lifecycle = PluginLifecycle.ROOM,
-        ),
-        "tserver-search-withdraw-web" to StorageImportGrant(
-            owner = "tserver-search-withdraw-core",
-            lifecycle = PluginLifecycle.APPLICATION,
-        ),
-    )
-
-    fun read(file: Path): PluginDescriptor = JarFile(file.toFile()).use { jar ->
+    fun read(
+        file: Path,
+        storageImports: Map<String, StorageImportGrant>,
+    ): PluginDescriptor = JarFile(file.toFile()).use { jar ->
         val entry = jar.getJarEntry("tserver-plugin.properties") ?: error("缺少 tserver-plugin.properties")
         require(entry.size in 0..MAX_DESCRIPTOR_BYTES) { "插件描述过大" }
         val properties = Properties().apply { jar.getInputStream(entry).reader(Charsets.UTF_8).use(::load) }
@@ -173,10 +177,10 @@ internal object PluginDescriptorReader {
         }
         if (storageImport != null) {
             require(value("api-version") == "4") { "共享存储需要 api-version=4" }
-            val grant = OFFICIAL_STORAGE_IMPORTS[id]
-                ?: throw IllegalArgumentException("该插件未被授权导入共享存储：$id")
+            val grant = storageImports[id]
+                ?: throw IllegalArgumentException("宿主未授予共享存储 import：$id")
             require(storageImport == grant.owner && lifecycle == grant.lifecycle) {
-                "共享存储 import 与内置官方授权不匹配"
+                "共享存储 import 与宿主授权不匹配"
             }
         }
         require(jar.entries().asSequence().none { item ->
@@ -211,8 +215,6 @@ internal object PluginDescriptorReader {
         }
         return Collections.unmodifiableSet(granted)
     }
-
-    private data class StorageImportGrant(val owner: String, val lifecycle: PluginLifecycle)
 
     private fun versionedEntryName(name: String): String {
         val prefix = "META-INF/versions/"

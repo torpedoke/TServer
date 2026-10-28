@@ -15,6 +15,8 @@ import tserver.api.storage.StorageWriteResult
 import tserver.runtime.io.PluginNativeServices
 import tserver.runtime.io.IoScope
 import tserver.runtime.plugin.PluginCatalog
+import tserver.runtime.plugin.PluginLifecycle
+import tserver.runtime.plugin.StorageImportGrant
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
@@ -87,7 +89,13 @@ class SqliteStorageSharingTest {
         writeOwner(plugins)
         writeImporter(plugins, "room.jar", ROOM, "room")
         writeImporter(plugins, "web.jar", WEB, "application")
-        return PluginCatalog.scan(plugins)
+        return PluginCatalog.scan(
+            plugins,
+            storageImports = mapOf(
+                ROOM to StorageImportGrant(CORE, PluginLifecycle.ROOM),
+                WEB to StorageImportGrant(CORE, PluginLifecycle.APPLICATION),
+            ),
+        )
     }
 
     private fun writeOwner(directory: Path) {

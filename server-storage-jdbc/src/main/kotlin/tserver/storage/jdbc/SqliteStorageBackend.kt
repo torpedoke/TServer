@@ -336,6 +336,14 @@ class SqliteStorageBackend(
                 }
             } catch (_: IllegalArgumentException) {
                 result = if (commitAttempted) TransactionResult.OutcomeUnknown else TransactionResult.Failed(StorageFailure.INVALID_ARGUMENT)
+            } catch (error: SQLException) {
+                result = if (commitAttempted) TransactionResult.OutcomeUnknown else TransactionResult.Failed(
+                    when {
+                        signal.isCancellationRequested() -> StorageFailure.CANCELLED
+                        isConstraintViolation(error) -> StorageFailure.INVALID_ARGUMENT
+                        else -> StorageFailure.EXECUTION_FAILED
+                    },
+                )
             } catch (_: Exception) {
                 result = if (commitAttempted) TransactionResult.OutcomeUnknown else TransactionResult.Failed(
                     if (signal.isCancellationRequested()) StorageFailure.CANCELLED else StorageFailure.EXECUTION_FAILED)
@@ -426,6 +434,14 @@ class SqliteStorageBackend(
                     if (commitAttempted) StorageWriteState.UNKNOWN_COMMIT else StorageWriteState.FAILED,
                     failure = if (commitAttempted) StorageFailure.OUTCOME_UNKNOWN else StorageFailure.INVALID_ARGUMENT,
                 )
+            } catch (error: SQLException) {
+                result = StorageWriteResult(
+                    if (commitAttempted) StorageWriteState.UNKNOWN_COMMIT else StorageWriteState.FAILED,
+                    failure = if (commitAttempted) StorageFailure.OUTCOME_UNKNOWN
+                    else if (signal.isCancellationRequested()) StorageFailure.CANCELLED
+                    else if (isConstraintViolation(error)) StorageFailure.INVALID_ARGUMENT
+                    else StorageFailure.EXECUTION_FAILED,
+                )
             } catch (_: Exception) {
                 result = StorageWriteResult(
                     if (commitAttempted) StorageWriteState.UNKNOWN_COMMIT else StorageWriteState.FAILED,
@@ -465,6 +481,12 @@ class SqliteStorageBackend(
             }
             return result
         }
+
+        private fun isConstraintViolation(error: SQLException): Boolean =
+            error is SQLIntegrityConstraintViolationException ||
+                error.sqlState?.startsWith("23") == true ||
+                (error is org.sqlite.SQLiteException && error.resultCode.name.startsWith("SQLITE_CONSTRAINT"))
+
         @Synchronized fun backup(target: Path) {
             val code = (connection as org.sqlite.SQLiteConnection).database.backup("main", target.toString(), null)
             check(code == 0) { "SQLite backup 未完成" }

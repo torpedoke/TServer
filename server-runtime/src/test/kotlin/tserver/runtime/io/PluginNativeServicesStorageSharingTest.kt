@@ -4,7 +4,9 @@ import example.plugin.ApplicationFixturePlugin
 import example.plugin.FixturePlugin
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -20,9 +22,12 @@ import tserver.api.storage.StorageReadResult
 import tserver.api.storage.StorageWriteResult
 import tserver.api.storage.TransactionRequest
 import tserver.api.storage.TransactionResult
+import tserver.api.service.PluginServiceLookup
 import tserver.runtime.PluginTestJars
 import tserver.runtime.plugin.PluginCatalog
 import tserver.runtime.plugin.PluginDescriptor
+import tserver.runtime.plugin.PluginLifecycle
+import tserver.runtime.plugin.StorageImportGrant
 import tserver.runtime.storage.StorageBackend
 import java.nio.file.Path
 
@@ -151,6 +156,35 @@ class PluginNativeServicesStorageSharingTest {
         }
     }
 
+    @Test
+    fun `official service roles require both the trusted id and expected lifecycle`() {
+        val descriptors = sharedCatalog().descriptors.associateBy { it.id }
+        val native = PluginNativeServices()
+        val owner = native.owner(false, { true })
+        try {
+            val adminWrongLifecycle = descriptors.getValue(WEB).copy(
+                id = ADMIN,
+                lifecycle = PluginLifecycle.ROOM,
+            )
+            val adminApplication = descriptors.getValue(WEB).copy(id = ADMIN)
+            val coreWrongLifecycle = descriptors.getValue(CORE).copy(lifecycle = PluginLifecycle.ROOM)
+            val coreWithoutStorage = descriptors.getValue(CORE).copy(storageNamespace = null, storageMigrations = null)
+            val coreApplication = descriptors.getValue(CORE)
+
+            assertSame(
+                PluginServiceLookup.Unsupported,
+                native.officialLookup(adminWrongLifecycle, owner) { true },
+            )
+            assertTrue(native.officialLookup(adminApplication, owner) { true } !== PluginServiceLookup.Unsupported)
+            assertNull(native.officialPublisher(coreWrongLifecycle, owner) { true })
+            assertNull(native.officialPublisher(coreWithoutStorage, owner) { true })
+            assertNotNull(native.officialPublisher(coreApplication, owner) { true })
+        } finally {
+            owner.close()
+            assertTrue(native.finishClose(1000))
+        }
+    }
+
     private fun sharedCatalog(): PluginCatalog {
         val plugins = root.resolve("plugins")
         PluginTestJars.write(
@@ -180,7 +214,13 @@ class PluginNativeServicesStorageSharingTest {
             api = "4",
             storageImport = CORE,
         )
-        return PluginCatalog.scan(plugins)
+        return PluginCatalog.scan(
+            plugins,
+            storageImports = mapOf(
+                ROOM to StorageImportGrant(CORE, PluginLifecycle.ROOM),
+                WEB to StorageImportGrant(CORE, PluginLifecycle.APPLICATION),
+            ),
+        )
     }
 
     private class RecordingBackend(private val failId: String? = null) : StorageBackend {
@@ -220,5 +260,6 @@ class PluginNativeServicesStorageSharingTest {
         const val CORE = "tserver-search-withdraw-core"
         const val ROOM = "tserver-search-withdraw"
         const val WEB = "tserver-search-withdraw-web"
+        const val ADMIN = "tserver-search-withdraw-admin"
     }
 }

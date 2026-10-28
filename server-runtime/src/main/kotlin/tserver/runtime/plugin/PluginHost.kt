@@ -113,7 +113,7 @@ class PluginHost(
             override val scheduler get() = ioOwner?.scheduler ?: tserver.api.schedule.PluginScheduler.Unsupported
             override val storage get() = ioOwner?.let { nativeServices!!.storage(descriptor, it) } ?: tserver.api.storage.PluginStorage.Unsupported
             override val services: tserver.api.service.PluginServiceLookup get() =
-                ioOwner?.let { nativeServices!!.officialLookup(descriptor.id, it) { active } }
+                ioOwner?.let { nativeServices!!.officialLookup(descriptor, it) { active } }
                     ?: tserver.api.service.PluginServiceLookup.Unsupported
             override val dataDirectory = directory.resolve(descriptor.id).also { Files.createDirectories(it) }
             override val logger: Logger = Logger.getLogger("tserver.plugin.${descriptor.id}")

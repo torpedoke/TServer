@@ -11,6 +11,7 @@ import tserver.api.io.CallbackTargets
 import tserver.api.io.CancellationSignal
 import tserver.api.io.CompletionSink
 import tserver.api.io.IoOptions
+import tserver.api.io.IoFailure
 import tserver.api.io.IoResult
 import tserver.api.io.IoSubmission
 import tserver.api.io.IoValue
@@ -49,8 +50,9 @@ class CoreServiceAsyncTest {
         assertNull(result)
 
         val transaction = storage.transactions.removeFirst()
-        assertEquals(3, transaction.request.steps.size)
-        transaction.complete(TransactionResult.Committed(CommitReceipt(transaction.request.key.value, "fp", 3)))
+        assertEquals(4, transaction.request.steps.size)
+        assertTrue(transaction.request.steps.first().command.sql.contains("UPDATE core_config"))
+        transaction.complete(TransactionResult.Committed(CommitReceipt(transaction.request.key.value, "fp", 4)))
 
         val prepared = assertInstanceOf(CoreResult.Success::class.java, result).value as PreparedSettlement
         assertEquals(PrepareDisposition.PREPARED, prepared.disposition)
@@ -73,6 +75,61 @@ class CoreServiceAsyncTest {
     }
 
     @Test
+    fun `prepare config CAS race is reported as a configuration conflict`() {
+        val storage = QueueingStorage()
+        val target = TestTargets().target
+        val api = DefaultSearchWithdrawCoreApi(storage, target)
+        var result: CoreResult<PreparedSettlement>? = null
+
+        api.prepareSettlement(prepareRequest(), target.sink { result = it })
+        storage.reads.removeFirst().complete(StorageReadResult(SqlRows(emptyList(), emptyList())))
+        storage.reads.removeFirst().complete(StorageReadResult(configRows(defaultConfig(), version = 2)))
+
+        val transaction = storage.transactions.removeFirst()
+        transaction.complete(TransactionResult.PreconditionFailed(stepIndex = 0, actualRows = 0))
+
+        val rejected = assertInstanceOf(CoreResult.Rejected::class.java, result)
+        assertEquals(CoreErrorCode.CONFIG_CONFLICT, rejected.code)
+    }
+
+    @Test
+    fun `prepare reports an existing settlement state instead of already prepared`() {
+        val digest = SettlementFactCodec.digest(prepareRequest())
+        listOf(
+            "COMPLETE" to CoreErrorCode.SETTLEMENT_COMPLETE,
+            "REVIEW" to CoreErrorCode.REVIEW_REQUIRED,
+        ).forEach { (state, expected) ->
+            val storage = QueueingStorage()
+            val target = TestTargets().target
+            val api = DefaultSearchWithdrawCoreApi(storage, target)
+            var result: CoreResult<PreparedSettlement>? = null
+
+            api.prepareSettlement(prepareRequest(), target.sink { result = it })
+            storage.reads.removeFirst().complete(
+                StorageReadResult(
+                    SqlRows(
+                        listOf("state", "fact_digest", "member_count"),
+                        listOf(
+                            listOf(
+                                SqlValue.Text(state),
+                                SqlValue.Text(digest),
+                                SqlValue.Integer(2),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+
+            assertEquals(
+                expected,
+                assertInstanceOf(CoreResult.Rejected::class.java, result).code,
+            )
+            assertTrue(storage.reads.isEmpty())
+            assertTrue(storage.transactions.isEmpty())
+        }
+    }
+
+    @Test
     fun `settle persists an attempt before one atomic business transaction`() {
         val storage = QueueingStorage()
         val target = TestTargets().target
@@ -84,8 +141,10 @@ class CoreServiceAsyncTest {
         storage.reads.removeFirst().complete(StorageReadResult(configRows(defaultConfig(), version = 2)))
 
         val attempt = storage.transactions.removeFirst()
-        assertTrue(attempt.request.steps.single().command.sql.contains("INSERT INTO settlement_attempts"))
-        attempt.complete(TransactionResult.Committed(CommitReceipt(attempt.request.key.value, "attempt-fp", 1)))
+        assertEquals(2, attempt.request.steps.size)
+        assertTrue(attempt.request.steps[0].command.sql.contains("UPDATE settlements"))
+        assertTrue(attempt.request.steps[1].command.sql.contains("INSERT INTO settlement_attempts"))
+        attempt.complete(TransactionResult.Committed(CommitReceipt(attempt.request.key.value, "attempt-fp", 2)))
 
         val apply = storage.transactions.removeFirst()
         assertEquals(9, apply.request.steps.size)
@@ -109,8 +168,52 @@ class CoreServiceAsyncTest {
         storage.reads.removeFirst().complete(StorageReadResult(snapshotRows()))
         storage.reads.removeFirst().complete(StorageReadResult(configRows(defaultConfig(), version = 3)))
 
+        val review = storage.transactions.removeFirst()
+        assertTrue(review.request.steps.single().command.sql.contains("UPDATE settlements"))
+        review.complete(TransactionResult.Committed(CommitReceipt(review.request.key.value, "review-fp", 1)))
+
         val rejected = assertInstanceOf(CoreResult.Rejected::class.java, result)
         assertEquals(CoreErrorCode.REVIEW_REQUIRED, rejected.code)
+    }
+
+    @Test
+    fun `pre-attempt settlement rejection is persisted as review before returning`() {
+        val storage = QueueingStorage()
+        val target = TestTargets().target
+        val api = DefaultSearchWithdrawCoreApi(storage, target)
+        var result: CoreResult<SettlementOutcome>? = null
+
+        api.settleSettlement(SettleSettlementRequest("match-1", 4), target.sink { result = it })
+        storage.reads.removeFirst().complete(StorageReadResult(snapshotRows()))
+        storage.reads.removeFirst().complete(
+            StorageReadResult(configRows(defaultConfig().copy(pendingCap = 1), version = 2)),
+        )
+
+        val review = storage.transactions.removeFirst()
+        assertTrue(review.request.steps.single().command.sql.contains("NOT EXISTS"))
+        val bindings = review.request.steps.single().command.bindings
+        assertEquals(SqlValue.Text("REVIEW"), bindings[0])
+        assertTrue((bindings[1] as SqlValue.Text).value.startsWith("PENDING_LIMIT:"))
+        review.complete(TransactionResult.Committed(CommitReceipt(review.request.key.value, "review-fp", 1)))
+
+        val rejected = assertInstanceOf(CoreResult.Rejected::class.java, result)
+        assertEquals(CoreErrorCode.PENDING_LIMIT, rejected.code)
+        assertTrue(storage.transactions.isEmpty())
+    }
+
+    @Test
+    fun `settlement already in review is not reviewed a second time`() {
+        val storage = QueueingStorage()
+        val target = TestTargets().target
+        val api = DefaultSearchWithdrawCoreApi(storage, target)
+        var result: CoreResult<SettlementOutcome>? = null
+
+        api.settleSettlement(SettleSettlementRequest("match-1", 4), target.sink { result = it })
+        storage.reads.removeFirst().complete(StorageReadResult(snapshotRows(state = "REVIEW")))
+
+        val rejected = assertInstanceOf(CoreResult.Rejected::class.java, result)
+        assertEquals(CoreErrorCode.SETTLEMENT_NOT_PREPARED, rejected.code)
+        assertTrue(storage.reads.isEmpty())
         assertTrue(storage.transactions.isEmpty())
     }
 
@@ -119,22 +222,95 @@ class CoreServiceAsyncTest {
         val storage = QueueingStorage()
         val target = TestTargets().target
         val api = DefaultSearchWithdrawCoreApi(storage, target)
-        var result: CoreResult<List<AttemptQuery>>? = null
+        var result: CoreResult<List<RecoverableAttempt>>? = null
 
-        api.listRecoverableAttempts(target.sink { result = it })
+        api.listRecoverableAttempts(null, 16, target.sink { result = it })
         val read = storage.reads.removeFirst()
-        assertEquals(listOf(SqlValue.Text("PREPARED"), SqlValue.Text("UNKNOWN")), read.request.bindings)
+        assertEquals(
+            listOf(
+                SqlValue.Text("PREPARED"),
+                SqlValue.Text("UNKNOWN"),
+                SqlValue.Integer(16),
+            ),
+            read.request.bindings,
+        )
         read.complete(
             StorageReadResult(
                 SqlRows(
-                    listOf("match_key", "attempt_no"),
-                    listOf(listOf(SqlValue.Text("match-1"), SqlValue.Integer(2))),
+                    listOf("match_key", "attempt_no", "updated_at"),
+                    listOf(
+                        listOf(
+                            SqlValue.Text("match-1"),
+                            SqlValue.Integer(2),
+                            SqlValue.Integer(500),
+                        ),
+                    ),
                 ),
             ),
         )
 
         val attempts = assertInstanceOf(CoreResult.Success::class.java, result).value as List<*>
-        assertEquals(listOf(AttemptQuery("match-1", 2)), attempts)
+        assertEquals(AttemptQuery("match-1", 2), (attempts.single() as RecoverableAttempt).query)
+    }
+
+    @Test
+    fun `recoverable attempt scan uses a stable keyset cursor`() {
+        val storage = QueueingStorage()
+        val target = TestTargets().target
+        val api = DefaultSearchWithdrawCoreApi(storage, target)
+
+        api.listRecoverableAttempts(
+            RecoveryAttemptCursor(updatedAt = 500, matchKey = "match-1", attemptNo = 2),
+            4,
+            target.sink { },
+        )
+        val read = storage.reads.removeFirst()
+        assertEquals(
+            listOf(
+                SqlValue.Text("PREPARED"),
+                SqlValue.Text("UNKNOWN"),
+                SqlValue.Integer(500),
+                SqlValue.Integer(500),
+                SqlValue.Text("match-1"),
+                SqlValue.Integer(500),
+                SqlValue.Text("match-1"),
+                SqlValue.Integer(2),
+                SqlValue.Integer(4),
+            ),
+            read.request.bindings,
+        )
+        assertTrue(read.request.sql.contains("a.updated_at > ?"))
+    }
+
+    @Test
+    fun `prepared settlement without attempt scan is bounded and keyset paged`() {
+        val storage = QueueingStorage()
+        val target = TestTargets().target
+        val api = DefaultSearchWithdrawCoreApi(storage, target)
+        var result: CoreResult<List<RecoverableSettlement>>? = null
+
+        api.listPreparedSettlementsWithoutAttempts(null, 2, target.sink { result = it })
+        val read = storage.reads.removeFirst()
+        assertEquals(
+            listOf(
+                SqlValue.Text("PREPARED"),
+                SqlValue.Integer(300),
+                SqlValue.Integer(2),
+            ),
+            read.request.bindings,
+        )
+        assertTrue(read.request.sql.contains("prepared_at <= unixepoch() - ?"))
+        read.complete(
+            StorageReadResult(
+                SqlRows(
+                    listOf("match_key", "prepared_at"),
+                    listOf(listOf(SqlValue.Text("match-orphan"), SqlValue.Integer(100))),
+                ),
+            ),
+        )
+
+        val settlements = assertInstanceOf(CoreResult.Success::class.java, result).value as List<*>
+        assertEquals("match-orphan", (settlements.single() as RecoverableSettlement).matchKey)
     }
 
     @Test
@@ -217,6 +393,108 @@ class CoreServiceAsyncTest {
 
         val rejected = assertInstanceOf(CoreResult.Rejected::class.java, result)
         assertEquals(CoreErrorCode.ATTEMPT_MISMATCH, rejected.code)
+    }
+
+    @Test
+    fun `deterministic storage rejection during recovery is reviewable`() {
+        val storage = QueueingStorage()
+        storage.rejectReads = IoFailure.INVALID_ARGUMENT
+        val target = TestTargets().target
+        val api = DefaultSearchWithdrawCoreApi(storage, target)
+        var result: CoreResult<SettlementOutcome>? = null
+
+        api.recoverAttempt(AttemptQuery("match-1", 9), target.sink { result = it })
+
+        val rejected = assertInstanceOf(CoreResult.Rejected::class.java, result)
+        assertEquals(CoreErrorCode.REVIEW_REQUIRED, rejected.code)
+        assertTrue(storage.transactions.isEmpty())
+    }
+
+    @Test
+    fun `mark attempt review persists the error code with its bounded detail`() {
+        val storage = QueueingStorage()
+        val target = TestTargets().target
+        val api = DefaultSearchWithdrawCoreApi(storage, target)
+        var result: CoreResult<Unit>? = null
+
+        api.markAttemptReview(
+            AttemptQuery("match-1", 9),
+            CoreErrorCode.CONFIG_CONFLICT,
+            "step 0 expected a different affected-row count",
+            target.sink { result = it },
+        )
+
+        val transaction = storage.transactions.removeFirst()
+        val bindings = transaction.request.steps.single().command.bindings
+        assertEquals(SqlValue.Text("REVIEW"), bindings[0])
+        assertEquals(
+            SqlValue.Text("CONFIG_CONFLICT: step 0 expected a different affected-row count"),
+            bindings[1],
+        )
+        transaction.complete(
+            TransactionResult.Committed(CommitReceipt(transaction.request.key.value, "review-fp", 1)),
+        )
+        assertInstanceOf(CoreResult.Success::class.java, result)
+    }
+
+    @Test
+    fun `mark settlement review is deterministic idempotent and guarded by attempt absence`() {
+        val storage = QueueingStorage()
+        val target = TestTargets().target
+        val api = DefaultSearchWithdrawCoreApi(storage, target)
+        val request = SettlementReviewRequest(
+            "match-1",
+            CoreErrorCode.REVIEW_REQUIRED,
+            "PREPARED settlement has no persisted attempt",
+        )
+        var firstResult: CoreResult<Unit>? = null
+        var secondResult: CoreResult<Unit>? = null
+
+        api.markSettlementReview(request, target.sink { firstResult = it })
+        val transaction = storage.transactions.removeFirst()
+        assertEquals(
+            listOf(
+                SqlValue.Text("REVIEW"),
+                SqlValue.Text("REVIEW_REQUIRED: PREPARED settlement has no persisted attempt"),
+                SqlValue.Text("match-1"),
+                SqlValue.Text("PREPARED"),
+                SqlValue.Text("REVIEW"),
+                SqlValue.Text("match-1"),
+            ),
+            transaction.request.steps.single().command.bindings,
+        )
+        assertTrue(transaction.request.steps.single().command.sql.contains("NOT EXISTS"))
+        val receipt = CommitReceipt(transaction.request.key.value, "review-fp", 1)
+        transaction.complete(TransactionResult.Committed(receipt))
+        assertInstanceOf(CoreResult.Success::class.java, firstResult)
+
+        api.markSettlementReview(request, target.sink { secondResult = it })
+        val replay = storage.transactions.removeFirst()
+        assertEquals(transaction.request, replay.request)
+        replay.complete(TransactionResult.AlreadyCommitted(receipt))
+        assertInstanceOf(CoreResult.Success::class.java, secondResult)
+    }
+
+    @Test
+    fun `settlement review cannot overwrite a concurrently persisted attempt`() {
+        val storage = QueueingStorage()
+        val target = TestTargets().target
+        val api = DefaultSearchWithdrawCoreApi(storage, target)
+        var result: CoreResult<Unit>? = null
+
+        api.markSettlementReview(
+            SettlementReviewRequest(
+                "match-1",
+                CoreErrorCode.REVIEW_REQUIRED,
+                "PREPARED settlement has no persisted attempt",
+            ),
+            target.sink { result = it },
+        )
+        val transaction = storage.transactions.removeFirst()
+        transaction.complete(TransactionResult.PreconditionFailed(stepIndex = 0, actualRows = 0))
+
+        val rejected = assertInstanceOf(CoreResult.Rejected::class.java, result)
+        assertEquals(CoreErrorCode.VERSION_CONFLICT, rejected.code)
     }
 
     @Test
@@ -339,7 +617,7 @@ class CoreServiceAsyncTest {
         SettlementMemberFact("p-b", "account-b", 1, false, "mine-b", 5),
     )
 
-    private fun snapshotRows(): SqlRows {
+    private fun snapshotRows(state: String = "PREPARED"): SqlRows {
         val digest = SettlementFactCodec.digest("match-1", 2, facts())
         return SqlRows(
             listOf(
@@ -349,7 +627,7 @@ class CoreServiceAsyncTest {
             ),
             facts().mapIndexed { index, fact ->
                 listOf(
-                    SqlValue.Text("PREPARED"),
+                    SqlValue.Text(state),
                     SqlValue.Integer(2),
                     SqlValue.Text(digest),
                     SqlValue.Integer(2),
@@ -477,12 +755,14 @@ class CoreServiceAsyncTest {
         val reads = ArrayDeque<PendingRead>()
         val transactions = ArrayDeque<PendingTransaction>()
         val commits = ArrayDeque<PendingCommit>()
+        var rejectReads: IoFailure? = null
 
         override fun read(
             query: QuerySpec,
             sink: CompletionSink<StorageReadResult>,
             options: IoOptions,
         ): IoSubmission {
+            rejectReads?.let { return IoSubmission.Rejected(it) }
             reads += PendingRead(query, sink)
             return accepted()
         }

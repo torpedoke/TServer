@@ -28,6 +28,7 @@ class StorageLifecycleFixturePlugin : ApplicationPlugin {
     }
 
     override fun onDisable() {
+        recordDisableOrder()
         val storage = retainedStorage ?: return
         val target = retainedTarget ?: return
         val submission = storage.read(
@@ -46,9 +47,16 @@ class StorageLifecycleFixturePlugin : ApplicationPlugin {
         if (pluginId.isNotEmpty()) System.setProperty("$PREFIX.$pluginId.$kind", value)
     }
 
+    private fun recordDisableOrder() {
+        if (pluginId.isEmpty()) return
+        val prior = System.getProperty(DISABLE_ORDER).orEmpty()
+        System.setProperty(DISABLE_ORDER, listOf(prior, pluginId).filter { it.isNotEmpty() }.joinToString(","))
+    }
+
     companion object {
         const val PREFIX = "tserver.test.storage-lifecycle"
         const val FAIL = "$PREFIX.fail"
+        const val DISABLE_ORDER = "$PREFIX.disable-order"
         const val CORE = "tserver-search-withdraw-core"
         const val WEB = "tserver-search-withdraw-web"
         fun property(id: String, kind: String) = "$PREFIX.$id.$kind"

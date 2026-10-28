@@ -10,6 +10,7 @@ import org.junit.jupiter.api.io.TempDir
 import tserver.api.application.PluginState
 import tserver.runtime.plugin.PluginCatalog
 import tserver.runtime.plugin.PluginLifecycle
+import tserver.runtime.plugin.StorageImportGrant
 import java.nio.file.Files
 import java.nio.file.Path
 
@@ -45,14 +46,15 @@ class PluginCatalogTest {
     }
 
     @Test
-    fun `only official room and web entries may import the shared core`() {
+    fun `shared imports require an explicit host grant and matching lifecycle`() {
         writeSharedStoragePlugins(root)
 
-        val descriptors = PluginCatalog.scan(root).descriptors.associateBy { it.id }
+        val descriptors = PluginCatalog.scan(root, storageImports = sharedGrants()).descriptors.associateBy { it.id }
 
-        assertEquals(setOf(CORE, ROOM, WEB), descriptors.keys)
+        assertEquals(setOf(CORE, ROOM, WEB, ADMIN), descriptors.keys)
         assertEquals(CORE, descriptors.getValue(ROOM).storageImport)
         assertEquals(CORE, descriptors.getValue(WEB).storageImport)
+        assertEquals(CORE, descriptors.getValue(ADMIN).storageImport)
         assertEquals(null, descriptors.getValue(ROOM).storageNamespace)
         assertEquals(null, descriptors.getValue(WEB).storageNamespace)
 
@@ -64,7 +66,7 @@ class PluginCatalogTest {
             api = "4",
             storageImport = CORE,
         )
-        assertTrue(PluginCatalog.scan(rogue).descriptors.isEmpty())
+        assertTrue(PluginCatalog.scan(rogue, storageImports = sharedGrants()).descriptors.isEmpty())
 
         val wrongOwner = root.resolve("wrong-owner")
         PluginTestJars.write(
@@ -75,19 +77,22 @@ class PluginCatalogTest {
             api = "4",
             storageImport = "another-core",
         )
-        assertTrue(PluginCatalog.scan(wrongOwner).descriptors.isEmpty())
+        assertTrue(PluginCatalog.scan(wrongOwner, storageImports = sharedGrants()).descriptors.isEmpty())
+
+        val ungranted = PluginCatalog.scan(root)
+        assertEquals(setOf(CORE), ungranted.descriptors.map { it.id }.toSet())
     }
 
     @Test
     fun `disabled shared owner makes both official importers unavailable`() {
         writeSharedStoragePlugins(root)
 
-        val catalog = PluginCatalog.scan(root, disabled = setOf(CORE))
+        val catalog = PluginCatalog.scan(root, disabled = setOf(CORE), storageImports = sharedGrants())
 
         assertTrue(catalog.descriptors.isEmpty())
         val health = catalog.diagnostics.snapshot().associateBy { it.id }
         assertEquals(PluginState.DISABLED, health.getValue(CORE).state)
-        listOf(ROOM, WEB).forEach { id ->
+        listOf(ROOM, WEB, ADMIN).forEach { id ->
             assertEquals(PluginState.FAILED, health.getValue(id).state)
             assertEquals("STORAGE_OWNER_UNAVAILABLE", health.getValue(id).code)
         }
@@ -114,12 +119,43 @@ class PluginCatalogTest {
             storageImport = CORE,
         )
 
-        val catalog = PluginCatalog.scan(root)
+        val catalog = PluginCatalog.scan(root, storageImports = sharedGrants())
 
         assertEquals(listOf(CORE), catalog.descriptors.map { it.id })
         val roomHealth = catalog.diagnostics.snapshot().single { it.id == ROOM }
         assertEquals(PluginState.FAILED, roomHealth.state)
         assertEquals("STORAGE_OWNER_UNAVAILABLE", roomHealth.code)
+    }
+
+    @Test
+    fun `explicit storage grant also binds the importer lifecycle`() {
+        PluginTestJars.write(
+            root,
+            file = "core.jar",
+            id = CORE,
+            main = ApplicationFixturePlugin::class.java,
+            lifecycle = "application",
+            api = "4",
+            namespace = CORE,
+            migrations = "storage/migrations.properties",
+        )
+        PluginTestJars.write(
+            root,
+            file = "room-as-application.jar",
+            id = ROOM,
+            main = ApplicationFixturePlugin::class.java,
+            lifecycle = "application",
+            api = "4",
+            storageImport = CORE,
+        )
+
+        val catalog = PluginCatalog.scan(root, storageImports = sharedGrants())
+
+        assertEquals(listOf(CORE), catalog.descriptors.map { it.id })
+        assertEquals(
+            "INVALID_DESCRIPTOR",
+            catalog.diagnostics.snapshot().single { it.state == PluginState.FAILED }.code,
+        )
     }
 
     @Test
@@ -307,11 +343,27 @@ class PluginCatalogTest {
             api = "4",
             storageImport = CORE,
         )
+        PluginTestJars.write(
+            directory,
+            file = "admin.jar",
+            id = ADMIN,
+            main = ApplicationFixturePlugin::class.java,
+            lifecycle = "application",
+            api = "4",
+            storageImport = CORE,
+        )
     }
+
+    private fun sharedGrants() = mapOf(
+        ROOM to StorageImportGrant(owner = CORE, lifecycle = PluginLifecycle.ROOM),
+        WEB to StorageImportGrant(owner = CORE, lifecycle = PluginLifecycle.APPLICATION),
+        ADMIN to StorageImportGrant(owner = CORE, lifecycle = PluginLifecycle.APPLICATION),
+    )
 
     private companion object {
         const val CORE = "tserver-search-withdraw-core"
         const val ROOM = "tserver-search-withdraw"
         const val WEB = "tserver-search-withdraw-web"
+        const val ADMIN = "tserver-search-withdraw-admin"
     }
 }

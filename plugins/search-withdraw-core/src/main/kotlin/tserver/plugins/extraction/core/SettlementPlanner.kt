@@ -39,7 +39,18 @@ internal sealed interface SettlementPlanResult {
 internal object SettlementPlanner {
     fun prepareRequest(request: PrepareSettlementRequest): TransactionRequest {
         val digest = SettlementFactCodec.digest(request)
-        val steps = ArrayList<TransactionStep>(request.copiedMembers.size + 1)
+        val steps = ArrayList<TransactionStep>(request.copiedMembers.size + 2)
+        steps += TransactionStep(
+            SqlCommand(
+                """
+                UPDATE core_config
+                SET config_version = config_version
+                WHERE id = 1 AND config_version = ?
+                """.trimIndent(),
+                listOf(SqlValue.Integer(request.ruleVersion.toLong())),
+            ),
+            RowExpectation.Exactly(1),
+        )
         steps += TransactionStep(
             SqlCommand(
                 """
@@ -237,6 +248,20 @@ internal object SettlementPlanner {
         TransactionRequest(
             MutationKey("settlement.attempt:${sha256(plan.matchKey.toByteArray(Charsets.UTF_8))}:${plan.attemptNo}"),
             listOf(
+                TransactionStep(
+                    SqlCommand(
+                        """
+                        UPDATE settlements
+                        SET state = state
+                        WHERE match_key = ? AND state = ?
+                        """.trimIndent(),
+                        listOf(
+                            SqlValue.Text(plan.matchKey),
+                            SqlValue.Text("PREPARED"),
+                        ),
+                    ),
+                    RowExpectation.Exactly(1),
+                ),
                 TransactionStep(
                     SqlCommand(
                         """
