@@ -95,6 +95,34 @@ class ExtractionRoomPluginTest {
     }
 
     @Test
+    fun `archived completed match still blocks duplicate match start`() {
+        val data = data()
+        val config = ExtractionConfig.load(data, Logger.getLogger("test"))
+        val store = AccountStore(data, config)
+        requireNotNull(store.ensurePlayer("uuid-archived", "Archived"))
+        store.setSpend("archived", 1)
+        val fixture = Fixture(data)
+        val key = "sw:${fixture.scope.sessionId}:${fixture.scope.generation}:9"
+        val journal = SettlementJournal(data.resolve("settlement-journal"))
+        journal.put(SettlementJournal.Record(key, SettlementJournal.State.OPEN, emptyList()))
+        journal.put(SettlementJournal.Record(key, SettlementJournal.State.COMPLETE, emptyList()))
+
+        val plugin = ExtractionRoomPlugin()
+        plugin.onEnable(fixture.context)
+        try {
+            fixture.listener.onEvent(RoomEvent.MatchStarted(
+                fixture.scope,
+                9,
+                listOf(member("player-archived", "Archived", "uuid-archived")),
+            ))
+            assertEquals(3L, store.account("archived")?.coins)
+            assertEquals(0, fixture.fakeGameplay.spawnCalls)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
     fun `missing account during recovery stays prepared and plugin remains enabled`() {
         val data = data()
         val journal = SettlementJournal(data.resolve("settlement-journal"))
