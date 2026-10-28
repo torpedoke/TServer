@@ -12,5 +12,6 @@ interface StorageDatabase {
     val lane: String
     fun read(query: QuerySpec, signal: CancellationSignal): StorageReadResult
     fun write(key: MutationKey, commands: List<SqlCommand>, signal: CancellationSignal): StorageWriteResult
+    fun transact(request: TransactionRequest, signal: CancellationSignal): TransactionResult
     fun findCommit(key: MutationKey, signal: CancellationSignal): CommitLookup
 }

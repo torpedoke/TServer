@@ -32,6 +32,7 @@ dependencies {
     add(bundledPlugins.name, project(":plugin-unit-commands"))
     add(bundledPlugins.name, project(":plugin-admin-panel"))
     add(bundledPlugins.name, project(":plugin-auto-start"))
+    add(bundledPlugins.name, project(":plugin-search-withdraw-core"))
     add(bundledPlugins.name, project(":plugin-search-withdraw-room"))
     add(bundledPlugins.name, project(":plugin-search-withdraw-web"))
 }
@@ -44,6 +45,7 @@ val bundledPluginFileNames = mapOf(
     "plugin-unit-commands" to "tserver-unit-commands.jar",
     "plugin-admin-panel" to "tserver-admin.jar",
     "plugin-auto-start" to "tserver-auto-start.jar",
+    "plugin-search-withdraw-core" to "tserver-search-withdraw-core.jar",
     "plugin-search-withdraw-room" to "tserver-search-withdraw-room.jar",
     "plugin-search-withdraw-web" to "tserver-search-withdraw-web.jar",
 )

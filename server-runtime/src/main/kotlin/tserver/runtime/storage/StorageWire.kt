@@ -18,6 +18,31 @@ internal object StorageWire {
     fun encode(value: StorageWriteResult): IoValue = obj("state" to text(value.state.name),
         "receipt" to receipt(value.receipt), "failure" to text(value.failure?.name))
     fun encode(value: CommitLookup): IoValue = obj("state" to text(value.state.name), "receipt" to receipt(value.receipt))
+    fun encode(value: TransactionResult): IoValue = when (value) {
+        is TransactionResult.Committed -> obj("state" to text("COMMITTED"), "receipt" to receipt(value.receipt))
+        is TransactionResult.AlreadyCommitted -> obj("state" to text("ALREADY_COMMITTED"), "receipt" to receipt(value.receipt))
+        is TransactionResult.KeyConflict -> obj("state" to text("KEY_CONFLICT"), "receipt" to receipt(value.receipt))
+        is TransactionResult.PreconditionFailed -> obj("state" to text("PRECONDITION_FAILED"),
+            "step" to text(value.stepIndex.toString()), "rows" to text(value.actualRows.toString()))
+        is TransactionResult.Failed -> obj("state" to text("FAILED"), "failure" to text(value.reason.name))
+        TransactionResult.OutcomeUnknown -> obj("state" to text("UNKNOWN"))
+    }
+    fun transaction(result: IoResult): TransactionResult {
+        if (result !is IoResult.Completed) return when (result) {
+            IoResult.CancelledBeforeStart -> TransactionResult.Failed(StorageFailure.CANCELLED)
+            // 工作可能已提交而结果编码、交付或计量失败；不能推断没有副作用。
+            else -> TransactionResult.OutcomeUnknown
+        }
+        val f = fields(result.value)
+        return when (str(f["state"])) {
+            "COMMITTED" -> TransactionResult.Committed(requireNotNull(receipt(f["receipt"])))
+            "ALREADY_COMMITTED" -> TransactionResult.AlreadyCommitted(requireNotNull(receipt(f["receipt"])))
+            "KEY_CONFLICT" -> TransactionResult.KeyConflict(requireNotNull(receipt(f["receipt"])))
+            "PRECONDITION_FAILED" -> TransactionResult.PreconditionFailed(str(f["step"])!!.toInt(), str(f["rows"])!!.toLong())
+            "FAILED" -> TransactionResult.Failed(StorageFailure.valueOf(str(f["failure"])!!))
+            else -> TransactionResult.OutcomeUnknown
+        }
+    }
     fun encode(value: StorageReadResult): IoValue = obj("failure" to text(value.failure?.name),
         "columns" to IoValue.Array(value.rows?.columns.orEmpty().map(IoValue::Text)),
         "rows" to IoValue.Array(value.rows?.rows.orEmpty().map { row -> IoValue.Array(row.map { column -> when (column) {
@@ -34,8 +59,12 @@ internal object StorageWire {
         else -> StorageFailure.EXECUTION_FAILED
     }
     fun write(result: IoResult): StorageWriteResult {
-        if (result !is IoResult.Completed) return StorageWriteResult(
-            if (result is IoResult.OutcomeUnknown) StorageWriteState.UNKNOWN_COMMIT else StorageWriteState.FAILED, failure = failure(result))
+        if (result !is IoResult.Completed) {
+            if (result == IoResult.CancelledBeforeStart) {
+                return StorageWriteResult(StorageWriteState.FAILED, failure = StorageFailure.CANCELLED)
+            }
+            return StorageWriteResult(StorageWriteState.UNKNOWN_COMMIT, failure = StorageFailure.OUTCOME_UNKNOWN)
+        }
         val f = fields(result.value)
         return StorageWriteResult(StorageWriteState.valueOf(str(f["state"])!!), receipt(f["receipt"]),
             str(f["failure"])?.let(StorageFailure::valueOf))

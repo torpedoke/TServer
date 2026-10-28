@@ -151,6 +151,24 @@ class PluginIoRuntimeTest {
         } finally { runtime.close(); assertTrue(runtime.awaitTermination(1000)) }
     }
 
+    @Test fun `runtime close rejects new owners from close listeners`() {
+        val runtime = PluginIoRuntime()
+        try {
+            val owner = runtime.owner(true, { true })
+            var newOwner: PluginIoRuntime.Owner? = null
+            var closeCalls = 0
+            owner.onServiceClose {
+                closeCalls++
+                assertThrows(IllegalStateException::class.java) {
+                    newOwner = runtime.owner(true, { true })
+                }
+            }
+            runtime.close()
+            assertEquals(1, closeCalls)
+            assertNull(newOwner)
+        } finally { runtime.close(); assertTrue(runtime.awaitTermination(1000)) }
+    }
+
     @Test fun `oversized invalid Unicode nonfinite and deep results are rejected whole`() {
         val runtime = PluginIoRuntime()
         try {

@@ -16,6 +16,9 @@ internal object PluginTestJars {
         serverAccess: String? = null,
         messageAccess: String? = null,
         api: String = "1",
+        namespace: String? = null,
+        migrations: String? = null,
+        storageImport: String? = null,
         resources: Map<String, ByteArray> = emptyMap(),
         extraEntries: Map<String, ByteArray> = emptyMap(),
     ) {
@@ -27,6 +30,9 @@ internal object PluginTestJars {
                 if (lifecycle != null) append("lifecycle=$lifecycle\n")
                 if (serverAccess != null) append("server-access=$serverAccess\n")
                 if (messageAccess != null) append("message-access=$messageAccess\n")
+                if (namespace != null) append("storage.namespace=$namespace\n")
+                if (migrations != null) append("storage.migrations=$migrations\n")
+                if (storageImport != null) append("storage.import=$storageImport\n")
             }
             jar.write(properties.toByteArray(Charsets.UTF_8))
             jar.closeEntry()
