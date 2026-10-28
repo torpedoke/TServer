@@ -223,7 +223,7 @@ internal class Official115UnitGameplay(
             (customTypeList.get(null) as Iterable<*>).filterNotNull()
                 .firstOrNull { customTypeName.get(it) == request.typeKey }
         }.getOrNull() ?: return UnitSpawnSubmission.Rejected(UnitGameplayFailure.NOT_FOUND)
-        return try {
+        return submitSpawnCommand(context, prepare = {
             val controller = controllerField.get(engine)
             val command = controller.javaClass.getMethod("b").invoke(controller)
             commandType.getField("i").set(command, target)
@@ -234,11 +234,10 @@ internal class Official115UnitGameplay(
             val order = orderType.getConstructor().newInstance()
             commandType.getField("j").set(command, order)
             spawnOrder.invoke(order, request.x.toFloat(), request.y.toFloat(), metadata, 1)
-            enqueue.invoke(network, command)
-            UnitSpawnSubmission.Queued(context, commandType.getField("c").getInt(command).toLong())
-        } catch (_: Exception) {
-            UnitSpawnSubmission.Rejected(UnitGameplayFailure.ENGINE_FAILURE)
-        }
+            command
+        }, enqueue = { command -> enqueue.invoke(network, command) }, targetTick = { command ->
+            commandType.getField("c").getInt(command).toLong()
+        })
     }
 
     fun submit(engine: Any, network: Any, context: GameplayContext, request: UnitActionRequest): UnitActionSubmission = try {

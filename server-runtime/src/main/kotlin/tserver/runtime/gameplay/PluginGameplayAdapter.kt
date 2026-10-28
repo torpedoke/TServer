@@ -77,6 +77,7 @@ internal class PluginGameplayAdapter(
         if (!request.valid()) return UnitSpawnSubmission.Rejected(UnitGameplayFailure.INVALID_ARGUMENT)
         return when (val result = session.spawnUnit(request)) {
             is tserver.game.UnitSpawnSubmission.Queued -> UnitSpawnSubmission.Queued(result.targetTick)
+            is tserver.game.UnitSpawnSubmission.Unknown -> UnitSpawnSubmission.Unknown
             is tserver.game.UnitSpawnSubmission.Rejected -> UnitSpawnSubmission.Rejected(result.reason.toApi())
         }
     }

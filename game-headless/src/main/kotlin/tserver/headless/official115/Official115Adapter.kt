@@ -675,9 +675,9 @@ class Official115Adapter internal constructor(
         return try {
             runtime.spawnUnit(request, ::gameplayContext)
         } catch (error: Exception) {
-            // 与前两个入口一致：失败可能发生在入队之后，交给插件用“重新采样有没有出现”来判定。
+            // 游戏线程超时或异常可能发生在入队之后，不能返回确定拒绝并诱导退款。
             handleUnitFailure(error)
-            tserver.game.UnitSpawnSubmission.Rejected(tserver.game.UnitGameplayFailure.ENGINE_FAILURE)
+            tserver.game.UnitSpawnSubmission.Unknown(tserver.game.GameplayContext(sessionId, generation, epoch))
         }
     }
 

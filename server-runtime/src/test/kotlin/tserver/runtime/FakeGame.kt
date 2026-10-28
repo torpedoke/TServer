@@ -57,6 +57,9 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
     val unitActions: MutableList<UnitActionRequest> = mutableListOf()
     var unitRead: (UnitQuery) -> UnitQueryResult = { unavailableUnits() }
     var unitWrite: (UnitActionRequest) -> UnitActionSubmission = { unavailableUnitAction() }
+    var unitSpawn: (tserver.game.UnitSpawnRequest) -> tserver.game.UnitSpawnSubmission = {
+        tserver.game.UnitSpawnSubmission.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
+    }
     val chats: MutableList<String> = mutableListOf()
     val privateChats: MutableList<Pair<PlayerId, String>> = mutableListOf()
     val messageFrames: MutableList<Pair<MessageConnectionRef, ChatFrame>> = mutableListOf()
@@ -119,6 +122,8 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
         unitActions += request
         return unitWrite(request)
     }
+
+    override fun spawnUnit(request: tserver.game.UnitSpawnRequest): tserver.game.UnitSpawnSubmission = unitSpawn(request)
 
     override fun report(): EngineReport = EngineReport(
         phase = phase,

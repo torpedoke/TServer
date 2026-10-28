@@ -25,6 +25,26 @@ import java.util.concurrent.atomic.AtomicReference
 
 class PluginGameplayAdapterTest {
     @Test
+    fun `uncertain spawn propagates to plugin without becoming a refundable rejection`() {
+        val game = game()
+        val adapter = PluginGameplayAdapter(GameSession(game.ports()), { true })
+        var submissions = 0
+        game.unitSpawn = {
+            submissions++
+            throw java.io.IOException("receipt lost after engine accepted")
+        }
+        assertEquals(tserver.api.gameplay.UnitSpawnSubmission.Unknown, adapter.spawnUnit(1, "helper", 1.0, 2.0))
+        assertEquals(1, submissions)
+        game.unitSpawn = {
+            val context = tserver.game.GameplayContext(tserver.game.SessionId("fake"), game.generation, game.epoch)
+            tserver.game.UnitSpawnSubmission.Unknown(context)
+        }
+        assertEquals(tserver.api.gameplay.UnitSpawnSubmission.Unknown, adapter.spawnUnit(1, "helper", 1.0, 2.0))
+        game.unitSpawn = { tserver.game.UnitSpawnSubmission.Rejected(tserver.game.UnitGameplayFailure.NOT_AUTHORIZED) }
+        assertEquals(tserver.api.gameplay.UnitSpawnSubmission.Rejected(UnitGameplayFailure.NOT_AUTHORIZED),
+            adapter.spawnUnit(1, "helper", 1.0, 2.0))
+    }
+    @Test
     fun `aggregated counts preserve empty and rejected results and validate post sample context`() {
         val game = game()
         val adapter = PluginGameplayAdapter(GameSession(game.ports()), { true })

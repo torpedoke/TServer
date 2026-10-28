@@ -3,8 +3,10 @@ package tserver.runtime.io
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import tserver.api.io.*
+import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 class PluginIoRuntimeTest {
@@ -51,6 +53,275 @@ class PluginIoRuntimeTest {
             assertEquals(CallbackTargetFailure.UNAVAILABLE, (room.targets.application() as CallbackTargetResult.Rejected).reason)
             assertEquals(CallbackTargetFailure.NO_MATCH, (room.targets.currentMatch() as CallbackTargetResult.Rejected).reason)
         } finally { runtime.close(); assertTrue(runtime.awaitTermination(1000)) }
+    }
+
+    @Test fun `active probe can reenter the runtime without the io lock`() {
+        val runtime = PluginIoRuntime(nanoTime = { 0L })
+        try {
+            val activeEntered = CountDownLatch(1)
+            val probeDone = CountDownLatch(1)
+            val probeActive = AtomicBoolean(false)
+            val probeFailure = AtomicReference<Throwable?>()
+            val owner = runtime.owner(false, {
+                if (probeActive.compareAndSet(true, false)) {
+                    activeEntered.countDown()
+                    if (!probeDone.await(1, TimeUnit.SECONDS)) {
+                        probeFailure.compareAndSet(null, AssertionError("active callback 在持有 IO 锁时等待"))
+                    }
+                }
+                true
+            }) { IoScope("room") }
+            val room = (owner.targets.currentRoom() as CallbackTargetResult.Captured).target
+            owner.scheduler.after(room, 0) { }
+            probeActive.set(true)
+            val probe = Thread {
+                try {
+                    if (!activeEntered.await(1, TimeUnit.SECONDS)) {
+                        probeFailure.compareAndSet(null, AssertionError("active callback 未执行"))
+                    }
+                    runtime.stats()
+                } catch (error: Throwable) {
+                    probeFailure.compareAndSet(null, error)
+                } finally {
+                    probeDone.countDown()
+                }
+            }.apply { start() }
+
+            assertTimeout(Duration.ofSeconds(2)) {
+                runtime.drain(maxNanos = 1_000_000_000)
+            }
+            probe.join(TimeUnit.SECONDS.toMillis(2))
+            assertFalse(probe.isAlive)
+            assertNull(probeFailure.get())
+        } finally { runtime.close(); assertTrue(runtime.awaitTermination(1000)) }
+    }
+
+    @Test fun `scope source can reenter the runtime without the io lock`() {
+        val runtime = PluginIoRuntime()
+        try {
+            val scopeEntered = CountDownLatch(1)
+            val probeDone = CountDownLatch(1)
+            val probeScope = AtomicBoolean(false)
+            val probeFailure = AtomicReference<Throwable?>()
+            runtime.owner(false, { true }) {
+                if (probeScope.compareAndSet(true, false)) {
+                    scopeEntered.countDown()
+                    if (!probeDone.await(1, TimeUnit.SECONDS)) {
+                        probeFailure.compareAndSet(null, AssertionError("scopeSource 在持有 IO 锁时等待"))
+                    }
+                }
+                IoScope("room")
+            }
+            probeScope.set(true)
+            val probe = Thread {
+                try {
+                    if (!scopeEntered.await(1, TimeUnit.SECONDS)) {
+                        probeFailure.compareAndSet(null, AssertionError("scopeSource 未执行"))
+                    }
+                    runtime.stats()
+                } catch (error: Throwable) {
+                    probeFailure.compareAndSet(null, error)
+                } finally {
+                    probeDone.countDown()
+                }
+            }.apply { start() }
+
+            assertTimeout(Duration.ofSeconds(2)) {
+                runtime.drain(maxNanos = 1_000_000_000)
+            }
+            probe.join(TimeUnit.SECONDS.toMillis(2))
+            assertFalse(probe.isAlive)
+            assertNull(probeFailure.get())
+        } finally { runtime.close(); assertTrue(runtime.awaitTermination(1000)) }
+    }
+
+    @Test fun `owner construction scope source can reenter the runtime without the io lock`() {
+        val runtime = PluginIoRuntime()
+        try {
+            val scopeEntered = CountDownLatch(1)
+            val probeDone = CountDownLatch(1)
+            val probeScope = AtomicBoolean(true)
+            val probeFailure = AtomicReference<Throwable?>()
+            val probe = Thread {
+                try {
+                    if (!scopeEntered.await(1, TimeUnit.SECONDS)) {
+                        probeFailure.compareAndSet(null, AssertionError("构造期 scopeSource 未执行"))
+                    }
+                    runtime.stats()
+                } catch (error: Throwable) {
+                    probeFailure.compareAndSet(null, error)
+                } finally {
+                    probeDone.countDown()
+                }
+            }.apply { start() }
+
+            assertTimeout(Duration.ofSeconds(2)) {
+                runtime.owner(true, { true }) {
+                    if (probeScope.compareAndSet(true, false)) {
+                        scopeEntered.countDown()
+                        if (!probeDone.await(1, TimeUnit.SECONDS)) {
+                            probeFailure.compareAndSet(null, AssertionError("owner 构造在持有 IO 锁时等待 scopeSource"))
+                        }
+                    }
+                    IoScope()
+                }
+            }
+            probe.join(TimeUnit.SECONDS.toMillis(2))
+            assertFalse(probe.isAlive)
+            assertNull(probeFailure.get())
+        } finally { runtime.close(); assertTrue(runtime.awaitTermination(1000)) }
+    }
+
+    @Test fun `runtime closed during owner construction rejects registration`() {
+        val runtime = PluginIoRuntime()
+        try {
+            assertThrows(IllegalStateException::class.java) {
+                runtime.owner(true, { true }) {
+                    runtime.close()
+                    IoScope()
+                }
+            }
+            assertEquals(0, runtime.stats().owners)
+        } finally { runtime.close(); assertTrue(runtime.awaitTermination(1000)) }
+    }
+
+    @Test fun `background submitLane uses the cached scope`() {
+        val runtime = PluginIoRuntime(workers = 1)
+        try {
+            val host = Thread.currentThread()
+            val wrongScopeThread = AtomicBoolean(false)
+            val owner = runtime.owner(true, { true }) {
+                if (Thread.currentThread() !== host) wrongScopeThread.set(true)
+                IoScope()
+            }
+            val sink = target(owner).sink<IoResult> { }
+            val result = AtomicReference<IoSubmission?>()
+            val failure = AtomicReference<Throwable?>()
+            val caller = Thread {
+                try {
+                    result.set(owner.submitLane(
+                        options = IoOptions(),
+                        sink = sink,
+                        lane = null,
+                        work = IoWork { IoValue.Null },
+                    ))
+                } catch (error: Throwable) {
+                    failure.set(error)
+                }
+            }.apply { start() }
+
+            caller.join(TimeUnit.SECONDS.toMillis(2))
+            assertFalse(caller.isAlive)
+            assertNull(failure.get())
+            assertTrue(result.get() is IoSubmission.Accepted)
+            assertFalse(wrongScopeThread.get())
+        } finally { runtime.close(); assertTrue(runtime.awaitTermination(1000)) }
+    }
+
+    @Test fun `active callback can close its owner and submission rechecks revocation`() {
+        val runtime = PluginIoRuntime()
+        try {
+            lateinit var owner: PluginIoRuntime.Owner
+            var closeOnActive = false
+            owner = runtime.owner(true, {
+                if (closeOnActive) owner.close()
+                true
+            })
+            val sink = target(owner).sink<IoResult> { }
+            closeOnActive = true
+
+            val submission = assertTimeout<IoSubmission>(Duration.ofSeconds(2)) {
+                owner.submit(sink = sink, work = IoWork { IoValue.Null })
+            }
+
+            assertEquals(IoFailure.OWNER_CLOSED, (submission as IoSubmission.Rejected).reason)
+            assertEquals(0, runtime.stats().outstanding)
+            assertEquals(0, runtime.drain())
+        } finally { runtime.close(); assertTrue(runtime.awaitTermination(1000)) }
+    }
+
+    @Test fun `queued work is dropped when its owner becomes inactive before starting`() {
+        val runtime = PluginIoRuntime(workers = 1)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        try {
+            val blocker = runtime.owner(true, { true })
+            blocker.submit(
+                sink = target(blocker).sink<IoResult> { },
+                work = IoWork { entered.countDown(); release.await(); IoValue.Null },
+            )
+            assertTrue(entered.await(1, TimeUnit.SECONDS))
+
+            val active = AtomicBoolean(true)
+            val queuedOwner = runtime.owner(true, { active.get() })
+            var executed = false
+            var delivered = false
+            val queued = queuedOwner.submit(
+                sink = target(queuedOwner).sink { delivered = true },
+                work = IoWork { executed = true; IoValue.Null },
+            ) as IoSubmission.Accepted
+            active.set(false)
+            release.countDown()
+
+            until { queued.ticket.snapshot().execution == TaskExecution.FINISHED }
+            assertEquals(TaskDelivery.DROPPED, queued.ticket.snapshot().delivery)
+            runtime.drain()
+            assertFalse(executed)
+            assertFalse(delivered)
+        } finally { release.countDown(); runtime.close(); assertTrue(runtime.awaitTermination(1000)) }
+    }
+
+    @Test fun `new owner queued during active sampling is retried instead of dropped`() {
+        val runtime = PluginIoRuntime(workers = 1)
+        val blockerEntered = CountDownLatch(1)
+        val blockerRelease = CountDownLatch(1)
+        val sampling = CountDownLatch(1)
+        val samplingRelease = CountDownLatch(1)
+        try {
+            val blocker = runtime.owner(true, { true })
+            blocker.submit(
+                sink = target(blocker).sink<IoResult> { },
+                work = IoWork { blockerEntered.countDown(); blockerRelease.await(); IoValue.Null },
+            )
+            assertTrue(blockerEntered.await(1, TimeUnit.SECONDS))
+
+            val delaySample = AtomicBoolean(false)
+            val sampledOwner = runtime.owner(true, {
+                if (delaySample.compareAndSet(true, false)) {
+                    sampling.countDown()
+                    samplingRelease.await()
+                }
+                true
+            })
+            var sampledExecuted = false
+            val sampledTicket = (sampledOwner.submit(
+                sink = target(sampledOwner).sink<IoResult> { },
+                work = IoWork { sampledExecuted = true; IoValue.Null },
+            ) as IoSubmission.Accepted).ticket
+            delaySample.set(true)
+            blockerRelease.countDown()
+            assertTrue(sampling.await(1, TimeUnit.SECONDS))
+
+            val newOwner = runtime.owner(true, { true })
+            var newExecuted = false
+            val newTicket = (newOwner.submit(
+                sink = target(newOwner).sink<IoResult> { },
+                work = IoWork { newExecuted = true; IoValue.Null },
+            ) as IoSubmission.Accepted).ticket
+            samplingRelease.countDown()
+
+            until {
+                sampledTicket.snapshot().execution == TaskExecution.FINISHED &&
+                    newTicket.snapshot().execution == TaskExecution.FINISHED
+            }
+            assertTrue(sampledExecuted)
+            assertTrue(newExecuted)
+        } finally {
+            blockerRelease.countDown()
+            samplingRelease.countDown()
+            runtime.close()
+            assertTrue(runtime.awaitTermination(1000))
+        }
     }
 
     @Test fun `queued cancellation proves work was not started`() {
