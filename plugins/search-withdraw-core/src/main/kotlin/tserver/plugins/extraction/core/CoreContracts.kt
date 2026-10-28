@@ -38,6 +38,7 @@ enum class CoreErrorCode {
     INSUFFICIENT_FUNDS,
     NOT_REFUNDABLE,
     PENDING_LIMIT,
+    NOT_AUTHORIZED,
     ALREADY_REGISTERED,
     ATTEMPT_NOT_FOUND,
     ATTEMPT_MISMATCH,
@@ -109,6 +110,7 @@ data class SettlementMemberFact(
 
 data class PrepareSettlementRequest(
     val matchKey: String,
+    /** 必须等于准备结算时的 core 配置版本；配置更新后旧事实不能静默换用新规则。 */
     val ruleVersion: Int,
     val members: List<SettlementMemberFact>,
 ) {
@@ -343,6 +345,11 @@ interface SearchWithdrawCoreApi {
     fun recoverAttempt(
         request: AttemptQuery,
         sink: CompletionSink<CoreResult<SettlementOutcome>>,
+        options: IoOptions = IoOptions(),
+    ): IoSubmission
+
+    fun listRecoverableAttempts(
+        sink: CompletionSink<CoreResult<List<AttemptQuery>>>,
         options: IoOptions = IoOptions(),
     ): IoSubmission
 

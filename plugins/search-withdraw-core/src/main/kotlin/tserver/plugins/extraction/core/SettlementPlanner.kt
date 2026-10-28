@@ -121,7 +121,7 @@ internal object SettlementPlanner {
         if (recomputed != snapshot.factDigest) {
             return SettlementPlanResult.Rejected(CoreErrorCode.FACT_MISMATCH, "frozen member facts changed")
         }
-        if (snapshot.members.size * 3 + 2 > 100) {
+        if (snapshot.members.size * 3 + 3 > 100) {
             return SettlementPlanResult.Rejected(CoreErrorCode.INVALID_ARGUMENT, "settlement exceeds the transaction step budget")
         }
 
@@ -133,7 +133,18 @@ internal object SettlementPlanner {
             )
         }
         val effectivePendingCap = if (pendingCap == 0L) Long.MAX_VALUE else pendingCap
-        val steps = ArrayList<TransactionStep>(snapshot.members.size * 3 + 2)
+        val steps = ArrayList<TransactionStep>(snapshot.members.size * 3 + 3)
+        steps += TransactionStep(
+            SqlCommand(
+                """
+                UPDATE core_config
+                SET config_version = config_version
+                WHERE id = 1 AND config_version = ?
+                """.trimIndent(),
+                listOf(SqlValue.Integer(snapshot.ruleVersion.toLong())),
+            ),
+            RowExpectation.Exactly(1),
+        )
         snapshot.members.sortedBy { it.fact.participantId }.forEach { member ->
             val fact = member.fact
             steps += TransactionStep(

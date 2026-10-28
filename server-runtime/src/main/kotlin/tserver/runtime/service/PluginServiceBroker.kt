@@ -82,9 +82,14 @@ class PluginServiceBroker(
     }
 
     /** 为一次插件启用租约创建只读发现入口，完成后只向该租约的宿主回调投递。 */
-    fun lookup(owner: PluginIoRuntime.Owner, active: () -> Boolean): PluginServiceLookup {
+    fun lookup(
+        owner: PluginIoRuntime.Owner,
+        callerId: String = "unknown",
+        active: () -> Boolean,
+    ): PluginServiceLookup {
+        require(callerId.isNotBlank() && callerId.length <= 128)
         monitorConsumer(owner)
-        return Lookup(owner, active)
+        return Lookup(owner, callerId, active)
     }
 
     /** 当前发布的只读 ID 快照，仅用于宿主诊断。 */
@@ -176,7 +181,7 @@ class PluginServiceBroker(
                 publications[id]
             } ?: return null
             return publication.takeIf(Publication::isActive)?.let {
-                LookupHandle(it, owner, active)
+                LookupHandle(it, owner, ownerId, active)
             }
         }
 
@@ -198,6 +203,7 @@ class PluginServiceBroker(
 
     private inner class Lookup(
         private val owner: PluginIoRuntime.Owner,
+        private val callerId: String,
         private val active: () -> Boolean,
     ) : PluginServiceLookup {
         override fun find(id: PluginServiceId): PluginService? {
@@ -207,7 +213,7 @@ class PluginServiceBroker(
                 publications[id]
             } ?: return null
             return publication.takeIf(Publication::isActive)?.let {
-                LookupHandle(it, owner, active)
+                LookupHandle(it, owner, callerId, active)
             }
         }
     }
@@ -215,6 +221,7 @@ class PluginServiceBroker(
     private inner class LookupHandle(
         private val publication: Publication,
         private val consumer: PluginIoRuntime.Owner,
+        private val callerId: String,
         private val consumerActive: () -> Boolean,
     ) : PluginService {
         override fun request(
@@ -255,6 +262,7 @@ class PluginServiceBroker(
                     inputBytes = prepared.bytes,
                     publication = publication,
                     consumer = consumer,
+                    callerId = callerId,
                     consumerActive = consumerActive,
                     sink = sink,
                     options = options,
@@ -296,6 +304,7 @@ class PluginServiceBroker(
         val inputBytes: Int,
         publication: Publication,
         consumer: PluginIoRuntime.Owner,
+        val callerId: String,
         consumerActive: () -> Boolean,
         sink: CompletionSink<IoResult>,
         val options: IoOptions,
@@ -353,6 +362,7 @@ class PluginServiceBroker(
     }
 
     private inner class CallContext(private val request: Pending) : PluginServiceCallContext {
+        override val callerId: String get() = request.callerId
         override val cancellation: CancellationSignal get() = request.cancellation
 
         override fun complete(value: IoValue): Boolean = complete(request) {

@@ -20,6 +20,7 @@ internal data class AccountStateSnapshot(
     val pending: Long,
     val winsInRank: Int,
     val matchSpend: Int,
+    val webAuthUntil: Long,
     val version: Long,
     val updatedAt: Long,
 ) {
@@ -35,7 +36,7 @@ internal data class AccountStateSnapshot(
         matchSpend = matchSpend,
         capacity = config.copiedRanks.getOrNull(rankIndex)?.capacity ?: 0,
         pendingCap = config.pendingCap,
-        webAuthUntil = 0,
+        webAuthUntil = webAuthUntil,
         version = version,
         updatedAt = updatedAt,
     )

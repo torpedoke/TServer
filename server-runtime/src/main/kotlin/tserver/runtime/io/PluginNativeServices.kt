@@ -210,7 +210,7 @@ class PluginNativeServices(private val backend: StorageBackend? = null, val runt
     internal fun officialPublisher(id: String, owner: PluginIoRuntime.Owner, active: () -> Boolean) =
         if (id == "tserver-search-withdraw-core") serviceBroker.publisher(id, owner, active) else null
     internal fun officialLookup(id: String, owner: PluginIoRuntime.Owner, active: () -> Boolean) =
-        if (id in setOf("tserver-search-withdraw", "tserver-search-withdraw-web")) serviceBroker.lookup(owner, active)
+        if (id in setOf("tserver-search-withdraw", "tserver-search-withdraw-web")) serviceBroker.lookup(owner, id, active)
         else tserver.api.service.PluginServiceLookup.Unsupported
     fun drain() { serviceBroker.drain(); runtime.drain() }
     /**

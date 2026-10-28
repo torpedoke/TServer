@@ -45,6 +45,7 @@ class CoreServiceAsyncTest {
 
         api.prepareSettlement(prepareRequest(), target.sink { result = it })
         storage.reads.removeFirst().complete(StorageReadResult(SqlRows(emptyList(), emptyList())))
+        storage.reads.removeFirst().complete(StorageReadResult(configRows(defaultConfig(), version = 2)))
         assertNull(result)
 
         val transaction = storage.transactions.removeFirst()
@@ -56,6 +57,22 @@ class CoreServiceAsyncTest {
     }
 
     @Test
+    fun `prepare settlement requires the requested configuration version`() {
+        val storage = QueueingStorage()
+        val target = TestTargets().target
+        val api = DefaultSearchWithdrawCoreApi(storage, target)
+        var result: CoreResult<PreparedSettlement>? = null
+
+        api.prepareSettlement(prepareRequest(), target.sink { result = it })
+        storage.reads.removeFirst().complete(StorageReadResult(SqlRows(emptyList(), emptyList())))
+        storage.reads.removeFirst().complete(StorageReadResult(configRows(defaultConfig(), version = 1)))
+
+        val rejected = assertInstanceOf(CoreResult.Rejected::class.java, result)
+        assertEquals(CoreErrorCode.CONFIG_CONFLICT, rejected.code)
+        assertTrue(storage.transactions.isEmpty())
+    }
+
+    @Test
     fun `settle persists an attempt before one atomic business transaction`() {
         val storage = QueueingStorage()
         val target = TestTargets().target
@@ -64,20 +81,60 @@ class CoreServiceAsyncTest {
 
         api.settleSettlement(SettleSettlementRequest("match-1", 4), target.sink { result = it })
         storage.reads.removeFirst().complete(StorageReadResult(snapshotRows()))
-        storage.reads.removeFirst().complete(StorageReadResult(configRows(defaultConfig())))
+        storage.reads.removeFirst().complete(StorageReadResult(configRows(defaultConfig(), version = 2)))
 
         val attempt = storage.transactions.removeFirst()
         assertTrue(attempt.request.steps.single().command.sql.contains("INSERT INTO settlement_attempts"))
         attempt.complete(TransactionResult.Committed(CommitReceipt(attempt.request.key.value, "attempt-fp", 1)))
 
         val apply = storage.transactions.removeFirst()
-        assertEquals(8, apply.request.steps.size)
-        assertTrue(apply.request.steps.first().command.sql.contains("UPDATE account_state_v2"))
+        assertEquals(9, apply.request.steps.size)
+        assertTrue(apply.request.steps.first().command.sql.contains("UPDATE core_config"))
+        assertTrue(apply.request.steps[1].command.sql.contains("UPDATE account_state_v2"))
         val expectedFingerprint = plan(4, defaultConfig().pendingCap).requestFingerprint
-        apply.complete(TransactionResult.Committed(CommitReceipt(apply.request.key.value, expectedFingerprint, 8)))
+        apply.complete(TransactionResult.Committed(CommitReceipt(apply.request.key.value, expectedFingerprint, 9)))
 
         val outcome = assertInstanceOf(CoreResult.Success::class.java, result).value as SettlementOutcome
         assertEquals(SettleDisposition.APPLIED, outcome.disposition)
+    }
+
+    @Test
+    fun `settle requires the configuration version frozen at preparation`() {
+        val storage = QueueingStorage()
+        val target = TestTargets().target
+        val api = DefaultSearchWithdrawCoreApi(storage, target)
+        var result: CoreResult<SettlementOutcome>? = null
+
+        api.settleSettlement(SettleSettlementRequest("match-1", 4), target.sink { result = it })
+        storage.reads.removeFirst().complete(StorageReadResult(snapshotRows()))
+        storage.reads.removeFirst().complete(StorageReadResult(configRows(defaultConfig(), version = 3)))
+
+        val rejected = assertInstanceOf(CoreResult.Rejected::class.java, result)
+        assertEquals(CoreErrorCode.REVIEW_REQUIRED, rejected.code)
+        assertTrue(storage.transactions.isEmpty())
+    }
+
+    @Test
+    fun `recoverable attempt scan is bounded and returns only persisted attempts`() {
+        val storage = QueueingStorage()
+        val target = TestTargets().target
+        val api = DefaultSearchWithdrawCoreApi(storage, target)
+        var result: CoreResult<List<AttemptQuery>>? = null
+
+        api.listRecoverableAttempts(target.sink { result = it })
+        val read = storage.reads.removeFirst()
+        assertEquals(listOf(SqlValue.Text("PREPARED"), SqlValue.Text("UNKNOWN")), read.request.bindings)
+        read.complete(
+            StorageReadResult(
+                SqlRows(
+                    listOf("match_key", "attempt_no"),
+                    listOf(listOf(SqlValue.Text("match-1"), SqlValue.Integer(2))),
+                ),
+            ),
+        )
+
+        val attempts = assertInstanceOf(CoreResult.Success::class.java, result).value as List<*>
+        assertEquals(listOf(AttemptQuery("match-1", 2)), attempts)
     }
 
     @Test
@@ -386,6 +443,7 @@ class CoreServiceAsyncTest {
     private fun accountStateColumns() = listOf(
         "account_id", "identity_key", "alias", "display_name",
         "credential_salt", "credential_hash", "credential_iterations",
+        "web_auth_until",
         "rank_index", "coins", "pending", "wins_in_rank",
         "match_spend", "version", "updated_at",
     )
@@ -398,6 +456,7 @@ class CoreServiceAsyncTest {
         SqlValue.Blob(byteArrayOf(1)),
         SqlValue.Blob(byteArrayOf(2)),
         SqlValue.Integer(1_000),
+        SqlValue.Integer(123),
         SqlValue.Integer(0),
         SqlValue.Integer(3),
         SqlValue.Integer(0),

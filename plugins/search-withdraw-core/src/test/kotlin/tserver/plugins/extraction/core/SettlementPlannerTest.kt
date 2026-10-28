@@ -18,15 +18,16 @@ class SettlementPlannerTest {
             SettlementPlanner.planApply(snapshot, attemptNo = 3, pendingCap = 0),
         ).plan
 
-        assertEquals(8, planned.request.steps.size)
+        assertEquals(9, planned.request.steps.size)
         assertEquals("settlement.apply:5e5b43a279f09aca019d2fee1ec6a2a63615881a0b928ec0ea7bf7f5dde7d38e:3", planned.request.key.value)
         assertEquals(RowExpectation.Exactly(1), planned.request.steps[0].expect)
-        assertTrue(planned.request.steps[0].command.sql.contains("version = ?"))
-        assertEquals(SqlValue.Integer(12), planned.request.steps[0].command.bindings[3])
-        assertTrue(planned.request.steps[1].command.sql.contains("INSERT INTO match_ledger"))
-        assertEquals(SqlValue.Text("REWARD"), planned.request.steps[1].command.bindings[2])
-        assertTrue(planned.request.steps[6].command.sql.contains("UPDATE settlements"))
-        assertTrue(planned.request.steps[7].command.sql.contains("UPDATE settlement_attempts"))
+        assertTrue(planned.request.steps[0].command.sql.contains("UPDATE core_config"))
+        assertTrue(planned.request.steps[1].command.sql.contains("version = ?"))
+        assertEquals(SqlValue.Integer(12), planned.request.steps[1].command.bindings[3])
+        assertTrue(planned.request.steps[2].command.sql.contains("INSERT INTO match_ledger"))
+        assertEquals(SqlValue.Text("REWARD"), planned.request.steps[2].command.bindings[2])
+        assertTrue(planned.request.steps[7].command.sql.contains("UPDATE settlements"))
+        assertTrue(planned.request.steps[8].command.sql.contains("UPDATE settlement_attempts"))
         assertEquals(planned.request, CanonicalTransactionCodec.decode(planned.requestBytes))
         assertEquals(planned.requestFingerprint, CanonicalTransactionCodec.hostTransactionFingerprint(planned.request))
     }
@@ -55,7 +56,7 @@ class SettlementPlannerTest {
             SettlementPlanResult.Ready::class.java,
             SettlementPlanner.planApply(snapshot(), attemptNo = 3, pendingCap = 0),
         ).plan
-        val accountUpdate = planned.request.steps.first().command
+        val accountUpdate = planned.request.steps[1].command
 
         assertTrue(accountUpdate.sql.contains("pending = pending + ?"))
         assertFalse(Regex("(?i)\\bcoins\\s*=").containsMatchIn(accountUpdate.sql))
@@ -104,7 +105,7 @@ class SettlementPlannerTest {
             CanonicalTransactionCodec.encode(SettlementPlanner.attemptInsertRequest(secondApply)),
         )
         assertTrue(first.steps.first().command.sql.contains("unixepoch()"))
-        assertTrue(firstApply.request.steps.first().command.sql.contains("unixepoch()"))
+        assertTrue(firstApply.request.steps[1].command.sql.contains("unixepoch()"))
     }
 
     private fun snapshot(): SettlementSnapshot {

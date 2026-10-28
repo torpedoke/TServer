@@ -125,25 +125,36 @@ internal class DefaultSearchWithdrawCoreApi(
                     }
                     return@submitRead
                 }
-                submitTransaction(
-                    SettlementPlanner.prepareRequest(request),
-                    sink,
-                    options,
-                    onAccepted = { accepted ->
-                        val disposition =
-                            if (accepted) PrepareDisposition.PREPARED else PrepareDisposition.ALREADY_PREPARED
+                economy.readConfig(sink, options) { config ->
+                    if (request.ruleVersion.toLong() != config.version) {
                         sink.handle(
-                            CoreResult.Success(
-                                PreparedSettlement(
-                                    matchKey = request.matchKey,
-                                    factDigest = factDigest,
-                                    memberCount = request.copiedMembers.size,
-                                    disposition = disposition,
-                                ),
+                            CoreResult.Rejected(
+                                CoreErrorCode.CONFIG_CONFLICT,
+                                "ruleVersion must match the active core configuration version",
                             ),
                         )
-                    },
-                )
+                    } else {
+                        submitTransaction(
+                            SettlementPlanner.prepareRequest(request),
+                            sink,
+                            options,
+                            onAccepted = { accepted ->
+                                val disposition =
+                                    if (accepted) PrepareDisposition.PREPARED else PrepareDisposition.ALREADY_PREPARED
+                                sink.handle(
+                                    CoreResult.Success(
+                                        PreparedSettlement(
+                                            matchKey = request.matchKey,
+                                            factDigest = factDigest,
+                                            memberCount = request.copiedMembers.size,
+                                            disposition = disposition,
+                                        ),
+                                    ),
+                                )
+                            },
+                        )
+                    }
+                }
             },
         )
     }
@@ -203,6 +214,15 @@ internal class DefaultSearchWithdrawCoreApi(
                     return@submitRead
                 }
                 economy.readConfig(sink, options) { storedConfig ->
+                    if (storedConfig.version != snapshot.ruleVersion.toLong()) {
+                        sink.handle(
+                            CoreResult.Rejected(
+                                CoreErrorCode.REVIEW_REQUIRED,
+                                "active core configuration differs from the version frozen at preparation",
+                            ),
+                        )
+                        return@readConfig
+                    }
                     when (
                         val planned = SettlementPlanner.planApply(
                             snapshot,
@@ -302,6 +322,41 @@ internal class DefaultSearchWithdrawCoreApi(
         }
     }
 
+    override fun listRecoverableAttempts(
+        sink: CompletionSink<CoreResult<List<AttemptQuery>>>,
+        options: IoOptions,
+    ): IoSubmission = submitRead(
+        QuerySpec(
+            """
+            SELECT match_key, attempt_no
+            FROM settlement_attempts
+            WHERE state IN (?, ?)
+            ORDER BY updated_at, match_key, attempt_no
+            LIMIT 16
+            """.trimIndent(),
+            listOf(SqlValue.Text("PREPARED"), SqlValue.Text("UNKNOWN")),
+            maxRows = 16,
+            maxBytes = 32 * 1024,
+        ),
+        sink,
+        options,
+        onRows = { rows ->
+            val attempts = try {
+                rows.rows.map { row ->
+                    require(row.size == 2)
+                    AttemptQuery(
+                        matchKey = row[0].asTextRequired(),
+                        attemptNo = row[1].asLongRequired(),
+                    )
+                }
+            } catch (_: Exception) {
+                sink.handle(CoreResult.Rejected(CoreErrorCode.ATTEMPT_MISMATCH, "recoverable attempt row is invalid"))
+                return@submitRead
+            }
+            sink.handle(CoreResult.Success(attempts))
+        },
+    )
+
     private fun applyStoredPlan(
         plan: SettlementApplyPlan,
         sink: CompletionSink<CoreResult<SettlementOutcome>>,
@@ -342,8 +397,8 @@ internal class DefaultSearchWithdrawCoreApi(
                 )
                 is TransactionResult.PreconditionFailed -> sink.handle(
                     CoreResult.Rejected(
-                        CoreErrorCode.VERSION_CONFLICT,
-                        "step ${result.stepIndex} expected ${result.actualRows} affected rows",
+                        if (result.stepIndex == 0) CoreErrorCode.CONFIG_CONFLICT else CoreErrorCode.VERSION_CONFLICT,
+                        "step ${result.stepIndex} expected a different affected-row count (${result.actualRows})",
                     ),
                 )
                 is TransactionResult.Failed -> sink.handle(

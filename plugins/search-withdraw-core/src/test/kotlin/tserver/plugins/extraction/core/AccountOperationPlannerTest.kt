@@ -165,6 +165,7 @@ class AccountOperationPlannerTest {
         pending = pending,
         winsInRank = wins,
         matchSpend = 0,
+        webAuthUntil = 0,
         version = 4,
         updatedAt = 10,
     )

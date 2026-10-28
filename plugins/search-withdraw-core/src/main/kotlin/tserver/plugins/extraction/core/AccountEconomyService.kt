@@ -865,6 +865,7 @@ internal class AccountEconomyService(
             """
             SELECT a.account_id, a.identity_key, a.alias, a.display_name,
                    a.credential_salt, a.credential_hash, a.credential_iterations,
+                   a.web_auth_until,
                    s.rank_index, s.coins, s.pending, s.wins_in_rank,
                    s.match_spend, s.version, s.updated_at
             FROM accounts a
@@ -889,8 +890,8 @@ internal class AccountEconomyService(
     }
 
     private fun stateFromRow(row: List<SqlValue>): AccountStateSnapshot {
-        require(row.size == 14)
-        require(row[7] !is SqlValue.Null) { "account state v2 is missing" }
+        require(row.size == 15)
+        require(row[8] !is SqlValue.Null) { "account state v2 is missing" }
         return AccountStateSnapshot(
             accountId = row[0].text(),
             identityKey = row[1].text(),
@@ -899,13 +900,14 @@ internal class AccountEconomyService(
             credentialSalt = (row[4] as SqlValue.Blob).value,
             credentialHash = (row[5] as SqlValue.Blob).value,
             credentialIterations = row[6].long().toInt(),
-            rankIndex = row[7].long().toInt(),
-            coins = row[8].long(),
-            pending = row[9].long(),
-            winsInRank = row[10].long().toInt(),
-            matchSpend = row[11].long().toInt(),
-            version = row[12].long(),
-            updatedAt = row[13].long(),
+            webAuthUntil = row[7].long(),
+            rankIndex = row[8].long().toInt(),
+            coins = row[9].long(),
+            pending = row[10].long(),
+            winsInRank = row[11].long().toInt(),
+            matchSpend = row[12].long().toInt(),
+            version = row[13].long(),
+            updatedAt = row[14].long(),
         )
     }
 

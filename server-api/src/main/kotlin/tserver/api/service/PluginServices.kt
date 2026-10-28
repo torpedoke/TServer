@@ -60,6 +60,8 @@ interface PluginServiceCompletion {
 
 /** handler 本次调用的上下文；[cancellation] 可转交给已提交的宿主异步任务。 */
 interface PluginServiceCallContext : PluginServiceCompletion {
+    /** Broker 从调用方插件租约注入，不能由 request payload 伪造。 */
+    val callerId: String
     val cancellation: CancellationSignal
 }
 

@@ -21,6 +21,31 @@ internal object CoreMethods {
     const val REFUND_MATCH = "account.refund"
 }
 
+internal object CoreMethodAuthorization {
+    private val roomMethods = setOf(
+        CoreMethods.ENSURE_ACCOUNT,
+        CoreMethods.GET_ACCOUNT,
+        CoreMethods.PREPARE_SETTLEMENT,
+        CoreMethods.SETTLE_SETTLEMENT,
+        CoreMethods.INSPECT_ATTEMPT,
+        CoreMethods.RECOVER_ATTEMPT,
+        CoreMethods.CHARGE_MATCH,
+        CoreMethods.REFUND_MATCH,
+    )
+    private val allMethods = roomMethods + setOf(
+        CoreMethods.CONFIGURE_CORE,
+        CoreMethods.REGISTER_ACCOUNT,
+        CoreMethods.LOGIN,
+        CoreMethods.SETTLE_PENDING,
+    )
+
+    fun allows(callerId: String, method: String): Boolean = when (callerId) {
+        "tserver-search-withdraw" -> method in roomMethods
+        "tserver-search-withdraw-web" -> method in allMethods
+        else -> false
+    }
+}
+
 internal object CoreWire {
     fun decodeAccountEnsure(payload: IoValue): AccountEnsureRequest {
         val record = payload.record()
@@ -261,6 +286,15 @@ internal class SearchWithdrawCoreServiceHandler(
     override fun handle(call: PluginServiceCall, context: PluginServiceCallContext) {
         if (call.service != SEARCH_WITHDRAW_CORE_SERVICE) {
             context.complete(CoreWire.encodeRejected(CoreErrorCode.INVALID_ARGUMENT, "unexpected service id"))
+            return
+        }
+        if (!CoreMethodAuthorization.allows(context.callerId, call.method)) {
+            context.complete(
+                CoreWire.encodeRejected(
+                    CoreErrorCode.NOT_AUTHORIZED,
+                    "caller is not authorized for ${call.method}",
+                ),
+            )
             return
         }
         try {

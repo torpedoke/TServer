@@ -79,8 +79,8 @@ class SearchWithdrawCoreJarSettlementTest {
             assertEquals(listOf(listOf("a", "REWARD", "7"), listOf("a", "WIN", "1"), listOf("b", "REWARD", "11"), listOf("b", "WIN", "0")),
                 rows("SELECT account_id,operation,amount FROM match_ledger ORDER BY account_id,operation"))
             assertEquals(listOf(listOf("COMMITTED", "2")), rows("SELECT state,member_count FROM settlement_attempts"))
-            // Two account updates, four ledger inserts, settlement and attempt updates share one receipt.
-            assertEquals(listOf(listOf("8")), rows("SELECT changed_rows FROM __tserver_host_commits WHERE key LIKE 'settlement.apply:%'"))
+            // Config guard, two account updates, four ledger inserts, settlement and attempt updates share one receipt.
+            assertEquals(listOf(listOf("9")), rows("SELECT changed_rows FROM __tserver_host_commits WHERE key LIKE 'settlement.apply:%'"))
             db.createStatement().use { it.execute("PRAGMA foreign_keys=ON") }
             db.prepareStatement("INSERT INTO match_ledger(account_id,match_key,operation,participant_id,amount,parameter_digest,state,created_at) VALUES(?,?,?,?,?,?,?,?)").use { statement ->
                 listOf("b", "match-1", "CHARGE", "participant-a").forEachIndexed { i, value -> statement.setString(i + 1, value) }

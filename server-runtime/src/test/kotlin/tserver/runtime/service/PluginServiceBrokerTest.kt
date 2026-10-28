@@ -57,7 +57,7 @@ class PluginServiceBrokerTest {
                 context.complete(call.payload)
             })
             val consumer = roomOwner(runtime)
-            val service = requireNotNull(broker.lookup(consumer) { true }.find(id))
+            val service = requireNotNull(broker.lookup(consumer, "room-consumer") { true }.find(id))
             val delivered = AtomicReference<IoResult>()
             val original = byteArrayOf(1, 2, 3)
             val submission = service.request(
@@ -112,7 +112,7 @@ class PluginServiceBrokerTest {
             })
 
             val consumer = appOwner(runtime)
-            val service = requireNotNull(broker.lookup(consumer) { true }.find(id))
+            val service = requireNotNull(broker.lookup(consumer, "room-consumer") { true }.find(id))
             val consumerTarget = applicationSink(consumer)
             val delivered = AtomicReference<IoResult>()
             val callbackThread = AtomicReference<Thread>()
@@ -199,7 +199,7 @@ class PluginServiceBrokerTest {
                 contexts += context
             })
             val consumer = roomOwner(runtime)
-            val service = requireNotNull(broker.lookup(consumer) { true }.find(id))
+            val service = requireNotNull(broker.lookup(consumer, "room-consumer") { true }.find(id))
             val queuedResult = AtomicReference<IoResult>()
 
             val queued = service.request(
@@ -218,6 +218,7 @@ class PluginServiceBrokerTest {
             ) as IoSubmission.Accepted
             broker.drain()
             assertEquals(1, calls.get())
+            assertEquals("room-consumer", contexts.single().callerId)
             assertFalse(contexts.single().cancellation.isCancellationRequested())
             assertTrue(running.ticket.cancel())
             assertTrue(contexts.single().cancellation.isCancellationRequested())
@@ -240,7 +241,7 @@ class PluginServiceBrokerTest {
             publisher.publish(id, PluginServiceHandler { _, callContext -> context.set(callContext) })
             val active = java.util.concurrent.atomic.AtomicBoolean(true)
             val consumer = runtime.owner(false, active::get) { IoScope(room = "room-1") }
-            val service = requireNotNull(broker.lookup(consumer, active::get).find(id))
+            val service = requireNotNull(broker.lookup(consumer, active = active::get).find(id))
             val callbacks = AtomicInteger()
             service.request(
                 PluginServiceCall(id, "settle"),
