@@ -1,6 +1,7 @@
 package tserver.api.application
 
 import tserver.api.Registration
+import tserver.api.service.PluginServiceRegistry
 import tserver.api.web.PluginWeb
 import java.nio.file.Path
 import java.util.logging.Logger
@@ -19,6 +20,8 @@ interface ApplicationPluginContext {
     val scheduler: tserver.api.schedule.PluginScheduler get() = tserver.api.schedule.PluginScheduler.Unsupported
     val io: tserver.api.io.PluginIo get() = tserver.api.io.PluginIo.Unsupported
     val storage: tserver.api.storage.PluginStorage get() = tserver.api.storage.PluginStorage.Unsupported
+    /** 应用租约内可发布和发现官方服务；所有发布随本租约撤销。 */
+    val services: PluginServiceRegistry get() = PluginServiceRegistry.Unsupported
     val pluginId: String
     val dataDirectory: Path
     val logger: Logger

@@ -7,8 +7,10 @@ import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import tserver.api.application.PluginState
 import tserver.runtime.plugin.PluginCatalog
 import tserver.runtime.plugin.PluginLifecycle
+import tserver.runtime.plugin.StorageImportGrant
 import java.nio.file.Files
 import java.nio.file.Path
 
@@ -21,6 +23,155 @@ class PluginCatalogTest {
         PluginTestJars.write(root, "v2.jar", id = "v2", main = FixturePlugin::class.java, api = "2")
         PluginTestJars.write(root, "v3.jar", id = "v3", main = FixturePlugin::class.java, api = "3")
         assertEquals(setOf("v1", "v2", "v3"), PluginCatalog.scan(root).descriptors.map { it.id }.toSet())
+    }
+
+    @Test
+    fun `version four descriptors can own transaction storage`() {
+        PluginTestJars.write(
+            root,
+            file = "core.jar",
+            id = CORE,
+            main = ApplicationFixturePlugin::class.java,
+            lifecycle = "application",
+            api = "4",
+            namespace = CORE,
+            migrations = "storage/migrations.properties",
+        )
+
+        val descriptor = PluginCatalog.scan(root).descriptors.single()
+
+        assertEquals(CORE, descriptor.storageNamespace)
+        assertEquals("storage/migrations.properties", descriptor.storageMigrations)
+        assertEquals(null, descriptor.storageImport)
+    }
+
+    @Test
+    fun `shared imports require an explicit host grant and matching lifecycle`() {
+        writeSharedStoragePlugins(root)
+
+        val descriptors = PluginCatalog.scan(root, storageImports = sharedGrants()).descriptors.associateBy { it.id }
+
+        assertEquals(setOf(CORE, ROOM, WEB, ADMIN), descriptors.keys)
+        assertEquals(CORE, descriptors.getValue(ROOM).storageImport)
+        assertEquals(CORE, descriptors.getValue(WEB).storageImport)
+        assertEquals(CORE, descriptors.getValue(ADMIN).storageImport)
+        assertEquals(null, descriptors.getValue(ROOM).storageNamespace)
+        assertEquals(null, descriptors.getValue(WEB).storageNamespace)
+
+        val rogue = root.resolve("rogue")
+        PluginTestJars.write(
+            rogue,
+            id = "tserver-search-withdraw-extra",
+            main = FixturePlugin::class.java,
+            api = "4",
+            storageImport = CORE,
+        )
+        assertTrue(PluginCatalog.scan(rogue, storageImports = sharedGrants()).descriptors.isEmpty())
+
+        val wrongOwner = root.resolve("wrong-owner")
+        PluginTestJars.write(
+            wrongOwner,
+            file = "room.jar",
+            id = ROOM,
+            main = FixturePlugin::class.java,
+            api = "4",
+            storageImport = "another-core",
+        )
+        assertTrue(PluginCatalog.scan(wrongOwner, storageImports = sharedGrants()).descriptors.isEmpty())
+
+        val ungranted = PluginCatalog.scan(root)
+        assertEquals(setOf(CORE), ungranted.descriptors.map { it.id }.toSet())
+    }
+
+    @Test
+    fun `disabled shared owner makes both official importers unavailable`() {
+        writeSharedStoragePlugins(root)
+
+        val catalog = PluginCatalog.scan(root, disabled = setOf(CORE), storageImports = sharedGrants())
+
+        assertTrue(catalog.descriptors.isEmpty())
+        val health = catalog.diagnostics.snapshot().associateBy { it.id }
+        assertEquals(PluginState.DISABLED, health.getValue(CORE).state)
+        listOf(ROOM, WEB, ADMIN).forEach { id ->
+            assertEquals(PluginState.FAILED, health.getValue(id).state)
+            assertEquals("STORAGE_OWNER_UNAVAILABLE", health.getValue(id).code)
+        }
+    }
+
+    @Test
+    fun `shared core must remain an application owner`() {
+        PluginTestJars.write(
+            root,
+            file = "core.jar",
+            id = CORE,
+            main = ApplicationFixturePlugin::class.java,
+            lifecycle = "room",
+            api = "4",
+            namespace = CORE,
+            migrations = "storage/migrations.properties",
+        )
+        PluginTestJars.write(
+            root,
+            file = "room.jar",
+            id = ROOM,
+            main = FixturePlugin::class.java,
+            api = "4",
+            storageImport = CORE,
+        )
+
+        val catalog = PluginCatalog.scan(root, storageImports = sharedGrants())
+
+        assertEquals(listOf(CORE), catalog.descriptors.map { it.id })
+        val roomHealth = catalog.diagnostics.snapshot().single { it.id == ROOM }
+        assertEquals(PluginState.FAILED, roomHealth.state)
+        assertEquals("STORAGE_OWNER_UNAVAILABLE", roomHealth.code)
+    }
+
+    @Test
+    fun `explicit storage grant also binds the importer lifecycle`() {
+        PluginTestJars.write(
+            root,
+            file = "core.jar",
+            id = CORE,
+            main = ApplicationFixturePlugin::class.java,
+            lifecycle = "application",
+            api = "4",
+            namespace = CORE,
+            migrations = "storage/migrations.properties",
+        )
+        PluginTestJars.write(
+            root,
+            file = "room-as-application.jar",
+            id = ROOM,
+            main = ApplicationFixturePlugin::class.java,
+            lifecycle = "application",
+            api = "4",
+            storageImport = CORE,
+        )
+
+        val catalog = PluginCatalog.scan(root, storageImports = sharedGrants())
+
+        assertEquals(listOf(CORE), catalog.descriptors.map { it.id })
+        assertEquals(
+            "INVALID_DESCRIPTOR",
+            catalog.diagnostics.snapshot().single { it.state == PluginState.FAILED }.code,
+        )
+    }
+
+    @Test
+    fun `storage owner and importer declarations are mutually exclusive`() {
+        PluginTestJars.write(
+            root,
+            id = CORE,
+            main = ApplicationFixturePlugin::class.java,
+            lifecycle = "application",
+            api = "4",
+            namespace = CORE,
+            migrations = "storage/migrations.properties",
+            storageImport = CORE,
+        )
+
+        assertTrue(PluginCatalog.scan(root).descriptors.isEmpty())
     }
 
     @Test
@@ -128,6 +279,14 @@ class PluginCatalogTest {
             extraEntries = mapOf("tserver/web/registry/WebRouteRegistry.class" to byteArrayOf(0)),
         )
         assertTrue(PluginCatalog.scan(root.resolve("web")).descriptors.isEmpty())
+
+        PluginTestJars.write(
+            root.resolve("versioned"), id = "smuggler", main = FixturePlugin::class.java,
+            extraEntries = mapOf(
+                "META-INF/versions/17/tserver/runtime/plugin/PluginCatalog.class" to byteArrayOf(0),
+            ),
+        )
+        assertTrue(PluginCatalog.scan(root.resolve("versioned")).descriptors.isEmpty())
     }
 
     @Test
@@ -154,5 +313,57 @@ class PluginCatalogTest {
         Files.writeString(root.resolve("notes.txt"), "not a plugin")
 
         assertEquals(listOf("room-one"), PluginCatalog.scan(root).descriptors.map { it.id })
+    }
+
+    private fun writeSharedStoragePlugins(directory: Path) {
+        PluginTestJars.write(
+            directory,
+            file = "core.jar",
+            id = CORE,
+            main = ApplicationFixturePlugin::class.java,
+            lifecycle = "application",
+            api = "4",
+            namespace = CORE,
+            migrations = "storage/migrations.properties",
+        )
+        PluginTestJars.write(
+            directory,
+            file = "room.jar",
+            id = ROOM,
+            main = FixturePlugin::class.java,
+            api = "4",
+            storageImport = CORE,
+        )
+        PluginTestJars.write(
+            directory,
+            file = "web.jar",
+            id = WEB,
+            main = ApplicationFixturePlugin::class.java,
+            lifecycle = "application",
+            api = "4",
+            storageImport = CORE,
+        )
+        PluginTestJars.write(
+            directory,
+            file = "admin.jar",
+            id = ADMIN,
+            main = ApplicationFixturePlugin::class.java,
+            lifecycle = "application",
+            api = "4",
+            storageImport = CORE,
+        )
+    }
+
+    private fun sharedGrants() = mapOf(
+        ROOM to StorageImportGrant(owner = CORE, lifecycle = PluginLifecycle.ROOM),
+        WEB to StorageImportGrant(owner = CORE, lifecycle = PluginLifecycle.APPLICATION),
+        ADMIN to StorageImportGrant(owner = CORE, lifecycle = PluginLifecycle.APPLICATION),
+    )
+
+    private companion object {
+        const val CORE = "tserver-search-withdraw-core"
+        const val ROOM = "tserver-search-withdraw"
+        const val WEB = "tserver-search-withdraw-web"
+        const val ADMIN = "tserver-search-withdraw-admin"
     }
 }

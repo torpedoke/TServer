@@ -1,6 +1,7 @@
 package tserver.api
 
 import tserver.api.gameplay.PluginGameplay
+import tserver.api.service.PluginServiceLookup
 import java.nio.file.Path
 import java.util.logging.Logger
 
@@ -16,6 +17,8 @@ interface PluginContext {
     val unitOperations: tserver.api.gameplay.PluginUnitOperations get() = tserver.api.gameplay.PluginUnitOperations.Unsupported
     val io: tserver.api.io.PluginIo get() = tserver.api.io.PluginIo.Unsupported
     val storage: tserver.api.storage.PluginStorage get() = tserver.api.storage.PluginStorage.Unsupported
+    /** 宿主中介的官方服务发现；未接线时返回空目录。 */
+    val services: PluginServiceLookup get() = PluginServiceLookup.Unsupported
     val dataDirectory: Path
     val logger: Logger
     val commands: PluginCommands

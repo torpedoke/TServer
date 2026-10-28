@@ -10,6 +10,8 @@ import java.util.logging.Logger
 data class IoScope(val room: String? = null, val generation: Long? = null, val epoch: Long? = null)
 data class IoRuntimeStats(val outstanding: Int, val running: Int, val reservedBytes: Long, val owners: Int)
 class PluginWorkDrainingException : IllegalStateException("插件后台任务仍在清理；类加载器保持有效")
+internal enum class ServiceSinkKind { APPLICATION, ROOM, MATCH }
+internal data class ServiceSinkInfo(val kind: ServiceSinkKind, val valid: Boolean)
 
 /** 全应用一份有界执行器；worker 不调用游戏对象，回投只由编排线程 drain。 */
 class PluginIoRuntime(
@@ -65,6 +67,7 @@ class PluginIoRuntime(
         @Volatile internal var revoked = false
         @Volatile private var current = IoScope()
         private val targetsByIdentity = IdentityHashMap<CallbackTarget, Target>()
+        private val closeListeners = mutableListOf<() -> Unit>()
         init { refreshScope() }
 
         override val targets: CallbackTargets = object : CallbackTargets() {
@@ -154,25 +157,85 @@ class PluginIoRuntime(
             }
         }
 
-        override fun close() = synchronized(lock) {
-            revoked = true
-            scopeSource = null
-            targetsByIdentity.clear()
-            scheduled.values.filter { it.owner === this }.toList().forEach {
-                finishScheduled(it, ScheduledTaskState.CANCELLED)
+        override fun close() {
+            val callbacks = synchronized(lock) {
+                if (revoked) return
+                revoked = true
+                scopeSource = null
+                targetsByIdentity.clear()
+                scheduled.values.filter { it.owner === this }.toList().forEach {
+                    finishScheduled(it, ScheduledTaskState.CANCELLED)
+                }
+                tasks.values.filter { it.owner === this }.toList().forEach {
+                    it.cancelled.set(true)
+                    if (it.execution == TaskExecution.QUEUED) { it.execution = TaskExecution.FINISHED; it.work = null }
+                    it.delivery = TaskDelivery.DROPPED
+                    it.sink = null
+                    it.result = null
+                    release(it)
+                }
+                if (tasks.values.none { it.owner === this }) owners.remove(this)
+                closeListeners.toList().also { closeListeners.clear() }
             }
-            tasks.values.filter { it.owner === this }.toList().forEach {
-                it.cancelled.set(true)
-                if (it.execution == TaskExecution.QUEUED) { it.execution = TaskExecution.FINISHED; it.work = null }
-                it.delivery = TaskDelivery.DROPPED
-                it.sink = null
-                it.result = null
-                release(it)
+            callbacks.forEach { callback ->
+                try {
+                    callback()
+                } catch (error: Throwable) {
+                    if (error is VirtualMachineError || error is ThreadDeath) throw error
+                    logger.log(Level.WARNING, "插件 IO 租约关闭回调失败", error)
+                }
             }
-            if (tasks.values.none { it.owner === this }) owners.remove(this)
-            lock.notifyAll()
+            synchronized(lock) { lock.notifyAll() }
         }
         fun isDrained(): Boolean = synchronized(lock) { tasks.values.none { it.owner === this } }
+
+        /** Worker 线程可据此拒绝 room/match target；不刷新宿主 scope。 */
+        internal fun serviceSinkInfo(sink: CompletionSink<IoResult>): ServiceSinkInfo? {
+            val target = synchronized(lock) {
+                if (!live()) return null
+                targetsByIdentity[sink.target] ?: return null
+            }
+            val kind = when (target.kind) {
+                0 -> ServiceSinkKind.APPLICATION
+                1 -> ServiceSinkKind.ROOM
+                else -> ServiceSinkKind.MATCH
+            }
+            return ServiceSinkInfo(kind, target.valid())
+        }
+
+        /** 注册一次租约关闭回收；已关闭时返回 false。 */
+        internal fun onServiceClose(callback: () -> Unit): tserver.api.Registration? {
+            val listener: () -> Unit = { callback() }
+            val registered = synchronized(lock) {
+                if (revoked) false else {
+                    closeListeners += listener
+                    true
+                }
+            }
+            if (!registered) {
+                callback()
+                return null
+            }
+            return tserver.api.Registration {
+                synchronized(lock) { closeListeners.remove(listener) }
+            }
+        }
+
+        /**
+         * 宿主服务通道在宿主线程直接投递既有 IO 结果的窄入口。
+         * 只确认同一租约登记的 target 仍有效，不创建后台任务，也不接管 sink 所有权。
+         */
+        internal fun deliverServiceResult(sink: CompletionSink<IoResult>, result: IoResult): Boolean {
+            check(Thread.currentThread() === hostThread) { "IO 结果只能在宿主线程投递" }
+            val target = synchronized(lock) {
+                if (!live()) return false
+                targetsByIdentity[sink.target] ?: return false
+            }
+            refreshScope()
+            if (!target.valid()) return false
+            sink.handler.handle(result)
+            return true
+        }
     }
 
     private inner class Target(val kind: Int, val expected: IoScope, val owner: Owner) {
@@ -429,8 +492,13 @@ class PluginIoRuntime(
         const val MAX_DELAY_MILLIS = 86_400_000L
     }
     /** 非阻塞撤销；运行中的闭包仍由后台线程持有，不能宣称已经终止。 */
-    override fun close() = synchronized(lock) {
-        if (!closed) { owners.toList().forEach { it.close() }; closed = true; lock.notifyAll() }
+    override fun close() {
+        val snapshot = synchronized(lock) {
+            if (closed) return
+            closed = true
+            owners.toList().also { lock.notifyAll() }
+        }
+        snapshot.forEach { it.close() }
     }
     /** 仅供应用锁外最终收尾；共享一个总期限。 */
     fun awaitTermination(timeoutMillis: Long): Boolean {

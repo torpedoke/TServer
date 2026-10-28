@@ -15,7 +15,11 @@ import java.util.Properties
 import java.util.jar.JarFile
 
 /** 每命名空间一库一条 DB lane；数据根 OS 锁跨整个应用生命周期持有。 */
-class SqliteStorageBackend(directory: Path, private val commitBoundary: (Boolean) -> Unit = {}) : StorageBackend {
+class SqliteStorageBackend(
+    directory: Path,
+    private val rollbackBoundary: () -> Unit = {},
+    private val commitBoundary: (Boolean) -> Unit = {},
+) : StorageBackend {
     private val root: Path
     private val lockChannel: FileChannel
     private val rootLock: java.nio.channels.FileLock
@@ -40,8 +44,9 @@ class SqliteStorageBackend(directory: Path, private val commitBoundary: (Boolean
     @Synchronized override fun prepare(descriptor: PluginDescriptor): StorageDatabase? {
         check(!closed)
         val namespace = descriptor.storageNamespace ?: return null
+        require(descriptor.storageImport == null) { "存储 import 插件不能执行迁移" }
         require(namespace == descriptor.id && namespace.matches(Regex("[a-z][a-z0-9_-]{0,63}")))
-        check(namespace !in databases)
+        check(namespace !in databases) { "存储 owner 已准备：$namespace" }
         val folder = root.resolve(namespace)
         Files.createDirectories(folder)
         require(folder.toRealPath().parent == root && !Files.isSymbolicLink(folder)) { "存储目录越界" }
@@ -100,14 +105,57 @@ class SqliteStorageBackend(directory: Path, private val commitBoundary: (Boolean
             val script = UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString()
             require(UTF_8.newEncoder().canEncode(script) && !script.contains("__tserver_host_", true))
             // 首版只接受简单 schema DDL，不支持 trigger/procedure；字符串中含分号须拆为参数化业务写入。
-            val statements = script.split(';').map(String::trim).filter(String::isNotEmpty)
+            val statements = migrationStatements(script)
             require(statements.isNotEmpty() && statements.size <= 100)
             statements.forEach {
-                require(it.matches(Regex("(?is)(CREATE\\s+(TABLE|UNIQUE\\s+INDEX|INDEX)|ALTER\\s+TABLE)\\s+.+")) &&
-                    !Regex("(?is)--|/\\*|\\b(ATTACH|DETACH|PRAGMA|TRIGGER|VACUUM)\\b").containsMatchIn(it)) { "迁移只允许 schema DDL" }
+                val schema = it.matches(Regex("(?is)(CREATE\\s+(TABLE|UNIQUE\\s+INDEX|INDEX)|ALTER\\s+TABLE)\\s+.+"))
+                val backfill = it.matches(Regex("(?is)INSERT\\s+INTO\\s+[A-Za-z0-9_]+\\s*\\(.*\\)\\s*SELECT\\s+.+\\s+FROM\\s+.+"))
+                require((schema || backfill) &&
+                    !Regex("(?is)--|/\\*|\\b(ATTACH|DETACH|PRAGMA|TRIGGER|VACUUM)\\b").containsMatchIn(it) &&
+                    !(schema && Regex("(?is)\\bSELECT\\b").containsMatchIn(it))) {
+                    "迁移只允许受限 schema DDL 或 INSERT SELECT 回填"
+                }
             }
             Migration(index, checksum, statements)
         }
+    }
+
+    /**
+     * 迁移资源允许 `--` 行注释，但注释不能进入语句白名单。引号内内容保持原样，
+     * 因而语法错误不会因提前截断而变成另一条可接受语句。块注释继续直接拒绝。
+     */
+    private fun migrationStatements(script: String): List<String> {
+        val statements = mutableListOf<String>()
+        val current = StringBuilder()
+        var quote: Char? = null
+        var index = 0
+        while (index < script.length) {
+            val char = script[index]
+            when {
+                quote != null -> {
+                    current.append(char)
+                    if (char == quote) quote = null
+                }
+                char == '\'' || char == '"' -> {
+                    quote = char
+                    current.append(char)
+                }
+                char == '/' && script.getOrNull(index + 1) == '*' -> error("迁移不允许块注释")
+                char == '-' && script.getOrNull(index + 1) == '-' -> {
+                    while (index < script.length && script[index] != '\n') index++
+                    current.append('\n')
+                }
+                char == ';' -> {
+                    current.toString().trim().takeIf(String::isNotEmpty)?.let(statements::add)
+                    current.clear()
+                }
+                else -> current.append(char)
+            }
+            index++
+        }
+        require(quote == null) { "迁移 SQL 引号未闭合" }
+        current.toString().trim().takeIf(String::isNotEmpty)?.let(statements::add)
+        return statements
     }
 
     private inner class Database(private val file: Path) : StorageDatabase, AutoCloseable {
@@ -229,46 +277,216 @@ class SqliteStorageBackend(directory: Path, private val commitBoundary: (Boolean
             else lookup(key)?.let { CommitLookup(CommitState.FOUND, it) } ?: CommitLookup(CommitState.MISSING)
         } catch (_: Exception) { CommitLookup(CommitState.UNKNOWN) }
 
-        @Synchronized override fun write(key: MutationKey, commands: List<SqlCommand>, signal: CancellationSignal): StorageWriteResult {
+        @Synchronized override fun transact(request: TransactionRequest, signal: CancellationSignal): TransactionResult {
+            var result: TransactionResult = TransactionResult.Failed(StorageFailure.EXECUTION_FAILED)
             var commitAttempted = false
+            var transactionOpen = false
+            try {
+                require(request.key.value.matches(Regex("[A-Za-z0-9_.:-]{1,256}")))
+                require(request.steps.size in 1..100)
+                request.steps.forEach { step ->
+                    validate(step.command.sql, false)
+                    when (val expect = step.expect) {
+                        is RowExpectation.Exactly -> require(expect.count >= 0)
+                        is RowExpectation.Between -> require(expect.min >= 0 && expect.max >= expect.min)
+                        null -> Unit
+                    }
+                }
+                val fingerprint = transactionFingerprint(request.steps)
+                progress(signal)
+                connection.autoCommit = false
+                transactionOpen = true
+                val previous = lookup(request.key)
+                if (previous != null) {
+                    result = if (previous.fingerprint == fingerprint) TransactionResult.AlreadyCommitted(previous)
+                        else TransactionResult.KeyConflict(previous)
+                } else {
+                    var changed = 0L
+                    var failed: TransactionResult? = null
+                    for ((index, step) in request.steps.withIndex()) {
+                        if (signal.isCancellationRequested()) { failed = TransactionResult.Failed(StorageFailure.CANCELLED); break }
+                        val rows = connection.prepareStatement(step.command.sql).use { statement ->
+                            bind(statement, step.command.bindings)
+                            statement.executeUpdate().toLong()
+                        }
+                        val valid = when (val expect = step.expect) {
+                            is RowExpectation.Exactly -> rows == expect.count
+                            is RowExpectation.Between -> rows in expect.min..expect.max
+                            null -> true
+                        }
+                        if (!valid) { failed = TransactionResult.PreconditionFailed(index, rows); break }
+                        changed = Math.addExact(changed, rows)
+                    }
+                    if (failed == null && signal.isCancellationRequested()) failed = TransactionResult.Failed(StorageFailure.CANCELLED)
+                    if (failed != null) result = failed
+                    else {
+                        val receipt = CommitReceipt(request.key.value, fingerprint, changed)
+                        connection.prepareStatement("INSERT INTO __tserver_host_commits VALUES(?,?,?)").use {
+                            it.setString(1, request.key.value); it.setString(2, fingerprint); it.setLong(3, changed); it.executeUpdate()
+                        }
+                        if (signal.isCancellationRequested()) result = TransactionResult.Failed(StorageFailure.CANCELLED)
+                        else {
+                            commitAttempted = true
+                            commitBoundary(false)
+                            connection.commit()
+                            commitBoundary(true)
+                            result = TransactionResult.Committed(receipt)
+                        }
+                    }
+                }
+            } catch (_: IllegalArgumentException) {
+                result = if (commitAttempted) TransactionResult.OutcomeUnknown else TransactionResult.Failed(StorageFailure.INVALID_ARGUMENT)
+            } catch (error: SQLException) {
+                result = if (commitAttempted) TransactionResult.OutcomeUnknown else TransactionResult.Failed(
+                    when {
+                        signal.isCancellationRequested() -> StorageFailure.CANCELLED
+                        isConstraintViolation(error) -> StorageFailure.INVALID_ARGUMENT
+                        else -> StorageFailure.EXECUTION_FAILED
+                    },
+                )
+            } catch (_: Exception) {
+                result = if (commitAttempted) TransactionResult.OutcomeUnknown else TransactionResult.Failed(
+                    if (signal.isCancellationRequested()) StorageFailure.CANCELLED else StorageFailure.EXECUTION_FAILED)
+            } finally {
+                if (transactionOpen) {
+                    var rolledBack = true
+                    try {
+                        rollbackBoundary()
+                        connection.rollback()
+                    } catch (_: Exception) {
+                        rolledBack = false
+                        result = TransactionResult.OutcomeUnknown
+                        // 不能在回滚失败后切换 autoCommit：JDBC 可能因此提交剩余写入。
+                        try { connection.close() } catch (_: Exception) { }
+                    }
+                    if (rolledBack) try { connection.autoCommit = true } catch (_: Exception) {
+                        result = TransactionResult.OutcomeUnknown
+                        try { connection.close() } catch (_: Exception) { }
+                    }
+                }
+                if (!connection.isClosed) ProgressHandler.clearHandler(connection)
+            }
+            return result
+        }
+
+        @Synchronized override fun write(
+            key: MutationKey,
+            commands: List<SqlCommand>,
+            signal: CancellationSignal,
+        ): StorageWriteResult {
+            var result = StorageWriteResult(StorageWriteState.FAILED, failure = StorageFailure.EXECUTION_FAILED)
+            var commitAttempted = false
+            var transactionOpen = false
             try {
                 require(commands.size in 1..100)
                 commands.forEach { validate(it.sql, false) }
                 val fingerprint = fingerprint(commands)
                 progress(signal)
                 connection.autoCommit = false
+                transactionOpen = true
                 lookup(key)?.let { receipt ->
-                    return StorageWriteResult(if (receipt.fingerprint == fingerprint) StorageWriteState.ALREADY_COMMITTED
-                        else StorageWriteState.KEY_CONFLICT, receipt)
+                    result = StorageWriteResult(
+                        if (receipt.fingerprint == fingerprint) StorageWriteState.ALREADY_COMMITTED
+                        else StorageWriteState.KEY_CONFLICT,
+                        receipt,
+                    )
+                    return@let
                 }
-                var changed = 0L
-                commands.forEach { command ->
-                    if (signal.isCancellationRequested()) return StorageWriteResult(StorageWriteState.FAILED, failure = StorageFailure.CANCELLED)
-                    connection.prepareStatement(command.sql).use {
-                        bind(it, command.bindings)
-                        changed = Math.addExact(changed, it.executeUpdate().toLong())
+                if (result.state != StorageWriteState.ALREADY_COMMITTED &&
+                    result.state != StorageWriteState.KEY_CONFLICT
+                ) {
+                    var changed = 0L
+                    var failure: StorageFailure? = null
+                    for (command in commands) {
+                        if (signal.isCancellationRequested()) {
+                            failure = StorageFailure.CANCELLED
+                            break
+                        }
+                        connection.prepareStatement(command.sql).use {
+                            bind(it, command.bindings)
+                            changed = Math.addExact(changed, it.executeUpdate().toLong())
+                        }
+                    }
+                    if (failure == null && signal.isCancellationRequested()) failure = StorageFailure.CANCELLED
+                    if (failure != null) {
+                        result = StorageWriteResult(StorageWriteState.FAILED, failure = failure)
+                    } else {
+                        val receipt = CommitReceipt(key.value, fingerprint, changed)
+                        connection.prepareStatement("INSERT INTO __tserver_host_commits VALUES(?,?,?)").use {
+                            it.setString(1, key.value)
+                            it.setString(2, fingerprint)
+                            it.setLong(3, changed)
+                            it.executeUpdate()
+                        }
+                        if (signal.isCancellationRequested()) {
+                            result = StorageWriteResult(StorageWriteState.FAILED, failure = StorageFailure.CANCELLED)
+                        } else {
+                            commitAttempted = true
+                            commitBoundary(false)
+                            connection.commit()
+                            commitBoundary(true)
+                            result = StorageWriteResult(StorageWriteState.COMMITTED, receipt)
+                        }
                     }
                 }
-                val receipt = CommitReceipt(key.value, fingerprint, changed)
-                connection.prepareStatement("INSERT INTO __tserver_host_commits VALUES(?,?,?)").use {
-                    it.setString(1, key.value); it.setString(2, fingerprint); it.setLong(3, changed); it.executeUpdate()
-                }
-                if (signal.isCancellationRequested()) return StorageWriteResult(StorageWriteState.FAILED, failure = StorageFailure.CANCELLED)
-                commitAttempted = true
-                commitBoundary(false)
-                connection.commit()
-                commitBoundary(true)
-                return StorageWriteResult(StorageWriteState.COMMITTED, receipt)
             } catch (_: IllegalArgumentException) {
-                return StorageWriteResult(StorageWriteState.FAILED, failure = StorageFailure.INVALID_ARGUMENT)
+                result = StorageWriteResult(
+                    if (commitAttempted) StorageWriteState.UNKNOWN_COMMIT else StorageWriteState.FAILED,
+                    failure = if (commitAttempted) StorageFailure.OUTCOME_UNKNOWN else StorageFailure.INVALID_ARGUMENT,
+                )
+            } catch (error: SQLException) {
+                result = StorageWriteResult(
+                    if (commitAttempted) StorageWriteState.UNKNOWN_COMMIT else StorageWriteState.FAILED,
+                    failure = if (commitAttempted) StorageFailure.OUTCOME_UNKNOWN
+                    else if (signal.isCancellationRequested()) StorageFailure.CANCELLED
+                    else if (isConstraintViolation(error)) StorageFailure.INVALID_ARGUMENT
+                    else StorageFailure.EXECUTION_FAILED,
+                )
             } catch (_: Exception) {
-                return StorageWriteResult(if (commitAttempted) StorageWriteState.UNKNOWN_COMMIT else StorageWriteState.FAILED,
-                    failure = if (commitAttempted) StorageFailure.OUTCOME_UNKNOWN else StorageFailure.EXECUTION_FAILED)
+                result = StorageWriteResult(
+                    if (commitAttempted) StorageWriteState.UNKNOWN_COMMIT else StorageWriteState.FAILED,
+                    failure = if (commitAttempted) StorageFailure.OUTCOME_UNKNOWN
+                    else if (signal.isCancellationRequested()) StorageFailure.CANCELLED
+                    else StorageFailure.EXECUTION_FAILED,
+                )
             } finally {
-                try { if (!connection.autoCommit) connection.rollback() }
-                finally { connection.autoCommit = true; ProgressHandler.clearHandler(connection) }
+                if (transactionOpen) {
+                    var rolledBack = true
+                    try {
+                        rollbackBoundary()
+                        connection.rollback()
+                    } catch (_: Exception) {
+                        rolledBack = false
+                    }
+                    if (rolledBack) {
+                        try {
+                            connection.autoCommit = true
+                        } catch (_: Exception) {
+                            rolledBack = false
+                        }
+                    }
+                    if (!rolledBack) {
+                        result = StorageWriteResult(
+                            StorageWriteState.UNKNOWN_COMMIT,
+                            failure = StorageFailure.OUTCOME_UNKNOWN,
+                        )
+                        try {
+                            connection.close()
+                        } catch (_: Exception) {
+                            // The failed connection stays isolated; all future calls fail closed.
+                        }
+                    }
+                }
+                if (!connection.isClosed) ProgressHandler.clearHandler(connection)
             }
+            return result
         }
+
+        private fun isConstraintViolation(error: SQLException): Boolean =
+            error is SQLIntegrityConstraintViolationException ||
+                error.sqlState?.startsWith("23") == true ||
+                (error is org.sqlite.SQLiteException && error.resultCode.name.startsWith("SQLITE_CONSTRAINT"))
+
         @Synchronized fun backup(target: Path) {
             val code = (connection as org.sqlite.SQLiteConnection).database.backup("main", target.toString(), null)
             check(code == 0) { "SQLite backup 未完成" }
@@ -291,6 +509,20 @@ class SqliteStorageBackend(directory: Path, private val commitBoundary: (Boolean
                 } }
                 require(bytes.size() <= 4*1024*1024)
             }
+        }
+        return sha(bytes.toByteArray())
+    }
+    private fun transactionFingerprint(steps: List<TransactionStep>): String {
+        val bytes = java.io.ByteArrayOutputStream()
+        java.io.DataOutputStream(bytes).use { out ->
+            out.writeUTF("tserver.transaction.v1")
+            out.writeUTF(fingerprint(steps.map { it.command }))
+            out.writeInt(steps.size)
+            steps.forEach { step -> when (val e = step.expect) {
+                null -> out.writeByte(0)
+                is RowExpectation.Exactly -> { out.writeByte(1); out.writeLong(e.count) }
+                is RowExpectation.Between -> { out.writeByte(2); out.writeLong(e.min); out.writeLong(e.max) }
+            } }
         }
         return sha(bytes.toByteArray())
     }

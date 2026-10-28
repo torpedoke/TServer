@@ -10,11 +10,22 @@ import java.util.jar.JarFile
 import java.util.logging.Level
 import java.util.logging.Logger
 
+/** 宿主对 raw storage importer 的显式授权；默认扫描不授予任何 importer。 */
+data class StorageImportGrant(
+    val owner: String,
+    val lifecycle: PluginLifecycle,
+) {
+    init {
+        require(owner.matches(Regex("[a-z][a-z0-9_-]{0,63}")))
+    }
+}
+
 /**
  * 一次插件目录扫描的不可变结果，由房间宿主与应用宿主共享，避免同一目录被扫描出两套结论。
  *
  * - 每个 jar 的 `lifecycle` 缺省为 `room`，新增 `application`；其他值拒绝整个插件；
- * - `api-version` 接受旧版 `1`、原生 IO/Storage 的 `2` 和目录/调度能力的 `3`；
+ * - `api-version` 接受旧版 `1`、原生 IO/Storage 的 `2`、目录/调度能力的 `3`
+ *   和事务存储能力的 `4`；
  * - 全目录按 ID 去重：同一 ID 出现在多个 jar（包括 room/application 交叉）时全部拒绝，
  *   不允许同一插件分别进入两个宿主；
  * - `server-access` 只记录插件请求的宿主能力（`server.read`、`room.manage`），未知项拒绝；
@@ -37,8 +48,15 @@ class PluginCatalog private constructor(descriptors: List<PluginDescriptor>, val
         /**
          * 扫描目录中所有 `*.jar`。单个 jar 的元数据无效只跳过该插件；重复 ID 会拒绝所有同 ID 插件。
          * 目录不存在时创建空目录，返回空目录视图。
+         *
+         * [storageImports] 只能由宿主配置提供。grant 会让 importer 获得 owner 的完整
+         * [tserver.api.storage.PluginStorage]，不能用于代替业务服务的细粒度授权。
          */
-        fun scan(directory: Path, disabled: Set<String> = emptySet()): PluginCatalog {
+        fun scan(
+            directory: Path,
+            disabled: Set<String> = emptySet(),
+            storageImports: Map<String, StorageImportGrant> = emptyMap(),
+        ): PluginCatalog {
             val diagnostics = PluginDiagnostics()
             Files.createDirectories(directory)
             val files = Files.list(directory).use { stream ->
@@ -48,7 +66,7 @@ class PluginCatalog private constructor(descriptors: List<PluginDescriptor>, val
             }
             val parsed = files.mapNotNull { file ->
                 try {
-                    PluginDescriptorReader.read(file).also {
+                    PluginDescriptorReader.read(file, storageImports).also {
                         diagnostics.record(it, tserver.api.application.PluginState.DISCOVERED, "DISCOVERED", "等待启用")
                     }
                 } catch (error: Exception) {
@@ -72,7 +90,23 @@ class PluginCatalog private constructor(descriptors: List<PluginDescriptor>, val
                     else -> accepted += descriptor
                 }
             }
-            return PluginCatalog(accepted, diagnostics)
+            val storageOwners = accepted
+                .filter { it.storageNamespace != null }
+                .associateBy { it.id }
+            val loadable = accepted.filter { descriptor ->
+                val ownerId = descriptor.storageImport ?: return@filter true
+                val owner = storageOwners[ownerId]
+                if (owner == null || owner.lifecycle != PluginLifecycle.APPLICATION) {
+                    diagnostics.record(
+                        descriptor,
+                        tserver.api.application.PluginState.FAILED,
+                        "STORAGE_OWNER_UNAVAILABLE",
+                        "共享存储 owner 未发现、已禁用、非应用级或未声明存储命名空间",
+                    )
+                    false
+                } else true
+            }
+            return PluginCatalog(loadable, diagnostics)
         }
     }
 }
@@ -100,14 +134,17 @@ internal object PluginDescriptorReader {
     /** 只允许宿主明确支持的请求权限；未知项拒绝整个插件，不做静默降级。 */
     private val KNOWN_SERVER_ACCESS = setOf("server.read", "room.manage")
 
-    fun read(file: Path): PluginDescriptor = JarFile(file.toFile()).use { jar ->
+    fun read(
+        file: Path,
+        storageImports: Map<String, StorageImportGrant>,
+    ): PluginDescriptor = JarFile(file.toFile()).use { jar ->
         val entry = jar.getJarEntry("tserver-plugin.properties") ?: error("缺少 tserver-plugin.properties")
         require(entry.size in 0..MAX_DESCRIPTOR_BYTES) { "插件描述过大" }
         val properties = Properties().apply { jar.getInputStream(entry).reader(Charsets.UTF_8).use(::load) }
         fun value(key: String) = requireNotNull(properties.getProperty(key)?.trim()?.takeIf { it.isNotEmpty() }) {
             "缺少 $key"
         }
-        require(value("api-version") in setOf("1", "2", "3")) { "不支持的插件 API 版本" }
+        require(value("api-version") in setOf("1", "2", "3", "4")) { "不支持的插件 API 版本" }
         val id = value("id")
         require(id.matches(ID_PATTERN)) { "插件 ID 无效" }
         val main = value("main")
@@ -127,15 +164,28 @@ internal object PluginDescriptorReader {
         val serverAccess = parseServerAccess(properties.getProperty("server-access"))
         val namespace = properties.getProperty("storage.namespace")?.trim()
         val migrations = properties.getProperty("storage.migrations")?.trim()
+        val storageImport = properties.getProperty("storage.import")?.trim()
+        require(storageImport == null || (namespace == null && migrations == null)) {
+            "storage.import 不能与 storage.namespace/storage.migrations 同时声明"
+        }
         require((namespace == null) == (migrations == null)) { "存储命名空间与迁移清单必须同时声明" }
         if (namespace != null) {
-            require(value("api-version") in setOf("2", "3")) { "存储插件需要 api-version=2 或 3" }
+            require(value("api-version") in setOf("2", "3", "4")) { "存储插件需要 api-version=2、3 或 4" }
             require(namespace == id) { "首版仅允许本插件 ID 作为存储命名空间" }
             require(migrations!!.matches(Regex("[A-Za-z0-9_/-]+\\.properties")) &&
                 migrations.split('/').none { it == ".." || it.isEmpty() }) { "迁移清单路径无效" }
         }
+        if (storageImport != null) {
+            require(value("api-version") == "4") { "共享存储需要 api-version=4" }
+            val grant = storageImports[id]
+                ?: throw IllegalArgumentException("宿主未授予共享存储 import：$id")
+            require(storageImport == grant.owner && lifecycle == grant.lifecycle) {
+                "共享存储 import 与宿主授权不匹配"
+            }
+        }
         require(jar.entries().asSequence().none { item ->
-            item.name.endsWith(".class") && FORBIDDEN_PACKAGES.any(item.name::startsWith)
+            val name = versionedEntryName(item.name)
+            name.endsWith(".class") && FORBIDDEN_PACKAGES.any(name::startsWith)
         }) { "插件不能打包宿主 API、实现或官方游戏类" }
         PluginDescriptor(
             file = file,
@@ -149,6 +199,7 @@ internal object PluginDescriptorReader {
             serverAccess = serverAccess,
             storageNamespace = namespace,
             storageMigrations = migrations,
+            storageImport = storageImport,
         )
     }
 
@@ -163,6 +214,14 @@ internal object PluginDescriptorReader {
             }
         }
         return Collections.unmodifiableSet(granted)
+    }
+
+    private fun versionedEntryName(name: String): String {
+        val prefix = "META-INF/versions/"
+        if (!name.startsWith(prefix)) return name
+        val versionEnd = name.indexOf('/', prefix.length)
+        if (versionEnd <= prefix.length || name.substring(prefix.length, versionEnd).toIntOrNull() == null) return name
+        return name.substring(versionEnd + 1)
     }
 }
 
