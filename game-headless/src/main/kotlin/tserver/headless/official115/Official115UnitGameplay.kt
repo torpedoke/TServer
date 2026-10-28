@@ -7,6 +7,8 @@ import java.util.Collections
 internal class Official115UnitGameplay(
     private val loader: ClassLoader,
     private val allowedActions: Set<String>,
+    /** 允许宿主生成的 Mod 单位类型（typeKey）；只能命中 Mod 自定义类型。 */
+    private val allowedSpawns: Set<String> = emptySet(),
     private val queryLimits: Official115QueryLimits = Official115QueryLimits(),
     private val queryClock: () -> Long = System::nanoTime,
 ) {
@@ -32,6 +34,21 @@ internal class Official115UnitGameplay(
     private val memory = field(base, "bw")
     private val unitType = base.getMethod("r")
     private val playerType = type("com.corrodinggames.rts.game.n")
+    private val playerAt = playerType.getMethod("k", Int::class.javaPrimitiveType)
+    private val gameType = type("com.corrodinggames.rts.game.i")
+    private val controllerField = gameType.getField("cf")
+    private val engineTick = gameType.getField("by")
+    private val customMetadata = type("com.corrodinggames.rts.game.units.custom.l")
+    private val customTypeList = customMetadata.getField("c")
+    private val customTypeName = customMetadata.getField("M")
+    private val orderType = type("com.corrodinggames.rts.game.units.au")
+    private val unitTypeBase = type("com.corrodinggames.rts.game.units.as")
+    private val pointCtor = type("android.graphics.PointF")
+        .getConstructor(Float::class.javaPrimitiveType, Float::class.javaPrimitiveType)
+    private val spawnOrder = orderType.getMethod(
+        "a", Float::class.javaPrimitiveType, Float::class.javaPrimitiveType, unitTypeBase, Int::class.javaPrimitiveType,
+    )
+    private val outcomes by lazy { Official115MatchOutcomes(playerType) }
     private val slot = field(playerType, "k")
     private val team = field(playerType, "r")
     private val tagElements = field(type("com.corrodinggames.rts.game.units.custom.h"), "a")
@@ -72,6 +89,35 @@ internal class Official115UnitGameplay(
         readWithinBudget(engine, context, query, Official115QueryBudget(queryLimits, queryClock))
     } catch (_: Official115QueryBudgetExceeded) {
         UnitQueryResult.Rejected(UnitGameplayFailure.BUDGET_EXCEEDED)
+    }
+
+    /** 在同一游戏线程采样中聚合；预算耗尽时拒绝整份统计，不返回局部结果。 */
+    fun count(engine: Any, context: GameplayContext, query: UnitCountQuery): UnitCountResult {
+      return try {
+        if (!query.valid()) return UnitCountResult.Rejected(UnitGameplayFailure.INVALID_ARGUMENT)
+        val budget = Official115QueryBudget(queryLimits, queryClock)
+        val counts = linkedMapOf<Pair<Int?, String>, Long>()
+        val ownerSlots = query.ownerSlots
+        for (target in pool.get(null) as Iterable<*>) {
+            budget.scan()
+            if (target == null || !actual.isInstance(target)) continue
+            if (!query.includeDead && dead.getBoolean(target)) continue
+            val owner = player.get(target)?.let(slot::getInt)
+            if (ownerSlots != null && (owner == null || owner !in ownerSlots)) continue
+            val key = typeKey(target)
+            budget.text(key)
+            if (key !in query.typeKeys) continue
+            val group = owner to key
+            if (group !in counts && counts.size >= 256) return UnitCountResult.Rejected(UnitGameplayFailure.LIMIT_EXCEEDED)
+            counts[group] = (counts[group] ?: 0L) + 1
+        }
+        budget.checkpoint()
+        val tick = (engine.javaClass.getField("bx").get(engine) as Number).toLong()
+        UnitCountResult.Available(UnitCountSnapshot(context, tick, Collections.unmodifiableList(
+            counts.map { (key, value) -> UnitCount(key.first, key.second, value) })))
+      } catch (_: Official115QueryBudgetExceeded) {
+          UnitCountResult.Rejected(UnitGameplayFailure.BUDGET_EXCEEDED)
+      }
     }
 
     private fun readWithinBudget(engine: Any, context: GameplayContext, query: UnitQuery, budget: Official115QueryBudget): UnitQueryResult {
@@ -153,6 +199,48 @@ internal class Official115UnitGameplay(
         }.distinct().toList())
     }
 
+    /**
+     * 在指定玩家位置生成一个白名单内的 Mod 单位。走官方锁步命令队列（与 action 提交同一条通道），
+     * 生成前确认该玩家仍在局内且未失败（未投降 / 未科技失败 / 未全灭 / 未被判胜）。
+     */
+    fun spawn(engine: Any, network: Any, context: GameplayContext, request: UnitSpawnRequest): UnitSpawnSubmission {
+        if (!request.valid()) return UnitSpawnSubmission.Rejected(UnitGameplayFailure.INVALID_ARGUMENT)
+        if (request.typeKey !in allowedSpawns) return UnitSpawnSubmission.Rejected(UnitGameplayFailure.NOT_AUTHORIZED)
+        val target = try {
+            playerAt.invoke(null, request.ownerSlot)
+        } catch (_: Exception) {
+            null
+        } ?: return UnitSpawnSubmission.Rejected(UnitGameplayFailure.NOT_FOUND)
+        val state = try {
+            outcomes.read(target)
+        } catch (_: Exception) {
+            return UnitSpawnSubmission.Rejected(UnitGameplayFailure.ENGINE_FAILURE)
+        }
+        if (state.victory || state.defeatedByTech || state.wipedOut || state.surrendered) {
+            return UnitSpawnSubmission.Rejected(UnitGameplayFailure.NOT_AUTHORIZED)
+        }
+        val metadata = runCatching {
+            (customTypeList.get(null) as Iterable<*>).filterNotNull()
+                .firstOrNull { customTypeName.get(it) == request.typeKey }
+        }.getOrNull() ?: return UnitSpawnSubmission.Rejected(UnitGameplayFailure.NOT_FOUND)
+        return try {
+            val controller = controllerField.get(engine)
+            val command = controller.javaClass.getMethod("b").invoke(controller)
+            commandType.getField("i").set(command, target)
+            commandType.getField("d").setInt(command, engineTick.getInt(engine))
+            commandType.getField("r").setBoolean(command, true)
+            commandType.getField("u").setInt(command, SPAWN_COMMAND_CODE)
+            commandType.getField("l").set(command, pointCtor.newInstance(request.x.toFloat(), request.y.toFloat()))
+            val order = orderType.getConstructor().newInstance()
+            commandType.getField("j").set(command, order)
+            spawnOrder.invoke(order, request.x.toFloat(), request.y.toFloat(), metadata, 1)
+            enqueue.invoke(network, command)
+            UnitSpawnSubmission.Queued(context, commandType.getField("c").getInt(command).toLong())
+        } catch (_: Exception) {
+            UnitSpawnSubmission.Rejected(UnitGameplayFailure.ENGINE_FAILURE)
+        }
+    }
+
     fun submit(engine: Any, network: Any, context: GameplayContext, request: UnitActionRequest): UnitActionSubmission = try {
         submitWithinBudget(engine, network, context, request, Official115QueryBudget(queryLimits, queryClock))
     } catch (_: Official115QueryBudgetExceeded) {
@@ -185,5 +273,10 @@ internal class Official115UnitGameplay(
         budget.checkpoint() // 入队前最后检查；入队后不再返回预算拒绝。
         enqueue.invoke(network, command)
         return UnitActionSubmission.Queued(context, commandType.getField("c").getInt(command).toLong())
+    }
+
+    private companion object {
+        /** 官方 Command.u 的“系统生成单位”分支（引擎日志：system command spawn）。 */
+        const val SPAWN_COMMAND_CODE = 5
     }
 }

@@ -1,6 +1,7 @@
 package tserver.runtime.io
 
 import tserver.api.io.*
+import tserver.api.schedule.*
 import java.util.IdentityHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.logging.Level
@@ -24,8 +25,12 @@ class PluginIoRuntime(
     private val owners = linkedSetOf<Owner>()
     private val tasks = linkedMapOf<Long, Task>()
     private val history = linkedMapOf<Long, TaskSnapshot>()
+    private val scheduled = linkedMapOf<Long, ScheduledTask>()
+    private val scheduleHistory = linkedMapOf<Long, ScheduledTaskSnapshot>()
     private val busyLanes = hashSetOf<String>()
     private var nextId = 0L
+    private var nextScheduleId = 0L
+    private var preferScheduled = false
     private var reservedBytes = 0L
     private var closed = false
     @Volatile private var fatalFailure: Throwable? = null
@@ -85,6 +90,37 @@ class PluginIoRuntime(
             override fun currentMatch() = capture(2)
         }
 
+        val scheduler: PluginScheduler = object : PluginScheduler {
+            override fun after(target: CallbackTarget, delayMillis: Long, callback: ScheduledCallback) =
+                schedule(target, delayMillis, false, callback)
+
+            override fun every(target: CallbackTarget, intervalMillis: Long, callback: ScheduledCallback) =
+                schedule(target, intervalMillis, true, callback)
+
+            private fun schedule(target: CallbackTarget, millis: Long, repeat: Boolean,
+                                 callback: ScheduledCallback): ScheduleSubmission {
+                if (Thread.currentThread() !== hostThread) return ScheduleSubmission.Rejected(ScheduleFailure.WRONG_THREAD)
+                if (millis > MAX_DELAY_MILLIS || millis < if (repeat) MIN_INTERVAL_MILLIS else 0) {
+                    return ScheduleSubmission.Rejected(ScheduleFailure.INVALID_ARGUMENT)
+                }
+                refreshScope()
+                return synchronized(lock) {
+                    if (!live()) return@synchronized ScheduleSubmission.Rejected(ScheduleFailure.OWNER_CLOSED)
+                    val bound = targetsByIdentity[target]
+                    if (bound == null || !bound.valid()) return@synchronized ScheduleSubmission.Rejected(ScheduleFailure.STALE_TARGET)
+                    if (scheduled.size >= maxTasks || scheduled.values.count { it.owner === this@Owner } >= perOwner) {
+                        return@synchronized ScheduleSubmission.Rejected(ScheduleFailure.QUEUE_FULL)
+                    }
+                    val now = nanoTime()
+                    val interval = millis * 1_000_000L
+                    val task = ScheduledTask(++nextScheduleId, this@Owner, bound, callback, now,
+                        now + interval, if (repeat) interval else null)
+                    scheduled[task.id] = task
+                    ScheduleSubmission.Accepted(ScheduleTicket(task.id))
+                }
+            }
+        }
+
         internal fun live(): Boolean = !closed && !revoked && try { active() } catch (_: Exception) { false }
         internal fun cachedScope(): IoScope = current
         internal fun refreshScope() {
@@ -122,6 +158,9 @@ class PluginIoRuntime(
             revoked = true
             scopeSource = null
             targetsByIdentity.clear()
+            scheduled.values.filter { it.owner === this }.toList().forEach {
+                finishScheduled(it, ScheduledTaskState.CANCELLED)
+            }
             tasks.values.filter { it.owner === this }.toList().forEach {
                 it.cancelled.set(true)
                 if (it.execution == TaskExecution.QUEUED) { it.execution = TaskExecution.FINISHED; it.work = null }
@@ -141,6 +180,69 @@ class PluginIoRuntime(
             0 -> true
             1 -> owner.cachedScope().room == expected.room
             else -> owner.cachedScope() == expected
+        }
+    }
+
+    private inner class ScheduledTask(
+        val id: Long, val owner: Owner, val target: Target, val callback: ScheduledCallback,
+        val created: Long, var due: Long, val interval: Long?,
+    ) {
+        var state = ScheduledTaskState.SCHEDULED
+        var sequence = 0L
+        fun snapshot() = ScheduledTaskSnapshot(id, state)
+    }
+
+    private inner class ScheduleTicket(private val id: Long) : ScheduledTicket {
+        override fun snapshot(): ScheduledTaskSnapshot = synchronized(lock) {
+            scheduled[id]?.snapshot() ?: scheduleHistory[id]
+                ?: ScheduledTaskSnapshot(id, ScheduledTaskState.UNKNOWN)
+        }
+        override fun close() {
+            synchronized(lock) { scheduled[id]?.let { finishScheduled(it, ScheduledTaskState.CANCELLED) } }
+        }
+    }
+
+    private fun finishScheduled(task: ScheduledTask, state: ScheduledTaskState) {
+        task.state = state
+        if (scheduled.remove(task.id) != null) {
+            scheduleHistory[task.id] = task.snapshot()
+            while (scheduleHistory.size > 1024) scheduleHistory.remove(scheduleHistory.keys.first())
+        }
+    }
+
+    private fun deliverScheduled(task: ScheduledTask) {
+        var failed = false
+        try {
+            // 上一条回调可能触发返厅或重同步，同一轮内也必须重新检查目标。
+            task.owner.refreshScope()
+            if (!task.target.valid()) {
+                synchronized(lock) { finishScheduled(task, ScheduledTaskState.TARGET_EXPIRED) }
+                return
+            }
+            val now = nanoTime()
+            val fire = ScheduledFire(++task.sequence, (now - task.created).coerceAtLeast(0) / 1_000_000,
+                (now - task.due).coerceAtLeast(0) / 1_000_000)
+            task.callback.run(fire)
+        } catch (error: Throwable) {
+            failed = true
+            if (error is VirtualMachineError || error is ThreadDeath) throw error
+            logger.log(Level.WARNING, "插件调度回调失败；ticket=${task.id}", error)
+        } finally {
+            synchronized(lock) {
+                if (scheduled[task.id] === task) {
+                    when {
+                        failed -> finishScheduled(task, ScheduledTaskState.FAILED)
+                        !task.target.valid() -> finishScheduled(task, ScheduledTaskState.TARGET_EXPIRED)
+                        task.interval == null -> finishScheduled(task, ScheduledTaskState.FINISHED)
+                        else -> {
+                            val now = nanoTime()
+                            val missed = ((now - task.due).coerceAtLeast(0) / task.interval) + 1
+                            task.due += missed * task.interval
+                            task.state = ScheduledTaskState.SCHEDULED
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -252,16 +354,41 @@ class PluginIoRuntime(
         val deliveredByOwner = hashMapOf<Long, Int>()
         var count = 0
         try {
-            synchronized(lock) { owners.toList().forEach { it.refreshScope() }; expire() }
+            synchronized(lock) {
+                owners.toList().forEach { it.refreshScope() }
+                expire()
+                scheduled.values.filter { !it.target.valid() }.toList().forEach {
+                    finishScheduled(it, ScheduledTaskState.TARGET_EXPIRED)
+                }
+            }
             while (count < maxCallbacks && nanoTime() - started < maxNanos) {
-                val task = synchronized(lock) {
-                    tasks.values.firstOrNull { it.delivery == TaskDelivery.READY &&
-                        deliveredByOwner.getOrDefault(it.owner.id, 0) < 2 }?.also { it.delivered = true; it.callbackRunning = true }
-                } ?: break
+                val (task, scheduledTask) = synchronized(lock) {
+                    val io = tasks.values.firstOrNull { it.delivery == TaskDelivery.READY &&
+                        deliveredByOwner.getOrDefault(it.owner.id, 0) < 2 }
+                    val timer = scheduled.values.firstOrNull { it.state == ScheduledTaskState.SCHEDULED &&
+                        nanoTime() - it.due >= 0 && deliveredByOwner.getOrDefault(it.owner.id, 0) < 2 }
+                    if (timer != null && (preferScheduled || io == null)) {
+                        preferScheduled = false
+                        timer.state = ScheduledTaskState.RUNNING
+                        null to timer
+                    } else if (io != null) {
+                        preferScheduled = true
+                        io.delivered = true; io.callbackRunning = true
+                        io to null
+                    } else null to null
+                }
+                if (scheduledTask != null) {
+                    deliverScheduled(scheduledTask)
+                    deliveredByOwner.merge(scheduledTask.owner.id, 1, Int::plus)
+                    count++
+                    continue
+                }
+                if (task == null) break
                 val sink = task.sink
                 val result = task.result
                 var delivery = TaskDelivery.DROPPED
                 try {
+                    task.owner.refreshScope()
                     if (task.target.valid() && sink != null && result != null) {
                         sink.handler.handle(result)
                         delivery = TaskDelivery.EXECUTED
@@ -295,6 +422,11 @@ class PluginIoRuntime(
     }
     fun stats(): IoRuntimeStats = synchronized(lock) {
         IoRuntimeStats(tasks.size, tasks.values.count { it.execution == TaskExecution.RUNNING }, reservedBytes, owners.size)
+    }
+
+    private companion object {
+        const val MIN_INTERVAL_MILLIS = 100L
+        const val MAX_DELAY_MILLIS = 86_400_000L
     }
     /** 非阻塞撤销；运行中的闭包仍由后台线程持有，不能宣称已经终止。 */
     override fun close() = synchronized(lock) {

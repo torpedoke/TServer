@@ -50,6 +50,10 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
     val lobbyActions: MutableList<LobbyRequest> = mutableListOf()
     val submitted: MutableList<LockstepCommand> = mutableListOf()
     val unitQueries: MutableList<UnitQuery> = mutableListOf()
+    val unitCountQueries: MutableList<tserver.game.UnitCountQuery> = mutableListOf()
+    var unitCount: (tserver.game.UnitCountQuery) -> tserver.game.UnitCountResult = {
+        tserver.game.UnitCountResult.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
+    }
     val unitActions: MutableList<UnitActionRequest> = mutableListOf()
     var unitRead: (UnitQuery) -> UnitQueryResult = { unavailableUnits() }
     var unitWrite: (UnitActionRequest) -> UnitActionSubmission = { unavailableUnitAction() }
@@ -57,6 +61,7 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
     val privateChats: MutableList<Pair<PlayerId, String>> = mutableListOf()
     val messageFrames: MutableList<Pair<MessageConnectionRef, ChatFrame>> = mutableListOf()
     var messageInstanceId: String = "fake-instance"
+    var messageRecipientsOverride: List<MessageConnectionRef>? = null
     var rejectMessageTargets: Boolean = false
     /** 为 true 时返厅请求保持 PENDING，直到测试显式调用 completeDeferredReturn()。 */
     var deferReturn: Boolean = false
@@ -68,7 +73,7 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
         val sessionId = SessionId("fake")
         return MessageRoomSnapshot(
             sessionId, messageInstanceId, generation, phase,
-            players.filter { it.connected && it.remoteHuman }.map { player ->
+            messageRecipientsOverride ?: players.filter { it.connected && it.remoteHuman }.map { player ->
                 MessageConnectionRef(sessionId, messageInstanceId, player.id)
             },
         )
@@ -183,6 +188,11 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
     override fun snapshot(): MatchSnapshot {
         val report = report()
         return MatchSnapshot(report.sessionId, report.generation, report.tick, players, controller = controller)
+    }
+
+    override fun countUnits(query: tserver.game.UnitCountQuery): tserver.game.UnitCountResult {
+        unitCountQueries += query
+        return unitCount(query)
     }
 
     override fun submit(command: LockstepCommand): Submission {

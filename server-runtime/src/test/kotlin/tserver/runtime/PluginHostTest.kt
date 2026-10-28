@@ -20,6 +20,36 @@ import java.util.jar.JarOutputStream
 
 class PluginHostTest {
     @Test
+    fun `version three jar receives room view and scheduler through a real lease`() {
+        val directory = root.resolve("native-view")
+        fixtureJar(directory, api = "3", main = example.plugin.NativeViewFixturePlugin::class.java)
+        val game = game()
+        val session = GameSession(game.ports())
+        val native = tserver.runtime.io.PluginNativeServices()
+        try {
+            SessionMessages(SessionMessageTransport(session)).use { messages ->
+                SessionCommands(session, messages).use { commands ->
+                    SessionNotifications(session, messages).use { notifications ->
+                        PluginHost(directory, commands, notifications = notifications, nativeServices = native).use { host ->
+                            host.start()
+                            assertEquals(setOf("fixture"), host.enabledPluginIds())
+                            notifications.observe(session.snapshot(), emptyList())
+                            native.drain()
+                            assertEquals("fake", System.getProperty("tserver.test.view"))
+                            assertEquals("fired", System.getProperty("tserver.test.timer"))
+                        }
+                    }
+                }
+            }
+        } finally {
+            native.close()
+            native.finishClose()
+            System.clearProperty("tserver.test.view")
+            System.clearProperty("tserver.test.timer")
+        }
+    }
+
+    @Test
     fun `announcement claims use leases rather than builtin plugin IDs and rollback failed enable`() {
         for (fails in listOf(false, true)) {
             val directory = root.resolve("announcement-$fails")

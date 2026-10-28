@@ -60,6 +60,11 @@ data class MatchSnapshot(
     val lobbySettings: LobbySettings? = null,
     /** 与最近一次参赛状态一同采样；null 时不能假定未开启共享控制。 */
     val matchRules: MatchRules? = null,
+    /**
+     * 适配器能够证明的开局参赛名单。null 代表没有完整性证据，不表示空名单。
+     * 不得用首次采样的 participants 或消息收件人猜成完整名单。
+     */
+    val startParticipants: List<PlayerView>? = null,
 )
 
 interface MatchObservation {

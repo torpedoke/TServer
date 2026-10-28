@@ -53,6 +53,8 @@ class GameSession(
     private val allowControllerReturn: Boolean = true,
     unitQueriesPerSecond: Int = 40,
     queryClock: () -> Long = System::nanoTime,
+    /** 同一个门控覆盖房主、控制台和自动开局；不修改锁步/校验语义。 */
+    private val startGuard: ((() -> OperationResult) -> OperationResult) = { start -> start() },
 ) {
     private val unitQueryLimiter = tserver.runtime.gameplay.UnitQueryRateLimiter(unitQueriesPerSecond, queryClock)
     private val lifecycle = SessionLifecycle(ports.lifecycle)
@@ -118,6 +120,29 @@ class GameSession(
         }
     }
 
+    /** 与单位读取共用会话预算；整体失败不能返回部分统计。 */
+    fun countUnits(query: tserver.game.UnitCountQuery): tserver.game.UnitCountResult {
+        if (report().phase != EnginePhase.IN_MATCH || lifecycle.blocksMutations()) {
+            return tserver.game.UnitCountResult.Rejected(UnitGameplayFailure.NOT_READY)
+        }
+        if (!query.valid()) return tserver.game.UnitCountResult.Rejected(UnitGameplayFailure.INVALID_ARGUMENT)
+        if (!unitQueryLimiter.acquire()) return tserver.game.UnitCountResult.Rejected(UnitGameplayFailure.RATE_LIMITED)
+        val result = try { ports.gameplay.countUnits(query) } catch (_: Exception) {
+            return tserver.game.UnitCountResult.Rejected(UnitGameplayFailure.ENGINE_FAILURE)
+        }
+        return when (result) {
+            is tserver.game.UnitCountResult.Rejected -> result
+            is tserver.game.UnitCountResult.Available -> {
+                val current = report()
+                if (current.phase != EnginePhase.IN_MATCH || lifecycle.blocksMutations()) {
+                    tserver.game.UnitCountResult.Rejected(UnitGameplayFailure.NOT_READY)
+                } else if (result.snapshot.context != gameplayContext(current)) {
+                    tserver.game.UnitCountResult.Rejected(UnitGameplayFailure.STALE_CONTEXT)
+                } else result
+            }
+        }
+    }
+
     /**
      * 插件单位写入入口。只表达无参数 Mod action，且只在对局阶段、结束流程空闲时提交。
      * operationId 的去重由持有插件租约的宿主层负责；这里校验当前上下文并让引擎二次校验引用。
@@ -146,6 +171,28 @@ class GameSession(
         } catch (_: Exception) {
             // 异常可能发生在引擎已入队之后；没有可确认的回执时只能报告 Unknown。
             UnitActionSubmission.Unknown(context)
+        }
+    }
+
+    /**
+     * 插件单位生成入口：只在对局阶段、结束流程空闲时；玩家存活与类型白名单由引擎侧再校验。
+     */
+    fun spawnUnit(request: tserver.game.UnitSpawnRequest): tserver.game.UnitSpawnSubmission {
+        val report = report()
+        if (report.phase != EnginePhase.IN_MATCH || lifecycle.blocksMutations()) {
+            return tserver.game.UnitSpawnSubmission.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
+        }
+        if (!request.valid()) {
+            return tserver.game.UnitSpawnSubmission.Rejected(tserver.game.UnitGameplayFailure.INVALID_ARGUMENT)
+        }
+        val observation = snapshot()
+        if (observation.sessionId != report.sessionId || observation.generation != report.generation) {
+            return tserver.game.UnitSpawnSubmission.Rejected(tserver.game.UnitGameplayFailure.STALE_CONTEXT)
+        }
+        return try {
+            ports.gameplay.spawnUnit(request)
+        } catch (_: Exception) {
+            tserver.game.UnitSpawnSubmission.Rejected(tserver.game.UnitGameplayFailure.ENGINE_FAILURE)
         }
     }
 
@@ -313,7 +360,7 @@ class GameSession(
             }) {
             return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
         }
-        return ports.room.startMatchAsController(ControllerStartRequest(actor, generation))
+        return startGuard { ports.room.startMatchAsController(ControllerStartRequest(actor, generation)) }
     }
 
 
@@ -334,7 +381,7 @@ class GameSession(
             return rejectedForPhase()
         }
         // 在战役室那就启动
-        return ports.lifecycle.startMatch()
+        return startGuard { ports.lifecycle.startMatch() }
     }
 
     // 返回大厅

@@ -53,6 +53,11 @@ internal interface Official115Engine : AutoCloseable {
     fun kickPlayer(target: Any, actor: Any?, reason: String): tserver.game.OperationResult =
         tserver.game.OperationResult.Rejected(tserver.game.RejectReason.UNSUPPORTED)
 
+    /** 不扫描文件、不跨游戏线程；null 表示尚未成功开房。 */
+    val modExports: List<Official115ModExport>? get() = null
+    fun setChecksumAdmission(policy: Official115ChecksumAdmissionPolicy?) {}
+    /** 当前真实单位表校验和；未开房或尚未采样时为 null。 */
+    fun unitsChecksum(): Int? = null
     fun connections(): List<Official115Connection> = emptyList()
     val lobbyOpen: Boolean get() = false
     val inMatch: Boolean get() = false
@@ -61,8 +66,12 @@ internal interface Official115Engine : AutoCloseable {
     fun observeResyncCount(await: Boolean, observer: (Int) -> Unit) { observer(0) }
     fun readUnits(query: tserver.game.UnitQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitQueryResult =
         tserver.game.UnitQueryResult.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
+    fun countUnits(query: tserver.game.UnitCountQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitCountResult =
+        tserver.game.UnitCountResult.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
     fun submitUnitAction(request: tserver.game.UnitActionRequest, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitActionSubmission =
         tserver.game.UnitActionSubmission.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
+    fun spawnUnit(request: tserver.game.UnitSpawnRequest, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitSpawnSubmission =
+        tserver.game.UnitSpawnSubmission.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
     val matchRules: tserver.game.MatchRules? get() = null
 }
 
@@ -100,13 +109,19 @@ internal class Official115EngineRuntime(
     private val listenPort: Int = Official115ListenPorts.DEFAULT,
     private val mods: Official115Mods? = null,
     private val allowedUnitActions: Set<String> = emptySet(),
+    private val allowedSpawnTypes: Set<String> = emptySet(),
 ) : Official115Engine {
     init { Official115ListenPorts.requireValid(listenPort) }
+    @Volatile override var modExports: List<Official115ModExport>? = null
+        private set
     private var engine: Any? = null
-    private val unitGameplay by lazy { Official115UnitGameplay(loader, allowedUnitActions.toSet()) }
+    private val unitGameplay by lazy {
+        Official115UnitGameplay(loader, allowedUnitActions.toSet(), allowedSpawnTypes.toSet())
+    }
     private var gameThread: Thread? = null
     private var factoryAttempted = false
     private var network: Any? = null
+    @Volatile private var checksumAdmission: Official115ChecksumAdmissionPolicy? = null
     @Volatile private var listener: ServerSocket? = null
     private var hostingAttempted = false
     private val networkType = Class.forName("com.corrodinggames.rts.gameFramework.j.ad", false, loader)
@@ -153,6 +168,13 @@ internal class Official115EngineRuntime(
     }
     private val connectionType = Class.forName("com.corrodinggames.rts.gameFramework.j.c", false, loader)
     private val playerType = Class.forName("com.corrodinggames.rts.game.n", false, loader)
+    private val liveUnitsChecksum = Class.forName("com.corrodinggames.rts.game.units.am", false, loader)
+        .getMethod("bM")
+    // 官方 l.z() 返回 init 缓存；开房前加载 Mod 后必须写回实时值，否则加入方永远对不上。
+    private val handshakeChecksumField = bindings.gameLogicClass.getDeclaredField("d").apply {
+        require(type == Int::class.javaPrimitiveType && !Modifier.isStatic(modifiers))
+        check(trySetAccessible())
+    }
     private val playerModeration = Official115PlayerModeration(networkType, connectionType)
     // 关房时按官方收尾语义关闭本引擎见过的连接（见 Official115ConnectionShutdown）。
     private val connectionShutdown = Official115ConnectionShutdown(connectionType)
@@ -320,6 +342,20 @@ internal class Official115EngineRuntime(
         check(thread.isAlive) { "官方游戏线程未启动或已退出" }
         network = bindings.engineClass.getField("bX").get(created)
         check(network != null) { "官方网络对象尚未就绪" }
+        checksumAdmission?.let { Official115ChecksumAdmission.install(requireNotNull(network), it) }
+        Unit
+    }
+
+    override fun setChecksumAdmission(policy: Official115ChecksumAdmissionPolicy?) {
+        checksumAdmission = policy
+        val owner = network ?: return
+        if (policy == null) Official115ChecksumAdmission.clear(owner)
+        else Official115ChecksumAdmission.install(owner, policy)
+    }
+
+    override fun unitsChecksum(): Int? = withLoader {
+        val created = engine ?: return@withLoader null
+        runCatching { onGameThread { handshakeChecksumField.getInt(created) } }.getOrNull()
     }
 
     override fun installCallbacks(sink: Official115CallbackSink) = withLoader {
@@ -849,11 +885,25 @@ internal class Official115EngineRuntime(
             unitGameplay.read(requireNotNull(engine), context(resyncCountField.getInt(requireNotNull(network))), query)
         } }
 
+    override fun countUnits(query: tserver.game.UnitCountQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitCountResult =
+        withLoader { onGameThread {
+            if (!inMatch || returnRequested) return@onGameThread tserver.game.UnitCountResult.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
+            unitGameplay.count(requireNotNull(engine), context(resyncCountField.getInt(requireNotNull(network))), query)
+        } }
+
     override fun submitUnitAction(request: tserver.game.UnitActionRequest, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitActionSubmission =
         withLoader { onGameThread {
             if (!inMatch || returnRequested) return@onGameThread tserver.game.UnitActionSubmission.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
             // 最终epoch校验、解析单位、校验白名单、组包和入队都在本次游戏线程任务内。
             unitGameplay.submit(requireNotNull(engine), requireNotNull(network),
+                context(resyncCountField.getInt(requireNotNull(network))), request)
+        } }
+
+    override fun spawnUnit(request: tserver.game.UnitSpawnRequest, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitSpawnSubmission =
+        withLoader { onGameThread {
+            if (!inMatch || returnRequested) return@onGameThread tserver.game.UnitSpawnSubmission.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
+            // 玩家存活判定、类型白名单、组包和入队都在本次游戏线程任务内完成。
+            unitGameplay.spawn(requireNotNull(engine), requireNotNull(network),
                 context(resyncCountField.getInt(requireNotNull(network))), request)
         } }
 
@@ -874,7 +924,8 @@ internal class Official115EngineRuntime(
             val settingsObject = requireNotNull(settings) { "官方设置对象尚未就绪" }
             // TODO(HTTP兼容): 接入官方列表/HTTPS 时补齐 Android HTTP 空桩，再验证开启路径。
             publicInfoQuery.setBoolean(null, publicInfoQueryEnabled)
-            mods?.apply(requireNotNull(engine), net)
+            val loadedMods = mods?.apply(requireNotNull(engine), net).orEmpty()
+            refreshHandshakeChecksum(requireNotNull(engine))
             // 官方 b(boolean) 会无条件用 SettingsEngine.networkPort 覆盖 NetworkEngine.m，
             // 所以必须在调用前写入配置端口；无头环境写 Preferences 无效（getIntPref 走默认值）。
             settingsPortField.setInt(settingsObject, listenPort)
@@ -886,6 +937,10 @@ internal class Official115EngineRuntime(
                 disconnectMethod.invoke(net, "TServer hosting failed")
                 hostingAttempted = false
                 return@onGameThread false
+            }
+            val home = Path.of("").toAbsolutePath().normalize()
+            modExports = loadedMods.map { mod ->
+                Official115ModExport(mod.id, mods?.displayName(mod.id) ?: mod.id, home.resolve("assets/builtin_mods_enabled").resolve(mod.id), mod.contentDigest, home)
             }
             hostPlayer.detachDefaultHost(net)
             println("内部房主已移出普通玩家槽位。")
@@ -907,6 +962,14 @@ internal class Official115EngineRuntime(
             true
         }
     }
+
+    /** 只在游戏线程调用；实时重算并写回官方包 110 使用的 checksum 字段。 */
+    private fun refreshHandshakeChecksum(instance: Any): Int =
+        onGameThread {
+            val value = liveUnitsChecksum.invoke(null) as Int
+            handshakeChecksumField.setInt(instance, value)
+            value
+        }
 
     @Suppress("UNCHECKED_CAST")
     private fun gameQueue(): ConcurrentLinkedQueue<Runnable> {
@@ -1015,9 +1078,11 @@ internal class Official115EngineRuntime(
     }
 
     override fun close() = withLoader {
+        modExports = null
         // 工厂中途抛错时，官方可能已经发布部分单例，仍尝试通过正式停止入口回收。
         val instance = engine ?: if (factoryAttempted) bindings.singletonGetter.invoke(null) else null
         if (instance != null) {
+            (network ?: instance).let(Official115ChecksumAdmission::clear)
             // 先解析线程引用：断开监听要依据它是否存活决定在哪执行。
             gameThread = gameThread ?: threadField.get(instance) as? Thread
             if (hostingAttempted) {

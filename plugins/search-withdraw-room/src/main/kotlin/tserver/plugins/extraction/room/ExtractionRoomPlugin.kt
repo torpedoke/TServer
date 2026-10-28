@@ -4,6 +4,7 @@ import tserver.api.CommandAccess
 import tserver.api.CommandActor
 import tserver.api.CommandCall
 import tserver.api.CommandResponse
+import tserver.api.AutomationSnapshot
 import tserver.api.MessageColor
 import tserver.api.MessageScope
 import tserver.api.MessageTarget
@@ -21,6 +22,7 @@ import tserver.api.RoomEventListener
 import tserver.api.RoomMember
 import tserver.api.RoomMessage
 import tserver.api.RoomPhase
+import tserver.api.RoomAutomationListener
 import tserver.api.TextArgument
 import tserver.api.TextArgumentType
 import tserver.api.gameplay.PluginGameplay
@@ -28,6 +30,7 @@ import tserver.api.gameplay.UnitActionSubmission
 import tserver.api.gameplay.UnitGameplayFailure
 import tserver.api.gameplay.UnitQuery
 import tserver.api.gameplay.UnitQueryResult
+import tserver.api.gameplay.UnitSpawnSubmission
 import tserver.api.gameplay.UnitView
 import tserver.plugins.extraction.shared.AccountStore
 import tserver.plugins.extraction.shared.AccountView
@@ -77,6 +80,33 @@ class ExtractionRoomPlugin : Plugin {
         val status: String,
     )
 
+    /** 本局参赛账号：开局名册快照，结算时把参与者映射回账号。 */
+    private data class RoundMember(
+        val username: String,
+        val participantId: String?,
+        val slot: Int,
+        val name: String,
+    )
+
+    /**
+     * 一局的时间线。
+     *
+     * 计时用墙钟（玩家感受到的时间）；结算只由 MatchFinished 或倒计时触发，
+     * 不再采样单位存活状态。
+     */
+    private class MatchClock(
+        val scope: MessageScope,
+        val matchKey: String,
+        val startedAt: Long,
+        /** 0 表示不限时。 */
+        val durationMillis: Long,
+    ) {
+        /** 已播报过的剩余毫秒标记，保证每个播报点只播一次。 */
+        val announced = HashSet<Long>()
+        var lastCountdown: Int = Int.MAX_VALUE
+        var settled: Boolean = false
+    }
+
     @Volatile
     private var active = false
     private var store: AccountStore? = null
@@ -85,13 +115,18 @@ class ExtractionRoomPlugin : Plugin {
     private var messages: PluginMessages? = null
     private var logger: java.util.logging.Logger? = null
     private var subscription: Registration? = null
+    private var automationSubscription: Registration? = null
     private val registrations = mutableListOf<Registration>()
     private val players = LinkedHashMap<String, LivePlayer>()
     private val rounds = LinkedHashMap<String, RoundDeployment>()
-    private val roundParticipants = LinkedHashMap<String, String>()
+    private val roundMembers = LinkedHashMap<String, RoundMember>()
+    private var clock: MatchClock? = null
     private val settled = LinkedHashSet<String>()
     private val loginAttempts = LinkedHashMap<String, Attempts>()
     private val authenticated = LinkedHashSet<String>()
+
+    /** 对局计时用的单调时钟；测试可替换成受控时间源。 */
+    internal var timeSource: () -> Long = System::nanoTime
 
     override fun onEnable(context: PluginContext) {
         val loaded = ExtractionConfig.load(context.dataDirectory, context.logger)
@@ -105,13 +140,18 @@ class ExtractionRoomPlugin : Plugin {
             subscription = context.events.subscribe(RoomEventListener(::onEvent))
             messages = context.messages
             active = true
+            // 宿主房间循环每轮广播一次快照；借它当对局计时与读秒的时钟，不自己起线程。
+            automationSubscription = context.roomAutomation.subscribe(RoomAutomationListener(::onRoomTick))
             registerCommands(context.commands, accountStore, loaded)
             context.logger.info(
                 "搜打撤房间插件已启用；Deploy=${loaded.deployTypeKey}，Action=${loaded.actionPrefix + "{1..10}"}，" +
-                    "军衔档位=" + loaded.ranks.joinToString("/") { "${it.name}:${it.capacity}(${it.wins}胜)" },
+                    "军衔档位=" + loaded.ranks.joinToString("/") { "${it.name}:${it.capacity}(${it.wins}胜)" } +
+                    "；对局时长=${loaded.matchMinutes} 分钟，读秒=${loaded.countdownSeconds} 秒",
             )
         } catch (error: Throwable) {
             active = false
+            automationSubscription?.close()
+            automationSubscription = null
             subscription?.close()
             subscription = null
             registrations.asReversed().forEach {
@@ -128,6 +168,8 @@ class ExtractionRoomPlugin : Plugin {
 
     override fun onDisable() {
         active = false
+        automationSubscription?.close()
+        automationSubscription = null
         subscription?.close()
         subscription = null
         registrations.asReversed().forEach {
@@ -140,7 +182,8 @@ class ExtractionRoomPlugin : Plugin {
         registrations.clear()
         players.clear()
         rounds.clear()
-        roundParticipants.clear()
+        roundMembers.clear()
+        clock = null
         settled.clear()
         loginAttempts.clear()
         authenticated.clear()
@@ -434,7 +477,18 @@ class ExtractionRoomPlugin : Plugin {
             if (round != null) {
                 append("；本局投入 ").append(round.coins).append(" 金币（").append(round.status).append("）")
             }
+            clock?.takeIf { !it.settled }?.let { active -> remainingText(active)?.let { append("；").append(it) } }
         })
+    }
+
+    /** 「本局剩余 X 分 Y 秒」；不限时或已结算时返回 null。 */
+    private fun remainingText(clock: MatchClock): String? {
+        if (clock.durationMillis <= 0) return null
+        val elapsed = TimeUnit.NANOSECONDS.toMillis(timeSource() - clock.startedAt)
+        val remaining = (clock.durationMillis - elapsed).coerceAtLeast(0)
+        val minutes = TimeUnit.MILLISECONDS.toMinutes(remaining)
+        val seconds = TimeUnit.MILLISECONDS.toSeconds(remaining) % 60
+        return "本局剩余 $minutes 分 $seconds 秒"
     }
 
     private fun unlink(store: AccountStore, call: CommandCall): CommandResponse {
@@ -624,9 +678,26 @@ class ExtractionRoomPlugin : Plugin {
 
     private fun matchStarted(event: RoomEvent.MatchStarted) {
         val store = store ?: return
+        val config = config
         val matchKey = matchKey(event.scope, event.number)
         rounds.clear()
-        roundParticipants.clear()
+        roundMembers.clear()
+        val now = timeSource()
+        clock = config?.let { loaded ->
+            MatchClock(
+                scope = event.scope,
+                matchKey = matchKey,
+                startedAt = now,
+                durationMillis = TimeUnit.MINUTES.toMillis(loaded.matchMinutes.toLong()),
+            )
+        }
+        if (config != null && config.matchMinutes > 0) {
+            room(
+                event.scope,
+                "搜打撤：本局时长 ${config.matchMinutes} 分钟，结束按占据的矿井数量结算金币。",
+                MessageColor.CYAN,
+            )
+        }
         logger?.info("搜打撤开局 #${event.number}：名册 ${event.players.size} 人，matchKey=$matchKey")
         event.players.forEach { member ->
             val account = resolveMemberAccount(store, event.scope, member) ?: return@forEach
@@ -639,7 +710,7 @@ class ExtractionRoomPlugin : Plugin {
                 logger?.warning("搜打撤跳过缺少参赛身份的账号：${account.username} player=${member.target.playerId}")
                 return@forEach
             }
-            roundParticipants[account.username] = participantId
+            roundMembers[account.username] = RoundMember(account.username, participantId, member.slot, member.name)
             val target = member.target
             if (account.matchSpend <= 0) {
                 rounds[account.username] = RoundDeployment(account.username, 0, "未投入")
@@ -672,39 +743,34 @@ class ExtractionRoomPlugin : Plugin {
         val store = store ?: return
         val config = config ?: return
         // 槽位以开局名单快照为准：玩家可能在大厅换位，旧槽位会失效。
-        // 部署辅助单位由基地在开局首帧的 autoTrigger 生成，可能比 MatchStarted 晚一两帧，
-        // 所以这里有界重试；次数与间隔都很短，找不到才按 0 投入退款。
-        var trigger: UnitView? = null
-        var rejected: UnitGameplayFailure? = null
-        for (attempt in 0 until DEPLOY_LOOKUP_ATTEMPTS) {
-            if (attempt > 0) Thread.sleep(DEPLOY_LOOKUP_DELAY_MILLIS)
-            when (val result = gameplay.readUnits(UnitQuery(
-                ownerSlot = slot,
-                typeKey = config.deployTypeKey,
-                actions = true,
-                limit = 64,
-            ))) {
-                is UnitQueryResult.Rejected -> {
-                    rejected = result.reason
-                    break
+        // 辅助单位由**宿主**在开局生成（MOD 不再替换任何原版单位）。生成走锁步命令队列，
+        // 落地要等一两个 tick，所以先生成、再有界重试；都失败才按 0 投入退款。
+        var trigger = awaitDeployHelper(slot, config)
+        if (trigger == null) {
+            val anchor = deployAnchor(slot)
+            if (anchor == null) {
+                refund(store, account.username, matchKey, target, scope,
+                    "开局读不到该玩家的单位（可能还没落地），无法生成部署单位，本局按 0 投入")
+                return
+            }
+            when (val spawned = gameplay.spawnUnit(slot, config.deployTypeKey, anchor.x, anchor.y)) {
+                is UnitSpawnSubmission.Rejected -> {
+                    refund(store, account.username, matchKey, target, scope,
+                        "生成部署单位被拒绝（${failureText(spawned.reason)}），本局按 0 投入")
+                    return
                 }
-                is UnitQueryResult.Available -> {
-                    trigger = result.snapshot.units.firstOrNull {
-                        !it.dead && it.ownerSlot == slot && it.typeKey == config.deployTypeKey
-                    }
-                    if (trigger != null) break
+                is UnitSpawnSubmission.Queued -> {
+                    logger?.info(
+                        "搜打撤：已请求宿主生成 ${config.deployTypeKey}（slot=$slot，tick=${spawned.targetTick}）",
+                    )
+                    trigger = awaitDeployHelper(slot, config, DEPLOY_SPAWN_LOOKUP_ATTEMPTS)
                 }
             }
-        }
-        if (rejected != null) {
-            refund(store, account.username, matchKey, target, scope,
-                "无法读取部署单位（${failureText(rejected)}），本局按 0 投入")
-            return
-        }
-        if (trigger == null) {
-            refund(store, account.username, matchKey, target, scope,
-                "未找到 ${config.deployTypeKey} 部署单位，本局按 0 投入")
-            return
+            if (trigger == null) {
+                refund(store, account.username, matchKey, target, scope,
+                    "生成 ${config.deployTypeKey} 后仍未出现，本局按 0 投入")
+                return
+            }
         }
         val actionId = config.actionPrefix + coins
         if (actionId !in trigger.actionIds.orEmpty()) {
@@ -733,6 +799,44 @@ class ExtractionRoomPlugin : Plugin {
         }
     }
 
+    /** 有界等待部署辅助单位出现；返回 null 表示超时或读取被拒绝。 */
+    private fun awaitDeployHelper(slot: Int, config: ExtractionConfig, attempts: Int = DEPLOY_LOOKUP_ATTEMPTS): UnitView? {
+        repeat(attempts) { attempt ->
+            if (attempt > 0) Thread.sleep(DEPLOY_LOOKUP_DELAY_MILLIS)
+            when (val result = gameplay.readUnits(UnitQuery(
+                ownerSlot = slot,
+                typeKey = config.deployTypeKey,
+                actions = true,
+                limit = 64,
+            ))) {
+                // 查询限流不算“没有”，退一步重试；其它拒绝才放弃。
+                is UnitQueryResult.Rejected -> if (result.reason != UnitGameplayFailure.RATE_LIMITED) return null
+                is UnitQueryResult.Available -> result.snapshot.units.firstOrNull {
+                    !it.dead && it.ownerSlot == slot && it.typeKey == config.deployTypeKey
+                }?.let { return it }
+            }
+        }
+        return null
+    }
+
+    /**
+     * 生成位置：优先该玩家的指挥基地，其次任意存活单位。
+     * MatchStarted 那一刻单位表可能还没建好，查询也可能被限流，所以要有界重试。
+     */
+    private fun deployAnchor(slot: Int): UnitView? {
+        repeat(DEPLOY_ANCHOR_ATTEMPTS) { attempt ->
+            if (attempt > 0) Thread.sleep(DEPLOY_LOOKUP_DELAY_MILLIS)
+            when (val result = gameplay.readUnits(UnitQuery(ownerSlot = slot, limit = 256))) {
+                is UnitQueryResult.Rejected -> if (result.reason != UnitGameplayFailure.RATE_LIMITED) return null
+                is UnitQueryResult.Available -> {
+                    val alive = result.snapshot.units.filter { !it.dead && it.ownerSlot == slot }
+                    (alive.firstOrNull { it.typeKey == "commandCenter" } ?: alive.firstOrNull())?.let { return it }
+                }
+            }
+        }
+        return null
+    }
+
     private fun refund(
         store: AccountStore,
         username: String,
@@ -750,30 +854,65 @@ class ExtractionRoomPlugin : Plugin {
         target?.let { direct(it, scope, "搜打撤：$message$suffix。", MessageColor.RED) }
     }
 
+    /**
+     * 终局事件：最后一方存活或引擎官方胜利时按矿井数量结算。
+     *
+     * 有胜者时败方矿井作废；与时间到结算共用同一把幂等键，谁先到谁结算。
+     */
     private fun matchFinished(event: RoomEvent.MatchFinished) {
-        val store = store ?: return
         val config = config ?: return
         val key = "finished:${matchKey(event.scope, event.number)}"
         if (!settled.add(key)) return
+        clock?.settled = true
+        val mines = readMines(config)
+        if (mines == null) {
+            room(event.scope, "搜打撤：无法读取矿井归属，本局未发放金币。", MessageColor.RED)
+            clearRound()
+            return
+        }
+        settleRound(
+            scope = event.scope,
+            matchKey = matchKey(event.scope, event.number),
+            participants = (event.winners + event.losers).mapNotNull(::memberFor),
+            winners = event.winners.mapNotNull { memberFor(it)?.username }.toSet(),
+            mines = mines,
+            zeroLoserMines = event.winners.isNotEmpty(),
+            headline = "搜打撤结算",
+        )
+    }
 
-        val snapshot = when (val result = gameplay.readUnits(UnitQuery(limit = UnitQuery.MAX_LIMIT))) {
-            is UnitQueryResult.Available -> result.snapshot
+    /** 读不到矿井就返回 null：宁可本局不发金币，也不猜归属。 */
+    private fun readMines(config: ExtractionConfig): Map<Int, Int>? =
+        when (val result = gameplay.readUnits(UnitQuery(limit = UnitQuery.MAX_LIMIT))) {
+            is UnitQueryResult.Available -> countMines(result.snapshot.units, config.extractorTypes)
             is UnitQueryResult.Rejected -> {
-                room(event.scope, "搜打撤：无法读取矿井归属（${failureText(result.reason)}），本局未发放金币。", MessageColor.RED)
-                return
+                logger?.warning("搜打撤读取矿井失败：${failureText(result.reason)}")
+                null
             }
         }
-        val counts = countMines(snapshot.units, config.extractorTypes)
-        val winners = event.winners.map { it.participantId }.toSet()
-        val participants = (event.winners + event.losers).distinctBy { it.participantId }
+
+    /**
+     * 统一发奖：按账号发奖、记胜场、在线已登录的当场入账。
+     *
+     * [zeroLoserMines] 为真时败方矿井作废（存在胜者时），否则各算各的矿井。
+     */
+    private fun settleRound(
+        scope: MessageScope,
+        matchKey: String,
+        participants: List<RoundMember>,
+        winners: Set<String>,
+        mines: Map<Int, Int>,
+        zeroLoserMines: Boolean,
+        headline: String,
+    ) {
+        val store = store ?: return
+        val config = config ?: return
         val report = mutableListOf<String>()
-        participants.forEach { participant ->
-            val account = accountForParticipant(store, participant) ?: return@forEach
-            val matchKey = matchKey(event.scope, event.number)
-            if (participant.participantId in winners) {
-                store.recordWin(account.username, matchKey)
-            }
-            val mineCount = counts[participant.slot] ?: 0
+        participants.distinctBy { it.username }.forEach { member ->
+            val account = store.account(member.username) ?: return@forEach
+            val won = member.username in winners
+            if (won) store.recordWin(account.username, matchKey)
+            val mineCount = if (zeroLoserMines && !won) 0 else mines[member.slot] ?: 0
             val reward = mineCount.toLong() * config.mineRewardCoins
             when (val result = store.award(account.username, matchKey, reward)) {
                 is AwardResult.Awarded -> {
@@ -784,24 +923,110 @@ class ExtractionRoomPlugin : Plugin {
                         null
                     }
                     val after = (settledNow as? SettleResult.Settled)?.account ?: result.account
-                    report += "${participant.name}：" + (if (account.username in winners) "胜利，" else "") +
-                        "占据 $mineCount 个矿井，获得 $reward 金币" +
-                        "（${after.rank} 资金 ${after.coins}/${after.capacity}，待结算 ${after.pending}" +
-                        (if (after.canPromote) "，胜场已够可 .login 升级" else "") + "）"
+                    report += buildString {
+                        append(member.name).append('：')
+                        if (won) append("胜利，")
+                        append("占据 ").append(mineCount).append(" 个矿井，获得 ").append(reward).append(" 金币")
+                        if (zeroLoserMines && !won) append("（战败，矿井作废）")
+                        append("（").append(after.rank).append(" 资金 ").append(after.coins).append('/')
+                            .append(after.capacity).append("，待结算 ").append(after.pending)
+                        if (after.canPromote) append("，胜场已够可 .login 升级")
+                        append("）")
+                    }
                 }
                 is AwardResult.AlreadySettled -> Unit
                 AwardResult.Missing -> Unit
             }
         }
         room(
-            event.scope,
-            if (report.isEmpty()) "搜打撤：本局没有已绑定账号的玩家参与结算。"
-            else "搜打撤结算：\n" + report.joinToString("\n"),
+            scope,
+            if (report.isEmpty()) "$headline：本局没有已绑定账号的玩家参与结算。"
+            else "$headline：\n" + report.joinToString("\n"),
             MessageColor.CYAN,
         )
-        roundParticipants.clear()
-        rounds.clear()
+        clearRound()
     }
+
+    /**
+     * 宿主房间循环回调（约每秒 10 次）。这里驱动对局计时、播报、读秒与时间到结算；
+     * 最后一人由 MatchFinished 事件结算。
+     *
+     * 只有 [MatchClock] 存在（本局已由本插件记账开局）时才动作，且必须同一 scope。
+     */
+    private fun onRoomTick(snapshot: AutomationSnapshot) {
+        if (!active) return
+        val clock = clock ?: return
+        if (clock.settled || snapshot.scope != clock.scope) return
+        val config = config ?: return
+        val now = timeSource()
+        val elapsedMillis = TimeUnit.NANOSECONDS.toMillis(now - clock.startedAt)
+        val remainingMillis = if (clock.durationMillis > 0) clock.durationMillis - elapsedMillis else Long.MAX_VALUE
+        announceRemaining(clock, config, remainingMillis)
+        if (clock.durationMillis > 0 && remainingMillis <= 0) {
+            finishByTime(clock, config)
+            return
+        }
+    }
+
+    private fun announceRemaining(clock: MatchClock, config: ExtractionConfig, remainingMillis: Long) {
+        config.warnMinutes.sortedDescending().forEach { minutes ->
+            val threshold = TimeUnit.MINUTES.toMillis(minutes.toLong())
+            if (remainingMillis <= threshold && clock.announced.add(threshold)) {
+                room(clock.scope, "搜打撤：对局剩余 $minutes 分钟。", MessageColor.YELLOW)
+            }
+        }
+        if (config.countdownSeconds > 0 &&
+            remainingMillis in 1..TimeUnit.SECONDS.toMillis(config.countdownSeconds.toLong())
+        ) {
+            val second = ((remainingMillis + 999) / 1000).toInt()
+            if (second < clock.lastCountdown) {
+                clock.lastCountdown = second
+                room(clock.scope, "搜打撤：剩余 $second 秒！", MessageColor.RED)
+            }
+        }
+    }
+
+    /**
+     * 时间到：按当前矿井数量结算。
+     *
+     * 宿主目前没有给插件「主动结束对局」的能力，所以这一局在引擎侧仍可能打完；
+     * 之后的 MatchFinished 会因为同一把幂等键被跳过，不会二次发奖。
+     */
+    private fun finishByTime(clock: MatchClock, config: ExtractionConfig) {
+        if (!claimSettlement(clock)) return
+        val mines = readMines(config)
+        if (mines == null) {
+            room(clock.scope, "搜打撤：时间到，但无法读取矿井归属，本局未发放金币。", MessageColor.RED)
+            clearRound()
+            return
+        }
+        settleRound(
+            scope = clock.scope,
+            matchKey = clock.matchKey,
+            participants = roundMembers.values.toList(),
+            winners = emptySet(),
+            mines = mines,
+            zeroLoserMines = false,
+            headline = "搜打撤时间到（${config.matchMinutes} 分钟）",
+        )
+    }
+
+    /** 一局只结算一次：时间到与 MatchFinished 共用这把键。 */
+    private fun claimSettlement(clock: MatchClock): Boolean {
+        if (clock.settled) return false
+        clock.settled = true
+        return settled.add("finished:${clock.matchKey}")
+    }
+
+    private fun clearRound() {
+        roundMembers.clear()
+        rounds.clear()
+        clock = null
+    }
+
+    private fun memberFor(participant: ResultParticipant): RoundMember? =
+        roundMembers.values.firstOrNull { it.participantId == participant.participantId }
+            ?: roundMembers.values.firstOrNull { it.slot == participant.slot }
 
     private fun countMines(units: List<UnitView>, extractorTypes: Set<String>): Map<Int, Int> {
         val counts = LinkedHashMap<Int, Int>()
@@ -809,12 +1034,6 @@ class ExtractionRoomPlugin : Plugin {
             .filter { !it.dead && it.ownerSlot != null && it.typeKey in extractorTypes }
             .forEach { unit -> counts[unit.ownerSlot!!] = (counts[unit.ownerSlot!!] ?: 0) + 1 }
         return counts
-    }
-
-    private fun accountForParticipant(store: AccountStore, participant: ResultParticipant): AccountView? {
-        val username = roundParticipants.entries.firstOrNull { it.value == participant.participantId }?.key
-            ?: return null
-        return store.account(username)
     }
 
     /**
@@ -961,7 +1180,12 @@ class ExtractionRoomPlugin : Plugin {
         const val LOGIN_BLOCK_SECONDS = 60L
 
         /** 部署辅助单位由基地 autoTrigger 在开局首帧生成，给一点有界等待。 */
-        const val DEPLOY_LOOKUP_ATTEMPTS = 10
-        const val DEPLOY_LOOKUP_DELAY_MILLIS = 50L
+        /** 查询每隔 120ms 一次，保证不超过宿主每插件 10 次/秒的查询限流。 */
+        const val DEPLOY_LOOKUP_ATTEMPTS = 5
+        const val DEPLOY_LOOKUP_DELAY_MILLIS = 120L
+        const val DEPLOY_ANCHOR_ATTEMPTS = 5
+
+        /** 宿主生成后再等一点：锁步命令要一两个 tick 才落地。 */
+        const val DEPLOY_SPAWN_LOOKUP_ATTEMPTS = 6
     }
 }

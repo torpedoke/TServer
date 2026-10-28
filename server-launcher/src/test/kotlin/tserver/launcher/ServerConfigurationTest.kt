@@ -2,6 +2,7 @@ package tserver.launcher
 
 import java.nio.file.Files
 import java.nio.file.Path
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -154,6 +155,31 @@ class ServerConfigurationTest {
 
         write(root, "room.auto_open=no\n")
         assertThrows(IllegalArgumentException::class.java) { ServerConfiguration.load(root) }
+    }
+
+    @Test
+    fun modSyncDefaultsOnAndCanBeDisabled(@TempDir root: Path) {
+        assertTrue(ServerConfiguration.load(null).modSync.enabled)
+        assertTrue(ServerConfiguration.load(root).modSync.enabled)
+        assertTrue(Files.readString(root.resolve("config/server.properties")).contains("mods.sync.enabled=true"))
+        write(root, "server.port=15330\n")
+        assertEquals(15332, ServerConfiguration.load(root).modSync.port)
+        write(root, "server.port=65535\n")
+        assertEquals(65533, ServerConfiguration.load(root).modSync.port)
+        write(root, "mods.sync.enabled=false\nmods.sync.port=15335\n")
+        assertFalse(ServerConfiguration.load(root).modSync.enabled)
+        assertEquals(15335, ServerConfiguration.load(root).modSync.port)
+    }
+
+    @Test
+    fun modSyncRejectsInvalidConfig(@TempDir root: Path) {
+        for (text in listOf("mods.sync.enabled=yes", "mods.sync.port=0", "mods.sync.port=65536",
+            "mods.sync.port=5123", "mods.sync.bind=http://a/b", "mods.sync.max_mod_bytes=0",
+            "mods.sync.max_mod_bytes=1000\nmods.sync.max_total_bytes=999",
+            "mods.sync.advertise_host=http://a/b", "mods.sync.server_id=bad id")) {
+            write(root, text)
+            assertThrows(IllegalArgumentException::class.java) { ServerConfiguration.load(root) }
+        }
     }
 
     private fun write(root: Path, text: String) {

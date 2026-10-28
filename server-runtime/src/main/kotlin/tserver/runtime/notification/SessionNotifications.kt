@@ -61,6 +61,7 @@ class SessionNotifications(
     private val lock = Any()
     private val subscriptions = LinkedHashSet<Subscription>()
     private val services = LinkedHashSet<PluginServices>()
+    private val roomView = SessionRoomView()
     private val closed = AtomicBoolean(false)
 
     /** 最近一次 observe 的宿主上下文；插件消息只能声明与之相同的阶段作用域。 */
@@ -115,22 +116,26 @@ class SessionNotifications(
         if (closed.get()) return
         val declared = Collections.unmodifiableList(ArrayList(matchEvents))
         val report = try { session.report() } catch (error: Exception) {
+            roomView.clear()
             logger.log(Level.WARNING, "读取会话阶段失败，跳过本轮通知", error); return
         }
         if (report.sessionId.value != snapshot.sessionId.value ||
             report.generation != snapshot.generation
-        ) return
+        ) { roomView.clear(); return }
         val room = try { session.messageSnapshot() } catch (error: Exception) {
+            roomView.clear()
             logger.log(Level.WARNING, "读取消息接收快照失败，跳过本轮通知", error); return
-        } ?: run { currentScope = null; return }
-        if (room.sessionId != snapshot.sessionId || room.generation != snapshot.generation) return
+        } ?: run { currentScope = null; roomView.clear(); return }
+        if (room.sessionId != snapshot.sessionId || room.generation != snapshot.generation || room.phase != report.phase) {
+            roomView.clear(); return
+        }
         val scope = when (room.phase) {
             EnginePhase.LOBBY -> MessageScope(snapshot.sessionId.value, room.instanceId,
                 snapshot.generation.value, RoomPhase.LOBBY)
             EnginePhase.IN_MATCH -> MessageScope(snapshot.sessionId.value, room.instanceId,
                 snapshot.generation.value, RoomPhase.IN_MATCH)
             else -> null
-        } ?: run { currentScope = null; return }
+        } ?: run { currentScope = null; roomView.clear(); return }
         currentScope = scope
 
         if (observedSessionId != scope.sessionId) {
@@ -159,6 +164,7 @@ class SessionNotifications(
 
         val pending = ArrayList<RoomEvent>()
         observeConnections(snapshot, room.recipients, scope, pending)
+        roomView.observe(snapshot, scope, room.recipients)
         if (scope.phase == RoomPhase.IN_MATCH && startedGeneration != snapshot.generation) {
             startedGeneration = snapshot.generation
             matchNumber += 1
@@ -332,7 +338,11 @@ class SessionNotifications(
     ): List<RoomMember> = snapshot.players.asSequence()
         .filter { it.connected && it.remoteHuman && it.generation == snapshot.generation }
         .mapNotNull { player ->
-            recipients.firstOrNull { it.player == player.id }?.let { member(it, player, snapshot) }
+            // 单轮消息采样可能漏连接；只回退到此前真实确认、尚未关闭的同一连接。
+            val ref = recipients.firstOrNull { it.player == player.id && it.sessionId == snapshot.sessionId &&
+                it.instanceId == currentScope?.instanceId }
+                ?: online.values.firstOrNull { it.ref.player == player.id }?.ref
+            ref?.let { member(it, player, snapshot) }
         }
         .distinctBy { it.target }
         .toList()
@@ -438,8 +448,11 @@ class SessionNotifications(
                 this@SessionNotifications.subscribe(owner, listener, active)
         }
 
+        val roomView: tserver.api.room.PluginRoomView = this@SessionNotifications.roomView.lease(active)
+
         override fun close() {
             if (!serviceClosed.compareAndSet(false, true)) return
+            (roomView as AutoCloseable).close()
             revokeOwner(owner)
             synchronized(lock) { services.remove(this) }
             sender.close()
@@ -464,6 +477,7 @@ class SessionNotifications(
         pendingRegistrations.clear()
         missedSamples.clear()
         callbackClosed.clear()
+        roomView.close()
     }
 
     private companion object {

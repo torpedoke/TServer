@@ -21,8 +21,11 @@ internal data class ServerConfiguration(
     /** typeKey/官方真实actionId，默认空集合关闭插件action写入。 */
     val allowedUnitActions: Set<String> = emptySet(),
     val debugAllowRoomController: Boolean = false,
+    val modSync: tserver.launcher.modsync.ModSyncConfiguration = tserver.launcher.modsync.ModSyncConfiguration(),
     val requiredPlugins: Set<String> = emptySet(),
     val serverOnlyUnitActions: Set<String> = allowedUnitActions,
+    /** 允许宿主生成的 Mod 单位类型；只有显式登记的类型才能由服务器生成。 */
+    val allowedSpawnTypes: Set<String> = emptySet(),
 ) {
     companion object {
         /** 官方 PC 1.15 的默认端口；旧配置缺少 server.port 时沿用它。 */
@@ -36,7 +39,12 @@ internal data class ServerConfiguration(
                 "# UTF-8；修改后重启生效\nroom.allow_controller_return=true\nroom.auto_open=true\n" +
                     "plugins.disabled=\nplugins.required=\nserver.port=5123\nmods.enabled=\ngameplay.unit_actions=\ndebug.allow_room_controller=false\n" +
                     "# 房主规则：none / first_player；specified_uid 尚未实现（TODO）\n" +
-                    "room.host_policy=first_player\n",
+                    "room.host_policy=first_player\n" +
+                    "# TXJS relaymod 兼容服务；HTTP 默认游戏端口+2（+1 保留给管理面）\n" +
+                    "mods.sync.enabled=true\nmods.sync.bind=0.0.0.0\n" +
+                    "# mods.sync.advertise_host=192.168.1.2\n" +
+                    "# mods.sync.port=5125\n" +
+                    "# mods.sync.server_id=\nmods.sync.public_list=true\n",
                 Charsets.UTF_8, StandardOpenOption.CREATE_NEW)
             val properties = Properties().apply { Files.newBufferedReader(file, Charsets.UTF_8).use(::load) }
             // 非法配置统一以 IllegalArgumentException 明确失败，与 server.port/plugins.disabled 一致。
@@ -68,6 +76,12 @@ internal data class ServerConfiguration(
                 "gameplay.server_only_actions 必须为 typeKey/cActionId"
             }
             require(serverOnly.isEmpty() || mods.isNotEmpty()) { "服务器专用 action 要求显式启用 Mod" }
+            val spawnTypes = properties.getProperty("gameplay.spawn_units", "")
+                .split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+            require(spawnTypes.all { it.matches(Regex("[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}")) }) {
+                "gameplay.spawn_units 必须为 typeKey，以逗号分隔"
+            }
+            require(spawnTypes.isEmpty() || mods.isNotEmpty()) { "服务器生成单位要求显式启用 Mod" }
             require(disabled.all { it.matches(Regex("[a-z][a-z0-9_-]{0,63}")) }) { "plugins.disabled 包含无效插件 ID" }
             val hostPolicy = when (val value = properties.getProperty("room.host_policy", "first_player").trim()) {
                 "none" -> RoomHostPolicyMode.NONE
@@ -80,7 +94,10 @@ internal data class ServerConfiguration(
                 "false" -> false
                 else -> throw IllegalArgumentException("debug.allow_room_controller 必须是 true 或 false，实际为：$value")
             }
-            return ServerConfiguration(allow, disabled, listenPort(properties), autoOpen, mods, hostPolicy, actions, debug, required, serverOnly)
+            val gamePort = listenPort(properties)
+            val sync = tserver.launcher.modsync.ModSyncConfiguration.load(properties, gamePort)
+            return ServerConfiguration(allow, disabled, gamePort, autoOpen, mods, hostPolicy, actions, debug,
+                modSync = sync, requiredPlugins = required, serverOnlyUnitActions = serverOnly, allowedSpawnTypes = spawnTypes)
         }
 
         /** 缺值沿用 5123；显式值必须是 1..65535 的十进制整数。 */

@@ -11,6 +11,9 @@ interface Plugin {
 }
 
 interface PluginContext {
+    val roomView: tserver.api.room.PluginRoomView get() = tserver.api.room.PluginRoomView.Unsupported
+    val scheduler: tserver.api.schedule.PluginScheduler get() = tserver.api.schedule.PluginScheduler.Unsupported
+    val unitOperations: tserver.api.gameplay.PluginUnitOperations get() = tserver.api.gameplay.PluginUnitOperations.Unsupported
     val io: tserver.api.io.PluginIo get() = tserver.api.io.PluginIo.Unsupported
     val storage: tserver.api.storage.PluginStorage get() = tserver.api.storage.PluginStorage.Unsupported
     val dataDirectory: Path

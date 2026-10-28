@@ -110,6 +110,7 @@ class PluginHost(
 
         private val baseContext: PluginContext = object : PluginContext {
             override val io get() = ioOwner ?: tserver.api.io.PluginIo.Unsupported
+            override val scheduler get() = ioOwner?.scheduler ?: tserver.api.schedule.PluginScheduler.Unsupported
             override val storage get() = ioOwner?.let { nativeServices!!.storage(descriptor, it) } ?: tserver.api.storage.PluginStorage.Unsupported
             override val dataDirectory = directory.resolve(descriptor.id).also { Files.createDirectories(it) }
             override val logger: Logger = Logger.getLogger("tserver.plugin.${descriptor.id}")
@@ -119,6 +120,10 @@ class PluginHost(
                 }
             override val gameplay: tserver.api.gameplay.PluginGameplay =
                 this@PluginHost.commands.pluginGameplay(descriptor.id) { active }
+            override val unitOperations: tserver.api.gameplay.PluginUnitOperations =
+                tserver.runtime.gameplay.PluginUnitAvailabilityAdapter(
+                    gameplay, gameplay as tserver.api.gameplay.PluginUnitOperations, ioOwner,
+                )
             override val announcements = PluginAnnouncements {
                 check(active) { "插件已停用" }
                 check(!disableCalled) { "插件已开始停用" }
@@ -172,6 +177,7 @@ class PluginHost(
             object : PluginContext by baseContext {
                 override val messages: PluginMessages get() = service.messages
                 override val events: PluginEvents get() = service.events
+                override val roomView: tserver.api.room.PluginRoomView get() = service.roomView
             }
         } ?: baseContext
         @Synchronized

@@ -1,5 +1,5 @@
 [mod]
 title: TServer 搜打撤测试
-description: 搜打撤房间插件的初始部署单位；覆盖建造者并生成原版小坦克。
+description: 搜打撤的部署辅助单位。只提供不可选取的中介单位与部署动作，由服务器在开局生成。
 minVersion:1.15
 tags: units
