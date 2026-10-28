@@ -202,9 +202,9 @@ class AccountStoreLedgerTest {
         assertInstanceOf(ChargeResult.Charged::class.java, store.charge("legacy_user", "match-c", 2))
         assertInstanceOf(ChargeResult.AlreadyRefunded::class.java, store.charge("legacy_user", "match-a", 3))
 
-        // 第一次写回即升级为 TSW5；新格式仍保留全部旧键。
+        // 第一次写回即升级为 TSW6；新格式仍保留全部旧键。
         val lines = Files.readAllLines(sharedDirectory(data).resolve("accounts.state"), StandardCharsets.UTF_8)
-        assertEquals("TSW5", lines.first())
+        assertEquals("TSW6", lines.first())
         assertEquals(23, lines[1].split('\t').size)
         val reopened = AccountStore(data, config())
         assertInstanceOf(ChargeResult.AlreadyRefunded::class.java, reopened.charge("legacy_user", "match-a", 3))
@@ -338,7 +338,7 @@ class AccountStoreLedgerTest {
     }
 
     @Test
-    fun `TSW5 snapshot exports a TSW3 rollback file without changing live state`() {
+    fun `TSW6 snapshot exports a TSW3 rollback file without changing live state`() {
         val data = directory.resolve("rollback").resolve("tserver-search-withdraw")
         val store = AccountStore(data, config(defaultSpend = 2), clock = { Instant.ofEpochSecond(1_700_000_000) })
         requireNotNull(store.ensurePlayer("uuid-rollback", "Rollback"))

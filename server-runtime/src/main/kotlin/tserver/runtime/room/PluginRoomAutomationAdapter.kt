@@ -21,6 +21,10 @@ internal class PluginRoomAutomationAdapter(
     private var current: AutomationSnapshot? = null
     private var submitted: MessageScope? = null
     private var closed = false
+    // 仅保存已经在当前对局确认过的实例标识；不缓存名册或消息收件人。
+    private var confirmedMatchScope: MessageScope? = null
+    private var messageFailureReported = false
+    private val logger = Logger.getLogger(javaClass.name)
 
     override fun subscribe(listener: RoomAutomationListener): Registration {
         check(Thread.currentThread() === ownerThread && active() && !closed) { "房间自动化租约无效" }
@@ -37,11 +41,17 @@ internal class PluginRoomAutomationAdapter(
         }
     }
 
-    fun observe(snapshot: MatchSnapshot) {
+    fun observe(snapshot: MatchSnapshot, confirmedScope: MessageScope? = null) {
         check(Thread.currentThread() === ownerThread)
         if (closed || !active()) return
         val callback = listener ?: return
-        val fact = sample(snapshot) ?: return
+        val fact = try {
+            sample(snapshot, confirmedScope)
+        } catch (error: Exception) {
+            // 生命周期报告不可读时不借出操作能力，也不影响其他插件的房间回调。
+            logger.log(Level.WARNING, "房间自动化采样失败", error)
+            null
+        } ?: return
         if (submitted != fact.scope) submitted = null
         current = fact
         try {
@@ -102,26 +112,60 @@ internal class PluginRoomAutomationAdapter(
         }
     }
 
-    private fun sample(snapshot: MatchSnapshot): AutomationSnapshot? {
+    private fun sample(snapshot: MatchSnapshot, observedScope: MessageScope? = null): AutomationSnapshot? {
         val report = session.report()
-        val room = session.messageSnapshot() ?: return null
-        if (snapshot.sessionId != report.sessionId || snapshot.generation != report.generation ||
-            room.sessionId != report.sessionId || room.generation != report.generation || room.phase != report.phase) return null
+        if (snapshot.sessionId != report.sessionId || snapshot.generation != report.generation) {
+            confirmedMatchScope = null
+            return null
+        }
         val phase = when (report.phase) {
             EnginePhase.LOBBY -> RoomPhase.LOBBY
             EnginePhase.IN_MATCH -> RoomPhase.IN_MATCH
-            else -> return null
+            else -> { confirmedMatchScope = null; return null }
+        }
+        confirmedMatchScope = confirmedMatchScope?.takeIf {
+            phase == RoomPhase.IN_MATCH && it.sessionId == report.sessionId.value &&
+                it.generation == report.generation.value && it.phase == phase
+        }
+        // MatchStarted 可能已在本轮通知中发出，而第二次消息读取恰好失败。
+        // 复用宿主通知阶段的已验证作用域，仍须与当前生命周期和本轮名册一致。
+        observedScope?.takeIf {
+            phase == RoomPhase.IN_MATCH && it.sessionId == report.sessionId.value &&
+                it.generation == report.generation.value && it.phase == phase
+        }?.let { confirmedMatchScope = it }
+        val room = try {
+            session.messageSnapshot()
+        } catch (error: Exception) {
+            if (!messageFailureReported) logger.log(Level.WARNING,
+                "消息快照不可读；已确认对局仍推进自动化，不借出消息目标或大厅开局能力", error)
+            messageFailureReported = true
+            null
+        }
+        if (room != null && (room.sessionId != report.sessionId || room.generation != report.generation ||
+                room.phase != report.phase)) {
+            // 已知冲突不是短暂不可用，不能把旧标识当作当前作用域。
+            confirmedMatchScope = null
+            return null
+        }
+        val scope = if (room != null) {
+            messageFailureReported = false
+            MessageScope(report.sessionId.value, room.instanceId, report.generation.value, phase).also {
+                confirmedMatchScope = it.takeIf { phase == RoomPhase.IN_MATCH }
+            }
+        } else {
+            // 只给已经确认的同一局兜底；从未确认、新代次和大厅仍 fail closed。
+            confirmedMatchScope ?: return null
         }
         val players = snapshot.players.filter { it.generation == report.generation }.map {
             AutomationPlayer(it.id.value, it.slot, it.connected, it.remoteHuman, it.ai, it.spectator)
         }.sortedBy { it.id }
-        return AutomationSnapshot(MessageScope(report.sessionId.value, room.instanceId, report.generation.value, phase),
-            Collections.unmodifiableList(players))
+        return AutomationSnapshot(scope, Collections.unmodifiableList(players))
     }
 
     override fun close() {
         closed = true
         listener = null
         current = null
+        confirmedMatchScope = null
     }
 }

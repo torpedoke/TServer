@@ -20,6 +20,8 @@ enum class RoomStartResult { ACCEPTED, STALE, WRONG_PHASE, UNAVAILABLE, FAILED }
  * 房间级自动化窄接口。每租约最多一个观察者，由宿主驱动，不创建插件线程。
  * 开局只允许在观察回调内使用该次快照；宿主重新核对名册、阶段、代次和租约。
  * ACCEPTED 仅代表已提交，实际开局以之后的阶段事实为准。
+ * 对局内消息快照短暂不可用时，宿主可沿用同会话/代次/阶段已确认的实例标识继续回调；
+ * players 仍来自本轮引擎快照，该回调不证明消息收件人可用。大厅开局不使用此降级路径。
  */
 interface PluginRoomAutomation {
     fun subscribe(listener: RoomAutomationListener): Registration
