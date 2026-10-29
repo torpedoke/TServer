@@ -88,6 +88,25 @@ class Official115MapCatalogTest {
         // 自定义地图没有 `maps/skirmish/` 前缀，路径就是相对路径本身。
         assertEquals(listOf("My Map.tmx"), scanned.filter { it.type == LobbyMapType.CUSTOM }.map { it.enginePath })
         assertEquals(2, Official115MapCatalog.playerHint(scanned.first { it.title.contains("A (2p)") }.title))
+
+        val customOnly = Official115MapCatalog.scan(gameDir, homeDir, officialMapsEnabled = false)
+        assertEquals(listOf(LobbyMapType.CUSTOM), customOnly.map { it.type }.distinct())
+        assertEquals(listOf("My Map.tmx"), customOnly.map { it.enginePath })
+    }
+
+    @Test
+    fun `disabling official maps keeps custom maps discoverable`(@TempDir dir: Path) {
+        val gameDir = dir.resolve("engine")
+        val homeDir = dir.resolve("home")
+        Files.createDirectories(gameDir.resolve("assets/maps/skirmish"))
+        Files.createDirectories(homeDir.resolve("maps"))
+        Files.writeString(gameDir.resolve("assets/maps/skirmish/[z;p2]Official (2p).tmx"), "")
+        Files.writeString(homeDir.resolve("maps/Server Map.tmx"), "")
+
+        val scanned = Official115MapCatalog.scan(gameDir, homeDir, officialMapsEnabled = false)
+
+        assertEquals(listOf("Server Map.tmx"), scanned.map { it.enginePath })
+        assertEquals(listOf(LobbyMapType.CUSTOM), scanned.map { it.type })
     }
 
     private fun found(list: List<Official115MapEntry>, query: String): Official115MapEntry {

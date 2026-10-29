@@ -21,4 +21,6 @@ data class LobbyCatalog(
     val generation: MatchGeneration,
     val maps: List<LobbyMapOption>,
     val startingUnits: List<StartingUnitsOption>,
+    /** 关闭的来源既不出现在列表中，也不能通过原版回调或命令绕过目录选图。 */
+    val disabledMapTypes: Set<LobbyMapType> = emptySet(),
 )

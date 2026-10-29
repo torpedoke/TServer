@@ -54,6 +54,7 @@ import java.util.concurrent.ArrayBlockingQueue
 class Official115Adapter internal constructor(
     private val gameDir: Path?,
     private val customMapsDir: Path? = null,
+    private val officialMapsEnabled: Boolean = true,
     commandPrefixes: List<String> = listOf(".", "/"),
     private val modsDir: Path? = null,
     private val enabledMods: Set<String> = emptySet(),
@@ -66,11 +67,12 @@ class Official115Adapter internal constructor(
     LockstepSubmitter, RoomControl, tserver.game.UnitGameplay {
     /** @param listenPort 官方房主监听端口；TCP 与 UDP 共用，校验后才交给运行时。 */
     constructor(gameDir: Path? = null, publicInfoQueryEnabled: Boolean = false, customMapsDir: Path? = null,
+        officialMapsEnabled: Boolean = true,
         commandPrefixes: List<String> = listOf(".", "/"), listenPort: Int = 5123,
         modsDir: Path? = null, enabledMods: Set<String> = emptySet(), allowedUnitActions: Set<String> = emptySet(),
         serverOnlyActions: Set<String> = allowedUnitActions,
         spawnUnitTypes: Set<String> = emptySet()) : this(
-        gameDir, customMapsDir, commandPrefixes, modsDir, enabledMods, serverOnlyActions, { loader, checked ->
+        gameDir, customMapsDir, officialMapsEnabled, commandPrefixes, modsDir, enabledMods, serverOnlyActions, { loader, checked ->
             Official115EngineRuntime(loader, checked, requireNotNull(gameDir).toAbsolutePath().normalize(),
                 publicInfoQueryEnabled, customMapsDir, listenPort,
                 Official115Mods(loader, checked, modsDir, enabledMods), allowedUnitActions, spawnUnitTypes)
@@ -238,7 +240,7 @@ class Official115Adapter internal constructor(
             runtime.setReturnAnnouncementsManaged(returnAnnouncementsManaged)
             runtime.setChecksumAdmission(checksumAdmission)
             worker.call { runtime.start() }
-            mapEntries = Official115MapCatalog.scanDirectories(dir, customMapsDir)
+            mapEntries = Official115MapCatalog.scanDirectories(dir, customMapsDir, officialMapsEnabled)
             runtime.installCallbacks(object : Official115CallbackSink {
                 override fun controller(connection: Any?): Boolean = connection != null && connection === controllerConnection
                 override fun chat(connection: Any?, first: String?, second: String?): Boolean {
@@ -565,7 +567,8 @@ class Official115Adapter internal constructor(
     override fun lobbyCatalog(): LobbyCatalog? {
         if (!ready || destroyed) return null
         val maps = mapEntries.map { LobbyMapOption(it.selection(), it.title) }
-        return LobbyCatalog(generation, java.util.Collections.unmodifiableList(maps), emptyList())
+        return LobbyCatalog(generation, java.util.Collections.unmodifiableList(maps), emptyList(),
+            if (officialMapsEnabled) emptySet() else setOf(tserver.game.LobbyMapType.SKIRMISH))
     }
 
     /** 引擎未加载，玩家列表为空。名册字段只在游戏线程采样后映射，不在这里再反射。 */

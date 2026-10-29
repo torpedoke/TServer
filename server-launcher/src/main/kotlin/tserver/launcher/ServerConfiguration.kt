@@ -16,6 +16,8 @@ internal data class ServerConfiguration(
      * 由管理面显式开房；旧配置缺少 `room.auto_open` 时保持自动开房。
      */
     val autoOpen: Boolean = true,
+    /** 只关闭官方遭遇战图的发现与选择，不影响官方资源加载或自定义地图。 */
+    val officialMapsEnabled: Boolean = true,
     val enabledMods: Set<String> = emptySet(),
     val hostPolicy: RoomHostPolicyMode = RoomHostPolicyMode.FIRST_PLAYER,
     /** typeKey/官方真实actionId，默认空集合关闭插件action写入。 */
@@ -37,7 +39,8 @@ internal data class ServerConfiguration(
             Files.createDirectories(file.parent)
             if (!Files.exists(file)) Files.writeString(file,
                 "# UTF-8；修改后重启生效\nroom.allow_controller_return=true\nroom.auto_open=true\n" +
-                    "plugins.disabled=\nplugins.required=\nserver.port=5123\nmods.enabled=\ngameplay.unit_actions=\ndebug.allow_room_controller=false\n" +
+                    "plugins.disabled=\nplugins.required=\nserver.port=5123\n" +
+                    "maps.official_enabled=true\nmods.enabled=\ngameplay.unit_actions=\ndebug.allow_room_controller=false\n" +
                     "# 房主规则：none / first_player；specified_uid 尚未实现（TODO）\n" +
                     "room.host_policy=first_player\n" +
                     "# TXJS relaymod 兼容服务；HTTP 默认游戏端口+2（+1 保留给管理面）\n" +
@@ -58,6 +61,11 @@ internal data class ServerConfiguration(
                 "true" -> true
                 "false" -> false
                 else -> throw IllegalArgumentException("room.auto_open 必须是 true 或 false，实际为：$value")
+            }
+            val officialMaps = when (val value = properties.getProperty("maps.official_enabled", "true").trim()) {
+                "true" -> true
+                "false" -> false
+                else -> throw IllegalArgumentException("maps.official_enabled 必须是 true 或 false，实际为：$value")
             }
             val disabled = properties.getProperty("plugins.disabled", "").split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
             val required = properties.getProperty("plugins.required", "").split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
@@ -96,7 +104,7 @@ internal data class ServerConfiguration(
             }
             val gamePort = listenPort(properties)
             val sync = tserver.launcher.modsync.ModSyncConfiguration.load(properties, gamePort)
-            return ServerConfiguration(allow, disabled, gamePort, autoOpen, mods, hostPolicy, actions, debug,
+            return ServerConfiguration(allow, disabled, gamePort, autoOpen, officialMaps, mods, hostPolicy, actions, debug,
                 modSync = sync, requiredPlugins = required, serverOnlyUnitActions = serverOnly, allowedSpawnTypes = spawnTypes)
         }
 

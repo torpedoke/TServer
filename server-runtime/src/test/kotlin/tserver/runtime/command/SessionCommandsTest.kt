@@ -117,6 +117,49 @@ class SessionCommandsTest {
     }
 
     @Test
+    fun `disabled official maps report configuration instead of an empty directory`() {
+        val host = PlayerId("host")
+        val game = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            controller = host
+            players = listOf(PlayerView(host, generation, 0, true, true, 0))
+            catalog = LobbyCatalog(
+                generation,
+                listOf(
+                    LobbyMapOption(
+                        LobbyMapSelection(LobbyMapType.SKIRMISH, LobbyMapId("[z;p2]Official (2p).tmx")),
+                        "Official",
+                    ),
+                    LobbyMapOption(
+                        LobbyMapSelection(LobbyMapType.CUSTOM, LobbyMapId("Server Map.tmx")),
+                        "Server Map",
+                    ),
+                ),
+                emptyList(),
+                disabledMapTypes = setOf(LobbyMapType.SKIRMISH),
+            )
+        }
+        val commands = SessionCommands(GameSession(game.ports()))
+        val replies = mutableListOf<CommandMessage>()
+        val invocation = CommandInvocation(CommandSource.Console,
+            CommandScope(game.report().sessionId, game.generation), CommandReply { replies += it })
+        fun execute(text: String): CommandMessage {
+            commands.dispatcher.submit(text, invocation)
+            commands.dispatcher.drain()
+            return replies.last()
+        }
+
+        assertEquals(CommandStatus.FAILED, execute("map list skirmish").status)
+        assertEquals(CommandStatus.FAILED, execute("map set skirmish [z;p2]Official (2p).tmx").status)
+        assertTrue(game.lobbyActions.isEmpty())
+        assertEquals(CommandStatus.SUCCESS, execute("map list custom").status)
+        assertTrue(replies.last().text.contains("Server Map.tmx"))
+        assertEquals(CommandStatus.SUCCESS, execute("map set custom Server Map.tmx").status)
+        assertEquals(1, game.lobbyActions.size)
+        commands.close()
+    }
+
+    @Test
     fun `map diagnostics show real syntax and never leak subcommands the source cannot use`() {
         val host = PlayerId("host")
         val guest = PlayerId("guest")
