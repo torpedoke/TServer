@@ -40,7 +40,7 @@ data class AccountView(
     val capacity: Long,
     /** 可消费的资金。 */
     val coins: Long,
-    /** 已结算但未入账的资金：只有登录态才能结算入账。 */
+    /** 已结算但暂时无法放入资金容量的溢出；扩容或后续结算时自动吸收。 */
     val pending: Long,
     /** 当前军衔内累计的胜场。 */
     val winsInRank: Int,
@@ -168,7 +168,7 @@ private const val CHARGE_INSUFFICIENT = "INSUFFICIENT"
  *
  * 账号主键是客户端指纹（packet 110 的 networkClientId）：服务器「按 uuid 记住玩家」，
  * 进服即建档、随时可玩，不需要先注册。指纹只用来定位账号，不是凭据；
- * 密码只用来解锁两件事——把「待结算」入账，以及晋级。
+ * 密码用于网页登录、换机恢复和身份验证；资金结算与晋级不依赖密码。
  *
  * 每次事务都在 `.lock` 上加 OS 文件锁，重新读取完整状态并以临时文件 + 原子替换提交。
  * 这样 Web 线程和房间事件线程即使来自不同类加载器，也不会互相覆盖金币。
@@ -308,8 +308,10 @@ class AccountStore(
     }
 
     /**
-     * 登录后才允许的「结算入账」：先按当前容量把待结算搬进资金，
-     * 再按胜场晋级（容量变大）后继续搬，直到搬不动为止。
+     * 把溢出池按当前容量搬进资金；胜场足够时连续晋级，再用新容量继续吸收。
+     *
+     * 是否调用由房间插件决定；当前测试规则会在进服、终局结算和恢复时自动调用，
+     * 不需要玩家登录。
      */
     fun settle(username: String): SettleResult {
         val normalized = normalizeUsername(username) ?: return SettleResult.Missing
@@ -356,7 +358,7 @@ class AccountStore(
      *
      * - 胜场、奖励分别按 [matchKey] 去重；二者要么一起提交，要么都不提交。
      * - 兼容旧调用顺序：如果此前已经单独调用过 [recordWin] 或 [award]，这里只补未记录的一半。
-     * - 奖励仍进「待结算」；登录后才由 [settle] 入账，本方法不改变登录态。
+     * - 奖励先进入溢出池，由调用方随后执行 [settle] 自动按容量入账。
      *
      * [won] 为 false 时只写奖励，不会隐式记胜。重放同一 key 不会重复加胜场或奖励。
      * 账本满且 key 不在账本里时返回 [MatchOutcomeResult.LedgerFull]，不写入任何一部分。
@@ -613,7 +615,8 @@ class AccountStore(
     }
 
     /**
-     * 结算奖励一律进「待结算」，登录后才入账；同一 matchKey 在账号账本保留期内只记一次。
+     * 结算奖励一律先进入溢出池，由房间流程随后按容量自动入账；
+     * 同一 matchKey 在账号账本保留期内只记一次。
      *
      * 账本已满且 matchKey 不在账本里时抛 [AccountLedgerFullException]；已有键仍可重放或补发。
      */

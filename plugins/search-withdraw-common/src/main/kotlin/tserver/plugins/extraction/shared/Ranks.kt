@@ -14,16 +14,26 @@ data class Rank(val name: String, val capacity: Long, val wins: Int = 0)
 object Ranks {
     /** 与设计文档一致的默认档位；配置文件 `ranks=` 可覆盖。 */
     /**
-     * 默认档位与晋级曲线。
+     * 默认档位、晋级胜场与资金容量曲线。
      *
-     * 胜场按「每档内累计」计，晋级清零。曲线设计：
-     * 1. 前两档 3 / 5 胜，保证第一晚就能连跳两级，先给正反馈；
-     * 2. 之后每档增量 +2/+2/+3/+3/+4/+5/+6/+7 缓慢变陡，不做指数爆炸，
-     *    让玩家能预估「还差几档、还要几晚」；
-     * 3. 满级累计 140 胜，按 50% 胜率、每局约 10 分钟估算约 47 小时，
-     *    属于长期目标而不是几天刷完。
+     * 胜场按「每档内累计」计，晋级清零。前两档 3 / 5 胜，之后逐档变陡，
+     * 满级累计 140 胜。资金容量从游民 10 起步，士兵增加到 12，之后每档 +4；
+     * 余额超过容量时不会丢弃，始终保留在待结算池，晋级扩容后自动吸收。
      */
     val defaults: List<Rank> = listOf(
+        Rank("游民", 10, 3),
+        Rank("士兵", 12, 5),
+        Rank("队长", 16, 7),
+        Rank("排长", 20, 10),
+        Rank("营长", 24, 13),
+        Rank("连长", 28, 17),
+        Rank("旅长", 32, 22),
+        Rank("师长", 36, 28),
+        Rank("将军", 40, 35),
+        Rank("铁锈元帅", 44, 0),
+    )
+
+    private val legacyDefaults: List<Rank> = listOf(
         Rank("游民", 3, 3),
         Rank("士兵", 10, 5),
         Rank("队长", 15, 7),
@@ -39,7 +49,7 @@ object Ranks {
     /** 未设密码的匿名账号。 */
     const val GUEST_INDEX = 0
 
-    /** 在游戏内设置密码后自动晋升到的档位。 */
+    /** TSW1 迁移账号使用的基础成员档位。 */
     const val MEMBER_INDEX = 1
 
     private val NAME_PATTERN = Regex("[^,:\\s]{1,16}")
@@ -72,4 +82,10 @@ object Ranks {
 
     fun format(ranks: List<Rank>): String =
         ranks.joinToString(",") { "${it.name}:${it.capacity}:${it.wins}" }
+
+    /** 只迁移仍完整等于上一版默认值的配置；任何自定义档位都原样保留。 */
+    fun migratedLegacyDefault(text: String): String? {
+        val normalized = text.split(',').map(String::trim).filter(String::isNotEmpty).joinToString(",")
+        return format(defaults).takeIf { normalized == format(legacyDefaults) }
+    }
 }

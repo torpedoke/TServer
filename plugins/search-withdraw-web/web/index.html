@@ -13,8 +13,8 @@
   <header class="masthead">
     <h1>搜打撤 <span>账号</span></h1>
     <p class="lede">
-      服务器按客户端身份自动记人，进服就能打。游戏内 <code>.register &lt;密码&gt;</code> 设凭证，
-      <code>.login</code> 或在本页登录后，把「待结算」入账并在胜场够时晋级。
+      服务器按客户端身份自动记人，进服就能打。每次终局和进服都会按军衔容量自动结算；
+      超出容量的收益保留在「待结算」池，晋级后继续自动吸收。密码只用于网页登录和换机恢复。
     </p>
   </header>
 
@@ -42,7 +42,7 @@
     <dl class="stats">
       <div><dt>军衔</dt><dd id="stat-rank">-</dd></div>
       <div><dt>资金 / 容量</dt><dd id="stat-coins">-</dd></div>
-      <div><dt>待结算</dt><dd id="stat-pending">-</dd></div>
+      <div><dt>待结算 / 溢出</dt><dd id="stat-pending">-</dd></div>
       <div><dt>晋升进度</dt><dd id="stat-wins">-</dd></div>
       <div><dt>每局投入</dt><dd id="stat-spend">-</dd></div>
       <div><dt>绑定</dt><dd id="stat-bound">-</dd></div>

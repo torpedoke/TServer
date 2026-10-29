@@ -69,8 +69,8 @@ import java.time.Instant
  *
  * 铁锈战争没有固定等待房，一局可能最后几个人进服 10 秒内就开，所以**进服不拦注册**：
  * 服务器按客户端指纹（packet 110 的 networkClientId）认人，进服即建档、随时能打。
- * 指纹只是标识不是凭据，因此密码只负责两件事——把「待结算」入账、以及晋级；
- * 收入一律先进待结算，登录后才变成可花的资金。
+ * 指纹只是标识不是凭据，密码用于网页登录和换机恢复。收入先进入溢出池，随后按军衔容量
+ * 自动结入资金；溢出部分继续保留，晋级扩容后自动吸收，不要求玩家登录。
  *
  * 开局扣款、部署 action 与结束奖励均使用稳定 matchKey 幂等，事件重放不会重复记账。
  */
@@ -158,7 +158,6 @@ class ExtractionRoomPlugin : Plugin {
     private var timerRetryAttempts = 0
     private val settled = LinkedHashSet<String>()
     private val loginAttempts = LinkedHashMap<String, Attempts>()
-    private val authenticated = LinkedHashSet<String>()
     private var pendingSettlement: PendingSettlement? = null
     private var pendingSettlementNotBeforeNanos = 0L
     private var pendingSettlementAttempts = 0
@@ -253,7 +252,6 @@ class ExtractionRoomPlugin : Plugin {
         clock = null
         settled.clear()
         loginAttempts.clear()
-        authenticated.clear()
         messages = null
         gameplay = PluginGameplay.Unsupported
         unitOperations = PluginUnitOperations.Unsupported
@@ -267,7 +265,7 @@ class ExtractionRoomPlugin : Plugin {
     private fun registerCommands(commands: PluginCommands, store: AccountStore, config: ExtractionConfig) {
         registrations += commands.register(PluginCommand(
             name = "register",
-            description = "设置搜打撤密码（≥6 位，不限制上限）：解锁待结算入账与晋级",
+            description = "设置搜打撤密码（≥6 位，不限制上限）：用于网页登录和换机恢复",
             access = CommandAccess.EVERYONE,
             phases = setOf(RoomPhase.LOBBY, RoomPhase.IN_MATCH),
             aliases = listOf("注册", "搜打撤注册", "sw register", "sw 注册"),
@@ -281,7 +279,7 @@ class ExtractionRoomPlugin : Plugin {
 
         registrations += commands.register(PluginCommand(
             name = "login",
-            description = "验证密码：结算待结算入账，并在胜场足够时晋级",
+            description = "验证密码并恢复账号身份；资金与晋级会自动结算",
             access = CommandAccess.EVERYONE,
             phases = setOf(RoomPhase.LOBBY, RoomPhase.IN_MATCH),
             aliases = listOf("登录", "搜打撤登录", "sw login", "sw 登录"),
@@ -330,7 +328,7 @@ class ExtractionRoomPlugin : Plugin {
 
         registrations += commands.register(PluginCommand(
             name = "collect",
-            description = "登录后把待结算汇总入账（.login 已经会自动结算）",
+            description = "立即尝试把溢出池按当前容量入账（进服和终局已自动执行）",
             access = CommandAccess.EVERYONE,
             phases = setOf(RoomPhase.LOBBY, RoomPhase.IN_MATCH),
             aliases = listOf("结算", "搜打撤结算", "sw collect"),
@@ -444,7 +442,6 @@ class ExtractionRoomPlugin : Plugin {
             is RegisterResult.Created -> {
                 player.authenticated = true
                 player.username = result.account.username
-                authenticated += result.account.username
                 val settle = store.settle(result.account.username)
                 accepted(buildString {
                     append("已设置密码：账号 ").append(result.account.username)
@@ -479,7 +476,6 @@ class ExtractionRoomPlugin : Plugin {
                 loginAttempts.remove(uuid)
                 player.authenticated = true
                 player.username = result.account.username
-                authenticated += result.account.username
                 val settle = store.settle(result.account.username)
                 accepted(buildString {
                     append("验证通过：").append(result.account.rank).append(' ').append(result.account.displayName)
@@ -502,17 +498,15 @@ class ExtractionRoomPlugin : Plugin {
         val username = player.username
         player.authenticated = false
         if (username != null) {
-            authenticated.remove(username)
             // 网页登录同样是登录态，登出必须一并失效，否则会出现「已登出却仍是已登录」。
             store?.clearWebLogin(username)
         }
-        return success("已退出登录。资金与待结算都会保留，下次 .login 再入账。")
+        return success("已退出登录。资金和溢出池都会保留，结算与晋级仍会自动执行。")
     }
 
     private fun collect(store: AccountStore, call: CommandCall): CommandResponse {
         val player = livePlayer(call) ?: return rejected("结算只能在游戏内由真实玩家执行。")
         val account = currentAccount(store, player) ?: return rejected("当前连接还没有账号。")
-        if (!player.authenticated) return rejected("请先 .login <密码> 验证后再结算入账。")
         return when (val result = store.settle(account.username)) {
             is SettleResult.Settled -> success(buildString {
                 append("结算完成")
@@ -534,7 +528,6 @@ class ExtractionRoomPlugin : Plugin {
             is BindResult.Bound -> {
                 player.username = result.account.username
                 player.authenticated = true
-                authenticated += result.account.username
                 accepted("绑定成功：账号 ${result.account.username}（${result.account.rank}），" +
                     "资金 ${result.account.coins}/${result.account.capacity}，" +
                     "待结算 ${result.account.pending}。")
@@ -554,7 +547,11 @@ class ExtractionRoomPlugin : Plugin {
         if (coins > account.coins) {
             return rejected(
                 "资金不足：当前 ${account.coins} 金币（${account.rank} 上限 ${account.capacity}）" +
-                    if (account.pending > 0) "，另有待结算 ${account.pending} 需要 .login 入账。" else "。",
+                    if (account.pending > 0) {
+                        "，另有溢出 ${account.pending}，已达当前容量，晋升后自动入账。"
+                    } else {
+                        "。"
+                    },
             )
         }
         val updated = store.setSpend(account.username, coins)
@@ -719,15 +716,12 @@ class ExtractionRoomPlugin : Plugin {
         }
         player.username = account.username
         player.authenticated = false
-        authenticated.remove(account.username)
-        var current = account
+        val settled = store.settle(account.username)
+        var current = (settled as? SettleResult.Settled)?.account ?: account
         var source: String? = null
-        if (account.hasPassword && account.webAuthenticated(clockNow())) {
-            // 网页已经验过密码：直接视同已登录，进服即把待结算入账。
-            val settled = store.settle(account.username)
-            if (settled is SettleResult.Settled) current = settled.account
+        if (current.hasPassword && current.webAuthenticated(clockNow())) {
+            // 网页身份只影响账号登录态；自动结算已在上面无条件完成。
             player.authenticated = true
-            authenticated += account.username
             source = "网页"
         }
         direct(player.target, scope, welcomeBlock(current, config, source), MessageColor.CYAN)
@@ -735,15 +729,14 @@ class ExtractionRoomPlugin : Plugin {
             direct(
                 player.target,
                 scope,
-                "检测到网页登录（有效至 ${formatClock(current.webAuthUntil)}），进服已自动入账。",
+                "检测到网页登录（有效至 ${formatClock(current.webAuthUntil)}）；本次进服结算已完成。",
                 MessageColor.GREEN,
             )
         }
     }
 
     private fun playerLeft(member: RoomMember) {
-        val player = players.remove(member.target.playerId) ?: return
-        player.username?.let(authenticated::remove)
+        players.remove(member.target.playerId)
     }
 
     /** 进服私发的四行块；`.info` / `.信息` 复用其中后三行。 */
@@ -760,18 +753,14 @@ class ExtractionRoomPlugin : Plugin {
         if (account.winsNeeded > 0) {
             append('\n').append("| 你还有 (").append(account.winsInRank).append('/').append(account.winsNeeded)
                 .append(") 胜")
-            if (account.canPromote && source == null) append("，处于登录态即可升级")
+            if (account.canPromote) append("，下次结算会自动晋升")
         }
         append('\n').append(
             when {
                 !account.hasPassword ->
-                    "| .register <密码> 设置凭证（≥6 位），容量 " +
-                        "${account.capacity} → ${config.memberRank.capacity}"
-                source == null && account.canPromote ->
-                    "| .login <密码> 验证 以晋升到${account.nextRank}" +
-                        "（容量 ${account.capacity} → ${config.rankAt(account.rankIndex + 1).capacity}）"
-                source == null -> "| .login <密码> 验证 以结算入账"
-                else -> "| 已登录（$source），可直接 .spend <0..${config.maxSpend}> 开局"
+                    "| .register <密码> 设置凭证（≥6 位），用于网页登录和换机恢复"
+                source == null -> "| .login <密码> 验证 以恢复账号；资金与晋级会自动结算"
+                else -> "| 已登录（$source）；资金与晋级会自动结算，可直接 .spend 开局"
             },
         )
     }
@@ -789,10 +778,6 @@ class ExtractionRoomPlugin : Plugin {
         account.webAuthenticated(clockNow()) -> "网页"
         else -> null
     }
-
-    private fun onlineAuthenticated(account: AccountView): Boolean =
-        account.username in authenticated &&
-            players.values.any { it.username == account.username && it.authenticated }
 
     private fun matchStarted(event: RoomEvent.MatchStarted) {
         val store = store ?: return
@@ -1065,7 +1050,7 @@ class ExtractionRoomPlugin : Plugin {
         }
 
     /**
-     * 统一发奖：按账号发奖、记胜场、在线已登录的当场入账。
+     * 统一发奖：按账号发奖、记胜场，并立即按容量自动入账；溢出继续保留。
      *
      * [zeroLoserMines] 为真时败方矿井作废（存在胜者时），否则各算各的矿井。
      */
@@ -1152,13 +1137,11 @@ class ExtractionRoomPlugin : Plugin {
                 member.reward,
             )) {
                 is MatchOutcomeResult.Applied -> {
-                    // 已登录玩家恢复后立即尝试入账；重复调用不会二次搬动待结算。
-                    val settledNow = if (onlineAuthenticated(result.account)) {
-                        accountStore.settle(result.account.username)
-                    } else {
-                        null
+                    // 在线身份、密码和恢复路径都不影响结算；所有账号都立即尝试按容量入账。
+                    val after = when (val settledNow = accountStore.settle(result.account.username)) {
+                        is SettleResult.Settled -> settledNow.account
+                        SettleResult.Missing -> error("结算后账号不存在：${result.account.username}")
                     }
-                    val after = (settledNow as? SettleResult.Settled)?.account ?: result.account
                     buildString {
                         append(member.name).append('：')
                         if (member.won) append("胜利，")
@@ -1172,7 +1155,6 @@ class ExtractionRoomPlugin : Plugin {
                         if (zeroLoserMines && !member.won) append("（战败，矿井作废）")
                         append("（").append(after.rank).append(" 资金 ").append(after.coins).append('/')
                             .append(after.capacity).append("，待结算 ").append(after.pending)
-                        if (after.canPromote) append("，胜场已够可 .login 升级")
                         append("）")
                     }
                 }
@@ -1624,7 +1606,7 @@ class ExtractionRoomPlugin : Plugin {
                     try {
                         applySettlementRecord(record, accountStore, config)
                         journal.put(record.copy(state = SettlementJournal.State.COMPLETE, reason = ""))
-                        logger?.info("搜打撤：已恢复终局结算 ${record.key}；奖励保存在待结算中。")
+                        logger?.info("搜打撤：已恢复终局结算 ${record.key}；收益已自动按容量入账，溢出保留待结算。")
                     } catch (error: Exception) {
                         val reason = persistPreparedFailure(journal, record, error)
                         logger?.log(
