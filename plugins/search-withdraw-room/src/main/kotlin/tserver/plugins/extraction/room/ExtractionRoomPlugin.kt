@@ -603,7 +603,6 @@ class ExtractionRoomPlugin : Plugin {
         store.unlink(account.username)
         player.authenticated = false
         player.username = null
-        authenticated.remove(account.username)
         return success("已解除账号 ${account.username} 的绑定。")
     }
 
