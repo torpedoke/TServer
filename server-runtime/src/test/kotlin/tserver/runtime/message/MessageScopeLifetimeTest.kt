@@ -46,7 +46,7 @@ class MessageScopeLifetimeTest {
         val message = sender.submit(MessageRequest("abcd", MessageAudience.Broadcast,
             lifetime = MessageLifetime.Stage(scope()))) as MessageSubmission.Accepted
         assertEquals(1, service.drain(1))
-        assertEquals(listOf("ab"), transport.sent.map { it.second })
+        assertEquals(listOf("cd"), transport.sent.map { it.second })
 
         // 同一代的阶段回到战役室：旧阶段作用域立即失效。
         transport.room = room(phase = EnginePhase.LOBBY)
@@ -59,7 +59,7 @@ class MessageScopeLifetimeTest {
         // 再回到同一代的对局也不能让旧消息复活。
         transport.room = room()
         assertEquals(0, service.drain(1))
-        assertEquals(listOf("ab"), transport.sent.map { it.second })
+        assertEquals(listOf("cd"), transport.sent.map { it.second })
         service.close()
     }
 

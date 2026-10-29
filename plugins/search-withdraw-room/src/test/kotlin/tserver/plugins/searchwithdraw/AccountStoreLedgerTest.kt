@@ -46,19 +46,19 @@ class AccountStoreLedgerTest {
         val data = directory.resolve("plugins").resolve("tserver-search-withdraw")
         val store = AccountStore(data, config())
         val account = requireNotNull(store.ensurePlayer("uuid-ledger", "Ledger"))
-        // 游民容量只有 3，开局资金会被容量截断；每局投入 1，便于验证多局交错。
-        assertEquals(3L, account.coins)
+        // 游民容量和初始资金均为 10；每局投入 1，便于验证多局交错。
+        assertEquals(10L, account.coins)
 
         // A、B、A：旧实现只记住 B，重放 A 会再次扣款。
         assertInstanceOf(ChargeResult.Charged::class.java, store.charge("ledger", "match-a", 1))
         assertInstanceOf(ChargeResult.Charged::class.java, store.charge("ledger", "match-b", 1))
         assertInstanceOf(ChargeResult.AlreadyCharged::class.java, store.charge("ledger", "match-a", 1))
-        assertEquals(1L, store.account("ledger")?.coins)
+        assertEquals(8L, store.account("ledger")?.coins)
 
         // 旧键退款仍能找到原始金额，且重复退款不会二次入账。
         val refund = assertInstanceOf(RefundResult.Refunded::class.java, store.refund("ledger", "match-a"))
         assertEquals(1, refund.amount)
-        assertEquals(2L, store.account("ledger")?.coins)
+        assertEquals(9L, store.account("ledger")?.coins)
         assertInstanceOf(RefundResult.NotRefundable::class.java, store.refund("ledger", "match-a"))
         assertInstanceOf(ChargeResult.AlreadyRefunded::class.java, store.charge("ledger", "match-a", 1))
 
@@ -79,7 +79,7 @@ class AccountStoreLedgerTest {
         assertInstanceOf(AwardResult.AlreadySettled::class.java, reopened.award("ledger", "match-a", 5))
         reopened.recordWin("ledger", "match-a")
         assertEquals(2, reopened.account("ledger")?.winsInRank)
-        assertEquals(2L, reopened.account("ledger")?.coins)
+        assertEquals(9L, reopened.account("ledger")?.coins)
         assertEquals(12L, reopened.account("ledger")?.pending)
     }
 
@@ -293,14 +293,14 @@ class AccountStoreLedgerTest {
             store.recordWinAndAward("quota", "key-overflow", won = true, reward = 5),
         )
         assertEquals(128, store.account("quota")?.winsInRank)
-        assertEquals(3L, store.account("quota")?.coins)
+        assertEquals(10L, store.account("quota")?.coins)
         assertEquals(0L, store.account("quota")?.pending)
 
         // 已有键即使账本满，仍可补齐缺失的奖励/扣款。
         assertInstanceOf(AwardResult.Awarded::class.java, store.award("quota", "key-0", 5))
         assertInstanceOf(ChargeResult.Charged::class.java, store.charge("quota", "key-0", 1))
         assertEquals(5L, store.account("quota")?.pending)
-        assertEquals(2L, store.account("quota")?.coins)
+        assertEquals(9L, store.account("quota")?.coins)
 
         // 重启后仍是满额状态，最早的键继续受保护，新键继续被拒。
         val reopened = AccountStore(data, config())
@@ -366,7 +366,7 @@ class AccountStoreLedgerTest {
         val exportedFields = lines[1].split('\t')
         assertEquals(21, exportedFields.size)
         assertEquals("rollback", decode(exportedFields[1]))
-        assertEquals("2", exportedFields[4])
+        assertEquals("9", exportedFields[4])
         assertEquals("4", exportedFields[5])
         assertTrue(exportedFields[9].isNotEmpty(), "TSW3 必须保留密码摘要")
         assertEquals("session-1", decode(exportedFields[12]))
@@ -378,7 +378,7 @@ class AccountStoreLedgerTest {
         Files.copy(exported, sharedDirectory(downgraded).resolve("accounts.state"))
         val reopened = AccountStore(downgraded, config())
         val account = requireNotNull(reopened.account("rollback"))
-        assertEquals(2L, account.coins)
+        assertEquals(9L, account.coins)
         assertEquals(4L, account.pending)
         assertEquals(1, account.winsInRank)
         assertTrue(account.hasPassword)

@@ -99,7 +99,7 @@ class SessionMessagesTest {
         assertEquals(MessageFailure.OWNER_CLOSED, oldReport.failure)
         assertEquals(1, oldReport.targets.single().submittedFrames)
         assertEquals(MessageDispatchStatus.SUBMITTED, completion(fresh.completion).status)
-        assertEquals(listOf("ab", "ne", "w"), transport.sent.map { it.text })
+        assertEquals(listOf("cd", "w", "ne"), transport.sent.map { it.text })
         service.close()
     }
 
@@ -126,7 +126,7 @@ class SessionMessagesTest {
         assertEquals(MessageDispatchStatus.PARTIAL, report.status)
         assertEquals(MessageFailure.SERVICE_CLOSED, report.failure)
         assertEquals(1, report.targets.single().submittedFrames)
-        assertEquals(listOf("ab"), transport.sent.map { it.text })
+        assertEquals(listOf("cd"), transport.sent.map { it.text })
     }
 
     @Test
@@ -199,9 +199,21 @@ class SessionMessagesTest {
         val sender = service.sender("plugin", MessageGrants(broadcast = true))
         val pending = accepted(sender, "help\r\nmap\nlist")
         assertEquals(3, service.drain())
-        assertEquals(listOf("help", "map", "list"), transport.sent.map { it.text })
+        assertEquals(listOf("list", "map", "help"), transport.sent.map { it.text })
         assertTrue(transport.sent.all { frame -> frame.text.none { Character.isISOControl(it) } })
         assertEquals(MessageDispatchStatus.SUBMITTED, completion(pending.completion).status)
+        service.close()
+    }
+
+    @Test
+    fun `other display orders can explicitly retain forward frame submission`() {
+        val transport = FakeTransport(room())
+        val service = SessionMessages(transport, MessageLimits(maxFrameLength = 2))
+        val sender = service.sender("plugin", MessageGrants(broadcast = true))
+        val request = sender.submit(MessageRequest("abcd", MessageAudience.Broadcast, newestFirstDisplay = false)) as MessageSubmission.Accepted
+        service.drain()
+        assertEquals(listOf("ab", "cd"), transport.sent.map { it.text })
+        assertEquals(MessageDispatchStatus.SUBMITTED, completion(request.completion).status)
         service.close()
     }
 
@@ -224,7 +236,7 @@ class SessionMessagesTest {
         val late = ref("p3")
         val transport = FakeTransport(room(listOf(first, second)))
         transport.rejectOn = { target, text ->
-            if (target == first && text == "cd") ChatSendFailure.ENGINE_FAILURE else null
+            if (target == first && text == "ab") ChatSendFailure.ENGINE_FAILURE else null
         }
         val service = SessionMessages(transport, MessageLimits(maxFrameLength = 2, maxFramesPerMessage = 3))
         val sender = service.sender("plugin", MessageGrants(broadcast = true))
@@ -237,7 +249,7 @@ class SessionMessagesTest {
         assertEquals(1, service.drain(1))
         val report = completion(sent.completion)
         assertEquals(MessageDispatchStatus.PARTIAL, report.status)
-        assertEquals(listOf("ab", "ab", "cd"), transport.sent.map { it.text })
+        assertEquals(listOf("cd", "cd", "ab"), transport.sent.map { it.text })
         assertEquals(1, report.targets.first { it.target == first }.submittedFrames)
         assertEquals(MessageFailure.SEND_FAILED, report.targets.first { it.target == first }.failure)
         assertTrue(report.targets.none { it.target == late })
@@ -257,14 +269,14 @@ class SessionMessagesTest {
         val matchReport = completion(matchMessage.completion)
         assertEquals(MessageDispatchStatus.PARTIAL, matchReport.status)
         assertEquals(MessageFailure.STALE_MATCH, matchReport.failure)
-        assertEquals(listOf("ab"), transport.sent.map { it.text })
+        assertEquals(listOf("cd"), transport.sent.map { it.text })
 
         val connectionMessage = accepted(sender, "wxyz")
         assertEquals(1, service.drain(1))
         transport.room = room(listOf(target), generation = MatchGeneration(3L))
         assertEquals(1, service.drain(1))
         assertEquals(MessageDispatchStatus.SUBMITTED, completion(connectionMessage.completion).status)
-        assertEquals(listOf("ab", "wx", "yz"), transport.sent.map { it.text })
+        assertEquals(listOf("cd", "yz", "wx"), transport.sent.map { it.text })
         service.close()
     }
 
@@ -291,10 +303,10 @@ class SessionMessagesTest {
         val first = accepted(sender, "abcd")
         val second = accepted(sender, "xy")
         assertEquals(1, service.drain(1))
-        assertEquals(listOf("ab"), transport.sent.map { it.text })
+        assertEquals(listOf("cd"), transport.sent.map { it.text })
         assertEquals(1, service.drain(1))
         assertEquals(1, service.drain(1))
-        assertEquals(listOf("ab", "cd", "xy"), transport.sent.map { it.text })
+        assertEquals(listOf("cd", "ab", "xy"), transport.sent.map { it.text })
         assertEquals(MessageDispatchStatus.SUBMITTED, completion(first.completion).status)
         assertEquals(MessageDispatchStatus.SUBMITTED, completion(second.completion).status)
         service.close()
@@ -324,7 +336,7 @@ class SessionMessagesTest {
         assertEquals(MessageFailure.INVALID_CONTENT,
             (sender.broadcast("abcdefgh") as MessageSubmission.Rejected).reason)
         assertEquals(3, service.drain())
-        assertEquals(listOf("😀", "a ", "b"), transport.sent.map { it.text })
+        assertEquals(listOf("b", "a ", "😀"), transport.sent.map { it.text })
         assertTrue(transport.sent.all { frame -> frame.text.length <= 2 && frame.text.none { Character.isISOControl(it) } })
         assertEquals(MessageDispatchStatus.SUBMITTED, completion(unicode.completion).status)
         service.close()

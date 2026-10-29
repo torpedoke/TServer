@@ -19,7 +19,8 @@ import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Session scoped, bounded chat submission queue. submit() is safe from arbitrary producer
- * threads and only validates/queues. drain() and service/sender close are owned by the single
+ * threads and only validates/queues. A message block is split before reversing its frames for
+ * the official client's newest-first display; separate message blocks remain FIFO. drain() and service/sender close are owned by the single
  * session orchestration thread; transport calls and future completion never happen under lock.
  */
 class SessionMessages(
@@ -77,8 +78,9 @@ class SessionMessages(
         private val senderClosed = AtomicBoolean(false)
 
         override fun submit(request: MessageRequest): MessageSubmission {
-            val frames = planFrames(request.text)
+            val planned = planFrames(request.text)
                 ?: return MessageSubmission.Rejected(MessageFailure.INVALID_CONTENT)
+            val frames = if (request.newestFirstDisplay) planned.asReversed().toList() else planned
             // Sample the injected clock outside the lock; only the immutable timestamp is used
             // while atomically checking rate/queue limits and accepting the request.
             val sampledNow = nanoTime()

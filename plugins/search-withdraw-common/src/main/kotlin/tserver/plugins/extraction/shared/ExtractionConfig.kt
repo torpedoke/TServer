@@ -28,7 +28,7 @@ data class ExtractionConfig(
     val passwordIterations: Int,
     /** 军衔档位，索引即晋升顺序；容量是余额上限。 */
     val ranks: List<Rank> = Ranks.defaults,
-    /** 「待结算」上限；0 表示不设上限。待结算只能通过登录结算入账。 */
+    /** 溢出池上限；0 表示不设上限。超过军衔容量或暂时无法吸收的收益保留在此。 */
     val pendingCap: Long = 0,
     /** 对局时长（分钟）；0 表示不按时间结算，只靠最后一人结算。 */
     val matchMinutes: Int = 30,
@@ -108,6 +108,12 @@ data class ExtractionConfig(
                 text(key, default.toString()).toIntOrNull()
                     ?: error("$FILE_NAME 的 $key 必须是整数")
             val maxSpend = int("maxSpend", HARD_MAX_SPEND).coerceAtMost(HARD_MAX_SPEND)
+            val configuredRanks = text("ranks", Ranks.format(Ranks.defaults))
+            val migratedRanks = Ranks.migratedLegacyDefault(configuredRanks)
+            if (migratedRanks != null) {
+                replacePropertyValue(file, "ranks", migratedRanks)
+                logger.info("搜打撤配置：旧版默认军衔容量已迁移为 10/12/16/.../44")
+            }
             val config = ExtractionConfig(
                 startingCoins = long("startingCoins", 10),
                 maxSpend = maxSpend,
@@ -125,7 +131,7 @@ data class ExtractionConfig(
                 sessionMinutes = int("sessionMinutes", 720),
                 maxAccounts = int("maxAccounts", 5_000),
                 passwordIterations = int("passwordIterations", 210_000),
-                ranks = Ranks.parse(text("ranks", Ranks.format(Ranks.defaults))),
+                ranks = Ranks.parse(migratedRanks ?: configuredRanks),
                 pendingCap = long("pendingCap", 0),
                 matchMinutes = int("matchMinutes", 30).coerceIn(0, MAX_MATCH_MINUTES),
                 warnMinutes = text("warnMinutes", "10,5")
@@ -161,7 +167,7 @@ data class ExtractionConfig(
                 sessionMinutes=720
                 maxAccounts=5000
                 passwordIterations=210000
-                ranks=游民:3:3,士兵:10:5,队长:15:7,排长:20:10,营长:30:13,连长:40:17,旅长:50:22,师长:64:28,将军:100:35,铁锈元帅:200:0
+                ranks=游民:10:3,士兵:12:5,队长:16:7,排长:20:10,营长:24:13,连长:28:17,旅长:32:22,师长:36:28,将军:40:35,铁锈元帅:44:0
                 pendingCap=0
                 # 对局时长（分钟）；0 表示不限时，只靠最后一人结算
                 matchMinutes=30
@@ -174,6 +180,23 @@ data class ExtractionConfig(
             """.trimIndent() + "\n"
             val temporary = file.resolveSibling("${file.fileName}.tmp-${System.nanoTime()}")
             Files.writeString(temporary, defaults, StandardCharsets.UTF_8)
+            try {
+                Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: Exception) {
+                Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                Files.deleteIfExists(temporary)
+            }
+        }
+
+        /** 精确迁移单个默认配置值，保留文件中的注释、顺序和其它自定义项。 */
+        private fun replacePropertyValue(file: Path, key: String, value: String) {
+            val original = Files.readString(file, StandardCharsets.UTF_8)
+            val pattern = Regex("(?m)^([ \\t]*${Regex.escape(key)}[ \\t]*=).*$")
+            val updated = pattern.replace(original) { match -> match.groupValues[1] + value }
+            require(updated != original) { "$FILE_NAME 缺少 $key" }
+            val temporary = file.resolveSibling("${file.fileName}.tmp-${System.nanoTime()}")
+            Files.writeString(temporary, updated, StandardCharsets.UTF_8)
             try {
                 Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE)
             } catch (_: Exception) {

@@ -25,6 +25,8 @@ data class MessageRequest(
     val audience: MessageAudience,
     val appearance: MessageAppearance = MessageAppearance.ServerLabel(),
     val lifetime: MessageLifetime = MessageLifetime.Connection,
+    /** 原版聊天新消息显示在上方；拆帧后反序发送，使完整消息块按正文顺序阅读。部分发送时可能只显示末尾。 */
+    val newestFirstDisplay: Boolean = true,
 )
 
 enum class MessageFailure {
@@ -52,7 +54,7 @@ sealed interface MessageSubmission {
     data class Rejected(val reason: MessageFailure) : MessageSubmission
 }
 
-/** 由宿主授予，不能由每条消息自行声明权限。CORE 仅保留入队容量，不改变同目标顺序。 */
+/** 由宿主授予，不能由每条消息自行声明权限。CORE 仅保留入队容量，不改变消息块之间的提交顺序。 */
 data class MessageGrants(val direct: Boolean = false, val broadcast: Boolean = false)
 enum class MessageLane { NORMAL, CORE }
 

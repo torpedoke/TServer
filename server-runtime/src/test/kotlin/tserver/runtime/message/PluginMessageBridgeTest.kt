@@ -51,6 +51,20 @@ class PluginMessageBridgeTest {
         stage.toCompletableFuture().get(3, TimeUnit.SECONDS)
 
     @Test
+    fun `plugin blocks preserve reading order after splitting for newest first display`() {
+        val transport = FakeTransport(room())
+        val service = SessionMessages(transport, MessageLimits(maxFrameLength = 3))
+        val bridge = PluginMessageBridge(service.sender("plugin", MessageGrants(direct = true, broadcast = true)),
+            MessageGrants(direct = true, broadcast = true), { scope() }) { true }
+        try {
+            val request = accepted(bridge.toPlayer(MessageTarget(session.value, instance, "p1"), RoomMessage("abcdef\n结束", null)))
+            service.drain()
+            assertEquals(listOf("abc", "def", "结束"), transport.sent.map { it.frame.text }.asReversed())
+            assertEquals(PluginMessageStatus.SUBMITTED, completion(request.completion).status)
+        } finally { bridge.close(); service.close() }
+    }
+
+    @Test
     fun `metadata grants default to none and reject unknown or empty items`() {
         assertEquals(MessageGrants(), PluginMessageAccess.parse(null))
         assertEquals(MessageGrants(), PluginMessageAccess.parse("  "))

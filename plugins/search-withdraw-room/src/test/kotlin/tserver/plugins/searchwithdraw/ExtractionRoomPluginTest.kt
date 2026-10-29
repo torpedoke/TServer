@@ -132,7 +132,7 @@ class ExtractionRoomPluginTest {
                 9,
                 listOf(member("player-archived", "Archived", "uuid-archived")),
             ))
-            assertEquals(3L, store.account("archived")?.coins)
+            assertEquals(10L, store.account("archived")?.coins)
             assertEquals(0, fixture.fakeGameplay.spawnCalls)
         } finally {
             plugin.onDisable()
@@ -161,7 +161,7 @@ class ExtractionRoomPluginTest {
     }
 
     @Test
-    fun `offline web login window is not settled during startup recovery`() {
+    fun `offline recovery settles automatically without checking login`() {
         val data = data()
         val config = ExtractionConfig.load(data, Logger.getLogger("test"))
         val store = AccountStore(data, config.copy(startingCoins = 0))
@@ -181,8 +181,8 @@ class ExtractionRoomPluginTest {
         plugin.onEnable(Fixture(data).context)
         try {
             val account = requireNotNull(store.account("web"))
-            assertEquals(0L, account.coins, "离线网页登录窗口不能在启动恢复时自动入账")
-            assertEquals(5L, account.pending)
+            assertEquals(5L, account.coins, "恢复结算不再依赖离线会话或登录窗口")
+            assertEquals(0L, account.pending)
             assertEquals(1, account.winsInRank)
             assertEquals(SettlementJournal.State.COMPLETE, journal.records().single().state)
         } finally {
@@ -242,6 +242,7 @@ class ExtractionRoomPluginTest {
             assertEquals(SettlementJournal.State.PREPARED, journal.records().single().state)
             assertTrue("second" in journal.records().single().reason, journal.records().single().reason)
             assertEquals(2L, store.account("first")?.pending)
+            assertEquals(10L, store.account("first")?.coins)
 
             requireNotNull(store.ensurePlayer("uuid-second", "Second"))
             val secondTry = fixture.command("settlement-retry")
@@ -249,8 +250,10 @@ class ExtractionRoomPluginTest {
             assertEquals(ReplyStatus.SUCCESS, secondTry.status, secondTry.text)
             assertEquals(SettlementJournal.State.COMPLETE, journal.records().single().state)
             assertEquals(2L, store.account("first")?.pending)
+            assertEquals(10L, store.account("first")?.coins)
             assertEquals(1, store.account("first")?.winsInRank)
             assertEquals(1L, store.account("second")?.pending)
+            assertEquals(10L, store.account("second")?.coins)
             assertEquals(0, store.account("second")?.winsInRank)
             assertEquals("", journal.records().single().reason)
         } finally {
@@ -297,7 +300,8 @@ class ExtractionRoomPluginTest {
             failWrites = false
             now += TimeUnit.SECONDS.toNanos(2)
             fixture.tick()
-            assertEquals(2L, store.account("tester")?.pending)
+            assertEquals(0L, store.account("tester")?.pending)
+            assertEquals(9L, store.account("tester")?.coins)
             assertEquals(0, fixture.returnCalls, "返厅应在结算完成后的下一轮回调提交")
 
             fixture.tick()
@@ -324,7 +328,7 @@ class ExtractionRoomPluginTest {
             fixture.listener.onEvent(RoomEvent.MatchStarted(
                 fixture.scope, 1, listOf(member("player-1", "Tester", "uuid-tester")),
             ))
-            assertEquals(0L, store.account("tester")?.coins)
+            assertEquals(7L, store.account("tester")?.coins)
             assertEquals(1, fixture.fakeGameplay.spawnCalls)
             assertTrue(fixture.fakeMessages.playerTexts.any { "生成结果未知" in it })
         } finally {
@@ -397,7 +401,7 @@ class ExtractionRoomPluginTest {
             ))
             assertEquals(listOf("csw3"), fixture.fakeGameplay.submitted.map { it.second })
             assertTrue(fixture.fakeMessages.playerTexts.any { "已请求部署 3 辆小坦克" in it })
-            assertEquals(0L, store.account("tester")?.coins)
+            assertEquals(7L, store.account("tester")?.coins)
 
             fixture.listener.onEvent(RoomEvent.MatchFinished(
                 fixture.scope,
@@ -406,8 +410,8 @@ class ExtractionRoomPluginTest {
                 winners = listOf(ResultParticipant("participant-1", "Tester", 1, 1)),
                 losers = emptyList(),
             ))
-            // 绑定过就等于本次会话已认证，奖励当场入账，同时记一场胜利。
-            assertEquals(2L, store.account("tester")?.coins)
+            // 绑定身份不影响结算；奖励自动按容量入账，同时记一场胜利。
+            assertEquals(9L, store.account("tester")?.coins)
             assertEquals(0L, store.account("tester")?.pending)
             assertEquals(1, store.account("tester")?.winsInRank)
             assertTrue(fixture.fakeMessages.roomTexts.any { "2 个矿井" in it || "2 座" in it })
@@ -421,7 +425,7 @@ class ExtractionRoomPluginTest {
                 losers = emptyList(),
             ))
             assertEquals(1, fixture.fakeGameplay.submitted.size)
-            assertEquals(2L, store.account("tester")?.coins)
+            assertEquals(9L, store.account("tester")?.coins)
         } finally {
             plugin.onDisable()
         }
@@ -615,7 +619,7 @@ class ExtractionRoomPluginTest {
             ))
             val welcome = fixture.fakeMessages.playerTexts.single { it.contains("介入战局") }
             assertTrue(welcome.startsWith("欢迎 游民 Tester 介入战局!"), welcome)
-            assertTrue(welcome.contains("| 资金: 3/3, 待结算: 0"), welcome)
+            assertTrue(welcome.contains("| 资金: 10/10, 待结算: 0"), welcome)
             assertTrue(welcome.contains("| 你还有 (0/3) 胜"), welcome)
             assertTrue(welcome.contains(".register <密码>"), welcome)
 
@@ -636,10 +640,10 @@ class ExtractionRoomPluginTest {
     }
 
     @Test
-    fun `earnings stay pending until login settles them`() {
+    fun `guest match settlement automatically deposits and preserves overflow`() {
         val data = data()
         val store = AccountStore(data, ExtractionConfig.load(data, Logger.getLogger("test")))
-        assertTrue(store.register("uuid-member", "Member", "abc123") is RegisterResult.Created)
+        requireNotNull(store.ensurePlayer("uuid-member", "Member"))
 
         val fixture = Fixture(data)
         val plugin = ExtractionRoomPlugin()
@@ -650,13 +654,18 @@ class ExtractionRoomPluginTest {
                 member("player-1", "Member", "uuid-member"),
             ))
             val welcome = fixture.fakeMessages.playerTexts.single { it.contains("介入战局") }
-            assertTrue(welcome.contains(".login <密码> 验证 以结算入账"), welcome)
+            assertTrue(welcome.contains("| 资金: 10/10, 待结算: 0"), welcome)
+            assertTrue(!welcome.contains("验证 以结算入账"), welcome)
 
-            // 未登录也能打、也能设投入：进服 10 秒就开局的场景不该被注册拦下。
+            // 没有密码的游客也能打、设投入，并在终局自动结算。
             val spend = fixture.command("spend").execute(
                 call(mapOf("金币" to "3"), actor(fixture.scope, "uuid-member")),
             )
             assertEquals(ReplyStatus.SUCCESS, spend.status, spend.text)
+            val context = GameplayContext(fixture.scope.sessionId, fixture.scope.generation, 0)
+            fixture.fakeGameplay.units = (40L..51L).map { id ->
+                UnitView(UnitRef(context, id), "extractorT1", 1, 1, 10.0, 10.0, 1.0, 1.0, false)
+            }
 
             fixture.listener.onEvent(RoomEvent.MatchStarted(
                 fixture.scope,
@@ -664,7 +673,7 @@ class ExtractionRoomPluginTest {
                 listOf(member("player-1", "Member", "uuid-member")),
             ))
             assertEquals(listOf("csw3"), fixture.fakeGameplay.submitted.map { it.second })
-            assertEquals(0L, store.account("member")?.coins)
+            assertEquals(7L, store.account("member")?.coins)
 
             fixture.listener.onEvent(RoomEvent.MatchFinished(
                 fixture.scope,
@@ -673,16 +682,9 @@ class ExtractionRoomPluginTest {
                 winners = listOf(ResultParticipant("participant-1", "Member", 1, 1)),
                 losers = emptyList(),
             ))
-            assertEquals(0L, store.account("member")?.coins)
-            assertEquals(2L, store.account("member")?.pending)
-
-            val login = fixture.command("login").execute(
-                call(mapOf("密码" to "abc123"), actor(fixture.scope, "uuid-member")),
-            )
-            assertEquals(ReplyStatus.ACCEPTED, login.status, login.text)
-            assertTrue(login.text.contains("已入账 2 金币"), login.text)
-            assertEquals(2L, store.account("member")?.coins)
-            assertEquals(0L, store.account("member")?.pending)
+            assertEquals(10L, store.account("member")?.coins)
+            assertEquals(9L, store.account("member")?.pending)
+            assertEquals(1, store.account("member")?.winsInRank)
         } finally {
             plugin.onDisable()
         }
@@ -730,10 +732,10 @@ class ExtractionRoomPluginTest {
                 call(emptyMap(), actor(fixture.scope, "uuid-info")),
             )
             assertEquals(ReplyStatus.SUCCESS, info.status, info.text)
-            assertTrue(info.text.contains("| 资金: 3/3, 待结算: 0"), info.text)
+            assertTrue(info.text.contains("| 资金: 10/10, 待结算: 0"), info.text)
             assertTrue(info.text.contains("| 你还有 (0/3) 胜"), info.text)
             assertTrue(info.text.contains("| 投入: 3/10 资金，预计 3 辆小坦；用 .spend <数量> 改变投入，最多 10"), info.text)
-            assertTrue(info.text.contains(".login <密码> 验证 以结算入账"), info.text)
+            assertTrue(info.text.contains(".login <密码> 验证 以恢复账号"), info.text)
             assertTrue(!info.text.contains("欢迎"), info.text)
         } finally {
             plugin.onDisable()
@@ -741,7 +743,7 @@ class ExtractionRoomPluginTest {
     }
 
     @Test
-    fun `web login auth is honoured on join and settles pending coins`() {
+    fun `web login auth is honoured while any player auto settles overflow`() {
         val data = data()
         val store = AccountStore(data, ExtractionConfig.load(data, Logger.getLogger("test")))
         assertTrue(store.register("uuid-web", "Webby", "abc123") is RegisterResult.Created)
@@ -760,8 +762,8 @@ class ExtractionRoomPluginTest {
                 member("player-1", "Webby", "uuid-web"),
             ))
             val account = requireNotNull(store.account("webby"))
-            assertEquals(0L, account.pending, "进服时应把待结算搬进资金")
-            assertEquals(8L, account.coins)
+            assertEquals(3L, account.pending, "自动结算填满容量，剩余溢出继续保留")
+            assertEquals(12L, account.coins)
             assertTrue(
                 fixture.fakeMessages.playerTexts.any { "已登录（网页）" in it },
                 fixture.fakeMessages.playerTexts.toString(),
@@ -828,7 +830,8 @@ class ExtractionRoomPluginTest {
                 fixture.fakeMessages.roomTexts.toString(),
             )
             assertTrue(fixture.fakeMessages.roomTexts.any { "占据 2 个矿井" in it })
-            assertEquals(2L, requireNotNull(store.account("tester")).pending)
+            assertEquals(0L, requireNotNull(store.account("tester")).pending)
+            assertEquals(9L, requireNotNull(store.account("tester")).coins)
 
             // 时间到已经结算过，之后引擎再报终局不能二次发奖。
             fixture.listener.onEvent(RoomEvent.MatchFinished(
@@ -838,7 +841,8 @@ class ExtractionRoomPluginTest {
                 winners = listOf(ResultParticipant("participant-1", "Tester", 1, 1)),
                 losers = emptyList(),
             ))
-            assertEquals(2L, requireNotNull(store.account("tester")).pending)
+            assertEquals(0L, requireNotNull(store.account("tester")).pending)
+            assertEquals(9L, requireNotNull(store.account("tester")).coins)
         } finally {
             plugin.onDisable()
         }
@@ -869,7 +873,8 @@ class ExtractionRoomPluginTest {
             fixture.tick()
 
             assertTrue(fixture.fakeMessages.roomTexts.any { "搜打撤时间到（1 分钟）" in it })
-            assertEquals(2L, store.account("tester")?.pending)
+            assertEquals(0L, store.account("tester")?.pending)
+            assertEquals(9L, store.account("tester")?.coins)
         } finally {
             plugin.onDisable()
         }
@@ -901,7 +906,8 @@ class ExtractionRoomPluginTest {
             now = TimeUnit.MINUTES.toNanos(1)
             fixture.fireTimer()
             fixture.tick()
-            assertEquals(2L, store.account("tester")?.pending, "deadline remains relative to the original start")
+            assertEquals(0L, store.account("tester")?.pending, "deadline remains relative to the original start")
+            assertEquals(9L, store.account("tester")?.coins)
             assertEquals(0, fixture.fakeScheduler.activeTickets)
         } finally {
             plugin.onDisable()
@@ -982,7 +988,8 @@ class ExtractionRoomPluginTest {
             ))
             fixture.listener.onEvent(finished)
             fixture.listener.onEvent(finished)
-            assertEquals(2L, store.account("tester")?.pending)
+            assertEquals(0L, store.account("tester")?.pending)
+            assertEquals(9L, store.account("tester")?.coins)
             assertEquals(1, store.account("tester")?.winsInRank)
         } finally {
             plugin.onDisable()
@@ -1025,7 +1032,8 @@ class ExtractionRoomPluginTest {
             fixture.fireTimer()
             fixture.tick()
             for (name in listOf("alpha", "beta")) {
-                assertEquals(1L, store.account(name)?.pending)
+                assertEquals(0L, store.account(name)?.pending)
+                assertEquals(8L, store.account(name)?.coins)
                 assertEquals(0, store.account(name)?.winsInRank)
             }
             assertEquals(1, fixture.fakeMessages.roomTexts.count { "搜打撤时间到（1 分钟）" in it })
@@ -1078,9 +1086,11 @@ class ExtractionRoomPluginTest {
             ))
             fixture.tick()
 
-            assertEquals(2L, store.account("beta")?.pending)
+            assertEquals(0L, store.account("beta")?.pending)
+            assertEquals(9L, store.account("beta")?.coins)
             assertEquals(1, store.account("beta")?.winsInRank)
             assertEquals(0L, store.account("alpha")?.pending)
+            assertEquals(7L, store.account("alpha")?.coins)
             assertEquals(0, store.account("alpha")?.winsInRank)
         } finally {
             plugin.onDisable()
@@ -1129,9 +1139,11 @@ class ExtractionRoomPluginTest {
                 fixture.fakeMessages.roomTexts.any { "战败，矿井作废" in it },
                 fixture.fakeMessages.roomTexts.toString(),
             )
-            assertEquals(2L, requireNotNull(store.account("beta")).pending, "胜者只算矿井数量")
+            assertEquals(0L, requireNotNull(store.account("beta")).pending, "奖励自动入账")
+            assertEquals(9L, requireNotNull(store.account("beta")).coins, "胜者只算矿井数量")
             assertEquals(1, requireNotNull(store.account("beta")).winsInRank)
             assertEquals(0L, requireNotNull(store.account("alpha")).pending, "败者矿井作废")
+            assertEquals(7L, requireNotNull(store.account("alpha")).coins)
             assertEquals(0, requireNotNull(store.account("alpha")).winsInRank)
 
             // 最后一人结算后，下一轮房间观察回调提交返厅；延迟取配置默认值。

@@ -105,7 +105,7 @@ class ExtractionWebPluginTest {
             assertTrue(bindingCode.matches(Regex("[A-Z2-9]{10}")))
             // 设密码只建立凭证；晋级要看胜场，所以新账号仍是游民。
             assertEquals("游民", string(objectField(loginBody, "account"), "rank"))
-            assertEquals(3L, number(objectField(loginBody, "account"), "capacity"))
+            assertEquals(10L, number(objectField(loginBody, "account"), "capacity"))
             assertEquals(0L, number(objectField(loginBody, "account"), "pending"))
             // 网页登录即视为凭证验证：游戏侧在有效期内视同已登录。
             assertTrue(number(objectField(loginBody, "account"), "webAuthUntil") > 0L)
@@ -116,7 +116,7 @@ class ExtractionWebPluginTest {
                 headers = mapOf("X-Search-Withdraw-Session" to listOf(token)),
             ))
             assertEquals("webplayer", string(objectField(state, "account"), "username"))
-            assertEquals(3L, number(objectField(state, "account"), "coins"))
+            assertEquals(10L, number(objectField(state, "account"), "coins"))
 
             val spent = json(web.call(
                 WebMethod.POST,
@@ -126,11 +126,11 @@ class ExtractionWebPluginTest {
             ))
             assertEquals(2L, number(objectField(spent, "account"), "matchSpend"))
 
-            // 投入不能超过余额：账号只有 3 金币时设置 4 会被拒绝。
+            // 投入不能超过余额：账号有 10 金币时设置 11 会被拒绝。
             assertEquals(400, web.call(
                 WebMethod.POST,
                 "/spend",
-                body("coins" to WebJson.Number(BigDecimal("4"))),
+                body("coins" to WebJson.Number(BigDecimal("11"))),
                 mapOf("X-Search-Withdraw-Session" to listOf(token)),
             ).status)
 

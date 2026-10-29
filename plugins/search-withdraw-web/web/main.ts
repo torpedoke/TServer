@@ -55,7 +55,7 @@ ui.loginForm.addEventListener("submit", (event) => {
     const view = await api.login(username, password);
     maxSpend = view.maxSpend;
     applyAccount(ui, view);
-    notice(ui, "登录成功。游戏侧在有效期内视同已登录，进服会自动结算。", "ok");
+    notice(ui, "登录成功。网页登录用于账号身份；资金与晋级会按容量自动结算。", "ok");
   });
 });
 

@@ -15,7 +15,7 @@ data class MessageScope(
 
 enum class MessageColor { DEFAULT, GREEN, RED, BLUE, YELLOW, CYAN, WHITE, BLACK, PINK, ORANGE, PURPLE, GRAY }
 
-/** 一份有序正文，换行表示消息块中的行；整体校验、限长与分段由宿主负责。 */
+/** 一份按阅读顺序编写的正文，换行表示消息块中的行；整体校验、限长与分段由宿主负责。 */
 data class RoomMessage(
     val text: String,
     val scope: MessageScope?,
