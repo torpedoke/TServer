@@ -3,6 +3,9 @@
 TServer 现在直接提供 TXJS 已有的 **relaymod HTTP 协议**，不需要修改 TXJS 客户端源码。
 服务默认开启；客户端只需把现有的房间列表地址和 Mod 同步地址指向 TServer。
 
+> 下一代同游戏端口协议另见 [外部接口：RWJS 模组同步协议 v1](外部接口-RWJS模组同步协议v1.md)。
+> 该文件目前是草案，尚未在 TServer 或 RWJS 中实现；本文描述的分离 HTTP 端口方案仍是当前实现。
+
 ## 配置
 
 `config/server.properties`：
