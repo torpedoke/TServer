@@ -42,6 +42,9 @@ class SessionCommands private constructor(
         automation.toList().forEach { it.observe(snapshot, confirmedScope) }
     }
 
+    internal fun isAutomaticReturnDeferred(snapshot: tserver.game.MatchSnapshot): Boolean =
+        automation.any { it.isAutomaticReturnDeferred(snapshot) }
+
     internal fun pluginRoomAutomation(active: () -> Boolean): tserver.api.PluginRoomAutomation =
         tserver.runtime.room.PluginRoomAutomationAdapter(session, active).also { automation += it }
     private val pluginPermissions = mutableMapOf<String, tserver.api.CommandAccess>()

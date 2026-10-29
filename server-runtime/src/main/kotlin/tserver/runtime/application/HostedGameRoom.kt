@@ -46,6 +46,8 @@ class HostedGameRoom(
     unitSampleInterval: Duration = Duration.ofSeconds(5),
     private val unitSampleClock: Clock = Clock.systemUTC(),
     unitSampleNanoTime: () -> Long = System::nanoTime,
+    autoReturnPolicy: RoomAutoReturnPolicy = RoomAutoReturnPolicy(),
+    autoReturnNanoTime: () -> Long = System::nanoTime,
 ) : ApplicationHostedRoom {
     private val cleanup = mutableListOf<AutoCloseable>()
     private lateinit var messages: SessionMessages
@@ -59,6 +61,7 @@ class HostedGameRoom(
     private val roster = RoomRosterWatch()
     private val outcomes = MatchOutcomeWatch()
     private val units = RoomUnitWatch(unitSampleInterval, unitSampleClock, unitSampleNanoTime)
+    private val autoReturn = RoomAutoReturn(autoReturnPolicy, autoReturnNanoTime)
     private var lastEndOperation: Pair<Long, tserver.runtime.SessionEndState>? = null
     private var ioDraining = false
     private var destroyRequested = false
@@ -119,7 +122,7 @@ class HostedGameRoom(
         refreshRoomSnapshot()
         onOpened()
         println("[房间] 新房已开放；会话=${session.report().sessionId.value}")
-        println("胜负观察：启用标准淘汰规则推断（测试），仅记录和播报事件。")
+        println("胜负观察：结果依据由会话策略决定；自动返厅由房间策略处理。")
         return Accepted
     }
 
@@ -208,11 +211,19 @@ class HostedGameRoom(
             val actor = (outcome.request.actor as? RoomActor.Player)?.id
             if (actor != null) reportRejection(session, replies, actor, "踢出玩家", outcome.result)
         }
-        val phase = session.phase()
-        val context = RoomContext(snapshot.sessionId.value, snapshot.generation.value)
+        // 先交付终局消息，再执行默认结束策略；插件有机会完成结算、暂缓或自行请求返厅。
+        messages.drain()
+        autoReturn.observe(session, snapshot, commands.isAutomaticReturnDeferred(snapshot))
+        val report = session.report()
+        val phase = report.phase
+        // 插件或零延迟返厅可能已推进代次，不能把旧名册和新阶段拼成一份缓存。
+        val publishedSnapshot = if (report.sessionId != snapshot.sessionId || report.generation != snapshot.generation) {
+            session.snapshot()
+        } else snapshot
+        val context = RoomContext(report.sessionId.value, report.generation.value)
         units.observe(session, context, phase)
         // 复用本轮已采样的快照，避免为应用层再采样一次玩家列表。
-        cachedSnapshot = snapshot.toRoomSnapshot(
+        cachedSnapshot = publishedSnapshot.toRoomSnapshot(
             context,
             phase,
             units.snapshotFor(context),
@@ -231,7 +242,6 @@ class HostedGameRoom(
             }
         }
         if (phase != lastPhase) { println("服务器阶段：${phase.toChinese()}"); lastPhase = phase }
-        messages.drain()
     }
 }
 
@@ -368,7 +378,7 @@ private fun printMatchEvent(event: tserver.runtime.MatchEvent) {
             }
             val detail = if (result.draw) "无存活队伍，记录平局"
                 else "胜方：${names(result.winners)}；败方：${names(result.losers)}"
-            println("[对局结果] $prefix 来源=$source；$detail；结果已记录，等待后续操作。")
+            println("[对局结果] $prefix 来源=$source；$detail；结果已记录，交由房间结束策略处理。")
         }
     }
 }

@@ -156,6 +156,7 @@ private fun runServer(): Int {
                 catalog?.forLifecycle(tserver.runtime.plugin.PluginLifecycle.ROOM)?.any { it.id == id } == true
             }.toSet(),
             nativeServices = nativeServices,
+            autoReturnPolicy = configuration.autoReturnPolicy,
         )
     }
     var publishedSyncScope: String? = null

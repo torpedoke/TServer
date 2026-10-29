@@ -70,6 +70,8 @@ class GameSession(
         }
     }
 
+    fun hasOfficialVictoryAnnouncement(): Boolean = outcomes.hasOfficialVictoryAnnouncement(report())
+
     fun lifecycleStatus(): SessionEndOperation? = lifecycle.status()
 
     /** 由宿主会话循环调用；不会自行推断胜负或触发结束策略。 */

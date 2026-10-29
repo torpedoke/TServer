@@ -56,6 +56,12 @@ class SessionMatchOutcomes(private val policy: MatchOutcomePolicy = MatchOutcome
     @Synchronized
     fun result(): MatchResult? = result
 
+    /** 推断结果已占用一次性结果记录后，仍单独保留随后实际采样到的官方胜利事实。 */
+    @Synchronized
+    fun hasOfficialVictoryAnnouncement(report: EngineReport): Boolean =
+        scope == (report.sessionId to report.generation) &&
+            published.values.any { PlayerMatchEventKind.VICTORY_ANNOUNCED in it }
+
     @Synchronized
     fun observe(report: EngineReport, snapshot: MatchSnapshot): List<MatchEvent> {
         // 不让旧代次或其他会话的快照清掉当前结果。

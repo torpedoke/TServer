@@ -12,6 +12,36 @@ import tserver.runtime.RoomHostPolicyMode
 
 class ServerConfigurationTest {
     @Test
+    fun `automatic return defaults distinguish vanilla and mod matches`(@TempDir root: Path) {
+        val vanilla = ServerConfiguration.load(root).autoReturnPolicy
+        assertEquals(tserver.runtime.application.ResultReturnPolicy.STANDARD_ELIMINATION, vanilla.resultPolicy)
+        assertEquals(10, vanilla.delaySeconds)
+        assertEquals(java.time.Duration.ofSeconds(30), vanilla.emptyGrace)
+        write(root, "mods.enabled=demo\n")
+        assertEquals(tserver.runtime.application.ResultReturnPolicy.OFFICIAL_ONLY,
+            ServerConfiguration.load(root).autoReturnPolicy.resultPolicy)
+        write(root, "mods.enabled=demo\nroom.return.result_policy=standard_elimination\nroom.return.delay_seconds=15\nroom.return.empty_grace_seconds=60\n")
+        val explicit = ServerConfiguration.load(root).autoReturnPolicy
+        assertEquals(tserver.runtime.application.ResultReturnPolicy.STANDARD_ELIMINATION, explicit.resultPolicy)
+        assertEquals(15, explicit.delaySeconds)
+        assertEquals(java.time.Duration.ofSeconds(60), explicit.emptyGrace)
+        write(root, "room.return.result_policy=disabled\nroom.return.empty_grace_seconds=0\n")
+        assertEquals(tserver.runtime.application.ResultReturnPolicy.DISABLED,
+            ServerConfiguration.load(root).autoReturnPolicy.resultPolicy)
+        assertTrue(ServerConfiguration.load(root).autoReturnPolicy.emptyGrace.isZero)
+    }
+
+    @Test
+    fun `invalid automatic return settings fail before loading engine`(@TempDir root: Path) {
+        for (value in listOf("room.return.result_policy=typo", "room.return.delay_seconds=-1",
+            "room.return.delay_seconds=3601", "room.return.delay_seconds=1.5",
+            "room.return.empty_grace_seconds=-1", "room.return.empty_grace_seconds=86401")) {
+            write(root, value)
+            assertThrows(IllegalArgumentException::class.java) { ServerConfiguration.load(root) }
+        }
+    }
+
+    @Test
     fun `plugin actions are server reserved by default with explicit legacy opt out`(@TempDir root: Path) {
         write(root, "mods.enabled=demo\ngameplay.unit_actions=pad/cdeploy\n")
         assertEquals(setOf("pad/cdeploy"), ServerConfiguration.load(root).serverOnlyUnitActions)

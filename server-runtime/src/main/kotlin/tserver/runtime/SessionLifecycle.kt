@@ -13,7 +13,7 @@ import java.util.logging.Logger
 enum class SessionEndTarget { RETURN_TO_LOBBY, CLOSE }
 
 /** 调用方的结束动机；不是由适配器确认的胜负结论。 */
-enum class SessionEndReason { ADMINISTRATIVE, OFFICIAL_RESULT, EMPTY_ROOM, TIME_LIMIT }
+enum class SessionEndReason { ADMINISTRATIVE, OFFICIAL_RESULT, INFERRED_RESULT, EMPTY_ROOM, TIME_LIMIT }
 
 data class SessionEndRequest(
     val sessionId: SessionId,

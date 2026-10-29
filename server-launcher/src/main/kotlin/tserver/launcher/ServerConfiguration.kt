@@ -5,6 +5,9 @@ import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.util.Properties
 import tserver.runtime.RoomHostPolicyMode
+import tserver.runtime.application.ResultReturnPolicy
+import tserver.runtime.application.RoomAutoReturnPolicy
+import java.time.Duration
 
 internal data class ServerConfiguration(
     val allowControllerReturn: Boolean = true,
@@ -28,6 +31,9 @@ internal data class ServerConfiguration(
     val serverOnlyUnitActions: Set<String> = allowedUnitActions,
     /** 允许宿主生成的 Mod 单位类型；只有显式登记的类型才能由服务器生成。 */
     val allowedSpawnTypes: Set<String> = emptySet(),
+    val autoReturnPolicy: RoomAutoReturnPolicy = RoomAutoReturnPolicy(
+        resultPolicy = if (enabledMods.isEmpty()) ResultReturnPolicy.STANDARD_ELIMINATION else ResultReturnPolicy.OFFICIAL_ONLY,
+    ),
 ) {
     companion object {
         /** 官方 PC 1.15 的默认端口；旧配置缺少 server.port 时沿用它。 */
@@ -43,6 +49,9 @@ internal data class ServerConfiguration(
                     "maps.official_enabled=true\nmods.enabled=\ngameplay.unit_actions=\ndebug.allow_room_controller=false\n" +
                     "# 房主规则：none / first_player；specified_uid 尚未实现（TODO）\n" +
                     "room.host_policy=first_player\n" +
+                    "# 自动返厅：auto=无 Mod 时标准淘汰，有 Mod 时仅官方结果；也可 official/standard_elimination/disabled\n" +
+                    "room.return.result_policy=auto\nroom.return.delay_seconds=10\n" +
+                    "# 连续无在线真人（含观战者）的宽限，0 关闭空房返厅\nroom.return.empty_grace_seconds=30\n" +
                     "# TXJS relaymod 兼容服务；HTTP 默认游戏端口+2（+1 保留给管理面）\n" +
                     "mods.sync.enabled=true\nmods.sync.bind=0.0.0.0\n" +
                     "# mods.sync.advertise_host=192.168.1.2\n" +
@@ -104,8 +113,24 @@ internal data class ServerConfiguration(
             }
             val gamePort = listenPort(properties)
             val sync = tserver.launcher.modsync.ModSyncConfiguration.load(properties, gamePort)
+            val resultPolicy = when (val value = properties.getProperty("room.return.result_policy", "auto").trim()) {
+                "auto" -> if (mods.isEmpty()) ResultReturnPolicy.STANDARD_ELIMINATION else ResultReturnPolicy.OFFICIAL_ONLY
+                "official" -> ResultReturnPolicy.OFFICIAL_ONLY
+                "standard_elimination" -> ResultReturnPolicy.STANDARD_ELIMINATION
+                "disabled" -> ResultReturnPolicy.DISABLED
+                else -> throw IllegalArgumentException("room.return.result_policy 无效：$value")
+            }
+            fun seconds(key: String, default: Int, maximum: Int): Int {
+                val value = properties.getProperty(key, default.toString()).trim().toIntOrNull()
+                require(value != null && value in 0..maximum) { "$key 必须是 0..$maximum 的整数" }
+                return value
+            }
+            val autoReturn = RoomAutoReturnPolicy(resultPolicy,
+                seconds("room.return.delay_seconds", 10, 3600),
+                Duration.ofSeconds(seconds("room.return.empty_grace_seconds", 30, 86400).toLong()))
             return ServerConfiguration(allow, disabled, gamePort, autoOpen, officialMaps, mods, hostPolicy, actions, debug,
-                modSync = sync, requiredPlugins = required, serverOnlyUnitActions = serverOnly, allowedSpawnTypes = spawnTypes)
+                modSync = sync, requiredPlugins = required, serverOnlyUnitActions = serverOnly, allowedSpawnTypes = spawnTypes,
+                autoReturnPolicy = autoReturn)
         }
 
         /** 缺值沿用 5123；显式值必须是 1..65535 的十进制整数。 */

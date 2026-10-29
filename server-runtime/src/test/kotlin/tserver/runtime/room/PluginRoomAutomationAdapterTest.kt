@@ -11,6 +11,56 @@ import tserver.runtime.GameSession
 import java.util.concurrent.atomic.AtomicReference
 
 class PluginRoomAutomationAdapterTest {
+    @Test
+    fun `return deferral is scoped to live callback and clears on next successful callback or revocation`() {
+        val game = game().apply { phase = EnginePhase.IN_MATCH }
+        var active = true
+        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports())) { active }
+        var defer = true
+        var retained: AutomationSnapshot? = null
+        val registration = adapter.subscribe { snapshot ->
+            retained = snapshot
+            assertFalse(adapter.deferAutomaticReturn(snapshot.copy()))
+            val foreignThread = AtomicReference<Boolean>()
+            Thread { foreignThread.set(adapter.deferAutomaticReturn(snapshot)) }.apply { start(); join() }
+            assertFalse(foreignThread.get())
+            if (defer) assertTrue(adapter.deferAutomaticReturn(snapshot))
+        }
+        adapter.observe(game.snapshot())
+        assertTrue(adapter.isAutomaticReturnDeferred(game.snapshot()))
+        assertFalse(adapter.deferAutomaticReturn(retained!!))
+        defer = false
+        adapter.observe(game.snapshot())
+        assertFalse(adapter.isAutomaticReturnDeferred(game.snapshot()))
+        defer = true
+        adapter.observe(game.snapshot())
+        game.generation = tserver.game.MatchGeneration(2)
+        assertFalse(adapter.isAutomaticReturnDeferred(game.snapshot()))
+        adapter.observe(game.snapshot())
+        active = false
+        assertFalse(adapter.isAutomaticReturnDeferred(game.snapshot()))
+        active = true
+        registration.close()
+        assertFalse(adapter.isAutomaticReturnDeferred(game.snapshot()))
+    }
+
+    @Test
+    fun `failed observation retains settlement deferral instead of silently returning`() {
+        val game = game().apply { phase = EnginePhase.IN_MATCH }
+        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports())) { true }
+        var fail = false
+        adapter.subscribe {
+            if (fail) error("settlement unavailable")
+            assertTrue(adapter.deferAutomaticReturn(it))
+        }
+        adapter.observe(game.snapshot())
+        fail = true
+        adapter.observe(game.snapshot())
+        assertTrue(adapter.isAutomaticReturnDeferred(game.snapshot()))
+        adapter.close()
+        assertFalse(adapter.isAutomaticReturnDeferred(game.snapshot()))
+    }
+
     private fun game() = FakeGame().apply {
         phase = EnginePhase.LOBBY
         players = listOf(PlayerView(PlayerId("one"), generation, 0, true, true, 1, ai = false, spectator = false))
