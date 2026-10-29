@@ -22,12 +22,22 @@ internal object AdminJson {
         "host" to host(snapshot.context),
         "state" to WebJson.String(snapshot.state.name),
         "room" to (snapshot.room?.let { room(it) } ?: WebJson.Null),
+        "localServer" to (snapshot.localServer?.let { server(it) } ?: WebJson.Null),
         "roomSpecs" to WebJson.Array(snapshot.roomSpecs.map(WebJson::String)),
         "rooms" to WebJson.Array(snapshot.rooms.map { d -> obj(
             "specId" to WebJson.String(d.spec.id.value), "instance" to WebJson.String(d.ref.instance.value),
             "cluster" to WebJson.String(d.ref.server.cluster.value), "server" to WebJson.String(d.ref.server.server.value),
             "role" to WebJson.String(d.spec.role.name), "state" to WebJson.String(d.lifecycle.name),
             "phase" to (d.gamePhase?.name?.let(WebJson::String) ?: WebJson.Null),
+            "admission" to WebJson.String(d.admission.name),
+            "protocol" to WebJson.String(d.spec.compatibility.protocol),
+            "content" to WebJson.String(d.spec.compatibility.content),
+            "mode" to ((d.spec as? tserver.room.EntryRoomSpec)?.mode?.name?.let(WebJson::String) ?: WebJson.Null),
+            "pools" to WebJson.Array(d.pools.map { WebJson.String(it.value) }),
+            "endpoint" to (d.endpoint?.let {
+                obj("host" to WebJson.String(it.host), "port" to number(it.port.toLong()),
+                    "query" to (it.query?.let(WebJson::String) ?: WebJson.Null))
+            } ?: WebJson.Null),
             "occupied" to number(d.capacity.occupied.toLong()), "pending" to number(d.capacity.pending.toLong()),
             "capacity" to number(d.capacity.limit.toLong())) }),
         "problem" to (snapshot.problem?.let { problem(it) } ?: WebJson.Null),
@@ -41,6 +51,11 @@ internal object AdminJson {
     fun host(context: HostContext): WebJson.Object = obj(
         "applicationId" to WebJson.String(context.applicationId),
         "revision" to number(context.revision),
+    )
+
+    fun server(ref: tserver.room.ServerRef): WebJson.Object = obj(
+        "cluster" to WebJson.String(ref.cluster.value),
+        "server" to WebJson.String(ref.server.value),
     )
 
     fun roomContext(context: RoomContext): WebJson.Object = obj(

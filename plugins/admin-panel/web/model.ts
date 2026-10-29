@@ -17,9 +17,29 @@ export interface Room {
   players: Player[];
 }
 
+export interface DeploymentRoom {
+  specId: string;
+  instance: string;
+  cluster: string;
+  server: string;
+  role: string;
+  state: string;
+  phase: string | null;
+  admission: string;
+  protocol: string;
+  content: string;
+  mode: string | null;
+  pools: string[];
+  endpoint: { host: string; port: number; query: string | null } | null;
+  occupied: number;
+  pending: number;
+  capacity: number;
+}
+
 export interface Snapshot {
   roomSpecs?: string[];
-  rooms?: { specId: string; instance: string; cluster: string; server: string; role: string; state: string; occupied: number; pending: number; capacity: number }[];
+  rooms?: DeploymentRoom[];
+  localServer: { cluster: string; server: string } | null;
   host: { applicationId: string; revision: number };
   state: string;
   room: Room | null;
@@ -69,6 +89,11 @@ function optionalNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
+function nullableText(value: unknown, label: string): string | null {
+  if (value === null || value === undefined) return null;
+  return text(value, label);
+}
+
 export function parseOperationId(value: unknown): OperationId {
   const id = object(value, "operationId");
   return {
@@ -80,6 +105,14 @@ export function parseOperationId(value: unknown): OperationId {
 export function parseSnapshot(value: unknown): Snapshot {
   const root = object(value, "状态");
   const host = object(root.host, "host");
+  let localServer: Snapshot["localServer"] = null;
+  if (root.localServer !== null && root.localServer !== undefined) {
+    const source = object(root.localServer, "localServer");
+    localServer = {
+      cluster: text(source.cluster, "localServer.cluster"),
+      server: text(source.server, "localServer.server"),
+    };
+  }
   let room: Room | null = null;
   if (root.room !== null && root.room !== undefined) {
     const source = object(root.room, "room");
@@ -116,11 +149,27 @@ export function parseSnapshot(value: unknown): Snapshot {
     },
     state: text(root.state, "state"),
     room,
+    localServer,
     roomSpecs: Array.isArray(root.roomSpecs) ? root.roomSpecs.map(v => text(v, "roomSpecs")) : [],
     rooms: Array.isArray(root.rooms) ? root.rooms.map(value => {
       const r = object(value, "rooms");
+      const endpoint = r.endpoint === null || r.endpoint === undefined
+        ? null
+        : (() => {
+          const source = object(r.endpoint, "rooms.endpoint");
+          return {
+            host: text(source.host, "rooms.endpoint.host"),
+            port: number(source.port, "rooms.endpoint.port"),
+            query: nullableText(source.query, "rooms.endpoint.query"),
+          };
+        })();
       return { specId: text(r.specId, "specId"), instance: text(r.instance, "instance"), cluster: text(r.cluster, "cluster"),
         server: text(r.server, "server"), role: text(r.role, "role"), state: text(r.state, "state"),
+        phase: nullableText(r.phase, "phase"), admission: text(r.admission, "admission"),
+        protocol: text(r.protocol, "protocol"), content: text(r.content, "content"),
+        mode: nullableText(r.mode, "mode"),
+        pools: Array.isArray(r.pools) ? r.pools.map(pool => text(pool, "pools")) : [],
+        endpoint,
         occupied: number(r.occupied, "occupied"), pending: number(r.pending, "pending"), capacity: number(r.capacity, "capacity") };
     }) : [],
     problem,

@@ -179,11 +179,17 @@ internal fun sampleSnapshot(
     room: RoomSnapshot? = sampleRoom(),
     problem: ApplicationProblem? = null,
     state: ApplicationState = ApplicationState.READY,
+    rooms: List<tserver.room.RoomDescriptor> = emptyList(),
+    roomSpecs: List<String> = emptyList(),
+    localServer: tserver.room.ServerRef? = null,
 ): ApplicationSnapshot = ApplicationSnapshot(
     context = HostContext("app-1", 4),
     state = state,
     room = room,
     problem = problem,
+    rooms = rooms,
+    roomSpecs = roomSpecs,
+    localServer = localServer,
 )
 
 internal fun sampleRoom(): RoomSnapshot = RoomSnapshot(

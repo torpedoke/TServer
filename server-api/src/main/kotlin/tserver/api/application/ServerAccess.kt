@@ -37,6 +37,8 @@ data class ApplicationSnapshot(
     val plugins: List<PluginHealth> = emptyList(),
     val rooms: List<tserver.room.RoomDescriptor> = emptyList(),
     val roomSpecs: List<String> = emptyList(),
+    /** 部署宿主的本地身份；用于只读集群目录区分本机与远端房间。 */
+    val localServer: tserver.room.ServerRef? = null,
 ) {
     constructor(context: HostContext, state: ApplicationState, room: RoomSnapshot?, problem: ApplicationProblem?) :
         this(context, state, room, problem, emptyList())

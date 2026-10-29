@@ -280,7 +280,7 @@ function parseDelay(): number | null {
   return value;
 }
 
-function actionBody(kind: "open" | "close" | "restart" | "return"): Record<string, unknown> | null {
+function actionBody(kind: "open" | "drain" | "close" | "restart" | "return"): Record<string, unknown> | null {
   const snapshot = state.status;
   if (!snapshot) {
     view.setBanner("请先读取状态。", "warning");
@@ -305,19 +305,25 @@ function actionBody(kind: "open" | "close" | "restart" | "return"): Record<strin
   return body;
 }
 
-async function runAction(kind: "open" | "close" | "restart" | "return", deployment?: Record<string, unknown>): Promise<void> {
+async function runAction(
+  kind: "open" | "drain" | "close" | "restart" | "return",
+  deployment?: Record<string, unknown>,
+  occupied = 0,
+): Promise<void> {
   if (state.actionPending || !state.connected) return;
   const epoch = state.epoch;
   state.actionPending = true;
   updateButtons();
   try {
-    if (kind !== "open" && !deployment) {
+    if (kind !== "open") {
       const snapshot = state.status;
-      if (!snapshot?.room || !state.connected) return;
+      if (!snapshot || !state.connected) return;
+      if (!deployment && !snapshot.room) return;
       const delay = kind === "return" ? parseDelay() : 0;
       if (delay === null) return;
       const revision = snapshot.host.revision;
-      const confirmed = await view.confirmAction(kind, snapshot.room.players.length, delay);
+      const players = deployment ? occupied : snapshot.room?.players.length ?? 0;
+      const confirmed = await view.confirmAction(kind, players, delay);
       if (!confirmed || epoch !== state.epoch) return;
       if (state.status?.host.revision !== revision) {
         view.setBanner("房间状态已变化，请确认最新状态后重试。", "warning");
@@ -327,7 +333,12 @@ async function runAction(kind: "open" | "close" | "restart" | "return", deployme
     const body = actionBody(kind);
     if (!body) return;
     const delaySeconds = kind === "return" && typeof body.delaySeconds === "number" ? body.delaySeconds : 0;
-    const result = await submitRoomAction(kind, state.token, { ...body, ...deployment }, newIdempotencyKey());
+    const result = await submitRoomAction(
+      kind === "drain" ? "close" : kind,
+      state.token,
+      { ...body, ...deployment },
+      newIdempotencyKey(),
+    );
     if (epoch !== state.epoch) return;
     view.renderAccepted(result.status, result.body);
     await refreshStatus(epoch);
@@ -408,10 +419,12 @@ document.getElementById("login-form")?.addEventListener("submit", (event) => {
 view.forget.addEventListener("click", forgetToken);
 view.refresh.addEventListener("click", () => void refreshStatus(state.epoch, "manual"));
 view.open.addEventListener("click", () => void runAction("open"));
-view.onDeploymentAction = (kind, target, drain) => { void runAction(kind, { target, drain }); };
+view.onDeploymentAction = (kind, target, drain, occupied) => { void runAction(kind, { target, drain }, occupied); };
+view.repaintIcons = paintIcons;
 view.close.addEventListener("click", () => void runAction("close"));
 view.restart.addEventListener("click", () => void runAction("restart"));
 view.returnToLobby.addEventListener("click", () => void runAction("return"));
+document.getElementById("deployment-open")?.addEventListener("click", () => void runAction("open"));
 
 const tokenVisibility = document.getElementById("token-visibility");
 tokenVisibility?.addEventListener("click", () => {

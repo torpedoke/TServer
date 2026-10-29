@@ -21,6 +21,22 @@ import tserver.api.web.WebInputException
 import tserver.api.web.WebInputFailure
 import tserver.api.web.WebJson
 import tserver.api.web.WebMethod
+import tserver.room.AdmissionMode
+import tserver.room.ClusterId
+import tserver.room.CompatibilityKey
+import tserver.room.GamePhase
+import tserver.room.GameRoomSpec
+import tserver.room.PoolId
+import tserver.room.RedirectEndpoint
+import tserver.room.RoomCapability
+import tserver.room.RoomCapacity
+import tserver.room.RoomDescriptor
+import tserver.room.RoomInstanceId
+import tserver.room.RoomLifecycle
+import tserver.room.RoomRef
+import tserver.room.RoomSpecId
+import tserver.room.ServerId
+import tserver.room.ServerRef
 import java.math.BigDecimal
 import java.util.concurrent.ExecutionException
 
@@ -81,7 +97,10 @@ class AdminPanelPluginTest {
 
         assertEquals(200, response.status)
         val json = response.jsonObject()
-        assertEquals(setOf("host", "state", "room", "rooms", "roomSpecs", "problem", "plugins"), json.fields.keys.toSet())
+        assertEquals(
+            setOf("host", "state", "room", "localServer", "rooms", "roomSpecs", "problem", "plugins"),
+            json.fields.keys.toSet(),
+        )
         assertEquals("app-1", json.field("host").asObject().field("applicationId").asText())
         assertEquals(4L, json.field("host").asObject().field("revision").asLong())
         assertEquals("READY", json.field("state").asText())
@@ -117,6 +136,52 @@ class AdminPanelPluginTest {
 
         assertEquals(WebJson.Null, json.field("room"))
         assertEquals(WebJson.Null, json.field("problem"))
+    }
+
+    @Test
+    fun `status serializes deployment room resources`() {
+        val descriptor = RoomDescriptor(
+            ref = RoomRef(ServerRef(ClusterId("main"), ServerId("worker-b")), RoomInstanceId("game-instance")),
+            spec = GameRoomSpec(
+                RoomSpecId("games-0"),
+                CompatibilityKey("official115", "vanilla-115"),
+            ),
+            lifecycle = RoomLifecycle.READY,
+            gamePhase = GamePhase.LOBBY,
+            admission = AdmissionMode.OPEN,
+            capacity = RoomCapacity(limit = 10, occupied = 3, pending = 1),
+            endpoint = RedirectEndpoint("127.0.0.1", 5130),
+            capabilities = setOf(RoomCapability.AUTHORITATIVE_GAME, RoomCapability.REDIRECT),
+            pools = setOf(PoolId("standard")),
+        )
+        val server = FakeServer(snapshotValue = sampleSnapshot(
+            room = null,
+            rooms = listOf(descriptor),
+            roomSpecs = listOf("games-0", "games-1"),
+            localServer = ServerRef(ClusterId("main"), ServerId("worker-b")),
+        ))
+        val harness = enable(server)
+
+        val json = harness.web.route(WebMethod.GET, "/status").handler
+            .respond(call(server, WebMethod.GET, "/status")).jsonObject()
+        val room = (json.field("rooms") as WebJson.Array).values.single().asObject()
+
+        assertEquals("games-0", room.field("specId").asText())
+        assertEquals("worker-b", json.field("localServer").asObject().field("server").asText())
+        assertEquals("game-instance", room.field("instance").asText())
+        assertEquals("READY", room.field("state").asText())
+        assertEquals("LOBBY", room.field("phase").asText())
+        assertEquals("OPEN", room.field("admission").asText())
+        assertEquals("vanilla-115", room.field("content").asText())
+        assertEquals(3L, room.field("occupied").asLong())
+        assertEquals(1L, room.field("pending").asLong())
+        assertEquals(10L, room.field("capacity").asLong())
+        assertEquals(5130L, room.field("endpoint").asObject().field("port").asLong())
+        assertEquals("standard", (room.field("pools") as WebJson.Array).values.single().asText())
+        assertEquals(
+            listOf("games-0", "games-1"),
+            (json.field("roomSpecs") as WebJson.Array).values.map(WebJson::asText),
+        )
     }
 
     @Test

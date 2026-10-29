@@ -247,7 +247,7 @@ function createHarness(options) {
   };
 
   const windowObject = {
-    location: { pathname: '/plugins/tserver-admin/ui/index.html' },
+    location: { pathname: '/admin/index.html' },
     crypto: {
       randomUUID() {
         uuidCounter += 1;

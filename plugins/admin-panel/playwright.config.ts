@@ -13,7 +13,7 @@ export default defineConfig({
   },
   webServer: {
     command: "node tools/preview-server.js",
-    url: "http://127.0.0.1:4173/plugins/tserver-admin/ui/index.html",
+    url: "http://127.0.0.1:4173/admin/index.html",
     reuseExistingServer: !process.env.CI,
   },
 });
