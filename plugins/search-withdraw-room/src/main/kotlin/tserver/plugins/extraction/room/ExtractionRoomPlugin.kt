@@ -605,6 +605,7 @@ class ExtractionRoomPlugin : Plugin {
             ?: return rejected("当前连接没有已绑定账号。")
         store.unlink(account.username)
         player.authenticated = false
+        player.username = null
         authenticated.remove(account.username)
         return success("已解除账号 ${account.username} 的绑定。")
     }
@@ -907,11 +908,15 @@ class ExtractionRoomPlugin : Plugin {
                     )
                     trigger = awaitDeployHelper(slot, config, DEPLOY_SPAWN_LOOKUP_ATTEMPTS)
                 }
+                UnitSpawnSubmission.Unknown -> trigger = null
             }
             if (trigger == null) {
-                // 入队成功不代表失败：单位可能在查询超时后才落地，不能退款并再次投入。
+                // 请求结果未知或已入队但尚未观察：单位可能稍后落地，不能退款并再次投入。
                 rounds[account.username] = RoundDeployment(account.username, coins, "部署单位生成结果未知")
-                logger?.warning("搜打撤：生成部署单位已入队但未观察到，matchKey=$matchKey，账号=${account.username}，slot=$slot；需人工核对。")
+                logger?.warning(
+                    "搜打撤：生成部署单位结果未知或已入队但未观察到，matchKey=$matchKey，" +
+                        "账号=${account.username}，slot=$slot；需人工核对。",
+                )
                 direct(target, scope,
                     "搜打撤：部署单位生成结果未知，金币暂不退回，请联系管理员核对。",
                     MessageColor.YELLOW)
@@ -1660,14 +1665,16 @@ class ExtractionRoomPlugin : Plugin {
         roundMembers.values.firstOrNull { it.participantId == participant.participantId }
 
     /**
-     * 开局名单到账号的解析顺序：先按客户端指纹（主路径），再退回一次性绑定码建立的关系。
-     * 绑定码路径留在换机（指纹变化）时使用。
+     * 开局名单到账号的解析顺序：先按当前连接的一次性绑定码关系，再按客户端指纹，
+     * 最后为尚未收到 PlayerJoined 的名册成员补建账号。绑定关系只匹配同 session 和 playerId，
+     * 不会把旧连接的账号带给后来者。
      */
     private fun resolveMemberAccount(
         store: AccountStore,
         scope: MessageScope,
         member: RoomMember,
     ): AccountView? {
+        store.accountForPlayer(scope.sessionId, member.target.playerId)?.let { return it }
         member.clientFingerprint?.let { uuid ->
             store.accountByUuid(uuid)?.let { return it }
             // 人满自动开可能在最后一个人进服的瞬间就开局，PlayerJoined 未必先到；
@@ -1677,13 +1684,8 @@ class ExtractionRoomPlugin : Plugin {
                 return account
             }
         }
-        val bound = store.boundAccounts(scope.sessionId).firstOrNull {
-            it.boundPlayer?.playerId == member.target.playerId
-        }
-        if (bound == null) {
-            logger?.warning("搜打撤跳过没有账号的开局成员：${member.name} slot=${member.slot}")
-        }
-        return bound
+        logger?.warning("搜打撤跳过没有账号的开局成员：${member.name} slot=${member.slot}")
+        return null
     }
 
     private fun livePlayer(call: CommandCall): LivePlayer? {

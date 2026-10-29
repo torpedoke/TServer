@@ -97,6 +97,8 @@ data class UnitSpawnRequest(
 sealed interface UnitSpawnSubmission {
     /** 已进入官方锁步队列；不保证本 tick 就出现在单位表里，需要重新采样确认。 */
     data class Queued(val context: GameplayContext, val targetTick: Long) : UnitSpawnSubmission
+    /** 可能已进入官方队列；不得按拒绝退款或自动重发，需重新采样/人工核对。 */
+    data class Unknown(val context: GameplayContext) : UnitSpawnSubmission
     data class Rejected(val reason: UnitGameplayFailure) : UnitSpawnSubmission
 }
 

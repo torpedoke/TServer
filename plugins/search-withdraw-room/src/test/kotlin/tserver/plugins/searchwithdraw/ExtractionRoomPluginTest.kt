@@ -333,6 +333,46 @@ class ExtractionRoomPluginTest {
     }
 
     @Test
+    fun `unknown helper spawn keeps the charge and does not submit or resend`() {
+        val data = data()
+        writeConfig(data, startingCoins = 3)
+        val config = ExtractionConfig.load(data, Logger.getLogger("test"))
+        val store = AccountStore(data, config)
+        requireNotNull(store.ensurePlayer("uuid-tester", "Tester"))
+        store.setSpend("tester", 3)
+        val fixture = Fixture(data)
+        fixture.fakeGameplay.helperMissing = true
+        fixture.fakeGameplay.spawnSubmission = UnitSpawnSubmission.Unknown
+        val plugin = ExtractionRoomPlugin()
+        plugin.onEnable(fixture.context)
+        try {
+            fixture.listener.onEvent(RoomEvent.PlayerJoined(
+                fixture.scope, member("player-1", "Tester", "uuid-tester"),
+            ))
+            val match = RoomEvent.MatchStarted(
+                fixture.scope, 1, listOf(member("player-1", "Tester", "uuid-tester")),
+            )
+            fixture.listener.onEvent(match)
+
+            assertEquals(0L, store.account("tester")?.coins, "结果未知时不能退款")
+            assertEquals(1, fixture.fakeGameplay.spawnCalls)
+            assertTrue(fixture.fakeGameplay.submitted.isEmpty(), "结果未知时不能提交部署 action")
+            assertTrue(fixture.fakeMessages.playerTexts.any {
+                "生成结果未知" in it && "金币暂不退回" in it
+            })
+            val info = fixture.command("info").execute(
+                call(emptyMap(), actor(fixture.scope, "uuid-tester")),
+            )
+            assertTrue(info.text.contains("本局投入 3 金币（部署单位生成结果未知）"), info.text)
+
+            fixture.listener.onEvent(match)
+            assertEquals(1, fixture.fakeGameplay.spawnCalls, "结果未知时不能自动重发")
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
     fun `bind spend deploy and mine settlement update the shared account`() {
         val data = data()
         val config = ExtractionConfig.load(data, Logger.getLogger("test"))
@@ -382,6 +422,144 @@ class ExtractionRoomPluginTest {
             ))
             assertEquals(1, fixture.fakeGameplay.submitted.size)
             assertEquals(2L, store.account("tester")?.coins)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `new fingerprint binding uses the old account through reward and duplicate finish`() {
+        val data = data()
+        writeConfig(data, startingCoins = 3)
+        val config = ExtractionConfig.load(data, Logger.getLogger("test"))
+        val store = AccountStore(data, config)
+        val veteran = requireNotNull(store.ensurePlayer("uuid-veteran", "Veteran"))
+        store.setSpend(veteran.username, 3)
+        val code = requireNotNull(store.issueBindingCode(veteran.username))
+
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        plugin.onEnable(fixture.context)
+        try {
+            fixture.listener.onEvent(RoomEvent.PlayerJoined(
+                fixture.scope,
+                member("player-1", "Veteran", "uuid-new"),
+            ))
+            val fingerprintAccount = requireNotNull(store.accountByUuid("uuid-new"))
+            assertTrue(fingerprintAccount.username != veteran.username)
+
+            val bind = fixture.command("bind").execute(
+                call(mapOf("绑定码" to code), actor(fixture.scope, "uuid-new")),
+            )
+            assertEquals(ReplyStatus.ACCEPTED, bind.status, bind.text)
+            val spend = fixture.command("spend").execute(
+                call(mapOf("金币" to "3"), actor(fixture.scope, "uuid-new")),
+            )
+            assertEquals(ReplyStatus.SUCCESS, spend.status, spend.text)
+
+            val match = RoomEvent.MatchStarted(
+                fixture.scope,
+                1,
+                listOf(member("player-1", "Veteran", "uuid-new")),
+            )
+            fixture.listener.onEvent(match)
+            assertEquals(0L, store.account(veteran.username)?.coins, "应从旧账号扣款")
+            assertEquals(3L, store.account(fingerprintAccount.username)?.coins, "新指纹账号不应被扣款")
+            assertEquals(listOf("csw3"), fixture.fakeGameplay.submitted.map { it.second })
+
+            fixture.listener.onEvent(RoomEvent.MatchFinished(
+                fixture.scope,
+                number = 1,
+                source = RoomResultSource.INFERRED_STANDARD_ELIMINATION,
+                winners = listOf(ResultParticipant("participant-1", "Veteran", 1, 1)),
+                losers = emptyList(),
+            ))
+            assertEquals(2L, store.account(veteran.username)?.coins, "终局奖励应进入旧账号")
+            assertEquals(0L, store.account(veteran.username)?.pending)
+            assertEquals(1, store.account(veteran.username)?.winsInRank)
+            assertEquals(3L, store.account(fingerprintAccount.username)?.coins, "新指纹账号不应获得奖励")
+
+            fixture.listener.onEvent(RoomEvent.MatchFinished(
+                fixture.scope,
+                number = 1,
+                source = RoomResultSource.INFERRED_STANDARD_ELIMINATION,
+                winners = listOf(ResultParticipant("participant-1", "Veteran", 1, 1)),
+                losers = emptyList(),
+            ))
+            assertEquals(1, fixture.fakeGameplay.submitted.size)
+            assertEquals(2L, store.account(veteran.username)?.coins, "重复终局不能二次发奖")
+            assertEquals(1, store.account(veteran.username)?.winsInRank)
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `unlink releases the old account before later commands`() {
+        val data = data()
+        val config = ExtractionConfig.load(data, Logger.getLogger("test"))
+        val store = AccountStore(data, config)
+        val veteran = requireNotNull(store.ensurePlayer("uuid-veteran", "Veteran"))
+        store.setSpend(veteran.username, 3)
+        val code = requireNotNull(store.issueBindingCode(veteran.username))
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        plugin.onEnable(fixture.context)
+        try {
+            fixture.listener.onEvent(RoomEvent.PlayerJoined(
+                fixture.scope,
+                member("player-1", "Veteran", "uuid-new"),
+            ))
+            val fingerprintAccount = requireNotNull(store.accountByUuid("uuid-new"))
+            assertEquals(ReplyStatus.ACCEPTED, fixture.command("bind").execute(
+                call(mapOf("绑定码" to code), actor(fixture.scope, "uuid-new")),
+            ).status)
+            assertEquals(ReplyStatus.SUCCESS, fixture.command("unlink").execute(
+                call(emptyMap(), actor(fixture.scope, "uuid-new")),
+            ).status)
+
+            val spend = fixture.command("spend").execute(
+                call(mapOf("金币" to "2"), actor(fixture.scope, "uuid-new")),
+            )
+            assertEquals(ReplyStatus.SUCCESS, spend.status, spend.text)
+            assertEquals(3, store.account(veteran.username)?.matchSpend, "解绑后不能再修改旧账号")
+            assertEquals(2, store.account(fingerprintAccount.username)?.matchSpend, "应回到当前指纹账号")
+        } finally {
+            plugin.onDisable()
+        }
+    }
+
+    @Test
+    fun `disconnected player binding stays scoped to its original player id`() {
+        val data = data()
+        writeConfig(data, startingCoins = 3)
+        val config = ExtractionConfig.load(data, Logger.getLogger("test"))
+        val store = AccountStore(data, config)
+        val veteran = requireNotNull(store.ensurePlayer("uuid-veteran", "Veteran"))
+        val code = requireNotNull(store.issueBindingCode(veteran.username))
+        val fixture = Fixture(data)
+        val plugin = ExtractionRoomPlugin()
+        plugin.onEnable(fixture.context)
+        try {
+            val joined = RoomEvent.PlayerJoined(
+                fixture.scope,
+                member("player-1", "Veteran", "uuid-veteran"),
+            )
+            fixture.listener.onEvent(joined)
+            assertTrue(fixture.command("bind").execute(
+                call(mapOf("绑定码" to code), actor(fixture.scope, "uuid-veteran")),
+            ).status == ReplyStatus.ACCEPTED)
+
+            fixture.listener.onEvent(RoomEvent.PlayerLeft(fixture.scope, joined.player))
+            fixture.listener.onEvent(RoomEvent.MatchStarted(
+                fixture.scope,
+                1,
+                listOf(member("player-2", "LaterPlayer", null, participantId = "participant-2")),
+            ))
+
+            assertEquals(3L, store.account(veteran.username)?.coins)
+            assertEquals(0, fixture.fakeGameplay.spawnCalls)
+            assertEquals(0, fixture.fakeGameplay.submitted.size)
         } finally {
             plugin.onDisable()
         }
@@ -1257,6 +1435,7 @@ class ExtractionRoomPluginTest {
         val submitted = mutableListOf<Pair<Long, String>>()
         var helperMissing = false
         var spawnCalls = 0
+        var spawnSubmission: UnitSpawnSubmission? = null
 
         /** 当前地图上的单位；测试可直接改写，用来模拟战损与矿井易主。 */
         var units: List<UnitView> = listOf(
@@ -1294,7 +1473,7 @@ class ExtractionRoomPluginTest {
 
         override fun spawnUnit(ownerSlot: Int, typeKey: String, x: Double, y: Double): UnitSpawnSubmission {
             spawnCalls++
-            return UnitSpawnSubmission.Queued(300)
+            return spawnSubmission ?: UnitSpawnSubmission.Queued(300)
         }
     }
 

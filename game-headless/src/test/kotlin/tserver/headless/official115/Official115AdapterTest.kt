@@ -184,6 +184,25 @@ class Official115AdapterTest {
     }
 
     @Test
+    fun `spawn engine failure after acceptance remains unknown`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        val request = tserver.game.UnitSpawnRequest(1, "helper", 1.0, 2.0)
+        try {
+            assertEquals(tserver.game.UnitSpawnSubmission.Rejected(tserver.game.UnitGameplayFailure.NOT_READY),
+                adapter.spawnUnit(request))
+            assertEquals(0, engine.spawned)
+            assertEquals(OperationResult.Accepted, adapter.startMatch())
+            val context = (adapter.readUnits() as tserver.game.UnitQueryResult.Available).snapshot.context
+            engine.failSpawn = true
+            assertEquals(tserver.game.UnitSpawnSubmission.Unknown(context), adapter.spawnUnit(request))
+            assertEquals(1, engine.spawned)
+        } finally {
+            adapter.destroy()
+        }
+    }
+
+    @Test
     fun `resync advances epoch rejects stale submissions and retains participant state`(@TempDir dir: Path) {
         val engine = KickEngine()
         val adapter = kickAdapter(dir, engine)
@@ -684,6 +703,15 @@ class Official115AdapterTest {
     }
 
     private class KickEngine : Official115Engine {
+        var failSpawn = false
+        var spawned = 0
+        override fun spawnUnit(request: tserver.game.UnitSpawnRequest, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitSpawnSubmission {
+            if (!inMatch) return tserver.game.UnitSpawnSubmission.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
+            val current = context(resyncs)
+            spawned++
+            if (failSpawn) throw java.io.IOException("spawn receipt lost")
+            return tserver.game.UnitSpawnSubmission.Queued(current, 42)
+        }
         var failUnitSubmit = false
         var interruptUnitSubmit = false
         var wrappedUnitFailure: Exception? = null

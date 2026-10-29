@@ -192,7 +192,7 @@ class GameSession(
         return try {
             ports.gameplay.spawnUnit(request)
         } catch (_: Exception) {
-            tserver.game.UnitSpawnSubmission.Rejected(tserver.game.UnitGameplayFailure.ENGINE_FAILURE)
+            tserver.game.UnitSpawnSubmission.Unknown(gameplayContext(report))
         }
     }
 

@@ -34,7 +34,7 @@ class PluginIoRuntime(
     private var nextScheduleId = 0L
     private var preferScheduled = false
     private var reservedBytes = 0L
-    private var closed = false
+    @Volatile private var closed = false
     @Volatile private var fatalFailure: Throwable? = null
     private var draining = false
     private var lastOwner = 0L
@@ -52,10 +52,20 @@ class PluginIoRuntime(
 
     fun owner(application: Boolean, active: () -> Boolean, scope: () -> IoScope = { IoScope() }): Owner {
         check(Thread.currentThread() === hostThread)
-        return synchronized(lock) {
+        val id = synchronized(lock) {
             check(!closed)
-            Owner(++nextOwner, application, active, scope).also { owners += it }
+            ++nextOwner
         }
+        val owner = Owner(id, application, active, scope)
+        val registered = synchronized(lock) {
+            if (!closed) owners += owner
+            !closed
+        }
+        if (!registered) {
+            owner.close()
+            check(false) { "Plugin IO runtime is closed" }
+        }
+        return owner
     }
 
     inner class Owner internal constructor(
@@ -74,14 +84,15 @@ class PluginIoRuntime(
             private fun capture(kind: Int): CallbackTargetResult {
                 if (Thread.currentThread() !== hostThread) return CallbackTargetResult.Rejected(CallbackTargetFailure.WRONG_THREAD)
                 refreshScope()
+                if (!activeSafely()) return CallbackTargetResult.Rejected(CallbackTargetFailure.OWNER_CLOSED)
                 return synchronized(lock) {
-                    if (!live()) return@synchronized CallbackTargetResult.Rejected(CallbackTargetFailure.OWNER_CLOSED)
+                    if (closed || revoked) return@synchronized CallbackTargetResult.Rejected(CallbackTargetFailure.OWNER_CLOSED)
                     if (kind == 0 && !application) return@synchronized CallbackTargetResult.Rejected(CallbackTargetFailure.UNAVAILABLE)
                     if (kind > 0 && current.room == null) return@synchronized CallbackTargetResult.Rejected(CallbackTargetFailure.NO_ROOM)
                     if (kind == 2 && current.generation == null) return@synchronized CallbackTargetResult.Rejected(CallbackTargetFailure.NO_MATCH)
                     // 目标可以复用，每种作用域最多一份；过期目标清掉，避免长期开服堆积 token。
-                    targetsByIdentity.entries.removeIf { !it.value.valid() }
-                    val old = targetsByIdentity.entries.firstOrNull { it.value.kind == kind && it.value.valid() }
+                    targetsByIdentity.entries.removeIf { !it.value.isCurrent() }
+                    val old = targetsByIdentity.entries.firstOrNull { it.value.kind == kind && it.value.isCurrent() }
                     if (old != null) return@synchronized CallbackTargetResult.Captured(old.key)
                     val target = issueTarget()
                     targetsByIdentity[target] = Target(kind, current, this@Owner)
@@ -107,10 +118,11 @@ class PluginIoRuntime(
                     return ScheduleSubmission.Rejected(ScheduleFailure.INVALID_ARGUMENT)
                 }
                 refreshScope()
+                if (!activeSafely()) return ScheduleSubmission.Rejected(ScheduleFailure.OWNER_CLOSED)
                 return synchronized(lock) {
-                    if (!live()) return@synchronized ScheduleSubmission.Rejected(ScheduleFailure.OWNER_CLOSED)
+                    if (closed || revoked) return@synchronized ScheduleSubmission.Rejected(ScheduleFailure.OWNER_CLOSED)
                     val bound = targetsByIdentity[target]
-                    if (bound == null || !bound.valid()) return@synchronized ScheduleSubmission.Rejected(ScheduleFailure.STALE_TARGET)
+                    if (bound == null || !bound.isCurrent()) return@synchronized ScheduleSubmission.Rejected(ScheduleFailure.STALE_TARGET)
                     if (scheduled.size >= maxTasks || scheduled.values.count { it.owner === this@Owner } >= perOwner) {
                         return@synchronized ScheduleSubmission.Rejected(ScheduleFailure.QUEUE_FULL)
                     }
@@ -124,11 +136,21 @@ class PluginIoRuntime(
             }
         }
 
-        internal fun live(): Boolean = !closed && !revoked && try { active() } catch (_: Exception) { false }
+        /** 宿主活性回调只能在 IO 锁外调用；返回前再检查回调内是否触发了租约关闭。 */
+        internal fun activeSafely(): Boolean {
+            if (closed || revoked) return false
+            val activeNow = try { active() } catch (_: Exception) { false }
+            return activeNow && !closed && !revoked
+        }
         internal fun cachedScope(): IoScope = current
         internal fun refreshScope() {
             check(Thread.currentThread() === hostThread)
-            current = try { scopeSource?.invoke() ?: IoScope() } catch (_: Exception) { IoScope() }
+            val source = scopeSource
+            if (closed || revoked || source == null) return
+            val refreshed = try { source() } catch (_: Exception) { IoScope() }
+            synchronized(lock) {
+                if (!closed && !revoked && scopeSource === source) current = refreshed
+            }
         }
         override fun submit(options: IoOptions, sink: CompletionSink<IoResult>, work: IoWork): IoSubmission =
             submitLane(options, sink, null, work)
@@ -138,10 +160,12 @@ class PluginIoRuntime(
             if (options.timeoutMillis !in 1..60000 || options.maxResultBytes !in 1..4*1024*1024 || inputBytes !in 0..4*1024*1024) {
                 return IoSubmission.Rejected(IoFailure.INVALID_ARGUMENT)
             }
+            if (Thread.currentThread() === hostThread) refreshScope()
+            if (!activeSafely()) return IoSubmission.Rejected(IoFailure.OWNER_CLOSED)
             return synchronized(lock) {
-                if (!live()) return@synchronized IoSubmission.Rejected(IoFailure.OWNER_CLOSED)
+                if (closed || revoked) return@synchronized IoSubmission.Rejected(IoFailure.OWNER_CLOSED)
                 val target = targetsByIdentity[sink.target] ?: return@synchronized IoSubmission.Rejected(IoFailure.STALE_TARGET)
-                if (!target.valid()) return@synchronized IoSubmission.Rejected(IoFailure.STALE_TARGET)
+                if (!target.isCurrent()) return@synchronized IoSubmission.Rejected(IoFailure.STALE_TARGET)
                 if (tasks.size >= maxTasks || tasks.values.count { it.owner === this } >= perOwner ||
                     reservedBytes + options.maxResultBytes + inputBytes > maxBytes ||
                     tasks.values.filter { it.owner === this }.sumOf { it.options.maxResultBytes.toLong() + it.inputBytes } +
@@ -192,15 +216,20 @@ class PluginIoRuntime(
         /** Worker 线程可据此拒绝 room/match target；不刷新宿主 scope。 */
         internal fun serviceSinkInfo(sink: CompletionSink<IoResult>): ServiceSinkInfo? {
             val target = synchronized(lock) {
-                if (!live()) return null
+                if (closed || revoked) return null
                 targetsByIdentity[sink.target] ?: return null
             }
+            if (Thread.currentThread() === hostThread) refreshScope()
+            if (!activeSafely()) return null
             val kind = when (target.kind) {
                 0 -> ServiceSinkKind.APPLICATION
                 1 -> ServiceSinkKind.ROOM
                 else -> ServiceSinkKind.MATCH
             }
-            return ServiceSinkInfo(kind, target.valid())
+            return synchronized(lock) {
+                if (closed || revoked || targetsByIdentity[sink.target] !== target || !target.isCurrent()) null
+                else ServiceSinkInfo(kind, true)
+            }
         }
 
         /** 注册一次租约关闭回收；已关闭时返回 false。 */
@@ -228,18 +257,23 @@ class PluginIoRuntime(
         internal fun deliverServiceResult(sink: CompletionSink<IoResult>, result: IoResult): Boolean {
             check(Thread.currentThread() === hostThread) { "IO 结果只能在宿主线程投递" }
             val target = synchronized(lock) {
-                if (!live()) return false
+                if (closed || revoked) return false
                 targetsByIdentity[sink.target] ?: return false
             }
             refreshScope()
-            if (!target.valid()) return false
+            if (!activeSafely()) return false
+            val valid = synchronized(lock) {
+                !closed && !revoked && targetsByIdentity[sink.target] === target && target.isCurrent()
+            }
+            if (!valid) return false
             sink.handler.handle(result)
             return true
         }
     }
 
     private inner class Target(val kind: Int, val expected: IoScope, val owner: Owner) {
-        fun valid(): Boolean = owner.live() && when (kind) {
+        /** 只读运行时缓存；宿主 active/scopeSource 回调必须在锁外另行取样并复核。 */
+        fun isCurrent(): Boolean = !closed && !owner.revoked && when (kind) {
             0 -> true
             1 -> owner.cachedScope().room == expected.room
             else -> owner.cachedScope() == expected
@@ -278,8 +312,14 @@ class PluginIoRuntime(
         try {
             // 上一条回调可能触发返厅或重同步，同一轮内也必须重新检查目标。
             task.owner.refreshScope()
-            if (!task.target.valid()) {
-                synchronized(lock) { finishScheduled(task, ScheduledTaskState.TARGET_EXPIRED) }
+            val active = task.owner.activeSafely()
+            val runnable = synchronized(lock) {
+                active && scheduled[task.id] === task && task.target.isCurrent()
+            }
+            if (!runnable) {
+                synchronized(lock) {
+                    if (scheduled[task.id] === task) finishScheduled(task, ScheduledTaskState.TARGET_EXPIRED)
+                }
                 return
             }
             val now = nanoTime()
@@ -291,11 +331,14 @@ class PluginIoRuntime(
             if (error is VirtualMachineError || error is ThreadDeath) throw error
             logger.log(Level.WARNING, "插件调度回调失败；ticket=${task.id}", error)
         } finally {
+            val shouldCheckActive = synchronized(lock) { scheduled[task.id] === task }
+            val active = shouldCheckActive && task.owner.activeSafely()
             synchronized(lock) {
                 if (scheduled[task.id] === task) {
                     when {
                         failed -> finishScheduled(task, ScheduledTaskState.FAILED)
-                        !task.target.valid() -> finishScheduled(task, ScheduledTaskState.TARGET_EXPIRED)
+                        !active || !task.target.isCurrent() ->
+                            finishScheduled(task, ScheduledTaskState.TARGET_EXPIRED)
                         task.interval == null -> finishScheduled(task, ScheduledTaskState.FINISHED)
                         else -> {
                             val now = nanoTime()
@@ -357,28 +400,57 @@ class PluginIoRuntime(
         }
     }
 
+    private fun takeWorkerTask(database: Boolean): Task? {
+        while (true) {
+            val queuedOwners = synchronized(lock) {
+                if (closed && tasks.values.none {
+                        it.execution == TaskExecution.QUEUED && (it.lane != null) == database
+                    }) return null
+                tasks.values.asSequence()
+                    .filter { it.execution == TaskExecution.QUEUED && (it.lane != null) == database }
+                    .map { it.owner }
+                    .distinctBy { it.id }
+                    .toList()
+            }
+            val sampledOwners = queuedOwners.toHashSet()
+            val activeOwners = queuedOwners.filter { it.activeSafely() }.toHashSet()
+            val selected = synchronized(lock) {
+                expire()
+                tasks.values.filter {
+                    it.execution == TaskExecution.QUEUED && (it.lane != null) == database &&
+                        (!it.target.isCurrent() ||
+                            (it.owner in sampledOwners && it.owner !in activeOwners))
+                }.toList().forEach {
+                    it.execution = TaskExecution.FINISHED; it.work = null; it.sink = null
+                    it.delivery = TaskDelivery.DROPPED; release(it)
+                }
+                val eligible = tasks.values.filter { it.execution == TaskExecution.QUEUED &&
+                    (it.lane != null) == database &&
+                    it.owner in activeOwners &&
+                    (it.lane == null || it.lane !in busyLanes) }
+                (eligible.firstOrNull { it.owner.id > lastOwner } ?: eligible.firstOrNull())?.also {
+                    lastOwner = it.owner.id
+                    it.execution = TaskExecution.RUNNING
+                    it.lane?.let { lane -> busyLanes += lane }
+                }
+            }
+            if (selected != null) return selected
+            synchronized(lock) {
+                if (closed && tasks.values.none {
+                        it.execution == TaskExecution.QUEUED && (it.lane != null) == database
+                    }) return null
+                val hasUnsampled = tasks.values.any {
+                    it.execution == TaskExecution.QUEUED && (it.lane != null) == database &&
+                        it.owner !in sampledOwners
+                }
+                if (!hasUnsampled) lock.wait(50)
+            }
+        }
+    }
+
     private fun worker(database: Boolean) {
         while (true) {
-            val task = synchronized(lock) {
-                var selected: Task? = null
-                while (selected == null) {
-                    expire()
-                    tasks.values.filter { it.execution == TaskExecution.QUEUED && !it.target.valid() }.toList().forEach {
-                        it.execution = TaskExecution.FINISHED; it.work = null; it.sink = null
-                        it.delivery = TaskDelivery.DROPPED; release(it)
-                    }
-                    if (closed && tasks.values.none { it.execution == TaskExecution.QUEUED && (it.lane != null) == database }) return
-                    val eligible = tasks.values.filter { it.execution == TaskExecution.QUEUED &&
-                        (it.lane != null) == database &&
-                        (it.lane == null || it.lane !in busyLanes) }
-                    selected = eligible.firstOrNull { it.owner.id > lastOwner } ?: eligible.firstOrNull()
-                    if (selected == null) lock.wait(50)
-                }
-                lastOwner = selected.owner.id
-                selected.execution = TaskExecution.RUNNING
-                selected.lane?.let { busyLanes += it }
-                selected
-            }
+            val task = takeWorkerTask(database) ?: return
             var fatal: Throwable? = null
             val result = try {
                 val value = task.work!!.run(CancellationSignal { task.cancelled.get() })
@@ -417,10 +489,21 @@ class PluginIoRuntime(
         val deliveredByOwner = hashMapOf<Long, Int>()
         var count = 0
         try {
+            // 宿主回调必须先离开 IO 锁；锁内只消费这里取得的缓存快照。
+            val ownersNow = synchronized(lock) { owners.toList() }
+            ownersNow.forEach { it.refreshScope() }
+            val scheduledNow = synchronized(lock) { scheduled.values.toList() }
+            val activeScheduledOwners = scheduledNow.asSequence()
+                .map { it.owner }
+                .distinctBy { it.id }
+                .filter { it.activeSafely() }
+                .toHashSet()
             synchronized(lock) {
-                owners.toList().forEach { it.refreshScope() }
                 expire()
-                scheduled.values.filter { !it.target.valid() }.toList().forEach {
+                scheduledNow.filter {
+                    scheduled[it.id] === it &&
+                        (it.owner !in activeScheduledOwners || !it.target.isCurrent())
+                }.forEach {
                     finishScheduled(it, ScheduledTaskState.TARGET_EXPIRED)
                 }
             }
@@ -452,7 +535,12 @@ class PluginIoRuntime(
                 var delivery = TaskDelivery.DROPPED
                 try {
                     task.owner.refreshScope()
-                    if (task.target.valid() && sink != null && result != null) {
+                    val active = task.owner.activeSafely()
+                    val runnable = synchronized(lock) {
+                        active && task.delivery == TaskDelivery.READY &&
+                            task.sink === sink && task.result === result && task.target.isCurrent()
+                    }
+                    if (runnable && sink != null && result != null) {
                         sink.handler.handle(result)
                         delivery = TaskDelivery.EXECUTED
                     }

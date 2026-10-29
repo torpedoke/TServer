@@ -168,6 +168,8 @@ sealed interface UnitActionSubmission {
 sealed interface UnitSpawnSubmission {
     /** 已进入官方锁步队列；不保证立刻出现在单位表里，需要重新 readUnits 确认。 */
     data class Queued(val targetTick: Long) : UnitSpawnSubmission
+    /** 可能已入队，不能据此退款或自动重发；需重新观察效果。 */
+    data object Unknown : UnitSpawnSubmission
     data class Rejected(val reason: UnitGameplayFailure) : UnitSpawnSubmission
 }
 

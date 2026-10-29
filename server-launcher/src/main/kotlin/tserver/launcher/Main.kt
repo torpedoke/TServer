@@ -65,18 +65,34 @@ private fun runServer(): Int {
     val webConfiguration = try { WebConfiguration.load(if (System.getenv("TSERVER_ROOM_WORKER") != null) null else serverDir) } catch (error: Exception) {
         System.err.println("Web 配置无效：${error.message}"); return 1
     }
+    // room.auto_open=false 只延后监听；游戏仍可由管理面或控制台开房，因此始终参与预检。
+    // 该检查必须早于 ModSync 线程池、Web 宿主和原生存储等运行时组件创建。
+    val modSyncRoot = if (serverDir != null && configuration.modSync.enabled) serverDir else null
+    val portConflicts = findLauncherPortConflicts(
+        game = LauncherPortUse(LauncherService.GAME, configuration.listenPort),
+        web = if (webConfiguration.enabled) {
+            LauncherPortUse(LauncherService.WEB, webConfiguration.port, webConfiguration.bindAddress)
+        } else null,
+        modSync = if (modSyncRoot != null) {
+            LauncherPortUse(
+                LauncherService.MOD_SYNC,
+                configuration.modSync.port,
+                configuration.modSync.bindAddress,
+            )
+        } else null,
+    )
+    if (portConflicts.isNotEmpty()) {
+        System.err.println(launcherPortConflictMessage(portConflicts))
+        return 1
+    }
     val commandPrefixes = System.getenv("TSERVER_COMMAND_PREFIXES")?.split(',')?.map { it.trim() }
         ?: listOf(".", "/")
     // TXJS relaymod 兼容服务：默认开启，只读暴露已加载 Mod；不暴露管理面 token。
-    val modSync = if (serverDir != null && configuration.modSync.enabled) {
-        if (webConfiguration.enabled && webConfiguration.port == configuration.modSync.port) {
-            System.err.println("Mod 同步 HTTP 端口与管理面端口冲突，请设置 mods.sync.port")
-            return 1
-        }
+    val modSync = if (modSyncRoot != null) {
         tserver.launcher.modsync.ModSyncService(
             configuration.modSync,
             configuration.listenPort,
-            serverDir.resolve("cache/mod-sync").resolve(java.util.UUID.randomUUID().toString()),
+            modSyncRoot.resolve("cache/mod-sync").resolve(java.util.UUID.randomUUID().toString()),
         )
     } else null
     var activeAdapter: Official115Adapter? = null
