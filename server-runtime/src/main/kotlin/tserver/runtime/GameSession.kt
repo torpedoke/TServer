@@ -203,6 +203,12 @@ class GameSession(
 
     fun messageSnapshot(): tserver.game.MessageRoomSnapshot? = ports.room.messageSnapshot()
 
+    fun supportsConnectionRedirect(): Boolean = ports.room.supportsConnectionRedirect()
+
+    /** 调用者已通过宿主转移策略；实际连接复查及协议发送由适配器执行。 */
+    fun redirectConnection(request: tserver.game.ConnectionRedirectRequest): tserver.room.RedirectSubmission =
+        ports.room.redirectConnection(request)
+
     fun sendMessage(target: tserver.game.MessageConnectionRef, frame: tserver.game.ChatFrame): tserver.game.ChatSendResult =
         ports.room.sendMessage(target, frame)
 

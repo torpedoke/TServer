@@ -27,6 +27,7 @@ dependencyResolutionManagement {
 rootProject.name = "TServer"
 
 include(
+    "room-contract",
     "game-contract",
     "game-headless",
     "server-api",
