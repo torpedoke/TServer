@@ -231,7 +231,7 @@ internal object PluginDescriptorReader {
  */
 internal class PluginApiParent(parent: ClassLoader) : ClassLoader(parent) {
     override fun loadClass(name: String, resolve: Boolean): Class<*> {
-        return if (name.startsWith("tserver.api.") || name.startsWith("kotlin.")) super.loadClass(name, resolve)
+        return if (name.startsWith("tserver.api.") || name.startsWith("tserver.room.") || name.startsWith("kotlin.")) super.loadClass(name, resolve)
         else ClassLoader.getPlatformClassLoader().loadClass(name)
     }
 }

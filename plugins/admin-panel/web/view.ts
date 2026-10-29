@@ -23,6 +23,8 @@ const STATE_NAMES: Record<string, string> = {
 };
 
 export class PanelView {
+  deploymentSpec(): string | undefined { return (document.getElementById("deployment-spec") as HTMLSelectElement | null)?.value || undefined; }
+  onDeploymentAction?: (kind: "close" | "restart", target: { cluster: string; server: string; instance: string }, drain: boolean) => void;
   readonly token = element<HTMLInputElement>("token");
   readonly connect = element<HTMLButtonElement>("connect");
   readonly forget = element<HTMLButtonElement>("forget");
@@ -126,6 +128,29 @@ export class PanelView {
   }
 
   renderStatus(snapshot: Snapshot): void {
+    let deployment = document.getElementById("deployment-rooms");
+    if (!deployment) { deployment = document.createElement("section"); deployment.id = "deployment-rooms"; this.console.append(deployment); }
+    deployment.replaceChildren();
+    if (snapshot.roomSpecs?.length) {
+      const select = document.createElement("select"); select.id = "deployment-spec"; select.setAttribute("aria-label", "选择要创建的房间");
+      for (const spec of snapshot.roomSpecs.filter(spec => !(snapshot.rooms ?? []).some(r => r.specId === spec))) {
+        const option = document.createElement("option"); option.value = spec; option.textContent = spec; select.append(option);
+      }
+      deployment.append(select);
+    }
+    for (const room of snapshot.rooms ?? []) {
+      const row = document.createElement("div"); row.className = "room-actions";
+      const label = document.createElement("span");
+      label.textContent = `${room.specId} · ${room.role} · ${room.state} · ${room.occupied} 人 + ${room.pending} 预留 / ${room.capacity}`;
+      row.append(label);
+      for (const [kind, name, drain] of [["close", "排空", true], ["close", "关闭", false], ["restart", "重建", false]] as const) {
+        const button = document.createElement("button"); button.className = "button"; button.textContent = name;
+        button.addEventListener("click", () => this.onDeploymentAction?.(kind,
+          { cluster: room.cluster, server: room.server, instance: room.instance }, drain));
+        row.append(button);
+      }
+      deployment.append(row);
+    }
     element("application-state").textContent = snapshot.state;
     element("application-id").textContent = snapshot.host.applicationId;
     element("revision").textContent = String(snapshot.host.revision);
@@ -133,6 +158,10 @@ export class PanelView {
     element("room-state").textContent = snapshot.room
       ? `房间状态 ${snapshot.room.state}`
       : "服务器已就绪，可以创建房间";
+    if (snapshot.roomSpecs?.length) {
+      element("room-name").textContent = "部署房间";
+      element("room-state").textContent = `${snapshot.rooms?.length ?? 0} 个房间已就绪；选择房间配置后可创建更多房间`;
+    }
     element("session-row").hidden = snapshot.room === null;
     element("generation-row").hidden = snapshot.room === null;
     element("session-id").textContent = snapshot.room?.context.sessionId ?? "-";

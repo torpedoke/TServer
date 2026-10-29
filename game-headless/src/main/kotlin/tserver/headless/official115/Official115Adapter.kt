@@ -140,6 +140,21 @@ class Official115Adapter internal constructor(
     /** 默认 false：保留官方英文返厅通知，供提示插件启停失败时回退。 */
     @Volatile private var returnAnnouncementsManaged = false
     @Volatile private var checksumAdmission: Official115ChecksumAdmissionPolicy? = null
+    @Volatile private var registrationAdmission: tserver.game.RegistrationAdmission? = null
+    private val admissionConnections = IdentityHashMap<Any, tserver.room.ConnectionId>()
+    @Volatile private var matchStartEnabled = true
+    @Volatile private var entryChat: ((PlayerId, String) -> Unit)? = null
+
+    /** Entry workers permanently disable starting before any listener is opened. */
+    fun disableMatchStart() { check(!ready); matchStartEnabled = false }
+    /** Callback only enqueues entry input; it must never wait for the room/game thread. */
+    fun setEntryChat(handler: (PlayerId, String) -> Unit) { check(!ready); entryChat = handler }
+
+    /** 在开放监听前安装；运行中不能替换准入权威。 */
+    fun setRegistrationAdmission(policy: tserver.game.RegistrationAdmission) {
+        check(!ready) { "Admission must be configured before opening the engine" }
+        registrationAdmission = policy
+    }
 
     private data class PlayerIdentity(
         val id: PlayerId,
@@ -227,6 +242,11 @@ class Official115Adapter internal constructor(
             runtime.installCallbacks(object : Official115CallbackSink {
                 override fun controller(connection: Any?): Boolean = connection != null && connection === controllerConnection
                 override fun chat(connection: Any?, first: String?, second: String?): Boolean {
+                    entryChat?.let { handler ->
+                        val player = synchronized(identities) { identities[connection]?.id }
+                        if (player != null && second != null && second.length <= 256) handler(player, second)
+                        return false
+                    }
                     // 官方 ad 的调用点：ac.a(connection, player.v, message)；第一个字符串是玩家名。
                     if (SAMPLING) println("[采样/聊天] name=[$first] text=[$second]")
                     val prefix = second?.let { text -> chatPrefixes.firstOrNull { text.startsWith(it) } }
@@ -366,11 +386,30 @@ class Official115Adapter internal constructor(
                         else -> return true
                     }
                 }
+                override fun beforeRegistration(connection: Any?, query: String?): String? {
+                    val policy = registrationAdmission ?: return null
+                    if (connection == null) return "Admission unavailable"
+                    val id = synchronized(admissionConnections) {
+                        admissionConnections[connection] ?: if (admissionConnections.size >= 512) null else
+                            tserver.room.ConnectionId(UUID.randomUUID().toString()).also { admissionConnections[connection] = it }
+                    } ?: return "Admission busy"
+                    return try { policy.beforeRegister(id, query) } catch (_: Exception) { "Admission unavailable" }
+                }
                 override fun startSucceeded() { pendingStart = true }
                 override fun playerRegistered(connection: Any?, name: String?, previousName: String?) {
+                    val policy = registrationAdmission
+                    if (policy != null && connection != null) {
+                        val id = synchronized(admissionConnections) { admissionConnections[connection] }
+                        val accepted = try { id != null && policy.registered(id) } catch (_: Exception) { false }
+                        if (!accepted) { runtime.rejectRegistration(connection); return }
+                    }
                     offerConnectionEvent(connection, tserver.game.ConnectionEvent.Kind.REGISTERED, previousName)
                 }
                 override fun connectionClosed(connection: Any?, name: String?) {
+                    if (connection != null) {
+                        val id = synchronized(admissionConnections) { admissionConnections.remove(connection) }
+                        if (id != null) registrationAdmission?.closed(id)
+                    }
                     if (connection != null) checksumAdmission?.connectionClosed(connection)
                     offerConnectionEvent(connection, tserver.game.ConnectionEvent.Kind.CLOSED)
                 }
@@ -712,6 +751,28 @@ class Official115Adapter internal constructor(
     }
 
     /** Explicit target only. The engine rechecks connection liveness and membership on the game thread. */
+    override fun supportsConnectionRedirect(): Boolean = engine?.supportsRedirect() == true && ready && !destroyed
+
+    override fun redirectConnection(request: tserver.game.ConnectionRedirectRequest): tserver.room.RedirectSubmission {
+        if (destroyed || !ready || report().phase !in setOf(EnginePhase.LOBBY, EnginePhase.IN_MATCH))
+            return tserver.room.RedirectSubmission.Rejected(tserver.room.RoomFailure.NOT_READY)
+        val target = request.target
+        if (target.sessionId != sessionId || target.instanceId != instanceId)
+            return tserver.room.RedirectSubmission.Rejected(tserver.room.RoomFailure.STALE_CONNECTION)
+        val runtime = engine ?: return tserver.room.RedirectSubmission.Rejected(tserver.room.RoomFailure.NOT_READY)
+        if (!runtime.supportsRedirect()) return tserver.room.RedirectSubmission.Rejected(tserver.room.RoomFailure.UNSUPPORTED)
+        val connection = synchronized(identities) {
+            identities.entries.firstOrNull { it.value.id == target.player }?.key
+        } ?: return tserver.room.RedirectSubmission.Rejected(tserver.room.RoomFailure.STALE_CONNECTION)
+        return try {
+            if (runtime.sendRedirect(connection, request.endpoint)) tserver.room.RedirectSubmission.Submitted
+            else tserver.room.RedirectSubmission.Rejected(tserver.room.RoomFailure.STALE_CONNECTION)
+        } catch (error: Exception) {
+            if (error is InterruptedException) Thread.currentThread().interrupt()
+            tserver.room.RedirectSubmission.Unknown
+        }
+    }
+
     override fun sendMessage(target: MessageConnectionRef, frame: ChatFrame): ChatSendResult {
         if (destroyed || !ready || report().phase !in setOf(EnginePhase.LOBBY, EnginePhase.IN_MATCH)) {
             return ChatSendResult.Rejected(ChatSendFailure.NOT_READY)
@@ -858,6 +919,7 @@ class Official115Adapter internal constructor(
 
     /** 两种入口共用代次推进和上局身份清理，不将请求受理当作地图加载完成。 */
     private fun beginMatch(controllerSlot: Int?, asController: Boolean = false): OperationResult {
+        if (!matchStartEnabled) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         if (pendingStart || returning) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         val connection = if (asController) controllerConnection else null
         val runtime = engine ?: return OperationResult.Rejected(RejectReason.INVALID_STATE)

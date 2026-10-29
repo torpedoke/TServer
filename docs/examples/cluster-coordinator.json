@@ -1,0 +1,14 @@
+{
+  "id": "main-coordinator",
+  "cluster": "main",
+  "bind": "127.0.0.1",
+  "port": 18090,
+  "leaseMs": 5000,
+  "adminTokenEnv": "COORDINATOR_ADMIN_TOKEN",
+  "members": [
+    { "server": "a", "url": "http://127.0.0.1:18080", "tokenEnv": "CLUSTER_A_TOKEN" },
+    { "server": "b", "url": "http://127.0.0.1:18081", "tokenEnv": "CLUSTER_B_TOKEN" }
+  ],
+  "gateways": [],
+  "trustedGateways": []
+}

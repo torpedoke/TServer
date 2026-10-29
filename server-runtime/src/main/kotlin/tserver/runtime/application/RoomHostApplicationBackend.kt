@@ -109,6 +109,9 @@ class RoomHostApplicationBackend<R : ApplicationHostedRoom>(
         if (action.expectedHost != hostContext()) {
             return finished(OperationFailure.STALE_CONTEXT, "宿主上下文已变化，操作未执行")
         }
+        if (action is ServerAction.OpenRoom && action.specId != null ||
+            action is ServerAction.CloseRoom && (action.target != null || action.drain) ||
+            action is ServerAction.RestartRoom && action.target != null) return finished(OperationFailure.INVALID_ARGUMENT, "单房宿主不支持部署房间寻址")
         return when (action) {
             is ServerAction.OpenRoom -> openRoom()
             is ServerAction.CloseRoom -> closeRoom()

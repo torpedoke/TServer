@@ -35,6 +35,8 @@ data class ApplicationSnapshot(
     val room: RoomSnapshot?,
     val problem: ApplicationProblem? = null,
     val plugins: List<PluginHealth> = emptyList(),
+    val rooms: List<tserver.room.RoomDescriptor> = emptyList(),
+    val roomSpecs: List<String> = emptyList(),
 ) {
     constructor(context: HostContext, state: ApplicationState, room: RoomSnapshot?, problem: ApplicationProblem?) :
         this(context, state, room, problem, emptyList())
@@ -51,9 +53,9 @@ class ServerAccessDeniedException : IllegalStateException("server.read required"
 sealed interface ServerAction {
     val expectedHost: HostContext
 
-    data class OpenRoom(override val expectedHost: HostContext) : ServerAction
-    data class CloseRoom(override val expectedHost: HostContext) : ServerAction
-    data class RestartRoom(override val expectedHost: HostContext) : ServerAction
+    data class OpenRoom(override val expectedHost: HostContext, val specId: String? = null) : ServerAction
+    data class CloseRoom(override val expectedHost: HostContext, val target: tserver.room.RoomRef? = null, val drain: Boolean = false) : ServerAction
+    data class RestartRoom(override val expectedHost: HostContext, val target: tserver.room.RoomRef? = null) : ServerAction
     data class ReturnToLobby(
         override val expectedHost: HostContext,
         val expectedRoom: RoomContext,

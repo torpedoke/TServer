@@ -1,0 +1,473 @@
+package tserver.launcher
+
+import com.google.gson.*
+import tserver.room.*
+import tserver.runtime.room.*
+import tserver.headless.official115.Official115RuntimeHome
+import java.io.File
+import java.net.*
+import java.nio.file.*
+import java.time.Duration
+import java.util.UUID
+import java.util.concurrent.*
+import java.util.concurrent.atomic.*
+import tserver.api.application.*
+import tserver.runtime.application.*
+import tserver.runtime.plugin.PluginCatalog
+
+/** Persistent application process; each official engine has its own JVM, CWD, token and control port. */
+internal class DeploymentRuntime(private val config: DeploymentConfiguration, private val root: Path) : AutoCloseable {
+    private inner class Worker(val template: DeployedRoom, val slot: Int) : AutoCloseable {
+        val ref = RoomRef(config.server, RoomInstanceId(UUID.randomUUID().toString()))
+        val specId = "${template.id}-$slot"
+        val port = template.port + slot
+        val token = UUID.randomUUID().toString() + UUID.randomUUID().toString()
+        val controlPort = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { it.localPort }
+        val data = root.resolve("rooms").resolve(specId)
+        val home = data.resolve("runs").resolve(ref.instance.value)
+        val rpc = RoomControlClient(URI("http://127.0.0.1:$controlPort"), token)
+        var process: Process? = null
+        var poll: CompletableFuture<JsonObject>? = null
+        var observed: JsonObject? = null
+        var sampled = 0L
+        var idleSince = System.nanoTime()
+        var stop: CompletableFuture<JsonObject>? = null
+        var stopAt = 0L
+        var protocol: ProtocolEntryBackend? = null
+        fun start() {
+            controlStore.put("room-history",ref.instance.value,RoomWire.obj("spec" to specId).apply { add("ref",RoomWire.ref(ref)) })
+            if (template.backend == "PROTOCOL") {
+                protocol = ProtocolEntryBackend(ref, port, template.capacity, template.routePool).also { it.start() }
+                return
+            }
+            Files.createDirectories(home)
+            Official115RuntimeHome.prepare(requireNotNull(EngineDirectory.resolve()), home)
+            ServerDirectory.prepare(data)
+            // Seed room configuration once; room-specific edits persist through worker recreation.
+            val file = data.resolve("config/server.properties")
+            Files.createDirectories(file.parent)
+            if (!Files.exists(file)) {
+                val base = root.resolve("config/server.properties")
+                if (Files.exists(base)) Files.copy(base, file) else Files.writeString(file, "", Charsets.UTF_8)
+            }
+            val executable = Path.of(System.getProperty("java.home"), "bin", if (System.getProperty("os.name").startsWith("Windows")) "java.exe" else "java")
+            val cp = System.getProperty("java.class.path").split(File.pathSeparator).joinToString(File.pathSeparator) { Path.of(it).toAbsolutePath().toString() }
+            val envelope = RoomWire.ref(ref).apply {
+                addProperty("spec", specId); addProperty("role", template.role.name); addProperty("mode", template.mode.name)
+                addProperty("protocol", template.compatibility.protocol); addProperty("content", template.compatibility.content)
+                addProperty("capacity", template.capacity); addProperty("controlPort", controlPort)
+                add("pools", RoomWire.gson.toJsonTree(template.pools.map { it.value }))
+                add("endpoint", RoomWire.endpoint(RedirectEndpoint(config.publicHost, port)))
+            }
+            val builder = ProcessBuilder(executable.toString(), "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8", "-cp", cp, "tserver.launcher.MainKt")
+                .directory(home.toFile()).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(data.resolve("worker.log").toFile()))
+            builder.environment().apply {
+                remove("TSERVER_DEPLOYMENT"); remove("TSERVER_COORDINATOR"); remove("TSERVER_ONCE"); remove("TSERVER_LOG_FILE")
+                put("TSERVER_ENGINE_WORKER", "1"); put("TSERVER_HOME", data.toString())
+                put(EngineDirectory.ENV_OVERRIDE, requireNotNull(EngineDirectory.resolve()).toAbsolutePath().toString())
+                put("TSERVER_ROOM_WORKER", RoomWire.gson.toJson(envelope)); put("TSERVER_WORKER_TOKEN", token)
+                put("TSERVER_ROOM_PORT", port.toString()); put("TSERVER_SHARED_HOME", root.toString())
+                put("TSERVER_PARENT_PID", ProcessHandle.current().pid().toString())
+                put("TSERVER_PARENT_STARTED", ProcessHandle.current().info().startInstant().orElseThrow().toString())
+            }
+            process = builder.start()
+            println("[房间] $specId instance=${ref.instance.value} pid=${process!!.pid()} port=$port")
+        }
+        fun step(now: Long) {
+            protocol?.let { return }
+            if (process?.isAlive != true) { observed = null; return }
+            if (stopAt != 0L && now - stopAt > Duration.ofSeconds(12).toNanos()) process?.destroy()
+            if (stopAt != 0L && now - stopAt > Duration.ofSeconds(15).toNanos()) process?.destroyForcibly()
+            val pending = poll
+            if (pending != null && pending.isDone) {
+                try {
+                    val reply = pending.join()
+                    if (reply.str("status") == "VALUE") { observed = reply.getAsJsonObject("value"); sampled = now }
+                } catch (_: Exception) { }
+                poll = null
+            }
+            if (poll == null && now - sampled > Duration.ofMillis(500).toNanos()) poll = rpc.call("snapshot", target())
+            if (observed?.get("occupied")?.asInt != 0 || observed?.get("pending")?.asInt != 0) idleSince = now
+        }
+        fun target() = RoomWire.obj().apply { add("target", RoomWire.ref(ref)) }
+        fun descriptor(now: Long): RoomDescriptor? {
+            protocol?.let {
+                return RoomDescriptor(ref, EntryRoomSpec(RoomSpecId(specId), template.compatibility, EntryMode.REDIRECT),
+                    RoomLifecycle.READY, null, AdmissionMode.OPEN, RoomCapacity(template.capacity, it.snapshot().size, 0),
+                    RedirectEndpoint(config.publicHost, port), it.capabilities)
+            }
+            if (now - sampled > Duration.ofSeconds(5).toNanos()) return null
+            return observed?.takeIf { it.get("ready")?.asBoolean == true }?.let(RoomWire::descriptor)
+        }
+        fun transport(): ConnectionTransport = protocol ?: object : ConnectionTransport {
+            override val capabilities = setOf(RoomCapability.REDIRECT, RoomCapability.DIRECT_MESSAGE)
+            override fun snapshot(): List<ConnectionState> = observed?.getAsJsonArray("connections")?.map {
+                ConnectionState(RoomWire.connection(it.asJsonObject), template.role,
+                    if (template.role == RoomRole.ENTRY) null else descriptor(System.nanoTime())?.gamePhase)
+            }.orEmpty()
+            override fun connection(ref: ConnectionRef) = snapshot().firstOrNull { it.ref == ref }
+            override fun redirect(ref: ConnectionRef, endpoint: RedirectEndpoint): RedirectSubmission {
+                if (connection(ref) == null) return RedirectSubmission.Rejected(RoomFailure.STALE_CONNECTION)
+                rpc.call("redirect", target().apply { add("source", RoomWire.connection(ref)); add("endpoint", RoomWire.endpoint(endpoint)) })
+                return RedirectSubmission.Unknown // asynchronous submission; only target ADMITTED proves completion
+            }
+            override fun message(ref: ConnectionRef, text: String): RoomResult<Unit> {
+                rpc.call("message", target().apply { add("source", RoomWire.connection(ref)); addProperty("text", text) })
+                return RoomResult.Unknown
+            }
+        }
+        fun requestStop() {
+            if (stopAt != 0L) return
+            stopAt = System.nanoTime()
+            protocol?.close()
+            protocol = null
+            if (process?.isAlive == true) stop = rpc.call("stop", target())
+        }
+        override fun close() {
+            protocol?.close()
+            process?.let { p ->
+                if (p.isAlive) {
+                    try { rpc.call("stop", target()).get(1, TimeUnit.SECONDS) } catch (_: Exception) { }
+                    if (!p.waitFor(12, TimeUnit.SECONDS)) { p.destroy(); if (!p.waitFor(2, TimeUnit.SECONDS)) p.destroyForcibly().waitFor(2, TimeUnit.SECONDS) }
+                }
+            }
+            rpc.close()
+        }
+    }
+    private val controlStore = DurableControlStore(root.resolve("data/control.sqlite"))
+    private val clusterAgent = config.coordinator?.let { CoordinatorAgent(config.server,it,controlStore) }
+    private val roomHistory = controlStore.rows("room-history").toMutableMap()
+    private val workers = linkedMapOf<String, Worker>()
+    private val peers = config.peers.associate { it.server to RoomControlClient(it.uri, it.token) }
+    private val directory = LocalRoomDirectory()
+    private val leases = mutableMapOf<RoomRef, Pair<LocalRoomDirectory.Lease, Long>>()
+    private val remotePolls = mutableMapOf<ServerRef, CompletableFuture<JsonObject>>()
+    private val remoteSampled = mutableMapOf<ServerRef, Long>()
+    private val visible = AtomicReference<JsonArray>(JsonArray())
+    private val transferView = AtomicReference<JsonArray>(JsonArray())
+    private val controls = ArrayBlockingQueue<JsonObject>(64)
+    private val operations = ConcurrentHashMap<String, Pair<String, JsonObject>>()
+    private val operationTimes = ConcurrentHashMap<String, Long>()
+    private val operationOwners = ConcurrentHashMap<String, String>()
+    private val stopping = AtomicBoolean(false)
+    private val stopped = CountDownLatch(1)
+    private val disabled = mutableSetOf<String>()
+    private val rebuilding = mutableSetOf<String>()
+    private val transferRequests = mutableMapOf<String, TransferId>()
+    private val applicationId = UUID.randomUUID().toString()
+    private val nativeServices = tserver.runtime.io.PluginNativeServices(tserver.storage.jdbc.SqliteStorageBackend(root.resolve("data/storage")))
+    private val catalog = PluginCatalog.scan(root.resolve("plugins"), ServerConfiguration.load(root).disabledPlugins)
+    private val applicationBackend = object : ApplicationBackend {
+        override fun snapshot() = ApplicationSnapshot(HostContext(applicationId, 0),
+            if (stopping.get()) ApplicationState.STOPPING else ApplicationState.READY, null,
+            rooms = visible.get().map { RoomWire.descriptor(it.asJsonObject) },
+            roomSpecs = config.rooms.flatMap { t -> (0 until t.max).map { "${t.id}-$it" } })
+        override fun execute(action: ServerAction): BackendExecution {
+            fun failed(f: OperationFailure) = BackendExecution.Finished(BackendResult(OperationState.FAILED, f))
+            if (action.expectedHost != HostContext(applicationId, 0)) return failed(OperationFailure.STALE_CONTEXT)
+            val request = RoomWire.obj("requestId" to UUID.randomUUID().toString())
+            when (action) {
+                is ServerAction.OpenRoom -> { request.addProperty("op", "open"); request.addProperty("spec", action.specId ?: return failed(OperationFailure.INVALID_ARGUMENT)) }
+                is ServerAction.CloseRoom -> { request.addProperty("op", if (action.drain) "drain" else "close"); request.add("target", RoomWire.ref(action.target ?: return failed(OperationFailure.INVALID_ARGUMENT))) }
+                is ServerAction.RestartRoom -> { request.addProperty("op", "rebuild"); request.add("target", RoomWire.ref(action.target ?: return failed(OperationFailure.INVALID_ARGUMENT))) }
+                is ServerAction.ReturnToLobby -> return failed(OperationFailure.INVALID_ARGUMENT)
+            }
+            val id = request.str("requestId")
+            operations[id] = RoomWire.gson.toJson(request) to RoomWire.reject(RoomFailure.OUTCOME_UNKNOWN)
+            operationTimes[id] = System.nanoTime(); operationOwners[id] = "application"
+            val priorSpec = request.getAsJsonObject("target")?.let(RoomWire::ref)?.let { ref -> workers.values.firstOrNull { it.ref == ref }?.specId }
+            val reply = this@DeploymentRuntime.execute(request)
+            if (reply.str("status") !in setOf("VALUE", "OUTCOME_UNKNOWN")) return failed(OperationFailure.EXECUTION_FAILED)
+            val target = request.getAsJsonObject("target")?.let(RoomWire::ref)
+            val specId = action.let { (it as? ServerAction.OpenRoom)?.specId }
+            return BackendExecution.Pending {
+                val confirmed = when (action) {
+                    is ServerAction.OpenRoom -> workers[specId]?.descriptor(System.nanoTime()) != null
+                    is ServerAction.CloseRoom -> if (action.drain) workers.values.firstOrNull { it.ref == target }?.descriptor(System.nanoTime())?.lifecycle == RoomLifecycle.DRAINING
+                        else workers.values.none { it.ref == target && (it.process?.isAlive == true || it.protocol != null) }
+                    is ServerAction.RestartRoom -> workers.values.any { it.specId == priorSpec && it.ref != target && it.descriptor(System.nanoTime()) != null }
+                    else -> false
+                }
+                if (confirmed) BackendResult(OperationState.COMPLETED) else null
+            }
+        }
+    }
+    private val web = WebApplicationRuntime(WebConfiguration.load(root), applicationBackend, root.resolve("plugins"), catalog, nativeServices = nativeServices)
+    private val admission = object : AdmissionClient {
+        override fun reserve(request: ReservationRequest): RoomCall<ReservationGrant> = remote(request.target, "reserve", request.transfer.value,
+            RoomWire.obj("transfer" to request.transfer.value, "protocol" to request.compatibility.protocol, "content" to request.compatibility.content,
+                "budgetMs" to request.budget.duration.toMillis().coerceAtLeast(1)).apply { add("source", RoomWire.connection(request.source)) }) { o ->
+            ReservationGrant(ReservationId(o.str("id")), TransferId(o.str("transfer")), RoomWire.ref(o.getAsJsonObject("target")),
+                RoomWire.endpoint(o.getAsJsonObject("endpoint")), HandoffToken(o.str("token")))
+        }
+        override fun lookup(target: RoomRef, transfer: TransferId): RoomCall<ReservationSnapshot> = remote(target, "lookup", UUID.randomUUID().toString(),
+            RoomWire.obj("transfer" to transfer.value)) { o -> ReservationSnapshot(ReservationId(o.str("id")), TransferId(o.str("transfer")),
+            RoomWire.ref(o.getAsJsonObject("target")), ReservationState.valueOf(o.str("state")), o.getAsJsonObject("connection")?.let(RoomWire::connection)) }
+        override fun cancel(target: RoomRef, transfer: TransferId): RoomCall<Unit> = remote(target, "cancel", "cancel-${transfer.value}",
+            RoomWire.obj("transfer" to transfer.value)) { Unit }
+    }
+    private fun <T> remote(target: RoomRef, op: String, id: String, body: JsonObject, decode: (JsonObject) -> T): RoomCall<T> {
+        val client = workers.values.firstOrNull { it.ref == target }?.rpc ?: peers[target.server]
+            ?: return RoomCall.completed(RoomResult.Rejected(RoomFailure.NOT_FOUND))
+        body.add("target", RoomWire.ref(target))
+        val future = client.awaitCall(op, body, id)
+        return RoomCall {
+            if (!future.isDone) null else try {
+                val reply = future.join(); val status = reply.str("status")
+                if (status == "VALUE") RoomResult.Value(decode(reply.get("value").takeUnless { it.isJsonNull }?.asJsonObject ?: JsonObject()))
+                else if (status == "OUTCOME_UNKNOWN") RoomResult.Unknown else RoomResult.Rejected(RoomFailure.valueOf(status))
+            } catch (_: Exception) { RoomResult.Unknown }
+        }
+    }
+    private val transfers = TransferCoordinator(clusterAgent ?: DirectoryTargetSelector(directory), clusterAgent ?: admission,
+        { ref -> workers.values.firstOrNull { it.ref == ref }?.transport() }, LobbyTransferPolicy { true },journal = SqliteTransferJournal(controlStore))
+    private val entries = mutableMapOf<ConnectionRef, TransferId>()
+    private val retryAt = mutableMapOf<ConnectionRef, Long>()
+    private val backoff = mutableMapOf<String, Long>()
+    private val server = RoomControlServer(InetSocketAddress(config.bind, config.port), config.token,
+        clusterAgent?.let { mapOf("coordinator" to it.callbackToken) }.orEmpty()) { o ->
+        if (o.str("_principal") == "coordinator" && (clusterAgent?.acceptsCallback(o) != true || o.str("op") !in setOf("reserve","lookup","cancel","operation")))
+            return@RoomControlServer RoomWire.reject(RoomFailure.NOT_AUTHORIZED)
+        when (o.str("op")) {
+            "directory" -> RoomWire.ok(visible.get())
+            "cluster" -> RoomWire.ok(RoomWire.obj("mode" to if (clusterAgent == null) "PEERS" else "COORDINATOR",
+                "problem" to clusterAgent?.problem,"instance" to clusterAgent?.instance?.value,"generation" to clusterAgent?.generation))
+            "transfers" -> {
+                val offset = o.get("offset")?.asInt ?: 0; val limit = o.get("limit")?.asInt ?: 100
+                require(offset >= 0 && limit in 1..1000)
+                RoomWire.ok(JsonArray().apply { transferView.get().drop(offset).take(limit).forEach(::add) })
+            }
+            "transfer-status" -> transferView.get().firstOrNull { it.asJsonObject.str("transfer") == o.str("transfer") }?.let(RoomWire::ok) ?:
+                controlStore.get("transfer",o.str("transfer"))?.let { RoomWire.ok(transferJson(SqliteTransferJournal.decode(it).snapshot)) } ?: RoomWire.reject(RoomFailure.NOT_FOUND)
+            "operation" -> {
+                val id = o.str("operationId"); val caller = o.str("_principal")
+                if (caller != "admin" && operationOwners[id]?.let { it != caller } == true) RoomWire.reject(RoomFailure.NOT_AUTHORIZED)
+                else operations[id]?.second ?: controlStore.get("control-intent",id)?.let {
+                    RoomWire.reject(if (caller == "admin" || it.str("owner") == caller) RoomFailure.OUTCOME_UNKNOWN else RoomFailure.NOT_AUTHORIZED)
+                } ?: RoomWire.reject(RoomFailure.NOT_FOUND)
+            }
+            else -> synchronized(operations) {
+                val id = o.str("requestId"); val fingerprint = ControlFingerprint.of(o)
+                operations[id]?.let { if (it.first == fingerprint && operationOwners[id] == o.str("_principal")) it.second else RoomWire.reject(RoomFailure.KEY_CONFLICT) } ?: run {
+                    if (operations.size >= 4096) RoomWire.reject(RoomFailure.LIMIT_REACHED)
+                    else RoomWire.reject(RoomFailure.OUTCOME_UNKNOWN).also {
+                        if (o.str("op") != "lookup") {
+                            val prior = controlStore.get("control-intent",id)
+                            if (prior != null) return@RoomControlServer if (prior.str("hash") == fingerprint && prior.str("owner") == o.str("_principal"))
+                                RoomWire.reject(RoomFailure.OUTCOME_UNKNOWN) else RoomWire.reject(RoomFailure.KEY_CONFLICT)
+                            controlStore.put("control-intent",id,RoomWire.obj("hash" to fingerprint,"owner" to o.str("_principal")))
+                        }
+                        operations[id] = fingerprint to it
+                        operationOwners[id] = o.str("_principal")
+                        operationTimes[id] = System.nanoTime()
+                        if (!controls.offer(o)) { operations.remove(id); return@RoomControlServer RoomWire.reject(RoomFailure.LIMIT_REACHED) }
+                    }
+                }
+            }
+        }
+    }
+    private fun publish(d: RoomDescriptor) {
+        val old = leases[d.ref]
+        if (old == null) {
+            val result = directory.register(d, Duration.ofSeconds(5))
+            if (result is RoomResult.Value) leases[d.ref] = result.value to 0
+        } else {
+            val seq = old.second + 1
+            if (old.first.refresh(d, seq) is RoomResult.Value) leases[d.ref] = old.first to seq
+            else { leases.remove(d.ref); publish(d) }
+        }
+    }
+    fun step() {
+        val now = System.nanoTime()
+        operationTimes.entries.removeIf { (id, created) ->
+            if (now - created > Duration.ofMinutes(2).toNanos()) { operations.remove(id); operationOwners.remove(id); true } else false
+        }
+        web.drainOperations(8); nativeServices.drain()
+        rebuilding.toList().forEach { id ->
+            val old = workers[id]
+            if (old?.process?.isAlive != true && old?.protocol == null) {
+                old?.close(); workers.remove(id); disabled.remove(id); rebuilding.remove(id); backoff.remove(id)
+            }
+        }
+        workers.values.forEach { w -> w.step(now); w.descriptor(now)?.let(::publish) }
+        clusterAgent?.let { agent ->
+            agent.step(workers.values.mapNotNull { it.descriptor(now) })
+            // Drop withdrawn/expired cluster facts immediately rather than extending them with cached reports.
+            val current = agent.rooms.map { it.ref }.toSet()
+            leases.keys.filter { it.server != config.server && it !in current }.forEach { leases.remove(it)?.first?.close() }
+            agent.rooms.filter { it.ref.server != config.server }.forEach(::publish)
+        }
+        peers.forEach { (ref, client) ->
+            val future = remotePolls[ref]
+            if (future?.isDone == true) {
+                try {
+                    val response = future.join()
+                    if (response.str("status") == "VALUE") response.getAsJsonArray("value").forEach {
+                        val descriptor = RoomWire.descriptor(it.asJsonObject)
+                        require(descriptor.ref.server == ref); publish(descriptor)
+                    }
+                } catch (_: Exception) { }
+                remotePolls.remove(ref); remoteSampled[ref] = now
+            }
+            if (ref !in remotePolls && now - (remoteSampled[ref] ?: 0) > Duration.ofSeconds(1).toNanos())
+                remotePolls[ref] = client.call("directory")
+        }
+        repeat(8) {
+            val o = controls.poll() ?: return@repeat
+            val result = try { execute(o) } catch (_: Exception) { RoomWire.reject(RoomFailure.FAILED) }
+            operations.computeIfPresent(o.str("requestId")) { _, old ->
+                if (result.str("status") == "OUTCOME_UNKNOWN" && old.second.str("status") != "OUTCOME_UNKNOWN") old else old.first to result
+            }
+        }
+        config.rooms.forEach { template ->
+            val existing = workers.values.filter { it.template == template && it.stopAt == 0L && (it.protocol != null || it.process?.isAlive == true) }
+            val demand = workers.values.any { it.template.role == RoomRole.ENTRY && it.transport().snapshot().orEmpty().isNotEmpty() }
+            val full = existing.none { it.descriptor(now)?.acceptsNewPlayers == true }
+            val desired = if (template.role == RoomRole.GAME && demand && full) (existing.size + 1).coerceAtMost(template.max) else template.min
+            if (existing.size < desired) {
+                val slot = (0 until template.max).firstOrNull { i -> "${template.id}-$i" !in disabled && workers["${template.id}-$i"]?.let { it.process?.isAlive == true || it.protocol != null } != true }
+                if (slot != null) {
+                    val id = "${template.id}-$slot"
+                    if (now >= (backoff[id] ?: 0)) {
+                        workers.remove(id)?.close()
+                        try { Worker(template, slot).also { workers[id] = it; it.start() } }
+                        catch (e: Exception) { System.err.println("[房间] $id 启动失败：${e.javaClass.simpleName}"); workers.remove(id)?.close() }
+                        backoff[id] = now + Duration.ofSeconds(10).toNanos()
+                    }
+                }
+            }
+            if (existing.size > template.min) existing.lastOrNull { now - it.idleSince > Duration.ofMinutes(5).toNanos() }?.requestStop()
+        }
+        workers.values.filter { it.template.role == RoomRole.ENTRY && it.stopAt == 0L }.forEach { w ->
+            val transport = w.transport()
+            transport.snapshot().orEmpty().forEach { state ->
+                val previous = entries[state.ref]?.let(transfers::find)
+                if (previous == null || previous.state == TransferState.REJECTED) {
+                    if (now < (retryAt[state.ref] ?: 0)) return@forEach
+                    previous?.let { transfers.forget(it.id) }
+                    val selected = w.observed?.getAsJsonArray("connections")?.firstOrNull {
+                        it.asJsonObject.str("connection") == state.ref.id.value
+                    }?.asJsonObject?.get("selection")?.asString
+                    val pool = w.protocol?.selection(state.ref) ?: selected ?:
+                        w.template.routePool?.takeIf { w.template.mode == EntryMode.REDIRECT } ?: return@forEach
+                    val id = TransferId(UUID.randomUUID().toString())
+                    entries[state.ref] = id; retryAt[state.ref] = now + Duration.ofSeconds(3).toNanos()
+                    transfers.submit(TransferRequest(id, state.ref, RouteRequest(JoinTarget.Pool(PoolRef(w.template.routeCluster ?: config.server.cluster, PoolId(pool))),
+                        w.template.compatibility), RequestBudget(Duration.ofSeconds(30))))
+                }
+            }
+        }
+        transfers.step()
+        transferView.set(JsonArray().apply { transfers.snapshots().forEach { s ->
+            add(transferJson(s))
+        } })
+        transferRequests.forEach { (requestId, transferId) ->
+            transfers.find(transferId)?.let { status ->
+                operations.computeIfPresent(requestId) { _, old -> old.first to RoomWire.ok(RoomWire.obj(
+                    "transfer" to status.id.value, "state" to status.state.name, "failure" to status.failure?.name)) }
+            }
+        }
+        visible.set(JsonArray().apply { workers.values.forEach { w -> w.descriptor(now)?.let { descriptor ->
+            add(RoomWire.descriptor(descriptor).apply {
+                addProperty("pid", w.process?.pid()); add("connections", JsonArray().apply { w.transport().snapshot().orEmpty().forEach { add(RoomWire.connection(it.ref)) } })
+            })
+        } } })
+        web.publish()
+    }
+    private fun execute(o: JsonObject): JsonObject {
+        val op = o.str("op")
+        if (op == "shutdown") { stopping.set(true); return RoomWire.ok() }
+        if (op == "transfer-abandon") return when (val result = transfers.abandon(TransferId(o.str("transfer")))) {
+            is RoomResult.Value -> RoomWire.ok()
+            is RoomResult.Rejected -> RoomWire.reject(result.reason)
+            else -> RoomWire.reject(RoomFailure.OUTCOME_UNKNOWN)
+        }
+        if (op == "open") {
+            val spec = o.str("spec")
+            val template = config.rooms.firstOrNull { spec.startsWith("${it.id}-") } ?: return RoomWire.reject(RoomFailure.NOT_FOUND)
+            val slot = spec.removePrefix("${template.id}-").toIntOrNull() ?: return RoomWire.reject(RoomFailure.INVALID_ARGUMENT)
+            if (slot !in 0 until template.max) return RoomWire.reject(RoomFailure.INVALID_ARGUMENT)
+            if (workers[spec]?.let { it.process?.isAlive == true || it.protocol != null } == true) return RoomWire.reject(RoomFailure.INVALID_STATE)
+            workers.remove(spec)?.close(); disabled.remove(spec)
+            val w = Worker(template, slot); workers[spec] = w
+            try { w.start() } catch (e: Exception) { workers.remove(spec); w.close(); throw e }
+            return RoomWire.ok(RoomWire.ref(w.ref))
+        }
+        if (op == "transfer") {
+            val source = RoomWire.connection(o.getAsJsonObject("source"))
+            val id = TransferId(o.str("requestId"))
+            val previous = transfers.request(id)
+            val key = previous?.route?.compatibility ?: config.rooms.firstOrNull { t -> workers.values.any { it.ref == source.room && it.template == t } }?.compatibility
+                ?: return RoomWire.reject(RoomFailure.STALE_ROOM)
+            val target = if (o.has("endpoint")) JoinTarget.External(RoomWire.endpoint(o.getAsJsonObject("endpoint")))
+                else JoinTarget.Pool(PoolRef(ClusterId(o.get("cluster")?.asString ?: config.server.cluster.value), PoolId(o.str("pool"))))
+            return when (val result = transfers.submit(TransferRequest(id, source, RouteRequest(target, key), RequestBudget(Duration.ofSeconds(30))))) {
+                is RoomResult.Value -> { transferRequests[o.str("requestId")] = id; RoomWire.ok(RoomWire.obj("transfer" to id.value, "state" to result.value.state.name)) }
+                is RoomResult.Rejected -> RoomWire.reject(result.reason)
+                else -> RoomWire.reject(RoomFailure.OUTCOME_UNKNOWN)
+            }
+        }
+        val target = o.getAsJsonObject("target")?.let(RoomWire::ref)
+        val worker = workers.values.firstOrNull { it.ref == target }
+        if (worker == null && op == "lookup" && target?.server == config.server) {
+            val history = roomHistory[target.instance.value] ?: controlStore.rows("room-history")[target.instance.value]?.also { roomHistory[target.instance.value] = it }
+            if (history != null && RoomWire.ref(history.getAsJsonObject("ref")) == target) {
+                val proof = AdmissionArchive.read(root.resolve("rooms").resolve(history.str("spec")).resolve("data/admission.sqlite"),target,TransferId(o.str("transfer")))
+                return proof?.let(RoomWire::ok) ?: RoomWire.reject(RoomFailure.OUTCOME_UNKNOWN)
+            }
+        }
+        if (worker == null) return RoomWire.reject(RoomFailure.STALE_ROOM)
+        if (op in setOf("reserve", "lookup", "cancel", "drain", "redirect", "message")) {
+            // Forward once; caller queries operation ID after uncertain transport results.
+            val id = o.str("requestId")
+            worker.rpc.awaitCall(op, o, id).whenComplete { reply, error ->
+                operations.computeIfPresent(id) { _, old -> old.first to (reply ?: RoomWire.reject(RoomFailure.OUTCOME_UNKNOWN)) }
+            }
+            return RoomWire.reject(RoomFailure.OUTCOME_UNKNOWN)
+        }
+        if (op in setOf("close", "rebuild")) {
+            disabled += worker.specId
+            if (op == "rebuild") rebuilding += worker.specId
+            worker.requestStop()
+            return RoomWire.ok()
+        }
+        return RoomWire.reject(RoomFailure.UNSUPPORTED)
+    }
+    private fun transferJson(s: TransferSnapshot) = RoomWire.obj("transfer" to s.id.value,"state" to s.state.name,"failure" to s.failure?.name).apply {
+        add("source",RoomWire.connection(s.source)); s.target?.let { add("target",RoomWire.ref(it)) }
+    }
+    fun run(): Int {
+        nativeServices.prepare(catalog)
+        web.start()
+        server.start()
+        val hook = Thread({ stopping.set(true); stopped.await(30, TimeUnit.SECONDS) }, "deployment-stop")
+        Runtime.getRuntime().addShutdownHook(hook)
+        println("[应用] ${config.server} control=${config.bind}:${config.port}")
+        try { while (!stopping.get()) { step(); Thread.sleep(50) } }
+        finally { try { close() } finally { stopped.countDown() }; try { Runtime.getRuntime().removeShutdownHook(hook) } catch (_: IllegalStateException) { } }
+        return 0
+    }
+    override fun close() {
+        var failure: Exception? = null
+        fun release(action: () -> Unit) {
+            try { action() } catch (e: Exception) { if (failure == null) failure = e else failure!!.addSuppressed(e) }
+        }
+        release { web.close() }
+        release { server.close() }
+        val cleanup = Executors.newFixedThreadPool(8)
+        try { cleanup.invokeAll(workers.values.map { worker -> Callable { worker.close() } }).forEach { future -> release { future.get() } } }
+        finally {
+            cleanup.shutdownNow(); peers.values.forEach { release { it.close() } }; leases.values.forEach { release { it.first.close() } }
+            release { nativeServices.close(); check(nativeServices.finishClose()) { "Native cleanup not confirmed" } }
+            release { clusterAgent?.close() }; release { controlStore.close() }
+        }
+        failure?.let { throw it }
+    }
+    companion object {
+        fun run(path: Path): Int = try {
+            val configuration = DeploymentConfiguration.load(path.toAbsolutePath())
+            val root = requireNotNull(ServerDirectory.resolve()) { "Set TSERVER_HOME" }
+            DeploymentRuntime(configuration, root).run()
+        } catch (e: Exception) { System.err.println("部署失败：${e.javaClass.simpleName}：${e.message}"); 1 }
+    }
+}

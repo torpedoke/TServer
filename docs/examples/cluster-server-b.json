@@ -1,0 +1,12 @@
+{
+  "cluster": "main",
+  "server": "b",
+  "publicHost": "127.0.0.1",
+  "controlPort": 18081,
+  "tokenEnv": "SERVER_B_ADMIN_TOKEN",
+  "coordinator": { "id": "main-coordinator", "url": "http://127.0.0.1:18090", "tokenEnv": "CLUSTER_B_TOKEN" },
+  "rooms": [
+    { "id": "games", "port": 5130, "capacity": 10, "content": "vanilla-115", "pools": ["standard"], "min": 2, "max": 2 },
+    { "id": "lobby", "role": "ENTRY", "mode": "LOBBY", "backend": "OFFICIAL", "port": 5140, "capacity": 10, "content": "vanilla-115" }
+  ]
+}

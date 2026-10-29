@@ -11,7 +11,20 @@ data class RoomControllerAssignment(val player: PlayerId?, val generation: Match
 
 data class ControllerStartRequest(val actor: PlayerId, val generation: MatchGeneration)
 
+/** 官方适配边界仍使用真实连接引用；跨房寻址在 runtime 完成，不把集群对象交给引擎。 */
+data class ConnectionRedirectRequest(
+    val target: MessageConnectionRef,
+    val endpoint: tserver.room.RedirectEndpoint,
+)
+
 interface RoomControl {
+    /** 只有适配器实现并启用真实发送路径后才报告支持。 */
+    fun supportsConnectionRedirect(): Boolean = false
+
+    /** 不限制为战役室；runtime 决定阶段与离场策略，适配器执行前复查真实连接。 */
+    fun redirectConnection(request: ConnectionRedirectRequest): tserver.room.RedirectSubmission =
+        tserver.room.RedirectSubmission.Rejected(tserver.room.RoomFailure.UNSUPPORTED)
+
     /** 独立于普通断开和返厅；执行时复查代次、控制者及真实目标连接。 */
     fun kickPlayer(request: PlayerKickRequest): OperationResult =
         OperationResult.Rejected(RejectReason.UNSUPPORTED)

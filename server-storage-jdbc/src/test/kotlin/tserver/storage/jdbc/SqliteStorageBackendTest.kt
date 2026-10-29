@@ -188,7 +188,7 @@ class SqliteStorageBackendTest {
                 TransactionStep(SqlCommand("UPDATE wallet SET coins = ? WHERE id = ?",
                     listOf(SqlValue.Integer(4), SqlValue.Integer(1))), RowExpectation.Exactly(1))))
             val submitted = native.storage(descriptor, owner).transact(request, target.sink { result = it }) as IoSubmission.Accepted
-            await { submitted.ticket.snapshot().execution == TaskExecution.FINISHED }; native.drain()
+            awaitCallback(native) { result != null }
             assertEquals(TransactionResult.PreconditionFailed(0, 0), result)
         } finally { assertTrue(native.finishClose(1000)) }
     }
@@ -204,11 +204,11 @@ class SqliteStorageBackendTest {
             var result: TransactionResult? = null
             val request = TransactionRequest(MutationKey("lost-result"), listOf(TransactionStep(insert(1, 5))))
             val submitted = storage.transact(request, target.sink { result = it }, IoOptions(maxResultBytes = 1)) as IoSubmission.Accepted
-            await { submitted.ticket.snapshot().execution == TaskExecution.FINISHED }; native.drain()
+            awaitCallback(native) { result != null }
             assertEquals(TransactionResult.OutcomeUnknown, result)
             var lookup: CommitLookup? = null
             val check = storage.findCommit(request.key, target.sink { lookup = it }) as IoSubmission.Accepted
-            await { check.ticket.snapshot().execution == TaskExecution.FINISHED }; native.drain()
+            awaitCallback(native) { lookup != null }
             assertEquals(CommitState.FOUND, lookup?.state)
         } finally { assertTrue(native.finishClose(1000)) }
     }
@@ -230,12 +230,12 @@ class SqliteStorageBackendTest {
                 IoOptions(maxResultBytes = 1),
             ) as IoSubmission.Accepted
             await { submitted.ticket.snapshot().execution == TaskExecution.FINISHED }
-            native.drain()
+            awaitCallback(native) { result != null }
             assertEquals(StorageWriteState.UNKNOWN_COMMIT, result?.state)
             var lookup: CommitLookup? = null
             val check = storage.findCommit(key, target.sink { lookup = it }) as IoSubmission.Accepted
             await { check.ticket.snapshot().execution == TaskExecution.FINISHED }
-            native.drain()
+            awaitCallback(native) { lookup != null }
             assertEquals(CommitState.FOUND, lookup?.state)
         } finally { assertTrue(native.finishClose(1000)) }
     }
@@ -457,11 +457,11 @@ class SqliteStorageBackendTest {
             val commands = listOf(insert(1, 9007199254740993))
             val tickets = (1..2).map { (storage.write(MutationKey("same"), commands, target.sink { results += it }) as IoSubmission.Accepted).ticket }
             await { tickets.all { it.snapshot().execution == TaskExecution.FINISHED } }
-            native.drain()
+            awaitCallback(native) { results.size == tickets.size }
             assertEquals(listOf(StorageWriteState.COMMITTED, StorageWriteState.ALREADY_COMMITTED), results.map { it.state })
             var read: StorageReadResult? = null
             val query = storage.read(QuerySpec("SELECT coins FROM wallet"), target.sink { read = it }) as IoSubmission.Accepted
-            await { query.ticket.snapshot().execution == TaskExecution.FINISHED }; native.drain()
+            awaitCallback(native) { read != null }
             assertEquals(9007199254740993L, ((read!!.rows!!.rows.single().single()) as SqlValue.Integer).value)
         } finally { assertTrue(native.finishClose(1000)) }
     }
@@ -486,7 +486,7 @@ class SqliteStorageBackendTest {
             assertEquals(1, results.size)
             var receipt: CommitLookup? = null
             val lookup = storage.findCommit(MutationKey("uncertain"), target.sink { receipt = it }) as IoSubmission.Accepted
-            await { lookup.ticket.snapshot().execution == TaskExecution.FINISHED }; native.drain()
+            awaitCallback(native) { receipt != null }
             assertEquals(CommitState.FOUND, receipt!!.state)
         } finally { release.countDown(); assertTrue(native.finishClose(1000)) }
     }
@@ -531,6 +531,9 @@ class SqliteStorageBackendTest {
             while (!predicate() && System.nanoTime() < deadline) Thread.sleep(1)
             assertTrue(predicate())
         }
+        // drain is budgeted: a busy host can exhaust one round before delivering any ready callback.
+        private fun awaitCallback(native: PluginNativeServices, predicate: () -> Boolean) =
+            await { native.drain(); predicate() }
     }
 }
 

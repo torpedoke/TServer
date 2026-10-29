@@ -7,6 +7,7 @@ import org.objectweb.asm.Type
 
 /** The small, per-adapter callback surface installed into the official network engine. */
 internal interface Official115CallbackSink {
+    fun beforeRegistration(connection: Any?, query: String?): String? = null
     fun controller(connection: Any?): Boolean
     fun chat(connection: Any?, first: String?, second: String?): Boolean
     fun startSucceeded()
@@ -89,6 +90,19 @@ internal object Official115NetworkCallbacks {
             aload(3)
             invokeinterface(sinkName, "chat", "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;)Z")
             ireturn()
+        }
+        val registration = callbacksType.methods.singleOrNull {
+            it.name == "a" && it.returnType == String::class.java && it.parameterCount == 6 &&
+                it.parameterTypes[0] == callbackConnection && it.parameterTypes[2] == Int::class.javaPrimitiveType
+        }
+        if (registration != null) method(writer, "a", Type.getMethodDescriptor(registration)) {
+            aload(0)
+            getfield(generatedName, SINK_FIELD, "L$sinkName;")
+            aload(1)
+            aload(1)
+            getfield(Type.getInternalName(callbackConnection), "o", "Ljava/lang/String;")
+            invokeinterface(sinkName, "beforeRegistration", "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;")
+            visitInsn(Opcodes.ARETURN)
         }
         method(writer, "b", "()V") {
             aload(0)

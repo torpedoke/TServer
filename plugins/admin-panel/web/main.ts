@@ -287,6 +287,11 @@ function actionBody(kind: "open" | "close" | "restart" | "return"): Record<strin
     return null;
   }
   const body: Record<string, unknown> = { expectedHost: snapshot.host };
+  if (kind === "open" && snapshot.roomSpecs?.length) {
+    const specId = view.deploymentSpec();
+    if (!specId) { view.setBanner("没有可创建的房间配置。", "warning"); return null; }
+    body.specId = specId;
+  }
   if (kind === "return") {
     if (!snapshot.room) {
       view.setBanner("当前没有房间，无法返厅。", "warning");
@@ -300,13 +305,13 @@ function actionBody(kind: "open" | "close" | "restart" | "return"): Record<strin
   return body;
 }
 
-async function runAction(kind: "open" | "close" | "restart" | "return"): Promise<void> {
+async function runAction(kind: "open" | "close" | "restart" | "return", deployment?: Record<string, unknown>): Promise<void> {
   if (state.actionPending || !state.connected) return;
   const epoch = state.epoch;
   state.actionPending = true;
   updateButtons();
   try {
-    if (kind !== "open") {
+    if (kind !== "open" && !deployment) {
       const snapshot = state.status;
       if (!snapshot?.room || !state.connected) return;
       const delay = kind === "return" ? parseDelay() : 0;
@@ -322,7 +327,7 @@ async function runAction(kind: "open" | "close" | "restart" | "return"): Promise
     const body = actionBody(kind);
     if (!body) return;
     const delaySeconds = kind === "return" && typeof body.delaySeconds === "number" ? body.delaySeconds : 0;
-    const result = await submitRoomAction(kind, state.token, body, newIdempotencyKey());
+    const result = await submitRoomAction(kind, state.token, { ...body, ...deployment }, newIdempotencyKey());
     if (epoch !== state.epoch) return;
     view.renderAccepted(result.status, result.body);
     await refreshStatus(epoch);
@@ -403,6 +408,7 @@ document.getElementById("login-form")?.addEventListener("submit", (event) => {
 view.forget.addEventListener("click", forgetToken);
 view.refresh.addEventListener("click", () => void refreshStatus(state.epoch, "manual"));
 view.open.addEventListener("click", () => void runAction("open"));
+view.onDeploymentAction = (kind, target, drain) => { void runAction(kind, { target, drain }); };
 view.close.addEventListener("click", () => void runAction("close"));
 view.restart.addEventListener("click", () => void runAction("restart"));
 view.returnToLobby.addEventListener("click", () => void runAction("return"));

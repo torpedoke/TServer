@@ -27,6 +27,7 @@ class Official115NetworkCallbacksTest {
             val connection = loader.loadClass(connectionName.replace('/', '.')).getConstructor().newInstance()
             val facts = mutableListOf<List<Any?>>()
             val sink = object : Official115CallbackSink {
+                override fun beforeRegistration(connection: Any?, query: String?): String? = "denied:$query"
                 override fun controller(connection: Any?): Boolean = false
                 override fun chat(connection: Any?, first: String?, second: String?): Boolean = true
                 override fun startSucceeded() {}
@@ -38,6 +39,10 @@ class Official115NetworkCallbacksTest {
                 }
             }
             val callback = Official115NetworkCallbacks.create(loader, callbackType, sink)
+            connection.javaClass.getField("o").set(connection, "token")
+            assertEquals("denied:token", callbackType.getMethod("a", connection.javaClass, String::class.java,
+                Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, String::class.java, Any::class.java)
+                .invoke(callback, connection, "Alice", 176, 176, "label", null))
             assertSame(callbackType, callback.javaClass.superclass)
             callbackType.getMethod("c", connection.javaClass, String::class.java, String::class.java)
                 .invoke(callback, connection, "Alice", "old")
@@ -52,6 +57,7 @@ class Official115NetworkCallbacksTest {
 
     private fun emptyClass(name: String) = ClassWriter(ClassWriter.COMPUTE_MAXS).run {
         visit(Opcodes.V17, Opcodes.ACC_PUBLIC, name, null, "java/lang/Object", null)
+        visitField(Opcodes.ACC_PUBLIC, "o", "Ljava/lang/String;", null, null).visitEnd()
         visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null).apply {
             visitCode(); visitVarInsn(Opcodes.ALOAD, 0)
             visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false)
@@ -80,6 +86,9 @@ class Official115NetworkCallbacksTest {
             visitInsn(Opcodes.ICONST_1); visitInsn(Opcodes.IRETURN)
         }
         stub("b", "()V")
+        stub("a", "(L$connection;Ljava/lang/String;IILjava/lang/String;Ljava/lang/Object;)Ljava/lang/String;") {
+            visitInsn(Opcodes.ACONST_NULL); visitInsn(Opcodes.ARETURN)
+        }
         stub("b", "(L$connection;Ljava/lang/String;)V")
         stub("c", "(L$connection;Ljava/lang/String;Ljava/lang/String;)V")
         visitEnd(); toByteArray()
