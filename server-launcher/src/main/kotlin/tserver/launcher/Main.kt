@@ -121,7 +121,8 @@ private fun runServer(): Int {
     }
     val host = RoomHost {
         val adapter = Official115Adapter(EngineDirectory.resolve(), publicInfoQueryEnabled,
-            sharedDir?.resolve("maps"), commandPrefixes, listenPort = configuration.listenPort,
+            sharedDir?.resolve("maps"), configuration.officialMapsEnabled,
+            commandPrefixes, listenPort = configuration.listenPort,
             modsDir = sharedDir?.resolve("mods"), enabledMods = configuration.enabledMods,
             allowedUnitActions = configuration.allowedUnitActions, serverOnlyActions = configuration.serverOnlyUnitActions,
             spawnUnitTypes = configuration.allowedSpawnTypes)

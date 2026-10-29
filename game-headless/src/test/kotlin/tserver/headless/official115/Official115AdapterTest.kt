@@ -1195,6 +1195,46 @@ class Official115AdapterTest {
     }
 
     @Test
+    fun `disabled official maps stay out of the catalog and vanilla map requests`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        Files.createDirectories(dir.resolve("assets/maps/skirmish"))
+        Files.writeString(dir.resolve("assets/maps/skirmish/[p2]Island.tmx"), "")
+        val human = Any()
+        lateinit var callbacks: Official115CallbackSink
+        val adapter = Official115Adapter(dir, officialMapsEnabled = false) { _, _ ->
+            object : Official115Engine {
+                private var hosting = false
+                override val lobbyOpen get() = hosting
+                override fun start() {}
+                override fun installCallbacks(sink: Official115CallbackSink) { callbacks = sink }
+                override fun openLobby(): Boolean { hosting = true; return true }
+                override fun connections() = listOf(Official115Connection(human, null, 0, true, true, name = "Alice"))
+                override fun assignController(connection: Any?) = true
+                override fun startMatch() = true
+                override fun close() { hosting = false }
+            }
+        }
+        try {
+            assertEquals(OperationResult.Accepted, adapter.load())
+            val catalog = requireNotNull(adapter.lobbyCatalog())
+            assertTrue(catalog.maps.isEmpty())
+            assertEquals(setOf(LobbyMapType.SKIRMISH), catalog.disabledMapTypes)
+            assertEquals(OperationResult.Accepted, adapter.openLobby())
+            val controller = adapter.snapshot().players.single().id
+            assertEquals(OperationResult.Accepted,
+                adapter.assignController(RoomControllerAssignment(controller, MatchGeneration(0))))
+            assertFalse(callbacks.chat(human, "Alice", "-qc -map 'Island'"))
+            assertTrue(adapter.drainLobbyRequests().isEmpty())
+            val bypass = LobbySettingsPatch(
+                map = LobbyMapSelection(LobbyMapType.SKIRMISH, LobbyMapId("maps/skirmish/[p2]Island.tmx")))
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT), adapter.applyLobbyAction(
+                LobbyRequest(RoomActor.Player(controller), MatchGeneration(0), LobbyAction.UpdateSettings(bypass))))
+        } finally {
+            adapter.destroy()
+        }
+    }
+
+    @Test
     fun `redirect targets the current connection and reports uncertain sends`(@TempDir dir: Path) {
         prepareDirectory(dir)
         val original = Any()

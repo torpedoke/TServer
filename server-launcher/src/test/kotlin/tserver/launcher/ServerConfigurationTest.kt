@@ -138,6 +138,21 @@ class ServerConfigurationTest {
     }
 
     @Test
+    fun `official maps default on and can be disabled without affecting custom maps`(@TempDir root: Path) {
+        assertTrue(ServerConfiguration.load(null).officialMapsEnabled)
+        write(root, "server.port=5123\n")
+        assertTrue(ServerConfiguration.load(root).officialMapsEnabled)
+        write(root, "maps.official_enabled=false\n")
+        assertFalse(ServerConfiguration.load(root).officialMapsEnabled)
+        write(root, "maps.official_enabled=true\n")
+        assertTrue(ServerConfiguration.load(root).officialMapsEnabled)
+        for (value in listOf("", "yes", "TRUE", "0")) {
+            write(root, "maps.official_enabled=$value\n")
+            assertThrows(IllegalArgumentException::class.java) { ServerConfiguration.load(root) }
+        }
+    }
+
+    @Test
     fun `auto open defaults to true for legacy configs`(@TempDir root: Path) {
         write(root, "server.port=5123\n")
         assertTrue(ServerConfiguration.load(root).autoOpen)
@@ -155,6 +170,21 @@ class ServerConfigurationTest {
 
         write(root, "room.auto_open=no\n")
         assertThrows(IllegalArgumentException::class.java) { ServerConfiguration.load(root) }
+    }
+
+    @Test
+    fun `official map discovery defaults on and can be disabled explicitly`(@TempDir root: Path) {
+        assertTrue(ServerConfiguration.load(null).officialMapsEnabled)
+        assertTrue(ServerConfiguration.load(root).officialMapsEnabled)
+        assertTrue(Files.readString(root.resolve("config/server.properties")).contains("maps.official_enabled=true"))
+
+        write(root, "maps.official_enabled=false\n")
+        assertFalse(ServerConfiguration.load(root).officialMapsEnabled)
+
+        for (value in listOf("yes", "1", "FALSE", "")) {
+            write(root, "maps.official_enabled=$value\n")
+            assertThrows(IllegalArgumentException::class.java) { ServerConfiguration.load(root) }
+        }
     }
 
     @Test

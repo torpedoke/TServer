@@ -7,7 +7,8 @@ import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Files
 import java.nio.file.Path
 import java.io.IOException
-import java.nio.file.NoSuchFileException
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 class Official115ModsTest {
     @Test
@@ -16,7 +17,7 @@ class Official115ModsTest {
         val root = Files.createDirectory(dir.resolve("mods"))
         Files.createDirectory(root.resolve("alpha"))
         Files.writeString(root.resolve("alpha/mod-info.txt"), "alpha")
-        assertThrows(NoSuchFileException::class.java) {
+        assertThrows(IllegalArgumentException::class.java) {
             Official115ModFiles.install(root, setOf("alpha", "beta"), home)
         }
         assertEquals(emptyList<String>(), enabledNames(home))
@@ -96,6 +97,7 @@ class Official115ModsTest {
         val home = home(dir)
         val root = Files.createDirectory(dir.resolve("mods"))
         Files.createDirectories(root.resolve("alpha/package"))
+        Files.writeString(root.resolve("alpha/mod-info.txt"), "alpha")
         Files.writeString(root.resolve("alpha/package/mod-info.txt"), "alpha")
         val mod = Official115ModFiles.install(root, setOf("alpha"), home).single()
         Official115ModFiles.verifyLoadedSource(home, mod, home.resolve("assets/builtin_mods_enabled/alpha/package"))
@@ -160,7 +162,7 @@ class Official115ModsTest {
         assertEquals("external", Files.readString(outside.resolve("mod-info.txt")))
     }
 
-    private fun home(dir: Path): Path = Files.createDirectory(dir.resolve("home")).also {
+    private fun home(dir: Path): Path = Files.createDirectories(dir.resolve("home")).also {
         Files.createDirectories(it.resolve("assets/builtin_mods_enabled"))
     }
 
@@ -205,5 +207,116 @@ class Official115ModsTest {
         Files.delete(b.resolve("empty"))
         Files.move(b.resolve("one"), b.resolve("two"))
         assertNotEquals(Official115ModFiles.treeDigest(a), Official115ModFiles.treeDigest(b))
+    }
+
+    @Test
+    fun `selects a mod folder as a unit and finds containers recursively`(@TempDir dir: Path) {
+        val home = home(dir)
+        val root = Files.createDirectory(dir.resolve("mods"))
+        val source = Files.createDirectories(root.resolve("collection/alpha"))
+        Files.writeString(source.resolve("mod-info.txt"), "[mod]\ntitle: Alpha")
+        Files.createDirectories(source.resolve("nested/not-another-mod"))
+        Files.writeString(source.resolve("nested/not-another-mod/mod-info.txt"), "mod resource")
+        Files.createDirectories(root.resolve("collection/deeper/beta"))
+        Files.writeString(root.resolve("collection/deeper/beta/mod-info.txt"), "[mod]\ntitle: Beta")
+
+        val installed = Official115ModFiles.install(root, setOf("alpha", "beta"), home)
+        assertEquals(listOf("alpha", "beta"), installed.map { it.id })
+        assertEquals("mod resource", Files.readString(
+            home.resolve("assets/builtin_mods_enabled/alpha/nested/not-another-mod/mod-info.txt")))
+    }
+
+    @Test
+    fun `rwmod and zip archives require valid zip content`(@TempDir dir: Path) {
+        for (extension in listOf("rwmod", "zip")) {
+            val home = Files.createDirectory(dir.resolve("home-$extension")).also {
+                Files.createDirectories(it.resolve("assets/builtin_mods_enabled"))
+            }
+            val root = Files.createDirectories(dir.resolve("mods-$extension/collection"))
+            val archive = root.resolve("alpha.$extension")
+            ZipOutputStream(Files.newOutputStream(archive)).use { zip ->
+                zip.putNextEntry(ZipEntry("mod-info.txt"))
+                zip.write("[mod]\ntitle: Alpha".toByteArray())
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("units/tank.ini"))
+                zip.write("[core]\nname: tank".toByteArray())
+                zip.closeEntry()
+            }
+            val installed = Official115ModFiles.install(root, setOf("alpha"), home).single()
+            assertEquals("alpha", installed.id)
+            assertEquals("[core]\nname: tank", Files.readString(
+                home.resolve("assets/builtin_mods_enabled/alpha/units/tank.ini")))
+            Files.writeString(archive, "not a zip")
+            assertThrows(IllegalArgumentException::class.java) { Official115ModFiles.install(root, setOf("alpha"), home) }
+        }
+
+        val home = home(dir)
+        val root = Files.createDirectory(dir.resolve("invalid-mods"))
+        Files.writeString(root.resolve("broken.rwmod"), "not a zip")
+        assertThrows(IllegalArgumentException::class.java) {
+            Official115ModFiles.install(root, setOf("broken"), home)
+        }
+        assertEquals(emptyList<String>(), enabledNames(home))
+        assertNoStaging(home)
+    }
+
+    @Test
+    fun `archives reject traversal duplicate ids and missing mod info`(@TempDir dir: Path) {
+        fun archive(path: Path, name: String, content: String = "resource") {
+            ZipOutputStream(Files.newOutputStream(path)).use { zip ->
+                zip.putNextEntry(ZipEntry(name))
+                zip.write(content.toByteArray())
+                zip.closeEntry()
+            }
+        }
+        for ((index, entry) in listOf("../outside.ini", "nested/../../outside.ini").withIndex()) {
+            val root = Files.createDirectory(dir.resolve("unsafe-$index"))
+            archive(root.resolve("alpha.rwmod"), entry)
+            assertThrows(IllegalArgumentException::class.java) {
+                Official115ModFiles.install(root, setOf("alpha"), home(dir.resolve("unsafe-home-$index")))
+            }
+        }
+        val root = Files.createDirectory(dir.resolve("duplicates"))
+        archive(root.resolve("alpha.rwmod"), "mod-info.txt")
+        archive(root.resolve("beta.zip"), "mod-info.txt")
+        assertEquals(2, Official115ModFiles.install(root, setOf("alpha", "beta"),
+            home(dir.resolve("distinct-home"))).size)
+
+        val duplicate = Files.createDirectory(dir.resolve("duplicate-ids"))
+        for (container in listOf("one", "two")) {
+            Files.createDirectories(duplicate.resolve("$container/alpha"))
+            Files.writeString(duplicate.resolve("$container/alpha/mod-info.txt"), container)
+        }
+        val error = assertThrows(IllegalArgumentException::class.java) {
+            Official115ModFiles.install(duplicate, setOf("alpha"), home(dir.resolve("duplicate-home")))
+        }
+        assertTrue(error.message!!.contains("重复 mod ID"))
+
+        val incomplete = Files.createDirectory(dir.resolve("incomplete"))
+        archive(incomplete.resolve("alpha.rwmod"), "units/tank.ini")
+        val incompleteHome = home(dir.resolve("incomplete-home"))
+        assertThrows(IllegalArgumentException::class.java) {
+            Official115ModFiles.install(incomplete, setOf("alpha"), incompleteHome)
+        }
+        assertEquals(emptyList<String>(), enabledNames(incompleteHome))
+        assertNoStaging(incompleteHome)
+    }
+
+    @Test
+    fun `archive interruption leaves no published mod`(@TempDir dir: Path) {
+        val home = home(dir)
+        val root = Files.createDirectory(dir.resolve("mods"))
+        ZipOutputStream(Files.newOutputStream(root.resolve("alpha.rwmod"))).use { zip ->
+            zip.putNextEntry(ZipEntry("mod-info.txt"))
+            zip.write("alpha".toByteArray())
+            zip.closeEntry()
+        }
+        assertThrows(IOException::class.java) {
+            Official115ModFiles.install(root, setOf("alpha"), home,
+                copyFile = { _, _ -> throw IOException("directory copy must not run") },
+                publish = { _, _ -> throw IOException("publish interrupted") })
+        }
+        assertEquals(emptyList<String>(), enabledNames(home))
+        assertNoStaging(home)
     }
 }

@@ -79,7 +79,7 @@ internal class Official115Mods(
     }
 }
 
-/** 只从显式 mods 根的一级真实目录复制；摘要描述实际装载副本，不接受任意官方扫描来源。 */
+/** 仅从显式 mods 根选择 mod；摘要描述实际装载副本，不接受任意官方扫描来源。 */
 internal object Official115ModFiles {
     fun install(
         sourceRoot: Path?,
@@ -88,7 +88,7 @@ internal object Official115ModFiles {
         copyFile: (Path, Path) -> Unit = { source, target -> Files.copy(source, target); Unit },
         publish: (Path, Path) -> Unit = { source, target -> Files.move(source, target); Unit },
     ): List<Official115Mod> {
-        require(enabledIds.all { it.matches(Regex("[a-z][a-z0-9_-]{0,63}")) }) { "mods.enabled 包含无效 Mod ID" }
+        require(enabledIds.all(Official115ModSources::isValidId)) { "mods.enabled 包含无效 mod ID" }
         val writable = home.resolve("assets/builtin_mods_enabled")
         Official115RuntimeHome.verifyWritableRoot(writable, home)
         val existing = Files.list(writable).use { paths ->
@@ -102,14 +102,10 @@ internal object Official115ModFiles {
         requireReal(root)
         val realRoot = root.toRealPath()
         // 全部来源预检通过后才创建 staging，不能让后一个源缺失留下前一个的副本。
-        val sources = enabledIds.sorted().associateWith { id ->
-            val source = root.resolve(id)
-            requireReal(source)
-            require(Files.isDirectory(source, NOFOLLOW_LINKS)) { "Mod 源必须是目录：$source" }
-            require(source.toRealPath().parent == realRoot) { "Mod 越出服务端 mods 目录：$source" }
-            source
+        val sources = Official115ModSources.select(realRoot, enabledIds)
+        val content = sources.map { (id, source) ->
+            Official115Mod(id, sourceDigest(source, home))
         }
-        val content = sources.map { (id, source) -> Official115Mod(id, treeDigest(source)) }
         if (existing.isNotEmpty()) {
             // 关房再建只复用已完整发布、与配置及源内容完全一致的真实副本。
             content.forEach { mod -> verifyLoadedSource(home, mod, writable.resolve(mod.id)) }
@@ -121,9 +117,10 @@ internal object Official115ModFiles {
         try {
             for ((id, source) in sources) {
                 val destination = Files.createDirectory(staging.resolve(id))
-                Files.walk(source).use { paths -> paths.sorted().forEach { entry ->
+                if (source.archive) Official115ModSources.materialize(source, destination)
+                else Files.walk(source.path).use { paths -> paths.sorted().forEach { entry ->
                     requireReal(entry)
-                    val target = destination.resolve(source.relativize(entry))
+                    val target = destination.resolve(source.path.relativize(entry))
                     if (Files.isDirectory(entry, NOFOLLOW_LINKS)) {
                         if (target != destination) Files.createDirectory(target)
                     } else copyFile(entry, target)
@@ -131,7 +128,9 @@ internal object Official115ModFiles {
             }
             content.forEach { mod ->
                 require(treeDigest(staging.resolve(mod.id)) == mod.contentDigest &&
-                    treeDigest(sources.getValue(mod.id)) == mod.contentDigest) { "复制期间 Mod 内容发生变化：${mod.id}" }
+                    sourceDigest(sources.getValue(mod.id), home) == mod.contentDigest) {
+                    "复制期间 mod 内容发生变化：${mod.id}"
+                }
             }
             for (mod in content) {
                 val destination = writable.resolve(mod.id)
@@ -170,10 +169,16 @@ internal object Official115ModFiles {
     }
 
     private fun requireReal(path: Path) {
-        val attributes = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
-        require(!attributes.isSymbolicLink && !attributes.isOther && (attributes.isDirectory || attributes.isRegularFile)) {
-            "Mod 路径不能包含链接、junction 或特殊文件：$path"
-        }
+        Official115ModSources.requireReal(path)
+    }
+
+    private fun sourceDigest(source: Official115ModSource, home: Path): String {
+        if (!source.archive) return treeDigest(source.path)
+        val temporary = Files.createTempDirectory(home, "tserver-mod-inspect-")
+        return try {
+            Official115ModSources.materialize(source, temporary)
+            treeDigest(temporary)
+        } finally { deleteOwnedTree(temporary, home) }
     }
 
     fun treeDigest(root: Path): String {

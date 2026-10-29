@@ -23,16 +23,19 @@ internal fun registerMapCommands(registry: CommandRegistry, session: GameSession
         execute { context ->
             val catalog = session.lobbyCatalog()
             val scope = context.invocation.scope
+            val selectedType = context[type]
             when {
                 catalog == null -> CommandMessage(CommandStatus.FAILED, "地图目录暂不可用")
                 catalog.generation != scope?.generation -> CommandMessage(CommandStatus.STALE, "地图目录代次已过期")
+                selectedType in catalog.disabledMapTypes -> CommandMessage(CommandStatus.FAILED,
+                    "官方地图已禁用（maps.official_enabled=false）；请使用 map list custom")
                 else -> {
-                    val maps = catalog.maps.filter { it.selection.type == context[type] }.sortedBy { it.selection.id.value }
+                    val maps = catalog.maps.filter { it.selection.type == selectedType }.sortedBy { it.selection.id.value }
                     val pages = maxOf(1, (maps.size + 4) / 5)
                     val number = context[page]
                     if (number > pages) CommandMessage(CommandStatus.INVALID_ARGUMENT, "页码超出范围：1 到 $pages")
                     else CommandMessage(CommandStatus.SUCCESS, buildString {
-                        append("地图目录 ${context[type]} $number/$pages（${maps.size} 项）")
+                        append("地图目录 $selectedType $number/$pages（${maps.size} 项）")
                         maps.drop((number - 1) * 5).take(5).forEach { append('\n').append(it.selection.id.value) }
                         if (maps.isEmpty()) append("；此类型没有地图，请将 .tmx 放入服务端 maps 目录后重启")
                     })
@@ -57,12 +60,16 @@ internal fun registerMapCommands(registry: CommandRegistry, session: GameSession
         execute { context ->
             val catalog = session.lobbyCatalog()
             val scope = context.invocation.scope
+            val selectedType = context[type]
             if (catalog == null) CommandMessage(CommandStatus.FAILED, "地图目录暂不可用")
             else if (scope == null || catalog.generation != scope.generation) {
                 CommandMessage(CommandStatus.STALE, "地图目录代次已过期")
+            } else if (selectedType in catalog.disabledMapTypes) {
+                CommandMessage(CommandStatus.FAILED,
+                    "官方地图已禁用（maps.official_enabled=false）；请使用 map set custom")
             } else {
                 val query = context[map]
-                val maps = catalog.maps.filter { it.selection.type == context[type] }
+                val maps = catalog.maps.filter { it.selection.type == selectedType }
                 val exact = maps.filter { it.selection.id.value == query }
                 val candidates = exact.ifEmpty { maps.filter { it.title == query } }
                 when (candidates.size) {

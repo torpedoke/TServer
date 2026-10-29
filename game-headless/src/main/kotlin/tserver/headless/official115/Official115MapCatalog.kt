@@ -38,14 +38,14 @@ internal sealed interface Official115MapResolution {
 internal object Official115MapCatalog {
     private val PLAYER_HINT = Regex("^\\[[^]]*?p(\\d+)[^]]*]", RegexOption.IGNORE_CASE)
 
-    /** 扫描官方 skirmish 地图与隔离 home 下的自定义地图；不解析 tmx 内容。 */
-    fun scan(gameDir: Path?, homeDir: Path?): List<Official115MapEntry> {
-        return scanDirectories(gameDir, homeDir?.resolve("maps"))
+    /** 扫描允许的来源；不解析 tmx 内容，官方资源只读，自定义资源仍使用服务端目录。 */
+    fun scan(gameDir: Path?, homeDir: Path?, officialMapsEnabled: Boolean = true): List<Official115MapEntry> {
+        return scanDirectories(gameDir, homeDir?.resolve("maps"), officialMapsEnabled)
     }
 
-    fun scanDirectories(gameDir: Path?, customMapsDir: Path?): List<Official115MapEntry> {
+    fun scanDirectories(gameDir: Path?, customMapsDir: Path?, officialMapsEnabled: Boolean = true): List<Official115MapEntry> {
         val entries = ArrayList<Official115MapEntry>()
-        gameDir?.let { root ->
+        if (officialMapsEnabled) gameDir?.let { root ->
             entries += scanRoot(root.resolve("assets/maps/skirmish"), LobbyMapType.SKIRMISH, "maps/skirmish/")
         }
         customMapsDir?.let { root ->
