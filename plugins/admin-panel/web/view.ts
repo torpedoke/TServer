@@ -1,4 +1,4 @@
-import type { Operation, Player, Snapshot } from "./model";
+import type { DeploymentRoom, Operation, Player, Snapshot } from "./model";
 
 function element<T extends HTMLElement>(id: string): T {
   const found = document.getElementById(id);
@@ -22,9 +22,31 @@ const STATE_NAMES: Record<string, string> = {
   UNKNOWN: "结果未知",
 };
 
+const LIFECYCLE_NAMES: Record<string, string> = {
+  STARTING: "启动中",
+  READY: "就绪",
+  DRAINING: "排空中",
+  CLOSING: "关闭中",
+  CLOSED: "已关闭",
+  FAILED: "失败",
+  CLEANUP_FAILED: "清理失败",
+};
+
+const PHASE_NAMES: Record<string, string> = {
+  LOBBY: "大厅",
+  IN_MATCH: "对局中",
+  FINISHED: "已结束",
+};
+
 export class PanelView {
   deploymentSpec(): string | undefined { return (document.getElementById("deployment-spec") as HTMLSelectElement | null)?.value || undefined; }
-  onDeploymentAction?: (kind: "close" | "restart", target: { cluster: string; server: string; instance: string }, drain: boolean) => void;
+  onDeploymentAction?: (
+    kind: "drain" | "close" | "restart",
+    target: { cluster: string; server: string; instance: string },
+    drain: boolean,
+    occupied: number,
+  ) => void;
+  repaintIcons?: () => void;
   readonly token = element<HTMLInputElement>("token");
   readonly connect = element<HTMLButtonElement>("connect");
   readonly forget = element<HTMLButtonElement>("forget");
@@ -48,6 +70,12 @@ export class PanelView {
   private readonly toastMessage = element("toast-message");
   private readonly toastCountdown = element("toast-countdown");
   private readonly toastClose = element<HTMLButtonElement>("toast-close");
+  private readonly deploymentPanel = element("deployment-panel");
+  private readonly deploymentList = element("deployment-room-list");
+  private readonly deploymentEmpty = element("deployment-empty");
+  private readonly deploymentCreate = element<HTMLSelectElement>("deployment-spec");
+  private readonly deploymentOpen = element<HTMLButtonElement>("deployment-open");
+  private readonly roomActions = element("room-actions");
   private toastTimer: number | null = null;
 
   constructor() {
@@ -120,44 +148,34 @@ export class PanelView {
 
   updateButtons(token: string, status: Snapshot | null, connected: boolean, busy = false): void {
     const ready = connected && Boolean(token) && status !== null && !busy;
+    const deployed = (status?.roomSpecs?.length ?? 0) > 0 || (status?.rooms?.length ?? 0) > 0;
+    const availableSpecs = this.availableSpecs(status);
+    this.roomActions.hidden = deployed;
     this.open.disabled = !ready || status?.room != null;
     this.close.disabled = !ready || status?.room == null;
     this.restart.disabled = !ready || status?.room == null;
     this.returnToLobby.disabled = !ready || status?.room == null;
+    this.deploymentOpen.disabled = !ready || availableSpecs.length === 0;
     element("return-control").hidden = status?.room == null;
   }
 
   renderStatus(snapshot: Snapshot): void {
-    let deployment = document.getElementById("deployment-rooms");
-    if (!deployment) { deployment = document.createElement("section"); deployment.id = "deployment-rooms"; this.console.append(deployment); }
-    deployment.replaceChildren();
-    if (snapshot.roomSpecs?.length) {
-      const select = document.createElement("select"); select.id = "deployment-spec"; select.setAttribute("aria-label", "选择要创建的房间");
-      for (const spec of snapshot.roomSpecs.filter(spec => !(snapshot.rooms ?? []).some(r => r.specId === spec))) {
-        const option = document.createElement("option"); option.value = spec; option.textContent = spec; select.append(option);
-      }
-      deployment.append(select);
-    }
-    for (const room of snapshot.rooms ?? []) {
-      const row = document.createElement("div"); row.className = "room-actions";
-      const label = document.createElement("span");
-      label.textContent = `${room.specId} · ${room.role} · ${room.state} · ${room.occupied} 人 + ${room.pending} 预留 / ${room.capacity}`;
-      row.append(label);
-      for (const [kind, name, drain] of [["close", "排空", true], ["close", "关闭", false], ["restart", "重建", false]] as const) {
-        const button = document.createElement("button"); button.className = "button"; button.textContent = name;
-        button.addEventListener("click", () => this.onDeploymentAction?.(kind,
-          { cluster: room.cluster, server: room.server, instance: room.instance }, drain));
-        row.append(button);
-      }
-      deployment.append(row);
-    }
+    this.renderDeployment(snapshot);
     element("application-state").textContent = snapshot.state;
     element("application-id").textContent = snapshot.host.applicationId;
     element("revision").textContent = String(snapshot.host.revision);
     element("room-name").textContent = snapshot.room ? "游戏房间" : "尚未创建";
-    element("room-state").textContent = snapshot.room
-      ? `房间状态 ${snapshot.room.state}`
-      : "服务器已就绪，可以创建房间";
+    if (snapshot.room) {
+      const units = snapshot.room.units;
+      const unitState = units
+        ? ` · 单位 ${units.count} · tick ${units.tick}`
+        : snapshot.room.unitSampleFailure
+          ? ` · 单位采样 ${snapshot.room.unitSampleFailure}`
+          : "";
+      element("room-state").textContent = `房间状态 ${snapshot.room.state}${unitState}`;
+    } else {
+      element("room-state").textContent = "服务器已就绪，可以创建房间";
+    }
     if (snapshot.roomSpecs?.length) {
       element("room-name").textContent = "部署房间";
       element("room-state").textContent = `${snapshot.rooms?.length ?? 0} 个房间已就绪；选择房间配置后可创建更多房间`;
@@ -193,8 +211,217 @@ export class PanelView {
     element("return-control").hidden = true;
     element("last-updated").textContent = "";
     document.querySelector(".status-panel")?.setAttribute("data-stale", "false");
+    this.deploymentPanel.hidden = true;
+    this.deploymentList.replaceChildren();
+    this.deploymentCreate.replaceChildren();
+    this.deploymentOpen.disabled = true;
+    this.roomActions.hidden = false;
     this.renderPlayers([]);
     element("plugins").replaceChildren();
+  }
+
+  private availableSpecs(status: Snapshot | null): string[] {
+    if (!status) return [];
+    const occupied = new Set((status.rooms ?? [])
+      .filter(room => this.isLocalRoom(room, status.localServer))
+      .map(room => room.specId));
+    return (status.roomSpecs ?? []).filter(spec => !occupied.has(spec));
+  }
+
+  private renderDeployment(snapshot: Snapshot): void {
+    const rooms = snapshot.rooms ?? [];
+    const specs = this.availableSpecs(snapshot);
+    const deployed = (snapshot.roomSpecs?.length ?? 0) > 0 || rooms.length > 0;
+    this.deploymentPanel.hidden = !deployed;
+    this.roomActions.hidden = deployed;
+    if (!deployed) return;
+
+    const previous = this.deploymentSpec();
+    this.deploymentCreate.replaceChildren();
+    for (const spec of specs) {
+      const option = document.createElement("option");
+      option.value = spec;
+      option.textContent = spec;
+      this.deploymentCreate.append(option);
+    }
+    if (previous && specs.includes(previous)) this.deploymentCreate.value = previous;
+    this.deploymentCreate.hidden = specs.length === 0;
+    this.deploymentOpen.hidden = specs.length === 0;
+    this.deploymentOpen.disabled = specs.length === 0;
+    element("room-count").textContent = String(rooms.length);
+    this.deploymentEmpty.hidden = rooms.length > 0;
+    this.deploymentList.hidden = rooms.length === 0;
+    this.deploymentList.replaceChildren();
+
+    for (const room of rooms) this.deploymentList.append(this.roomRow(room, snapshot.localServer));
+    this.repaintIcons?.();
+  }
+
+  private roomRow(room: DeploymentRoom, localServer: Snapshot["localServer"]): HTMLElement {
+    const local = this.isLocalRoom(room, localServer);
+    const row = document.createElement("article");
+    row.className = `deployment-room${local ? "" : " remote"}`;
+    row.dataset.state = room.state;
+
+    const heading = document.createElement("div");
+    heading.className = "deployment-room-heading";
+    const identity = document.createElement("div");
+    identity.className = "deployment-room-identity";
+    const titleLine = document.createElement("div");
+    titleLine.className = "deployment-room-title";
+    const title = document.createElement("strong");
+    title.textContent = room.specId;
+    const state = document.createElement("span");
+    state.className = `resource-state ${this.resourceTone(room.state)}`;
+    state.textContent = LIFECYCLE_NAMES[room.state] ?? room.state;
+    titleLine.append(title, state);
+    const reference = document.createElement("span");
+    reference.className = "deployment-room-reference";
+    reference.textContent = `${local ? "本机" : "远端"} · ${room.cluster}/${room.server} · ${room.instance}`;
+    identity.append(titleLine, reference);
+    heading.append(identity);
+
+    if (local) {
+      const actions = document.createElement("div");
+      actions.className = "deployment-room-actions";
+      const target = { cluster: room.cluster, server: room.server, instance: room.instance };
+      actions.append(
+        this.resourceAction("drain", "排空", "arrow-right", target, true, room.occupied, room.state !== "READY"),
+        this.resourceAction("close", "关闭", "square", target, false, room.occupied, room.state === "CLOSING"),
+        this.resourceAction("restart", "重建", "rotate-ccw", target, false, room.occupied, room.state === "CLOSING"),
+      );
+      heading.append(actions);
+    } else {
+      const readOnly = document.createElement("span");
+      readOnly.className = "resource-readonly";
+      readOnly.textContent = `由 ${room.server} 管理`;
+      heading.append(readOnly);
+    }
+
+    const facts = document.createElement("div");
+    facts.className = "deployment-room-facts";
+    facts.append(
+      this.resourceFact("角色", room.role === "GAME" ? "游戏房" : "入口"),
+      this.resourceFact("阶段", room.phase ? (PHASE_NAMES[room.phase] ?? room.phase) : "常驻"),
+      this.resourceFact("准入", this.admissionName(room.admission)),
+      this.resourceFact("入口", room.endpoint ? `${room.endpoint.host}:${room.endpoint.port}` : "未发布"),
+    );
+
+    const capacity = document.createElement("div");
+    capacity.className = "deployment-capacity";
+    const capacityHeading = document.createElement("div");
+    capacityHeading.className = "capacity-heading";
+    const capacityLabel = document.createElement("span");
+    capacityLabel.textContent = "容量";
+    const capacityValue = document.createElement("strong");
+    const active = room.occupied + room.pending;
+    capacityValue.textContent = `${active} / ${room.capacity}`;
+    capacityHeading.append(capacityLabel, capacityValue);
+    const meter = document.createElement("div");
+    meter.className = "capacity-meter";
+    meter.setAttribute("role", "img");
+    meter.setAttribute("aria-label",
+      `已占 ${room.occupied}，预留 ${room.pending}，剩余 ${Math.max(0, room.capacity - active)}`);
+    const visibleSlots = Math.min(room.capacity, 24);
+    for (let index = 0; index < visibleSlots; index += 1) {
+      const slot = document.createElement("span");
+      slot.className = "capacity-slot";
+      if (index < room.occupied) slot.dataset.fill = "occupied";
+      else if (index < active) slot.dataset.fill = "pending";
+      else slot.dataset.fill = "free";
+      meter.append(slot);
+    }
+    const overflow = room.capacity - visibleSlots;
+    if (overflow > 0) {
+      const more = document.createElement("span");
+      more.className = "capacity-overflow";
+      more.textContent = `+${overflow}`;
+      meter.append(more);
+    }
+    const legend = document.createElement("div");
+    legend.className = "capacity-legend";
+    legend.append(
+      this.capacityLegend("occupied", `已占 ${room.occupied}`),
+      this.capacityLegend("pending", `预留 ${room.pending}`),
+      this.capacityLegend("free", `可用 ${Math.max(0, room.capacity - active)}`),
+    );
+    capacity.append(capacityHeading, meter, legend);
+
+    const tags = document.createElement("div");
+    tags.className = "deployment-room-tags";
+    for (const text of [
+      room.content,
+      local ? "本机" : "远端目录",
+      room.mode ? `入口 ${room.mode}` : null,
+      ...room.pools.map(pool => `池 ${pool}`),
+    ]) {
+      if (!text) continue;
+      const tag = document.createElement("span");
+      tag.className = "resource-tag";
+      tag.textContent = text;
+      tags.append(tag);
+    }
+
+    row.append(heading, facts, capacity, tags);
+    return row;
+  }
+
+  private resourceAction(
+    kind: "drain" | "close" | "restart",
+    label: string,
+    icon: string,
+    target: { cluster: string; server: string; instance: string },
+    drain: boolean,
+    occupied: number,
+    disabled: boolean,
+  ): HTMLButtonElement {
+    const button = document.createElement("button");
+    button.className = `button ${kind === "close" ? "button-danger" : "button-secondary"}`;
+    button.type = "button";
+    button.disabled = disabled;
+    button.setAttribute("aria-label", `${target.instance} ${label}`);
+    const graphic = document.createElement("i");
+    graphic.dataset.lucide = icon;
+    const text = document.createElement("span");
+    text.textContent = label;
+    button.append(graphic, text);
+    button.addEventListener("click", () => this.onDeploymentAction?.(kind, target, drain, occupied));
+    return button;
+  }
+
+  private resourceFact(label: string, value: string): HTMLElement {
+    const fact = document.createElement("div");
+    const term = document.createElement("span");
+    term.textContent = label;
+    const description = document.createElement("strong");
+    description.textContent = value;
+    fact.append(term, description);
+    return fact;
+  }
+
+  private capacityLegend(kind: "occupied" | "pending" | "free", label: string): HTMLElement {
+    const item = document.createElement("span");
+    const swatch = document.createElement("i");
+    swatch.dataset.fill = kind;
+    const caption = document.createElement("span");
+    caption.textContent = label;
+    item.append(swatch, caption);
+    return item;
+  }
+
+  private resourceTone(state: string): string {
+    if (state === "READY") return "ready";
+    if (state === "DRAINING" || state === "STARTING" || state === "CLOSING") return "busy";
+    if (state === "FAILED" || state === "CLEANUP_FAILED") return "error";
+    return "neutral";
+  }
+
+  private isLocalRoom(room: DeploymentRoom, localServer: Snapshot["localServer"]): boolean {
+    return localServer !== null && room.cluster === localServer.cluster && room.server === localServer.server;
+  }
+
+  private admissionName(admission: string): string {
+    return { OPEN: "开放", HANDOFF_ONLY: "仅跳转", CLOSED: "关闭" }[admission] ?? admission;
   }
 
   private renderPlayers(players: Player[]): void {
@@ -296,8 +523,9 @@ export class PanelView {
     this.operation.append(note);
   }
 
-  confirmAction(kind: "close" | "restart" | "return", players: number, delay: number): Promise<boolean> {
+  confirmAction(kind: "drain" | "close" | "restart" | "return", players: number, delay: number): Promise<boolean> {
     const content = ({
+      drain: ["排空房间？", "停止接收新玩家，并在现有玩家离开后关闭此房间。", "开始排空"],
       close: ["关闭当前房间？", "关闭房间会断开所有玩家的连接，此操作无法撤销。", "关闭房间"],
       restart: ["重建当前房间？", "重建房间会替换当前房间，进行中的对局将无法继续。", "重建房间"],
       return: ["结束当前对局？", delay > 0 ? `当前对局将在 ${delay} 秒倒计时后结束并返回大厅。` : "当前对局将立即结束并返回大厅。", "返回大厅"],
@@ -307,7 +535,7 @@ export class PanelView {
     element("dialog-players").textContent = players > 0 ? `当前房间有 ${players} 名玩家。` : "当前房间没有玩家。";
     const confirm = element<HTMLButtonElement>("dialog-confirm");
     confirm.textContent = content[2];
-    confirm.className = kind === "return" ? "button button-primary" : "button button-danger-solid";
+    confirm.className = kind === "return" || kind === "drain" ? "button button-primary" : "button button-danger-solid";
     this.dialog.returnValue = "cancel";
     this.dialog.showModal();
     return new Promise((resolve) => {

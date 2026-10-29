@@ -144,6 +144,7 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
     private val remotePolls = mutableMapOf<ServerRef, CompletableFuture<JsonObject>>()
     private val remoteSampled = mutableMapOf<ServerRef, Long>()
     private val visible = AtomicReference<JsonArray>(JsonArray())
+    private val applicationRooms = AtomicReference<JsonArray>(JsonArray())
     private val transferView = AtomicReference<JsonArray>(JsonArray())
     private val controls = ArrayBlockingQueue<JsonObject>(64)
     private val operations = ConcurrentHashMap<String, Pair<String, JsonObject>>()
@@ -160,8 +161,9 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
     private val applicationBackend = object : ApplicationBackend {
         override fun snapshot() = ApplicationSnapshot(HostContext(applicationId, 0),
             if (stopping.get()) ApplicationState.STOPPING else ApplicationState.READY, null,
-            rooms = visible.get().map { RoomWire.descriptor(it.asJsonObject) },
-            roomSpecs = config.rooms.flatMap { t -> (0 until t.max).map { "${t.id}-$it" } })
+            rooms = applicationRooms.get().map { RoomWire.descriptor(it.asJsonObject) },
+            roomSpecs = config.rooms.flatMap { t -> (0 until t.max).map { "${t.id}-$it" } },
+            localServer = config.server)
         override fun execute(action: ServerAction): BackendExecution {
             fun failed(f: OperationFailure) = BackendExecution.Finished(BackendResult(OperationState.FAILED, f))
             if (action.expectedHost != HostContext(applicationId, 0)) return failed(OperationFailure.STALE_CONTEXT)
@@ -186,7 +188,7 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
                     is ServerAction.CloseRoom -> if (action.drain) workers.values.firstOrNull { it.ref == target }?.descriptor(System.nanoTime())?.lifecycle == RoomLifecycle.DRAINING
                         else workers.values.none { it.ref == target && (it.process?.isAlive == true || it.protocol != null) }
                     is ServerAction.RestartRoom -> workers.values.any { it.specId == priorSpec && it.ref != target && it.descriptor(System.nanoTime()) != null }
-                    else -> false
+                    is ServerAction.ReturnToLobby -> false
                 }
                 if (confirmed) BackendResult(OperationState.COMPLETED) else null
             }
@@ -204,7 +206,7 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
             RoomWire.obj("transfer" to transfer.value)) { o -> ReservationSnapshot(ReservationId(o.str("id")), TransferId(o.str("transfer")),
             RoomWire.ref(o.getAsJsonObject("target")), ReservationState.valueOf(o.str("state")), o.getAsJsonObject("connection")?.let(RoomWire::connection)) }
         override fun cancel(target: RoomRef, transfer: TransferId): RoomCall<Unit> = remote(target, "cancel", "cancel-${transfer.value}",
-            RoomWire.obj("transfer" to transfer.value)) { Unit }
+            RoomWire.obj("transfer" to transfer.value)) { _ -> }
     }
     private fun <T> remote(target: RoomRef, op: String, id: String, body: JsonObject, decode: (JsonObject) -> T): RoomCall<T> {
         val client = workers.values.firstOrNull { it.ref == target }?.rpc ?: peers[target.server]
@@ -367,11 +369,23 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
                     "transfer" to status.id.value, "state" to status.state.name, "failure" to status.failure?.name)) }
             }
         }
-        visible.set(JsonArray().apply { workers.values.forEach { w -> w.descriptor(now)?.let { descriptor ->
-            add(RoomWire.descriptor(descriptor).apply {
-                addProperty("pid", w.process?.pid()); add("connections", JsonArray().apply { w.transport().snapshot().orEmpty().forEach { add(RoomWire.connection(it.ref)) } })
-            })
-        } } })
+        visible.set(JsonArray().apply { workers.values.forEach { worker ->
+            worker.descriptor(now)?.let { descriptor ->
+                add(RoomWire.descriptor(descriptor).apply {
+                    addProperty("pid", worker.process?.pid())
+                    add("connections", JsonArray().apply {
+                        worker.transport().snapshot().orEmpty().forEach { add(RoomWire.connection(it.ref)) }
+                    })
+                })
+            }
+        } })
+        val clusterDescriptors = directory.rooms().associateBy { it.ref }.toMutableMap()
+        workers.values.forEach { worker -> worker.descriptor(now)?.let { clusterDescriptors[it.ref] = it } }
+        applicationRooms.set(JsonArray().apply {
+            clusterDescriptors.values.forEach { descriptor ->
+                add(RoomWire.descriptor(descriptor))
+            }
+        })
         web.publish()
     }
     private fun execute(o: JsonObject): JsonObject {
@@ -450,7 +464,10 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
     override fun close() {
         var failure: Exception? = null
         fun release(action: () -> Unit) {
-            try { action() } catch (e: Exception) { if (failure == null) failure = e else failure!!.addSuppressed(e) }
+            try { action() } catch (e: Exception) {
+                val current = failure
+                if (current == null) failure = e else current.addSuppressed(e)
+            }
         }
         release { web.close() }
         release { server.close() }

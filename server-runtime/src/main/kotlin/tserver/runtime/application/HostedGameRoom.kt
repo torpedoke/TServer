@@ -12,8 +12,14 @@ import tserver.game.OperationResult.Rejected
 import tserver.game.PlayerId
 import tserver.game.PlayerView
 import tserver.game.RoomActor
+import tserver.game.UnitGameplayFailure
+import tserver.game.UnitQuery
+import tserver.game.UnitQueryResult
 
+import tserver.api.application.RoomContext
 import tserver.api.application.RoomSnapshot
+import tserver.api.application.RoomUnit
+import tserver.api.application.RoomUnitSnapshot
 import tserver.runtime.GameSession
 import tserver.runtime.message.MessageGrants
 import tserver.runtime.message.MessageLane
@@ -22,6 +28,8 @@ import tserver.runtime.message.MessageSubmission
 import tserver.runtime.message.SessionMessageTransport
 import tserver.runtime.message.SessionMessages
 import tserver.runtime.plugin.PluginCatalog
+import java.time.Clock
+import java.time.Duration
 
 /** 每个房间都重新组装所有会话服务，旧插件、消息目标和命令队列不迁入新房。 */
 class HostedGameRoom(
@@ -35,6 +43,9 @@ class HostedGameRoom(
     private val configureCommands: (tserver.runtime.command.SessionCommands) -> Unit = {},
     private val requiredPlugins: Set<String> = emptySet(),
     private val nativeServices: tserver.runtime.io.PluginNativeServices? = null,
+    unitSampleInterval: Duration = Duration.ofSeconds(5),
+    private val unitSampleClock: Clock = Clock.systemUTC(),
+    unitSampleNanoTime: () -> Long = System::nanoTime,
 ) : ApplicationHostedRoom {
     private val cleanup = mutableListOf<AutoCloseable>()
     private lateinit var messages: SessionMessages
@@ -47,6 +58,7 @@ class HostedGameRoom(
     private var lastControllerFailure: OperationResult? = null
     private val roster = RoomRosterWatch()
     private val outcomes = MatchOutcomeWatch()
+    private val units = RoomUnitWatch(unitSampleInterval, unitSampleClock, unitSampleNanoTime)
     private var lastEndOperation: Pair<Long, tserver.runtime.SessionEndState>? = null
     private var ioDraining = false
     private var destroyRequested = false
@@ -146,13 +158,18 @@ class HostedGameRoom(
      */
     private fun refreshRoomSnapshot() {
         val report = try { session.report() } catch (error: Exception) { return }
-        val context = tserver.api.application.RoomContext(report.sessionId.value, report.generation.value)
+        val context = RoomContext(report.sessionId.value, report.generation.value)
         val snapshot = try { session.snapshot() } catch (error: Exception) {
             // 采样失败时仍同步会话/代次，但只有同一代次才保留旧名册。
             cachedSnapshot = fallbackRoomSnapshot(context, report.phase, cachedSnapshot)
             return
         }
-        cachedSnapshot = snapshot.toRoomSnapshot(context, report.phase)
+        cachedSnapshot = snapshot.toRoomSnapshot(
+            context,
+            report.phase,
+            units.snapshotFor(context),
+            units.failureFor(context),
+        )
     }
 
     override fun isCloseConfirmed(): Boolean = cleanup.isEmpty() &&
@@ -192,9 +209,15 @@ class HostedGameRoom(
             if (actor != null) reportRejection(session, replies, actor, "踢出玩家", outcome.result)
         }
         val phase = session.phase()
+        val context = RoomContext(snapshot.sessionId.value, snapshot.generation.value)
+        units.observe(session, context, phase)
         // 复用本轮已采样的快照，避免为应用层再采样一次玩家列表。
         cachedSnapshot = snapshot.toRoomSnapshot(
-            tserver.api.application.RoomContext(snapshot.sessionId.value, snapshot.generation.value), phase)
+            context,
+            phase,
+            units.snapshotFor(context),
+            units.failureFor(context),
+        )
         session.lifecycleStatus()?.let { operation ->
             val key = operation.id to operation.state
             if (key != lastEndOperation) {
@@ -211,6 +234,81 @@ class HostedGameRoom(
         messages.drain()
     }
 }
+
+/**
+ * 低频发布单位基础快照。HTTP 永远读取这里缓存的不可变值，不直接调用官方反射。
+ * 采样与插件共享会话查询额度；失败保留上一份成功快照并附带稳定失败名。
+ */
+private class RoomUnitWatch(
+    interval: Duration,
+    private val clock: Clock,
+    private val nanoTime: () -> Long,
+) {
+    private val intervalNanos = interval.toNanos().also { require(it > 0) }
+    private var scope: RoomContext? = null
+    private var lastAttemptNanos: Long? = null
+    private var snapshot: RoomUnitSnapshot? = null
+    private var failure: String? = null
+
+    fun observe(session: GameSession, context: RoomContext, phase: EnginePhase) {
+        if (scope != context) {
+            scope = context
+            lastAttemptNanos = null
+            snapshot = null
+            failure = null
+        }
+        if (phase != EnginePhase.IN_MATCH) {
+            lastAttemptNanos = null
+            snapshot = null
+            failure = null
+            return
+        }
+        val now = nanoTime()
+        val previousAttempt = lastAttemptNanos
+        if (previousAttempt != null && now - previousAttempt < intervalNanos) return
+        lastAttemptNanos = now
+        when (val result = session.readUnits(UnitQuery(
+            includeDead = false,
+            limit = MAX_PUBLISHED_UNITS,
+        ))) {
+            is UnitQueryResult.Available -> {
+                val sampled = result.snapshot
+                snapshot = RoomUnitSnapshot(
+                    tick = sampled.tick,
+                    sampledAt = clock.instant(),
+                    units = sampled.units.map { unit ->
+                        RoomUnit(
+                            unitId = unit.ref.id,
+                            typeKey = unit.typeKey,
+                            ownerSlot = unit.ownerSlot,
+                            team = unit.team,
+                            hp = unit.hp,
+                            maxHp = unit.maxHp,
+                            x = unit.x,
+                            y = unit.y,
+                            dead = unit.dead,
+                        )
+                    },
+                )
+                failure = null
+            }
+
+            is UnitQueryResult.Rejected -> {
+                failure = result.reason.name
+                if (result.reason == UnitGameplayFailure.NOT_READY) snapshot = null
+            }
+        }
+    }
+
+    fun snapshotFor(context: RoomContext): RoomUnitSnapshot? =
+        snapshot.takeIf { scope == context }
+
+    fun failureFor(context: RoomContext): String? =
+        failure.takeIf { scope == context }
+}
+
+private const val MAX_PUBLISHED_UNITS = 16_384
+
 /** 对局结果原始观察日志；展示官方采样字段，不自行推断整局胜负。 */
 private class MatchOutcomeWatch {
     private var generation: MatchGeneration? = null

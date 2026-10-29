@@ -116,7 +116,7 @@ def main():
                                               content="base", routePool="default")], [peer]))
         rooms = wait(lambda: (r if len(r := rpc(b, "directory")["value"]) == 3 else None))
         assert all(r["lifecycle"] == "READY" for r in rooms)
-        status_request = urllib.request.Request(f"http://127.0.0.1:{WEB_PORTS['b']}/plugins/tserver-admin/api/v1/status",
+        status_request = urllib.request.Request(f"http://127.0.0.1:{WEB_PORTS['b']}/admin/api/v1/status",
                                                 headers={"Authorization": "Bearer " + TOKEN})
         with urllib.request.urlopen(status_request, timeout=5) as response:
             status = json.load(response)
@@ -124,7 +124,7 @@ def main():
         print("PASS: application admin plugin reports all actual workers through existing authenticated API")
         lobby_room = next(r for r in status["rooms"] if r["role"] == "ENTRY")
         admin_body = {"expectedHost": status["host"], "target": {k: lobby_room[k] for k in ("cluster", "server", "instance")}, "drain": True}
-        admin_base = f"http://127.0.0.1:{WEB_PORTS['b']}/plugins/tserver-admin/api/v1/"
+        admin_base = f"http://127.0.0.1:{WEB_PORTS['b']}/admin/api/v1/"
         request = urllib.request.Request(admin_base + "room/close", json.dumps(admin_body).encode(),
                                          {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json", "Idempotency-Key": str(uuid.uuid4())})
         with urllib.request.urlopen(request, timeout=5) as response:

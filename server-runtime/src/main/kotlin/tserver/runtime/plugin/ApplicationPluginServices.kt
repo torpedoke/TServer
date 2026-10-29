@@ -10,6 +10,8 @@ enum class PluginLifecycle { ROOM, APPLICATION }
 data class PluginDescriptor(
     val file: Path,
     val id: String,
+    /** 单段网页入口；未配置时等于插件 ID。 */
+    val webPath: String,
     val name: String,
     val author: String,
     val version: String,

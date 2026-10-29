@@ -94,7 +94,7 @@
           <div class="panel-heading">
             <div class="panel-title"><i data-lucide="sliders-horizontal"></i><h3 id="operations-title">房间操作</h3></div>
           </div>
-          <div class="room-actions">
+          <div id="room-actions" class="room-actions">
             <button id="open" class="button button-primary" type="button" disabled><i data-lucide="plus"></i><span>创建房间</span></button>
             <button id="restart" class="button button-secondary" type="button" disabled><i data-lucide="rotate-ccw"></i><span>重建房间</span></button>
             <button id="close" class="button button-danger" type="button" disabled><i data-lucide="square"></i><span>关闭房间</span></button>
@@ -111,6 +111,27 @@
           </div>
         </section>
       </div>
+
+      <section id="deployment-panel" class="panel room-resources-panel" aria-labelledby="deployment-title" hidden>
+        <div class="panel-heading room-resources-heading">
+          <div class="panel-title">
+            <i data-lucide="list-tree"></i>
+            <h3 id="deployment-title">房间资源</h3>
+            <span id="room-count" class="count-badge">0</span>
+          </div>
+          <div class="deployment-create">
+            <select id="deployment-spec" aria-label="选择要创建的房间"></select>
+            <button id="deployment-open" class="button button-primary" type="button" disabled>
+              <i data-lucide="plus"></i><span>创建房间</span>
+            </button>
+          </div>
+        </div>
+        <div id="deployment-room-list" class="deployment-room-list" aria-live="polite"></div>
+        <div id="deployment-empty" class="deployment-empty">
+          <i data-lucide="door-open"></i>
+          <div><strong>当前没有运行中的房间</strong><span>从上方选择配置来创建第一个房间。</span></div>
+        </div>
+      </section>
 
       <section id="players-section" class="panel players-panel" aria-labelledby="players-title" hidden>
         <div class="panel-heading">

@@ -11,6 +11,7 @@ internal object LauncherPluginJars {
         directory: Path,
         id: String,
         main: Class<*>,
+        webPath: String? = null,
         serverAccess: String? = "server.read,room.manage",
         resources: Map<String, ByteArray> = emptyMap(),
     ): Path {
@@ -21,6 +22,7 @@ internal object LauncherPluginJars {
             val properties = buildString {
                 append("id=$id\nname=Fixture $id\nversion=1\nauthor=Tests\napi-version=1\n")
                 append("lifecycle=application\nmain=${main.name}\n")
+                if (webPath != null) append("web-path=$webPath\n")
                 if (serverAccess != null) append("server-access=$serverAccess\n")
             }
             jar.write(properties.toByteArray(Charsets.UTF_8))

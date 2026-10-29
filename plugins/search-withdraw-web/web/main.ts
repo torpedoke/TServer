@@ -5,7 +5,7 @@ import { collectElements, notice, renderAccount, setBusy, showCode, showLogin } 
 
 const DEFAULT_MAX_SPEND = 10;
 
-/** `/plugins/<id>/ui/index.html` → `/plugins/<id>/api/v1/`。 */
+/** 新 `/sw/index.html` 与旧 `/plugins/<id>/ui/index.html` 都从所在页面目录推导 API。 */
 function apiBaseUrl(): string {
   const path = window.location.pathname;
   const marker = path.indexOf("/ui/");

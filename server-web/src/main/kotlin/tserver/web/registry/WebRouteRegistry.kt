@@ -81,7 +81,8 @@ sealed interface WebResolution {
  * 传输无关的路由注册表。
  *
  * - 每个插件 ID 同一时刻最多一个活动租约；租约关闭后可以重新启用，旧登记不会影响新登记。
- * - API 前缀固定 `/plugins/<id>/api/v1`，资源前缀固定 `/plugins/<id>/ui`，核心路径不可覆盖。
+ * - 插件可用单段短路径声明入口：API 为 `/<web-path>/api/v1`，资源为 `/<web-path>`。
+ * - 旧路径 `/plugins/<id>/api/v1` 与 `/plugins/<id>/ui` 保留为兼容别名。
  * - [resolve] 只读已发布的不可变版本，不加锁、不执行插件代码，可在网络线程并发调用。
  * - 登记路径与解析预算有界：路径长度、段数、每租约路由数与资源挂载数都有上限。
  */
@@ -94,19 +95,37 @@ class WebRouteRegistry(
         require(maxAssetMountsPerOwner in 1..1024) { "maxAssetMountsPerOwner 必须在 1..1024" }
     }
 
-    private val owners = ConcurrentHashMap<String, OwnerTable>()
+    private val ownersById = ConcurrentHashMap<String, OwnerTable>()
+    private val ownersByWebPath = ConcurrentHashMap<String, OwnerTable>()
     private val sequence = AtomicLong()
 
-    /** 为一个插件启用周期创建租约；同一插件 ID 已有活动租约时拒绝。 */
-    fun owner(pluginId: String): WebOwnerLease {
+    /**
+     * 为一个插件启用周期创建租约。
+     *
+     * 同一插件 ID 或 Web 短路径已有活动租约时拒绝。插件未声明 `web-path` 时使用插件 ID。
+     */
+    fun owner(pluginId: String, webPath: String = pluginId): WebOwnerLease {
         val id = validatePluginId(pluginId)
+        val path = validateWebPath(webPath)
         while (true) {
-            val table = OwnerTable(id, maxRoutesPerOwner, maxAssetMountsPerOwner)
-            val existing = owners.putIfAbsent(id, table)
-            if (existing == null) return WebOwnerLease(table, this)
-            if (!existing.isClosed) throw IllegalStateException("插件 $id 已有活动的 Web 租约")
-            // 已关闭但尚未从表中移除的旧租约：按身份移除后重试。
-            owners.remove(id, existing)
+            val table = OwnerTable(id, path, maxRoutesPerOwner, maxAssetMountsPerOwner)
+            val existingById = ownersById.putIfAbsent(id, table)
+            if (existingById != null) {
+                if (!existingById.isClosed) throw IllegalStateException("插件 $id 已有活动的 Web 租约")
+                // 已关闭但尚未从表中移除的旧租约：按身份移除后重试。
+                ownersById.remove(id, existingById)
+                continue
+            }
+
+            val existingByPath = ownersByWebPath.putIfAbsent(path, table)
+            if (existingByPath == null) return WebOwnerLease(table, this)
+
+            // 路径已被其他插件占用；先撤销本次只写入 ID 表的候选，避免留下半注册状态。
+            ownersById.remove(id, table)
+            if (!existingByPath.isClosed) {
+                throw WebRouteConflictException("Web 路径 /$path 已被插件 ${existingByPath.pluginId} 使用")
+            }
+            ownersByWebPath.remove(path, existingByPath)
         }
     }
 
@@ -117,62 +136,104 @@ class WebRouteRegistry(
             return WebResolution.InvalidPath(error.reason)
         }
         val segments = normalized.segments
-        if (segments.size < 2 || segments[0] != PLUGINS) return WebResolution.NotFound
-        val table = owners[segments[1]] ?: return WebResolution.NotFound
+        if (segments.isEmpty()) return WebResolution.NotFound
+
+        if (segments[0] == PLUGINS) {
+            if (segments.size < 2) return WebResolution.NotFound
+            val table = ownersById[segments[1]] ?: return WebResolution.NotFound
+            if (table.isClosed) return WebResolution.NotFound
+            if (segments.size >= 4 && segments[2] == API && segments[3] == API_VERSION) {
+                return matchRoute(
+                    table,
+                    method,
+                    segments.subList(4, segments.size),
+                    normalized.canonicalPath,
+                )
+            }
+            if (segments.size >= 3 && segments[2] == UI) {
+                return matchAsset(
+                    table,
+                    segments.subList(3, segments.size),
+                    normalized.canonicalPath,
+                )
+            }
+            return WebResolution.NotFound
+        }
+
+        val table = ownersByWebPath[segments[0]] ?: return WebResolution.NotFound
         if (table.isClosed) return WebResolution.NotFound
-        val published = table.snapshot
-
-        if (segments.size >= 4 && segments[2] == API && segments[3] == API_VERSION) {
-            val tree = published.routes[method] ?: return WebResolution.NotFound
-            val matched = tree.match(segments.subList(4, segments.size)) ?: return WebResolution.NotFound
-            val entry = matched.entry
-            if (!entry.state.isActive) return WebResolution.NotFound
-            return WebResolution.RouteMatch(
-                lease = entry.lease,
-                method = method,
-                pattern = entry.pattern.canonicalPath,
-                canonicalPath = normalized.canonicalPath,
-                access = entry.access,
-                handler = entry.handler,
-                pathParameters = matched.pathParameters,
-                state = entry.state,
+        if (segments.size >= 3 && segments[1] == API && segments[2] == API_VERSION) {
+            return matchRoute(
+                table,
+                method,
+                segments.subList(3, segments.size),
+                normalized.canonicalPath,
             )
         }
+        return matchAsset(table, segments.subList(1, segments.size), normalized.canonicalPath)
+    }
 
-        if (segments.size >= 3 && segments[2] == UI) {
-            val rest = segments.subList(3, segments.size)
-            val mount = published.assets
-                .filter { it.state.isActive && startsWith(it.mountSegments, rest) }
-                .maxByOrNull { it.mountSegments.size }
-                ?: return WebResolution.NotFound
-            val relative = rest.subList(mount.mountSegments.size, rest.size)
-            return WebResolution.AssetMatch(
-                lease = mount.lease,
-                mountPath = mount.mountPath,
-                resourceRoot = mount.resourceRoot,
-                access = mount.access,
-                relativePath = relative.joinToString("/"),
-                canonicalPath = normalized.canonicalPath,
-                state = mount.state,
-            )
-        }
-        return WebResolution.NotFound
+    private fun matchRoute(
+        table: OwnerTable,
+        method: WebMethod,
+        routeSegments: List<String>,
+        canonicalPath: String,
+    ): WebResolution {
+        val tree = table.snapshot.routes[method] ?: return WebResolution.NotFound
+        val matched = tree.match(routeSegments) ?: return WebResolution.NotFound
+        val entry = matched.entry
+        if (!entry.state.isActive) return WebResolution.NotFound
+        return WebResolution.RouteMatch(
+            lease = entry.lease,
+            method = method,
+            pattern = entry.pattern.canonicalPath,
+            canonicalPath = canonicalPath,
+            access = entry.access,
+            handler = entry.handler,
+            pathParameters = matched.pathParameters,
+            state = entry.state,
+        )
+    }
+
+    private fun matchAsset(
+        table: OwnerTable,
+        rest: List<String>,
+        canonicalPath: String,
+    ): WebResolution {
+        val mount = table.snapshot.assets
+            .filter { it.state.isActive && startsWith(it.mountSegments, rest) }
+            .maxByOrNull { it.mountSegments.size }
+            ?: return WebResolution.NotFound
+        val relative = rest.subList(mount.mountSegments.size, rest.size)
+        return WebResolution.AssetMatch(
+            lease = mount.lease,
+            mountPath = mount.mountPath,
+            resourceRoot = mount.resourceRoot,
+            access = mount.access,
+            relativePath = relative.joinToString("/"),
+            canonicalPath = canonicalPath,
+            state = mount.state,
+        )
     }
 
     /** 当前活动租约的插件 ID 快照，仅用于诊断和测试。 */
-    fun activePluginIds(): Set<String> = Collections.unmodifiableSet(LinkedHashSet(owners.keys))
+    fun activePluginIds(): Set<String> = Collections.unmodifiableSet(LinkedHashSet(ownersById.keys))
+
+    /** 当前活动短路径快照，仅用于诊断和测试。 */
+    fun activeWebPaths(): Set<String> = Collections.unmodifiableSet(LinkedHashSet(ownersByWebPath.keys))
 
     internal fun release(table: OwnerTable) {
-        owners.remove(table.pluginId, table)
+        ownersById.remove(table.pluginId, table)
+        ownersByWebPath.remove(table.webPath, table)
     }
 
     internal fun nextRegistrationId(): Long = sequence.incrementAndGet()
 
     companion object {
-        /** `/plugins/<id>/api/v1` 的段数，登记路由时必须与声明段数一起计入完整路径预算。 */
+        /** 兼容别名 `/plugins/<id>/api/v1` 的段数；登记时按较长前缀计入预算。 */
         const val API_PREFIX_DEPTH = 4
 
-        /** `/plugins/<id>/ui` 的段数。 */
+        /** 兼容别名 `/plugins/<id>/ui` 的段数；登记时按较长前缀计入预算。 */
         const val UI_PREFIX_DEPTH = 3
 
         private const val PLUGINS = "plugins"
@@ -187,6 +248,14 @@ class WebRouteRegistry(
             require(pluginId.isNotEmpty()) { "插件 ID 不能为空" }
             require(PLUGIN_ID.matches(pluginId)) { "插件 ID 非法: $pluginId" }
             return pluginId
+        }
+
+        /** Web 短路径与插件 ID 使用同一安全段规则，并保留旧路由前缀。 */
+        fun validateWebPath(webPath: String): String {
+            require(webPath.isNotEmpty()) { "插件 Web 路径不能为空" }
+            require(PLUGIN_ID.matches(webPath)) { "插件 Web 路径非法: $webPath" }
+            require(webPath != PLUGINS) { "插件 Web 路径不能使用保留段: $webPath" }
+            return webPath
         }
 
         private fun startsWith(prefix: List<String>, value: List<String>): Boolean {
@@ -209,8 +278,11 @@ class WebOwnerLease internal constructor(
 ) : PluginWeb, AutoCloseable {
     val pluginId: String get() = table.pluginId
 
+    val webPath: String get() = table.webPath
+
     val apiPrefix: String get() = table.apiPrefix
 
+    /** 资源前缀；保留旧名称供现有宿主诊断代码使用。 */
     val uiPrefix: String get() = table.uiPrefix
 
     val isActive: Boolean get() = !table.isClosed
@@ -306,11 +378,12 @@ internal class OwnerRoutes(
  */
 internal class OwnerTable(
     val pluginId: String,
+    val webPath: String,
     private val maxRoutes: Int,
     private val maxAssetMounts: Int,
 ) {
-    val apiPrefix: String = "/plugins/$pluginId/api/v1"
-    val uiPrefix: String = "/plugins/$pluginId/ui"
+    val apiPrefix: String = "/$webPath/api/v1"
+    val uiPrefix: String = "/$webPath"
 
     private val lock = ReentrantLock()
     private val closed = AtomicBoolean(false)

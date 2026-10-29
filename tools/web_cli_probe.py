@@ -44,8 +44,8 @@ import zipfile
 
 
 ADMIN_PLUGIN_ID = "tserver-admin"
-API_PREFIX = f"/plugins/{ADMIN_PLUGIN_ID}/api/v1"
-UI_PREFIX = f"/plugins/{ADMIN_PLUGIN_ID}/ui"
+API_PREFIX = "/admin/api/v1"
+UI_PREFIX = "/admin"
 STATUS_PATH = f"{API_PREFIX}/status"
 OPEN_PATH = f"{API_PREFIX}/room/open"
 CLOSE_PATH = f"{API_PREFIX}/room/close"
@@ -72,7 +72,7 @@ ROOM_STATES = {"OPENING", "LOBBY", "IN_MATCH", "CLOSING", "CLEANUP_FAILED"}
 PROBLEM_KINDS = {"APPLICATION_STARTUP", "ROOM_OPEN", "ROOM_CLEANUP", "INTERNAL"}
 
 CONTRACT_POINTS = [
-    "管理插件 id 为 tserver-admin；API 前缀 /plugins/tserver-admin/api/v1，静态前缀 /plugins/tserver-admin/ui。",
+    "管理插件 id 为 tserver-admin；短路径为 /admin，API 前缀为 /admin/api/v1，旧 /plugins 地址保留兼容。",
     "GET /status 返回 host{applicationId,revision}、state、room{context{sessionId,generation},state,players}、problem。",
     "POST /room/open|close|restart|return 使用 Bearer token、Idempotency-Key 和 expectedHost；return 还需要 expectedRoom。",
     "受理返回 202 与 operationId{applicationId,sequence}；查询 /operations/<applicationId>/<sequence> 返回 action/state/failure/detail。",
@@ -80,7 +80,7 @@ CONTRACT_POINTS = [
     "请求正文上限 64 KiB，超过时返回 413 payload_too_large。",
     "同 Idempotency-Key 同 action 返回原 operationId；同 Key 不同 action 返回 409 KEY_CONFLICT。",
     "Origin 只允许本机同源；伪造 Host 不会进入允许列表，恶意 Origin 与匹配伪造 Host 的 Origin 均为 403。",
-    "静态 /plugins/tserver-admin/ui/index.html 为 Public，不需要 token。",
+    "静态 /admin/index.html 为 Public，不需要 token。",
     "boot 场景中不存在的引擎目录使 open 操作最终 FAILED，problem.kind=ROOM_OPEN，Web 保持 READY。",
     "official 场景中 open/close 成功会推进 host.revision；同一进程内 applicationId 不变。",
     "ApplicationOperations 对 Pending 轮询有 30s 执行期限；同步 open/close 的终态由 backend 返回结果决定。",

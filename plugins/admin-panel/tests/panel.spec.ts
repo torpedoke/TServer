@@ -14,11 +14,44 @@ const snapshot = {
   problem: null,
 };
 
+const deploymentSnapshot = {
+  host: { applicationId: "deploy-app", revision: 8 },
+  localServer: { cluster: "main", server: "worker-b" },
+  state: "READY",
+  room: null,
+  roomSpecs: ["games-0", "games-1", "lobby-0"],
+  rooms: [
+    {
+      specId: "games-0", instance: "game-instance", cluster: "main", server: "worker-b",
+      role: "GAME", state: "READY", phase: "LOBBY", admission: "OPEN",
+      protocol: "official115", content: "vanilla-115", mode: null, pools: ["standard"],
+      endpoint: { host: "127.0.0.1", port: 5130, query: null },
+      occupied: 3, pending: 1, capacity: 10,
+    },
+    {
+      specId: "lobby-0", instance: "lobby-instance", cluster: "main", server: "worker-b",
+      role: "ENTRY", state: "READY", phase: null, admission: "OPEN",
+      protocol: "official115", content: "vanilla-115", mode: "LOBBY", pools: [],
+      endpoint: { host: "127.0.0.1", port: 5140, query: null },
+      occupied: 0, pending: 0, capacity: 10,
+    },
+    {
+      specId: "entry-0", instance: "remote-entry", cluster: "main", server: "worker-a",
+      role: "ENTRY", state: "READY", phase: null, admission: "OPEN",
+      protocol: "official115", content: "vanilla-115", mode: "REDIRECT", pools: [],
+      endpoint: { host: "127.0.0.1", port: 5123, query: null },
+      occupied: 0, pending: 0, capacity: 32,
+    },
+  ],
+  problem: null,
+  plugins: [],
+};
+
 async function login(page: Page): Promise<void> {
   await page.route("**/api/v1/status", async (route) => {
     await route.fulfill({ json: snapshot, headers: { "Cache-Control": "no-store" } });
   });
-  await page.goto("/plugins/tserver-admin/ui/index.html");
+  await page.goto("/admin/index.html");
   await page.getByLabel("管理员访问令牌", { exact: true }).fill("test-token");
   await page.getByRole("button", { name: "连接服务器" }).click();
   await expect(page.getByRole("heading", { name: "服务器概览" })).toBeVisible();
@@ -51,7 +84,7 @@ test("small mobile dashboard", expectNoOverflow(320));
 
 test("mobile login and dark theme", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto("/plugins/tserver-admin/ui/index.html");
+  await page.goto("/admin/index.html");
   await page.getByRole("button", { name: "深色主题" }).click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   await expect(page.locator("body")).toHaveCSS("background-color", "rgb(24, 25, 27)");
@@ -133,9 +166,10 @@ test("refresh feedback and stale data after disconnect", async ({ page }) => {
 
 test("empty room hides lobby controls and completed operation survives reload", async ({ page }) => {
   await page.route("**/api/v1/status", async (route) => route.fulfill({ json: { ...snapshot, room: null } }));
-  await page.goto("/plugins/tserver-admin/ui/index.html");
+  await page.goto("/admin/index.html");
   await page.getByLabel("管理员访问令牌", { exact: true }).fill("test-token");
   await page.getByRole("button", { name: "连接服务器" }).click();
+  await expect(page.locator("#application-id")).toHaveText(snapshot.host.applicationId);
   await expect(page.locator("#return-control")).toBeHidden();
   await page.evaluate((applicationId) => sessionStorage.setItem("tserver-admin-operation", JSON.stringify({
     id: { applicationId, sequence: 42 },
@@ -147,4 +181,71 @@ test("empty room hides lobby controls and completed operation survives reload", 
   await expect(page.locator("#application-id")).toHaveText(snapshot.host.applicationId);
   await expect(page.locator("#operation-state")).toHaveText("已完成");
   await expect(page.locator("#operation")).toContainText("刷新页面之前");
+});
+
+test("deployment room resources show capacity and require confirmation", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.route("**/api/v1/status", async (route) => route.fulfill({ json: deploymentSnapshot }));
+  let submitted: Record<string, unknown> | null = null;
+  await page.route("**/api/v1/room/close", async (route) => {
+    submitted = JSON.parse(route.request().postData() ?? "{}") as Record<string, unknown>;
+    await route.fulfill({
+      status: 202,
+      json: { operationId: { applicationId: "deploy-app", sequence: 9 } },
+    });
+  });
+  await page.route("**/api/v1/operations/**", async (route) => route.fulfill({ json: {
+    id: { applicationId: "deploy-app", sequence: 9 },
+    action: { type: "CLOSE_ROOM" },
+    state: "COMPLETED",
+    createdAt: "2026-10-29T08:00:00Z",
+    updatedAt: "2026-10-29T08:00:01Z",
+    failure: null,
+    detail: null,
+  } }));
+
+  await page.goto("/admin/index.html");
+  await page.getByLabel("管理员访问令牌", { exact: true }).fill("test-token");
+  await page.getByRole("button", { name: "连接服务器" }).click();
+
+  await expect(page.getByRole("heading", { name: "房间资源" })).toBeVisible();
+  await expect(page.locator("#room-count")).toHaveText("3");
+  const game = page.locator(".deployment-room").filter({ hasText: "games-0" });
+  await expect(game).toContainText("4 / 10");
+  await expect(game).toContainText("已占 3");
+  await expect(game).toContainText("预留 1");
+  const remote = page.locator(".deployment-room").filter({ hasText: "entry-0" });
+  await expect(remote).toContainText("远端");
+  await expect(remote).toContainText("由 worker-a 管理");
+  await expect(remote.getByRole("button")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "game-instance 排空" })).toBeEnabled();
+  await page.screenshot({ path: "test-results/room-resources-1440.png", fullPage: true });
+
+  await page.getByRole("button", { name: "game-instance 关闭" }).click();
+  await expect(page.getByRole("dialog")).toContainText("当前房间有 3 名玩家");
+  await page.getByRole("dialog").getByRole("button", { name: "关闭房间" }).click();
+  await expect.poll(() => submitted).not.toBeNull();
+  expect(submitted).toMatchObject({
+    expectedHost: deploymentSnapshot.host,
+    target: { cluster: "main", server: "worker-b", instance: "game-instance" },
+    drain: false,
+  });
+  await expect(page.locator("#room-actions")).toBeHidden();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});
+
+test("deployment room resources remain usable on mobile", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route("**/api/v1/status", async (route) => route.fulfill({ json: deploymentSnapshot }));
+  await page.goto("/admin/index.html");
+  await page.getByLabel("管理员访问令牌", { exact: true }).fill("test-token");
+  await page.getByRole("button", { name: "连接服务器" }).click();
+  await expect(page.getByRole("heading", { name: "房间资源" })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  const actions = page.locator(".deployment-room").first().locator(".deployment-room-actions");
+  const bounds = await actions.boundingBox();
+  expect(bounds).not.toBeNull();
+  expect(bounds!.x).toBeGreaterThanOrEqual(0);
+  expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(390);
+  await page.screenshot({ path: "test-results/room-resources-390.png", fullPage: true });
 });

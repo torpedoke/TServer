@@ -268,7 +268,7 @@ internal class WebApplicationRuntime(
         assets: PluginAssets,
         active: () -> Boolean,
     ): ApplicationPluginServices {
-        val lease = registry.owner(descriptor.id)
+        val lease = registry.owner(descriptor.id, descriptor.webPath)
         val granted = descriptor.serverAccess intersect configuration.grantsFor(descriptor.id)
         val owner: ApplicationOperationOwner = try {
             operations.owner(descriptor.id, granted) { active() && lease.isActive }

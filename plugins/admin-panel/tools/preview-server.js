@@ -9,7 +9,7 @@ const port = Number(process.env.TSERVER_PREVIEW_PORT || 4173);
 const apiTarget = process.env.TSERVER_PREVIEW_API;
 const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8' };
 const server = http.createServer((request, response) => {
-  if (request.url.startsWith('/plugins/tserver-admin/api/')) {
+  if (request.url.startsWith('/admin/api/') || request.url.startsWith('/plugins/tserver-admin/api/')) {
     if (apiTarget) {
       const upstream = http.request(new URL(request.url, apiTarget), {
         method: request.method,
@@ -38,4 +38,4 @@ const server = http.createServer((request, response) => {
   response.writeHead(200, { 'Content-Type': types[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-store' });
   fs.createReadStream(file).pipe(response);
 });
-server.listen(port, '127.0.0.1', () => console.log(`Admin panel preview: http://127.0.0.1:${port}/plugins/tserver-admin/ui/index.html`));
+server.listen(port, '127.0.0.1', () => console.log(`Admin panel preview: http://127.0.0.1:${port}/admin/index.html`));

@@ -8,6 +8,8 @@ import tserver.api.application.OperationSnapshot
 import tserver.api.application.RoomContext
 import tserver.api.application.RoomPlayer
 import tserver.api.application.RoomSnapshot
+import tserver.api.application.RoomUnit
+import tserver.api.application.RoomUnitSnapshot
 import tserver.api.application.ServerAction
 import tserver.api.web.WebJson
 import java.math.BigDecimal
@@ -22,12 +24,22 @@ internal object AdminJson {
         "host" to host(snapshot.context),
         "state" to WebJson.String(snapshot.state.name),
         "room" to (snapshot.room?.let { room(it) } ?: WebJson.Null),
+        "localServer" to (snapshot.localServer?.let { server(it) } ?: WebJson.Null),
         "roomSpecs" to WebJson.Array(snapshot.roomSpecs.map(WebJson::String)),
         "rooms" to WebJson.Array(snapshot.rooms.map { d -> obj(
             "specId" to WebJson.String(d.spec.id.value), "instance" to WebJson.String(d.ref.instance.value),
             "cluster" to WebJson.String(d.ref.server.cluster.value), "server" to WebJson.String(d.ref.server.server.value),
             "role" to WebJson.String(d.spec.role.name), "state" to WebJson.String(d.lifecycle.name),
             "phase" to (d.gamePhase?.name?.let(WebJson::String) ?: WebJson.Null),
+            "admission" to WebJson.String(d.admission.name),
+            "protocol" to WebJson.String(d.spec.compatibility.protocol),
+            "content" to WebJson.String(d.spec.compatibility.content),
+            "mode" to ((d.spec as? tserver.room.EntryRoomSpec)?.mode?.name?.let(WebJson::String) ?: WebJson.Null),
+            "pools" to WebJson.Array(d.pools.map { WebJson.String(it.value) }),
+            "endpoint" to (d.endpoint?.let {
+                obj("host" to WebJson.String(it.host), "port" to number(it.port.toLong()),
+                    "query" to (it.query?.let(WebJson::String) ?: WebJson.Null))
+            } ?: WebJson.Null),
             "occupied" to number(d.capacity.occupied.toLong()), "pending" to number(d.capacity.pending.toLong()),
             "capacity" to number(d.capacity.limit.toLong())) }),
         "problem" to (snapshot.problem?.let { problem(it) } ?: WebJson.Null),
@@ -43,6 +55,11 @@ internal object AdminJson {
         "revision" to number(context.revision),
     )
 
+    fun server(ref: tserver.room.ServerRef): WebJson.Object = obj(
+        "cluster" to WebJson.String(ref.cluster.value),
+        "server" to WebJson.String(ref.server.value),
+    )
+
     fun roomContext(context: RoomContext): WebJson.Object = obj(
         "sessionId" to WebJson.String(context.sessionId),
         "generation" to number(context.generation),
@@ -52,6 +69,8 @@ internal object AdminJson {
         "context" to roomContext(room.context),
         "state" to WebJson.String(room.state.name),
         "players" to WebJson.Array(room.players.map { player(it) }),
+        "units" to (room.unitSnapshot?.let { unitSummary(it) } ?: WebJson.Null),
+        "unitSampleFailure" to (room.unitSampleFailure?.let(WebJson::String) ?: WebJson.Null),
     )
 
     fun player(player: RoomPlayer): WebJson.Object = obj(
@@ -60,6 +79,61 @@ internal object AdminJson {
         "name" to WebJson.String(player.name),
         "controller" to WebJson.Boolean(player.controller),
         "spectator" to WebJson.Boolean(player.spectator),
+    )
+
+    fun unitSnapshot(
+        context: RoomContext,
+        snapshot: RoomUnitSnapshot,
+        sampleFailure: String?,
+    ): WebJson.Object = obj(
+        "context" to roomContext(context),
+        "tick" to number(snapshot.tick),
+        "sampledAt" to WebJson.String(snapshot.sampledAt.toString()),
+        "sampleFailure" to (sampleFailure?.let(WebJson::String) ?: WebJson.Null),
+        "count" to number(snapshot.units.size.toLong()),
+        "byOwner" to WebJson.Array(snapshot.units.groupingBy { it.ownerSlot }.eachCount()
+            .toSortedMap(compareBy(nullsLast()) { it })
+            .map { (owner, count) -> obj(
+                "ownerSlot" to (owner?.let { number(it.toLong()) } ?: WebJson.Null),
+                "count" to number(count.toLong()),
+            ) }),
+        "byType" to WebJson.Array(snapshot.units.groupingBy { it.typeKey }.eachCount()
+            .toSortedMap()
+            .map { (type, count) -> obj(
+                "typeKey" to WebJson.String(type),
+                "count" to number(count.toLong()),
+            ) }),
+        "units" to WebJson.Array(snapshot.units.sortedBy { it.unitId }.map(::unit)),
+    )
+
+    private fun unitSummary(snapshot: RoomUnitSnapshot): WebJson.Object = obj(
+        "tick" to number(snapshot.tick),
+        "sampledAt" to WebJson.String(snapshot.sampledAt.toString()),
+        "count" to number(snapshot.units.size.toLong()),
+        "byOwner" to WebJson.Array(snapshot.units.groupingBy { it.ownerSlot }.eachCount()
+            .toSortedMap(compareBy(nullsLast()) { it })
+            .map { (owner, count) -> obj(
+                "ownerSlot" to (owner?.let { number(it.toLong()) } ?: WebJson.Null),
+                "count" to number(count.toLong()),
+            ) }),
+        "byType" to WebJson.Array(snapshot.units.groupingBy { it.typeKey }.eachCount()
+            .toSortedMap()
+            .map { (type, count) -> obj(
+                "typeKey" to WebJson.String(type),
+                "count" to number(count.toLong()),
+            ) }),
+    )
+
+    private fun unit(unit: RoomUnit): WebJson.Object = obj(
+        "unitId" to number(unit.unitId),
+        "typeKey" to WebJson.String(unit.typeKey),
+        "ownerSlot" to (unit.ownerSlot?.let { number(it.toLong()) } ?: WebJson.Null),
+        "team" to (unit.team?.let { number(it.toLong()) } ?: WebJson.Null),
+        "hp" to WebJson.Number(BigDecimal.valueOf(unit.hp)),
+        "maxHp" to WebJson.Number(BigDecimal.valueOf(unit.maxHp)),
+        "x" to WebJson.Number(BigDecimal.valueOf(unit.x)),
+        "y" to WebJson.Number(BigDecimal.valueOf(unit.y)),
+        "dead" to WebJson.Boolean(unit.dead),
     )
 
     fun problem(problem: ApplicationProblem): WebJson.Object = obj(
