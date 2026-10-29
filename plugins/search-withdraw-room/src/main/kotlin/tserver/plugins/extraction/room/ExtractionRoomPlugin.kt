@@ -753,7 +753,7 @@ class ExtractionRoomPlugin : Plugin {
     private fun infoBlock(account: AccountView, config: ExtractionConfig, source: String?): String = buildString {
         append("| 资金: ").append(account.coins).append('/').append(account.capacity)
             .append(", 待结算: ").append(account.pending)
-        // 客户端把多行私聊按倒序渲染，所以这行写在「资金」之后、胜利行之前，才显示在两者中间。
+        // 按阅读顺序编写；宿主负责适配客户端的消息显示顺序。
         append('\n').append("| 投入: ").append(account.matchSpend).append('/').append(config.maxSpend)
             .append(" 资金，预计 ").append(account.matchSpend).append(" 辆小坦；用 .spend <数量> 改变投入，最多 ")
             .append(config.maxSpend)

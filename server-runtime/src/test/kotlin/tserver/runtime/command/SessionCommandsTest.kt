@@ -199,6 +199,12 @@ class SessionCommandsTest {
         assertTrue(frames.all { it.length <= 180 })
         assertTrue(frames.joinToString("\n").contains("未知命令"))
         assertTrue(frames.joinToString("\n").contains("long0"))
+        // 原版聊天把新帧放在上面，模拟客户端从上到下读到的顺序。
+        val displayed = frames.asReversed()
+        assertTrue(displayed.first().contains("未知命令"))
+        val inputIndex = displayed.indexOfFirst { it.startsWith("输入（不含聊天前缀）：") }
+        val markerIndex = displayed.indexOfFirst { it.contains("↑ 此处命令名无效") }
+        assertTrue(inputIndex >= 0 && markerIndex == inputIndex + 1)
 
         val before = game.messageFrames.size
         commands.submitPlayer(PlayerTextCommand(id, game.report().sessionId, game.generation,
