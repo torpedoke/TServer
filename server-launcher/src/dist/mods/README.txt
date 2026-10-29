@@ -1,9 +1,13 @@
-Mod 默认全部关闭。将解压后的 Mod 放入 mods/<id>/，在 config/server.properties 中配置：
+mod 默认全部关闭。将 mod 目录或原版 ZIP 格式的 .rwmod/.zip 放入 mods/，在 config/server.properties 中配置：
 mods.enabled=alpha,beta-2
 
-ID 为一级目录名，须匹配 [a-z][a-z0-9_-]{0,63}；不支持压缩包、符号链接或 junction。
+ID 为目录名或去掉扩展名后的压缩包文件名，须匹配 [a-z][a-z0-9_-]{0,63}。
+mod 目录以根目录的 mod-info.txt 识别；压缩包根目录也必须有 mod-info.txt。
+支持 mods/<容器>/.../<id>/ 的任意深度容器；发现 mod 根目录后不再向下寻找其他 mod。
+mod 内部的目录与资源保持原版结构，不作为额外 mod。压缩包按实际 ZIP 内容校验，改后缀无效。
+不同容器中的 ID 不能重复；不支持符号链接或 junction。
 修改后重启服务端 worker 生效，不支持局内热换。缺失目录或官方加载错误会使开房失败。
-服务端只复制显式启用目录到本次 worker 的独立运行目录，记录 SHA-256 内容摘要，
+服务端只将显式启用的 mod 解包或复制到本次 worker 的独立运行目录，记录 SHA-256 内容摘要，
 再由官方 ModEngine 重载类型。不会向官方安装目录复制 Mod。
 官方最终加载来源也须落在所选副本内；与内置或其他扫描根同名而来源不符时拒绝开房。
 安装先在私有暂存目录验证全部内容，失败只回滚本次产物，补齐源后可在同一 worker 重试。
