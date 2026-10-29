@@ -207,6 +207,7 @@ class WebApplicationRuntimeTest {
             pluginsDir,
             LauncherAppPlugin.ID,
             LauncherAppPlugin::class.java,
+            webPath = "short",
             resources = mapOf(
                 "panel/index.html" to "<html>ok</html>".toByteArray(),
                 "panel/data.bin" to byteArrayOf(1, 2, 3),
@@ -234,13 +235,17 @@ class WebApplicationRuntimeTest {
         assertEquals("1", System.getProperty(LauncherAppPlugin.ENABLED_COUNT))
 
         val routes = requireNotNull(registry)
-        val ping = routes.resolve(WebMethod.GET, "/plugins/${LauncherAppPlugin.ID}/api/v1/ping")
+        val ping = routes.resolve(WebMethod.GET, "/short/api/v1/ping")
         assertTrue(ping is WebResolution.RouteMatch)
         val route = ping as WebResolution.RouteMatch
         assertTrue(route.isActive())
+        assertTrue(routes.resolve(
+            WebMethod.GET,
+            "/plugins/${LauncherAppPlugin.ID}/api/v1/ping",
+        ) is WebResolution.RouteMatch)
 
         // 静态资源只读当前租约的 jar 条目，并按扩展名白名单给出内容类型。
-        val page = routes.resolve(WebMethod.GET, "/plugins/${LauncherAppPlugin.ID}/ui/index.html")
+        val page = routes.resolve(WebMethod.GET, "/short/index.html")
         val asset = requireNotNull(assetResolver).read(page as WebResolution.AssetMatch, 4096)
         assertEquals("text/html; charset=utf-8", asset?.contentType)
         assertEquals("<html>ok</html>", String(requireNotNull(asset).bytes, Charsets.UTF_8))
@@ -262,6 +267,8 @@ class WebApplicationRuntimeTest {
         runtime.close()
         assertTrue(transport.closed)
         assertNull(runtime.address())
+        assertEquals(WebResolution.NotFound,
+            routes.resolve(WebMethod.GET, "/short/api/v1/ping"))
         assertEquals(WebResolution.NotFound,
             routes.resolve(WebMethod.GET, "/plugins/${LauncherAppPlugin.ID}/api/v1/ping"))
         assertTrue(runtime.enabledApplicationPluginIds().isEmpty())

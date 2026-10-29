@@ -30,10 +30,10 @@ class WebAssetMountTest {
     }
 
     @Test
-    fun `assets are mounted under the ui prefix only`() {
+    fun `assets are mounted under the short root with a legacy ui alias`() {
         lease.assets("/", "panel", WebAccess.Public)
 
-        val match = assetMatch("/plugins/demo/ui/index.html")
+        val match = assetMatch("/demo/index.html")
         assertEquals("/", match.mountPath)
         assertEquals("panel", match.resourceRoot)
         assertEquals("index.html", match.relativePath)
@@ -41,19 +41,24 @@ class WebAssetMountTest {
         assertEquals(WebAccess.Public, match.access)
         assertEquals("demo", match.pluginId)
         assertTrue(match.isActive())
-        assertEquals("/plugins/demo/ui", lease.uiPrefix)
+        assertEquals("/demo", lease.uiPrefix)
+
+        val legacy = assetMatch("/plugins/demo/ui/index.html")
+        assertEquals("panel/index.html", legacy.resourceName)
 
         // 资源挂载不能吞掉 API 前缀。
+        assertEquals(WebResolution.NotFound, registry.resolve(WebMethod.GET, "/demo/api/v1/index.html"))
         assertEquals(WebResolution.NotFound, registry.resolve(WebMethod.GET, "/plugins/demo/api/v1/index.html"))
     }
 
     @Test
-    fun `mount root matches the bare ui prefix`() {
+    fun `mount root matches the bare short path and legacy ui prefix`() {
         lease.assets("/", "panel", WebAccess.Public)
-        val match = assetMatch("/plugins/demo/ui")
+        val match = assetMatch("/demo")
         assertEquals("", match.relativePath)
         assertEquals("panel", match.resourceName)
-        assertEquals("/plugins/demo/ui", match.canonicalPath)
+        assertEquals("/demo", match.canonicalPath)
+        assertEquals("/plugins/demo/ui", assetMatch("/plugins/demo/ui").canonicalPath)
     }
 
     @Test

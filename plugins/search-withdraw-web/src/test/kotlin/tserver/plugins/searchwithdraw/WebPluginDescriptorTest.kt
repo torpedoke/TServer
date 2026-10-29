@@ -15,6 +15,7 @@ class WebPluginDescriptorTest {
         assertEquals("1", properties.getProperty("api-version"))
         assertEquals("tserver-search-withdraw-web", properties.getProperty("id"))
         assertEquals("application", properties.getProperty("lifecycle"))
+        assertEquals("sw", properties.getProperty("web-path"))
         assertEquals("tserver.plugins.extraction.web.ExtractionWebPlugin", properties.getProperty("main"))
     }
 }

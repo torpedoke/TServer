@@ -174,12 +174,16 @@ class PluginHttpServerTest {
         }
         start()
 
-        val response = request("/plugins/$PLUGIN/api/v1/status")
+        val response = request("/$PLUGIN/api/v1/status")
         assertEquals(200, response.statusCode())
         assertEquals("""{"ok":true}""", response.body())
         assertEquals("application/json; charset=utf-8", response.headers().firstValue("content-type").orElse(null))
         assertEquals("no-store", response.headers().firstValue("cache-control").orElse(null))
         assertEquals("nosniff", response.headers().firstValue("x-content-type-options").orElse(null))
+
+        val legacy = request("/plugins/$PLUGIN/api/v1/status")
+        assertEquals(200, legacy.statusCode())
+        assertEquals("""{"ok":true}""", legacy.body())
     }
 
     @Test
@@ -459,7 +463,7 @@ class PluginHttpServerTest {
         assets.response = { WebAsset("<html></html>".toByteArray(Charsets.UTF_8), "text/html; charset=utf-8") }
         start()
 
-        val get = request("/plugins/$PLUGIN/ui/index.html")
+        val get = request("/$PLUGIN/index.html")
         assertEquals(200, get.statusCode())
         assertEquals("<html></html>", get.body())
         assertEquals("text/html; charset=utf-8", get.headers().firstValue("content-type").orElse(null))

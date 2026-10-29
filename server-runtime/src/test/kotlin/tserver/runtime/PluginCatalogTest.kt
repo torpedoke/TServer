@@ -190,6 +190,64 @@ class PluginCatalogTest {
     }
 
     @Test
+    fun `web path defaults to plugin id and explicit short paths are retained`() {
+        PluginTestJars.write(root, "default.jar", id = "default-path", main = FixturePlugin::class.java)
+        PluginTestJars.write(
+            root,
+            "short.jar",
+            id = "application-entry",
+            main = ApplicationFixturePlugin::class.java,
+            lifecycle = "application",
+            webPath = "app",
+        )
+
+        val descriptors = PluginCatalog.scan(root).descriptors.associateBy { it.id }
+
+        assertEquals("default-path", descriptors.getValue("default-path").webPath)
+        assertEquals("app", descriptors.getValue("application-entry").webPath)
+    }
+
+    @Test
+    fun `invalid web paths reject the descriptor`() {
+        val invalid = listOf("", "a/b", "..", "Bad", "1short", "plugins")
+        invalid.forEachIndexed { index, path ->
+            val directory = root.resolve("invalid-$index")
+            PluginTestJars.write(
+                directory,
+                id = "invalid-$index",
+                main = FixturePlugin::class.java,
+                webPath = path,
+            )
+            assertTrue(PluginCatalog.scan(directory).descriptors.isEmpty(), path)
+        }
+    }
+
+    @Test
+    fun `duplicate web paths reject every claimant even when ids differ`() {
+        PluginTestJars.write(root, "one.jar", id = "one", main = FixturePlugin::class.java, webPath = "shared")
+        PluginTestJars.write(root, "two.jar", id = "two", main = FixturePlugin::class.java, webPath = "shared")
+
+        val catalog = PluginCatalog.scan(root)
+
+        assertTrue(catalog.descriptors.isEmpty())
+        assertEquals(
+            setOf("one", "two"),
+            catalog.diagnostics.snapshot()
+                .filter { it.code == "DUPLICATE_WEB_PATH" }
+                .mapNotNull { it.id }
+                .toSet(),
+        )
+    }
+
+    @Test
+    fun `explicit web path also conflicts with another plugin id`() {
+        PluginTestJars.write(root, "default.jar", id = "shared", main = FixturePlugin::class.java)
+        PluginTestJars.write(root, "explicit.jar", id = "custom", main = FixturePlugin::class.java, webPath = "shared")
+
+        assertTrue(PluginCatalog.scan(root).descriptors.isEmpty())
+    }
+
+    @Test
     fun `unknown lifecycle rejects the whole plugin`() {
         PluginTestJars.write(root.resolve("bad"), id = "bad-life", main = FixturePlugin::class.java, lifecycle = "service")
         assertTrue(PluginCatalog.scan(root.resolve("bad")).descriptors.isEmpty())

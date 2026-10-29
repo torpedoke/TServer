@@ -13,6 +13,7 @@ internal object PluginTestJars {
         id: String,
         main: Class<*>,
         lifecycle: String? = null,
+        webPath: String? = null,
         serverAccess: String? = null,
         messageAccess: String? = null,
         api: String = "1",
@@ -28,6 +29,7 @@ internal object PluginTestJars {
             val properties = buildString {
                 append("id=$id\nname=Fixture $id\nversion=1\nauthor=Tests\napi-version=$api\nmain=${main.name}\n")
                 if (lifecycle != null) append("lifecycle=$lifecycle\n")
+                if (webPath != null) append("web-path=$webPath\n")
                 if (serverAccess != null) append("server-access=$serverAccess\n")
                 if (messageAccess != null) append("message-access=$messageAccess\n")
                 if (namespace != null) append("storage.namespace=$namespace\n")

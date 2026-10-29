@@ -31,7 +31,7 @@ $homePath = [IO.Path]::GetFullPath($DataRoot)
 $installPath = [IO.Path]::GetFullPath($Installation)
 $pidFile = Join-Path $DataRoot 'server.pid'
 $tokenFile = Join-Path $DataRoot 'session.token'
-$webBase = "http://127.0.0.1:$WebPort/plugins/tserver-search-withdraw-web/api/v1"
+$webBase = "http://127.0.0.1:$WebPort/sw/api/v1"
 
 function Stop-Acceptance {
     # 先读状态，再停服：停完就查不到金币了。

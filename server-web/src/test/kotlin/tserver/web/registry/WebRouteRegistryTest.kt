@@ -34,20 +34,37 @@ class WebRouteRegistryTest {
     }
 
     @Test
-    fun `registers routes under the fixed api prefix`() {
+    fun `registers routes under the default short api prefix and keeps the legacy alias`() {
         val handler = handler()
         lease.register(route(WebMethod.GET, "/status", WebAccess.Permission("server.read")), handler)
 
-        val match = routeMatch(WebMethod.GET, "/plugins/demo/api/v1/status")
+        val match = routeMatch(WebMethod.GET, "/demo/api/v1/status")
         assertEquals("/status", match.pattern)
-        assertEquals("/plugins/demo/api/v1/status", match.canonicalPath)
+        assertEquals("/demo/api/v1/status", match.canonicalPath)
         assertEquals(WebMethod.GET, match.method)
         assertEquals(WebAccess.Permission("server.read"), match.access)
         assertEquals(handler, match.handler)
         assertEquals("demo", match.pluginId)
         assertTrue(match.isActive())
-        assertEquals("/plugins/demo/api/v1", lease.apiPrefix)
-        assertEquals("/plugins/demo/ui", lease.uiPrefix)
+        assertEquals("/demo/api/v1", lease.apiPrefix)
+        assertEquals("/demo", lease.uiPrefix)
+
+        val legacy = routeMatch(WebMethod.GET, "/plugins/demo/api/v1/status")
+        assertEquals("/plugins/demo/api/v1/status", legacy.canonicalPath)
+        assertEquals(handler, legacy.handler)
+    }
+
+    @Test
+    fun `explicit web path changes canonical routing without changing plugin identity`() {
+        val first = registry.owner("first-plugin", "first")
+
+        first.register(route(WebMethod.GET, "/status"), handler())
+
+        val canonical = routeMatch(WebMethod.GET, "/first/api/v1/status")
+        assertEquals("first-plugin", canonical.pluginId)
+        assertEquals("first", canonical.lease.webPath)
+        assertEquals("first-plugin", routeMatch(WebMethod.GET, "/plugins/first-plugin/api/v1/status").pluginId)
+        assertEquals(WebResolution.NotFound, registry.resolve(WebMethod.GET, "/first-plugin/api/v1/status"))
     }
 
     @Test
@@ -240,6 +257,40 @@ class WebRouteRegistryTest {
     }
 
     @Test
+    fun `web paths are unique across live owners and released with their lease`() {
+        val first = registry.owner("first", "shared")
+        first.register(route(WebMethod.GET, "/status"), handler())
+
+        assertThrows(WebRouteConflictException::class.java) {
+            registry.owner("second", "shared")
+        }
+        assertEquals(setOf("demo", "first"), registry.activePluginIds())
+        assertEquals(setOf("demo", "shared"), registry.activeWebPaths())
+        assertTrue(registry.resolve(WebMethod.GET, "/shared/api/v1/status") is WebResolution.RouteMatch)
+
+        first.close()
+        val second = registry.owner("second", "shared")
+        second.register(route(WebMethod.GET, "/status"), handler())
+
+        val match = routeMatch(WebMethod.GET, "/shared/api/v1/status")
+        assertEquals("second", match.pluginId)
+    }
+
+    @Test
+    fun `failed path reservation does not leave the plugin id active`() {
+        val first = registry.owner("first", "shared")
+
+        assertThrows(WebRouteConflictException::class.java) {
+            registry.owner("second", "shared")
+        }
+
+        assertFalse(registry.activePluginIds().contains("second"))
+        val retried = registry.owner("second", "second-short")
+        assertTrue(retried.isActive)
+        first.close()
+    }
+
+    @Test
     fun `stale registrations cannot remove routes of a re-enabled plugin`() {
         val staleLease = registry.owner("other")
         val stale = staleLease.register(route(WebMethod.GET, "/status"), handler())
@@ -307,6 +358,15 @@ class WebRouteRegistryTest {
         assertEquals("plugin_1", WebRouteRegistry.validatePluginId("plugin_1"))
         assertEquals("a-b", WebRouteRegistry.validatePluginId("a-b"))
         assertEquals("a".repeat(64), WebRouteRegistry.validatePluginId("a".repeat(64)))
+    }
+
+    @Test
+    fun `web paths use one safe segment and reserve the legacy prefix`() {
+        for (path in listOf("", "a/b", "..", ".", "%41", "a b", "a\\b", "x".repeat(65), "1abc", "Demo", "a.b", "_abc", "plugins")) {
+            assertThrows(IllegalArgumentException::class.java) { WebRouteRegistry().owner("plugin", path) }
+        }
+        assertEquals("sw", WebRouteRegistry.validateWebPath("sw"))
+        assertEquals("plugin_1", WebRouteRegistry.validateWebPath("plugin_1"))
     }
 
     @Test

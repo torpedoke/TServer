@@ -23,7 +23,7 @@ fun interface WebHandler {
 interface PluginWeb {
     fun register(route: WebRoute, handler: WebHandler): Registration
 
-    /** 仅挂载本插件 jar 的资源，位于独立 UI 前缀，不提供任意文件系统目录映射。 */
+    /** 仅挂载本插件 jar 的资源，位于宿主编排的独立短路径下，不提供任意文件系统目录映射。 */
     fun assets(path: String, resourceRoot: String, access: WebAccess): Registration
 }
 

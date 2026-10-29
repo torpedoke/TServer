@@ -39,7 +39,7 @@ web.token=
 web.plugin_grants.tserver-admin=server.read,room.manage
 ```
 
-访问 `http://127.0.0.1:5124/plugins/tserver-admin/ui/index.html`，在页面输入 token。页面只在当前内存中保留 token，关闭或忘记后清除。状态接口为 `GET /plugins/tserver-admin/api/v1/status`，使用 `Authorization: Bearer <token>`。HTTP 请求本身不等待引擎完成开关房。
+管理面板访问 `http://127.0.0.1:5124/admin/index.html`，在页面输入 token。页面只在当前内存中保留 token，关闭或忘记后清除。状态接口为 `GET /admin/api/v1/status`，使用 `Authorization: Bearer <token>`。HTTP 请求本身不等待引擎完成开关房。搜打撤面板对应 `http://127.0.0.1:5124/sw/index.html`。
 
 应用插件只编译依赖 server-api。jar 根目录的 UTF-8 `tserver-plugin.properties` 示例：
 
@@ -51,8 +51,11 @@ version=0.1.0
 api-version=1
 main=example.ExampleWeb
 lifecycle=application
+web-path=example
 server-access=server.read
 ```
+
+`web-path` 可省略，省略时使用插件 ID。它必须是单个安全路径段，并在全部插件中唯一；`plugins` 保留给旧地址兼容路由。显式短路径会和另一个插件的默认 ID 路径一起检查，冲突时全部声明者都拒绝加载。
 
 ```kotlin
 package example
@@ -76,7 +79,7 @@ class ExampleWeb : ApplicationPlugin {
 }
 ```
 
-对应完整路径是 `/plugins/example-web/api/v1/hello` 等。`/state` 还需宿主配置 `web.plugin_grants.example-web=server.read`；插件自行声明权限不会得到授权。静态页面可用 `context.web.assets("/", "panel/", WebAccess.Public)` 挂载 jar 内目录，通过 `/plugins/example-web/ui/index.html` 访问。应用插件不因 `web.enabled=false` 而停用，此时路由登记但没有 HTTP 监听。
+对应完整路径是 `/example/api/v1/hello` 等。`/state` 还需宿主配置 `web.plugin_grants.example-web=server.read`；插件自行声明权限不会得到授权。静态页面可用 `context.web.assets("/", "panel/", WebAccess.Public)` 挂载 jar 内目录，通过 `/example/index.html` 访问。旧地址 `/plugins/example-web/api/v1/hello` 与 `/plugins/example-web/ui/index.html` 继续可用。应用插件不因 `web.enabled=false` 而停用，此时路由登记但没有 HTTP 监听。
 
 `context.server` 是插件获授的常驻只读能力，供插件自身使用；处理 HTTP 请求时使用 `call.server`，它额外受当前请求的主体、路由和存活状态限制。插件应为自己暴露的数据选择相应访问权限。
 

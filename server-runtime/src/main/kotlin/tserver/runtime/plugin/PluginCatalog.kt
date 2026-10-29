@@ -28,6 +28,7 @@ data class StorageImportGrant(
  *   和事务存储能力的 `4`；
  * - 全目录按 ID 去重：同一 ID 出现在多个 jar（包括 room/application 交叉）时全部拒绝，
  *   不允许同一插件分别进入两个宿主；
+ * - `web-path` 可选，缺省为插件 ID；显式值必须是单个安全路径段且全目录唯一；
  * - `server-access` 只记录插件请求的宿主能力（`server.read`、`room.manage`），未知项拒绝；
  *   该声明只表达需求，不构成授权；
  * - 禁用集合在扫描阶段过滤，被禁用的插件不会出现在任何生命周期视图中。
@@ -78,6 +79,14 @@ class PluginCatalog private constructor(descriptors: List<PluginDescriptor>, val
             }
             val duplicates = parsed.groupBy { it.id }.filterValues { it.size > 1 }.keys
             duplicates.sorted().forEach { id -> logger.warning("插件 ID 重复，拒绝加载：$id") }
+            val webPathCandidates = parsed.filter { it.id !in duplicates && it.id !in disabled }
+            val duplicateWebPaths = webPathCandidates
+                .groupBy { it.webPath }
+                .filterValues { it.size > 1 }
+                .keys
+            duplicateWebPaths.sorted().forEach { path ->
+                logger.warning("插件 Web 路径重复，拒绝加载：/$path")
+            }
             val accepted = ArrayList<PluginDescriptor>(parsed.size)
             for (descriptor in parsed) {
                 when {
@@ -87,6 +96,12 @@ class PluginCatalog private constructor(descriptors: List<PluginDescriptor>, val
                         logger.info("插件已禁用：${descriptor.id}")
                         diagnostics.record(descriptor, tserver.api.application.PluginState.DISABLED, "DISABLED", "已由配置禁用")
                     }
+                    descriptor.webPath in duplicateWebPaths -> diagnostics.record(
+                        descriptor,
+                        tserver.api.application.PluginState.FAILED,
+                        "DUPLICATE_WEB_PATH",
+                        "目录中存在重复插件 Web 路径 /${descriptor.webPath}",
+                    )
                     else -> accepted += descriptor
                 }
             }
@@ -119,6 +134,7 @@ internal object PluginDescriptorReader {
     private const val MAX_DESCRIPTOR_BYTES = 65536
     private val ID_PATTERN = Regex("[a-z][a-z0-9_-]{0,63}")
     private val MAIN_PATTERN = Regex("[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+")
+    private const val LEGACY_WEB_PATH = "plugins"
 
     /** 插件不能打包宿主 API、实现或官方游戏类，避免绕过父加载器隔离。 */
     private val FORBIDDEN_PACKAGES = listOf(
@@ -147,6 +163,11 @@ internal object PluginDescriptorReader {
         require(value("api-version") in setOf("1", "2", "3", "4")) { "不支持的插件 API 版本" }
         val id = value("id")
         require(id.matches(ID_PATTERN)) { "插件 ID 无效" }
+        val configuredWebPath = properties.getProperty("web-path")
+        val webPath = configuredWebPath?.trim() ?: id
+        require(webPath.isNotEmpty()) { "插件 Web 路径不能为空" }
+        require(webPath.matches(ID_PATTERN)) { "插件 Web 路径无效" }
+        require(webPath != LEGACY_WEB_PATH) { "插件 Web 路径不能使用保留段：$webPath" }
         val main = value("main")
         require(main.matches(MAIN_PATTERN)) { "入口类名无效" }
         // 缺失表示没有发送范围；未知项直接拒绝整个插件，不做静默降级。
@@ -190,6 +211,7 @@ internal object PluginDescriptorReader {
         PluginDescriptor(
             file = file,
             id = id,
+            webPath = webPath,
             name = value("name"),
             author = value("author"),
             version = value("version"),
