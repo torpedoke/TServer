@@ -94,6 +94,8 @@ interface AdmissionClient {
 
 LocalRoomDirectory 使用有期限的租约。新实例替换同一稳定配置后，旧租约不能刷新或删除新实例；序号倒退/重复不延长租期。DirectoryTargetSelector 根据兼容性和可接纳事实过滤，优先填充已有大厅。目录提示不代替目标预留。
 
+LocalAdmissionRouter 将多个精确 RoomRef 映射到各自的目标准入账本；撤销目标注册后，旧实例的预留、查询和取消均返回 STALE_ROOM。本地组合测试覆盖目录选房、目标预留、跳转提交和目标接纳确认；该测试使用模拟连接，不能视为真实网络验收。
+
 RoomAdmissionLedger 是一个精确目标实例的单写者账本：
 
 ```text
@@ -147,7 +149,7 @@ ServerRuntime 组合 ServerRooms、目录及可选转移/集群/列表能力；�
 
 尚未实现：
 
-1. 官方 178 发包与准入回调接点。RoomControl 已有结构化 ConnectionRedirectRequest，但默认 supportsConnectionRedirect=false，调用返回 UNSUPPORTED。
+1. 官方 178 发包已接入 official115 适配器：定向连接在游戏线程复查，发送异常报告 UNKNOWN。控制台可在战役室使用 `players` 查看编号，再执行 `redirect 2 example.com 5123` 向指定真人提交跳转。此命令仅确认发送提交，目标房接纳回调与真实客户端验收尚未接通；其他未实现的适配器仍返回 UNSUPPORTED。
 2. 轻量入口/官方引擎入口后端与具体问答、等待流程。EntryFlow 与 EntryBackend 是可测试的组装接口，当前没有开放新的真实监听。
 3. 多官方 worker 的进程监督、端口与私有目录分配，以及生产 launcher/管理面多房接入。
 4. ClusterAgent、ClusterGateway、DiscoveryPublisher 的真实网络实现、认证、线协议版本与超时。

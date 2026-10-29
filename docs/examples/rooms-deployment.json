@@ -1,0 +1,14 @@
+{
+  "cluster": "main",
+  "server": "server-a",
+  "publicHost": "127.0.0.1",
+  "controlBind": "127.0.0.1",
+  "controlPort": 18080,
+  "tokenEnv": "TSERVER_CONTROL_TOKEN",
+  "rooms": [
+    { "id": "entry", "role": "ENTRY", "backend": "PROTOCOL", "port": 5123, "capacity": 32, "content": "vanilla-115", "routePool": "standard" },
+    { "id": "games", "port": 5130, "capacity": 10, "content": "vanilla-115", "pools": ["standard"], "min": 2, "max": 4 },
+    { "id": "lobby", "role": "ENTRY", "mode": "LOBBY", "backend": "OFFICIAL", "port": 5140, "content": "vanilla-115" }
+  ],
+  "peers": []
+}

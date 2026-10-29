@@ -19,6 +19,26 @@ import tserver.runtime.GameSession
 
 class PlayerModerationCommandsTest {
     @Test
+    fun `redirect is console only and reports submission without claiming arrival`() {
+        val host = PlayerId("host")
+        val harness = harness {
+            controller = host
+            players = listOf(player(host, slot = 0, joinSequence = 1))
+        }
+        val denied = harness.execute("redirect 1 example.com 5123", CommandSource.Player(host))
+        assertTrue(denied.status != CommandStatus.ACCEPTED)
+        assertTrue(harness.room.redirects.isEmpty())
+        val submitted = harness.execute("redirect 1 example.com 5123")
+        assertEquals(CommandStatus.ACCEPTED, submitted.status)
+        assertTrue(submitted.text.contains("尚未确认"))
+        assertEquals(host, harness.room.redirects.single().target.player)
+        assertEquals("example.com:5123", harness.room.redirects.single().endpoint.wireAddress())
+        assertEquals(CommandStatus.INVALID_ARGUMENT, harness.execute("redirect 1 invalid/path 5123").status)
+        harness.game.phase = EnginePhase.IN_MATCH
+        assertTrue(harness.execute("redirect 1 example.com 5123").status != CommandStatus.ACCEPTED)
+        assertEquals(1, harness.room.redirects.size)
+    }
+    @Test
     fun `players lists online humans and ai with stable numbers flags and slots`() {
         val host = PlayerId("host")
         val guest = PlayerId("guest")
@@ -466,6 +486,12 @@ class PlayerModerationCommandsTest {
 
     private class RecordingRoom(game: FakeGame) : RoomControl by game {
         val kicks = mutableListOf<PlayerKickRequest>()
+        val redirects = mutableListOf<tserver.game.ConnectionRedirectRequest>()
+
+        override fun redirectConnection(request: tserver.game.ConnectionRedirectRequest): tserver.room.RedirectSubmission {
+            redirects += request
+            return tserver.room.RedirectSubmission.Submitted
+        }
 
         override fun kickPlayer(request: PlayerKickRequest): OperationResult {
             kicks += request

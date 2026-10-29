@@ -13,7 +13,7 @@ class TransferCoordinatorTest {
         var delayedSelection = false
         var selectionCompletion: RoomResult<SelectedTarget>? = null
         val ledger = RoomAdmissionLedger(roomRef("target"), testCompatibility, testEndpoint, 2,
-            accepting = { true }, nanoTime = { now })
+            accepting = true, nanoTime = { now })
         var reserveCompletion: RoomResult<ReservationGrant>? = null
         var delayedReserve = false
         var reserveCalls = 0

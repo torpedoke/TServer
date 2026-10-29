@@ -37,6 +37,42 @@ internal fun registerPlayerModerationCommands(registry: CommandRegistry, session
     val aiNumber = joinSequencePlayer(session, JoinTarget.AI)
     val kickReason = kickReasonText()
 
+    registry.register("tserver", command("redirect") {
+        domain = CommandDomain.ROOM
+        sources = setOf(CommandSourceKind.CONSOLE)
+        phases = setOf(EnginePhase.LOBBY)
+        text = "跳转玩家"
+        description = "让指定在线玩家连接到另一个服务器；仅限控制台和战役室"
+        permission = "tserver.room.redirect"
+        examples("redirect 2 example.com 5123")
+        val target = required("编号", playerNumber, example = "2")
+        val host = required("地址", CommandTypes.text, example = "example.com")
+        val port = required("端口", CommandTypes.integer(1, 65535), example = "5123")
+        execute { context ->
+            val scope = context.invocation.scope
+                ?: return@execute CommandMessage(CommandStatus.STALE, "跳转请求已过期。")
+            val snapshot = session.snapshot()
+            if (snapshot.sessionId != scope.sessionId || snapshot.generation != scope.generation ||
+                snapshot.players.none { it.id == context[target] && it.generation == scope.generation &&
+                    it.connected && it.remoteHuman && it.ai != true }) {
+                return@execute CommandMessage(CommandStatus.STALE, "跳转目标已离线或发生变化。")
+            }
+            val endpoint = try { tserver.room.RedirectEndpoint(context[host], context[port]) }
+                catch (_: IllegalArgumentException) {
+                    return@execute CommandMessage(CommandStatus.INVALID_ARGUMENT, "服务器地址或端口无效。")
+                }
+            val messages = session.messageSnapshot()
+            val connection = messages?.takeIf { it.sessionId == scope.sessionId && it.generation == scope.generation }
+                ?.recipients?.singleOrNull { it.player == context[target] }
+                ?: return@execute CommandMessage(CommandStatus.STALE, "目标连接已离线或无法唯一确认。")
+            when (val result = session.redirectConnection(tserver.game.ConnectionRedirectRequest(connection, endpoint))) {
+                tserver.room.RedirectSubmission.Submitted -> CommandMessage(CommandStatus.ACCEPTED, "已提交跳转指令，尚未确认目标房接纳。")
+                tserver.room.RedirectSubmission.Unknown -> CommandMessage(CommandStatus.FAILED, "跳转发送结果未知，请先核实玩家状态。")
+                is tserver.room.RedirectSubmission.Rejected -> CommandMessage(CommandStatus.FAILED, "跳转未提交：${result.reason}。")
+            }
+        }
+    })
+
     registry.register("tserver", command("players") {
         domain = CommandDomain.ROOM
         sources = setOf(CommandSourceKind.CONSOLE, CommandSourceKind.PLAYER)

@@ -22,6 +22,14 @@ internal object AdminJson {
         "host" to host(snapshot.context),
         "state" to WebJson.String(snapshot.state.name),
         "room" to (snapshot.room?.let { room(it) } ?: WebJson.Null),
+        "roomSpecs" to WebJson.Array(snapshot.roomSpecs.map(WebJson::String)),
+        "rooms" to WebJson.Array(snapshot.rooms.map { d -> obj(
+            "specId" to WebJson.String(d.spec.id.value), "instance" to WebJson.String(d.ref.instance.value),
+            "cluster" to WebJson.String(d.ref.server.cluster.value), "server" to WebJson.String(d.ref.server.server.value),
+            "role" to WebJson.String(d.spec.role.name), "state" to WebJson.String(d.lifecycle.name),
+            "phase" to (d.gamePhase?.name?.let(WebJson::String) ?: WebJson.Null),
+            "occupied" to number(d.capacity.occupied.toLong()), "pending" to number(d.capacity.pending.toLong()),
+            "capacity" to number(d.capacity.limit.toLong())) }),
         "problem" to (snapshot.problem?.let { problem(it) } ?: WebJson.Null),
         "plugins" to WebJson.Array(snapshot.plugins.map {
             obj("id" to (it.id?.let(WebJson::String) ?: WebJson.Null),
@@ -77,16 +85,19 @@ internal object AdminJson {
     fun action(action: ServerAction): WebJson.Object = when (action) {
         is ServerAction.OpenRoom -> obj(
             "type" to WebJson.String("OPEN_ROOM"),
+            "specId" to (action.specId?.let(WebJson::String) ?: WebJson.Null),
             "expectedHost" to host(action.expectedHost),
         )
 
         is ServerAction.CloseRoom -> obj(
             "type" to WebJson.String("CLOSE_ROOM"),
+            "target" to (action.target?.let(::target) ?: WebJson.Null), "drain" to WebJson.Boolean(action.drain),
             "expectedHost" to host(action.expectedHost),
         )
 
         is ServerAction.RestartRoom -> obj(
             "type" to WebJson.String("RESTART_ROOM"),
+            "target" to (action.target?.let(::target) ?: WebJson.Null),
             "expectedHost" to host(action.expectedHost),
         )
 
@@ -97,6 +108,8 @@ internal object AdminJson {
             "delaySeconds" to number(action.delaySeconds.toLong()),
         )
     }
+    private fun target(ref: tserver.room.RoomRef) = obj("cluster" to WebJson.String(ref.server.cluster.value),
+        "server" to WebJson.String(ref.server.server.value), "instance" to WebJson.String(ref.instance.value))
 
     /** 错误只暴露稳定的枚举名和脱敏文案，不冒充已完成结果。 */
     fun error(code: String, message: String): WebJson.Object = obj(

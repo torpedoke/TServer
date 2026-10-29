@@ -39,6 +39,20 @@ import java.util.jar.JarEntry
 
 class Official115AdapterTest {
     @Test
+    fun `entry adapter permanently rejects starting before engine opens`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        val engine = KickEngine()
+        val adapter = Official115Adapter(dir) { _, _ -> engine }
+        adapter.disableMatchStart()
+        try {
+            assertEquals(OperationResult.Accepted, adapter.load())
+            assertEquals(OperationResult.Accepted, adapter.openLobby())
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), adapter.startMatch())
+            assertEquals(EnginePhase.LOBBY, adapter.report().phase)
+            assertThrows(IllegalStateException::class.java) { adapter.disableMatchStart() }
+        } finally { adapter.destroy() }
+    }
+    @Test
     fun `connection close callback releases the exact checksum admission identity`(@TempDir dir: Path) {
         val engine = KickEngine()
         val adapter = kickAdapter(dir, engine)
@@ -1150,6 +1164,48 @@ class Official115AdapterTest {
         } finally {
             adapter.destroy()
         }
+    }
+
+    @Test
+    fun `redirect targets the current connection and reports uncertain sends`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        val original = Any()
+        val replacement = Any()
+        var records = listOf(Official115Connection(original, null, 0, true, true))
+        var fail = false
+        val sent = mutableListOf<Any>()
+        val adapter = Official115Adapter(dir) { _, _ -> object : Official115Engine {
+            private var hosting = false
+            override val lobbyOpen get() = hosting
+            override fun start() {}
+            override fun openLobby(): Boolean { hosting = true; return true }
+            override fun connections() = records
+            override fun supportsRedirect() = true
+            override fun sendRedirect(connection: Any, endpoint: tserver.room.RedirectEndpoint): Boolean {
+                if (fail) throw IllegalStateException("send uncertain")
+                if (records.none { it.connection === connection && it.connected && it.remoteHuman }) return false
+                sent += connection
+                return true
+            }
+            override fun close() { hosting = false }
+        } }
+        try {
+            assertEquals(OperationResult.Accepted, adapter.load())
+            assertEquals(OperationResult.Accepted, adapter.openLobby())
+            val first = adapter.messageSnapshot()!!.recipients.single()
+            val endpoint = tserver.room.RedirectEndpoint("example.com", 5124)
+            val request = tserver.game.ConnectionRedirectRequest(first, endpoint)
+            assertEquals(tserver.room.RedirectSubmission.Submitted, adapter.redirectConnection(request))
+            assertEquals(listOf(original), sent)
+            fail = true
+            assertEquals(tserver.room.RedirectSubmission.Unknown, adapter.redirectConnection(request))
+            fail = false
+            records = listOf(Official115Connection(replacement, null, 0, true, true))
+            adapter.messageSnapshot()
+            assertEquals(tserver.room.RedirectSubmission.Rejected(tserver.room.RoomFailure.STALE_CONNECTION),
+                adapter.redirectConnection(request))
+            assertEquals(listOf(original), sent)
+        } finally { adapter.destroy() }
     }
 
     @Test

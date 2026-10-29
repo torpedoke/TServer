@@ -26,8 +26,10 @@ class TransferCoordinator(
     private val maxRecords: Int = 4096,
     private val lookupInterval: Duration = Duration.ofMillis(250),
     private val nanoTime: () -> Long = System::nanoTime,
+    private val journal: TransferJournal = TransferJournal.Volatile,
+    private val epochMillis: () -> Long = System::currentTimeMillis,
 ) : TransferService {
-    private class Record(val request: TransferRequest, val started: Long) {
+    private class Record(val request: TransferRequest, val started: Long, val created: Long) {
         var target: SelectedTarget? = null
         var snapshot = TransferSnapshot(request.id, request.source, TransferState.SELECTING)
         var selection: RoomCall<SelectedTarget>? = null
@@ -35,6 +37,12 @@ class TransferCoordinator(
         var lookup: RoomCall<ReservationSnapshot>? = null
         var cancel: RoomCall<Unit>? = null
         var redirectAttempted = false
+        var reserveAttempted = false
+        var journalCall: RoomCall<Unit>? = null
+        var afterJournal: (() -> Unit)? = null
+        var durable: TransferCheckpoint? = null
+        var saving: TransferCheckpoint? = null
+        var persistenceFailed = false
         var lastLookup: Long? = null
     }
     private val thread = RoomThread()
@@ -42,10 +50,30 @@ class TransferCoordinator(
     private val queue = ArrayDeque<TransferId>()
     init { require(maxRecords > 0 && !lookupInterval.isNegative && lookupInterval <= Duration.ofMinutes(5)) }
 
+    init {
+        val restored = journal.load()
+        require(restored.size <= maxRecords && restored.map { it.request.id }.distinct().size == restored.size)
+        restored.forEach { checkpoint ->
+            val elapsed = (epochMillis() - checkpoint.createdAtMillis).coerceIn(0, checkpoint.request.budget.duration.toMillis())
+            val record = Record(checkpoint.request, nanoTime() - Duration.ofMillis(elapsed).toNanos(), checkpoint.createdAtMillis)
+            require(checkpoint.snapshot.id == checkpoint.request.id && checkpoint.snapshot.source == checkpoint.request.source)
+            record.snapshot = checkpoint.snapshot; record.durable = checkpoint
+            record.reserveAttempted = checkpoint.reserveAttempted; record.redirectAttempted = checkpoint.redirectAttempted
+            record.target = checkpoint.snapshot.target?.let(SelectedTarget::Managed)
+            records[checkpoint.request.id] = record
+            if (checkpoint.snapshot.state in setOf(TransferState.SELECTING, TransferState.RESERVING, TransferState.REDIRECTING,
+                    TransferState.AWAITING_ADMISSION, TransferState.UNKNOWN)) {
+                if (record.reserveAttempted || record.redirectAttempted) unknown(record)
+                else reject(record, RoomFailure.EXPIRED) // no effect was started; never select another target on recovery
+                if (needsPolling(record)) queue += checkpoint.request.id
+            }
+        }
+    }
+
     override fun submit(request: TransferRequest): RoomResult<TransferSnapshot> {
         thread.check()
         records[request.id]?.let {
-            return if (it.request == request) RoomResult.Value(it.snapshot) else RoomResult.Rejected(RoomFailure.KEY_CONFLICT)
+            return if (it.request == request) RoomResult.Value(requireNotNull(find(request.id))) else RoomResult.Rejected(RoomFailure.KEY_CONFLICT)
         }
         if (records.size >= maxRecords) return RoomResult.Rejected(RoomFailure.LIMIT_REACHED)
         val source = source(request.source) ?: return RoomResult.Rejected(RoomFailure.STALE_CONNECTION)
@@ -54,16 +82,24 @@ class TransferCoordinator(
         if (records.values.any { it.request.source == request.source && locksSource(it) }) {
             return RoomResult.Rejected(RoomFailure.INVALID_STATE)
         }
-        val record = Record(request, nanoTime())
+        val record = Record(request, nanoTime(), epochMillis())
         records[request.id] = record
         queue += request.id
-        record.selection = safely { selector.select(request.route) }
-        try { advanceSelection(record) }
+        try { persist(record) {
+            record.selection = safely { selector.select(request.route) }
+            advanceSelection(record)
+        } }
         catch (error: Exception) { interrupted(error); unknown(record) }
         return RoomResult.Value(record.snapshot)
     }
 
-    override fun find(id: TransferId): TransferSnapshot? { thread.check(); return records[id]?.snapshot }
+    override fun find(id: TransferId): TransferSnapshot? {
+        thread.check()
+        return records[id]?.let { if (it.persistenceFailed) it.snapshot else it.durable?.snapshot ?: it.snapshot.copy(state = TransferState.SELECTING) }
+    }
+
+    fun snapshots(): List<TransferSnapshot> { thread.check(); return records.keys.mapNotNull(::find) }
+    fun request(id: TransferId): TransferRequest? { thread.check(); return records[id]?.request }
 
     /** 轮转推进，慢调用不会饿死排在后面的转移；每轮至多 limit 个状态机。 */
     fun step(limit: Int = 32) {
@@ -88,7 +124,9 @@ class TransferCoordinator(
         if (record.snapshot.state != TransferState.UNKNOWN || record.selection != null || record.reserve != null || record.lookup != null ||
             record.cancel != null || source(record.request.source) != null) return RoomResult.Rejected(RoomFailure.INVALID_STATE)
         record.snapshot = record.snapshot.copy(state = TransferState.ABANDONED)
+        persist(record) {}
         queue.remove(id)
+        if (needsPolling(record)) queue += id
         return RoomResult.Value(Unit)
     }
 
@@ -103,6 +141,19 @@ class TransferCoordinator(
     }
 
     private fun advance(record: Record) {
+        if (record.persistenceFailed) return
+        record.journalCall?.let { call ->
+            when (poll(call)) {
+                null -> return
+                is RoomResult.Value -> {
+                    record.journalCall = null; record.durable = record.saving; record.saving = null
+                    val action = record.afterJournal; record.afterJournal = null
+                    action?.invoke()
+                }
+                else -> { persistenceFailure(record); return }
+            }
+            return
+        }
         if (record.selection != null) { advanceSelection(record); return }
         record.cancel?.let { if (poll(it) != null) record.cancel = null }
         record.reserve?.let { call ->
@@ -145,7 +196,10 @@ class TransferCoordinator(
                 when (status.state) {
                     ReservationState.ADMITTED -> {
                         if (status.connection?.room != target) unknown(record)
-                        else record.snapshot = record.snapshot.copy(state = TransferState.ADMITTED, failure = null)
+                        else {
+                            record.snapshot = record.snapshot.copy(state = TransferState.ADMITTED, failure = null)
+                            persist(record) {}
+                        }
                     }
                     ReservationState.EXPIRED -> reject(record, RoomFailure.EXPIRED)
                     ReservationState.CANCELLED, ReservationState.FAILED -> reject(record, RoomFailure.FAILED)
@@ -186,10 +240,15 @@ class TransferCoordinator(
             record.snapshot = record.snapshot.copy(state = TransferState.RESERVING, target = selected.room)
             val remaining = record.request.budget.duration.toNanos() - (nanoTime() - record.started)
             if (remaining <= 0) { reject(record, RoomFailure.EXPIRED); return }
-            record.reserve = safely { admissions.reserve(ReservationRequest(
-                record.request.id, record.request.source, selected.room, record.request.route.compatibility,
-                RequestBudget(Duration.ofNanos(remaining)),
-            )) }
+            record.reserveAttempted = true
+            persist(record) {
+                val budget = record.request.budget.duration.toNanos() - (nanoTime() - record.started)
+                if (budget <= 0) reject(record, RoomFailure.EXPIRED)
+                else record.reserve = safely { admissions.reserve(ReservationRequest(
+                    record.request.id, record.request.source, selected.room, record.request.route.compatibility,
+                    RequestBudget(Duration.ofNanos(budget)),
+                )) }
+            }
         } else {
             selected as SelectedTarget.External
             try { redirect(record, selected.endpoint) }
@@ -204,6 +263,14 @@ class TransferCoordinator(
         policy.check(record.request, source.second)?.let { cancel(record); reject(record, it); return }
         record.snapshot = record.snapshot.copy(state = TransferState.REDIRECTING)
         record.redirectAttempted = true // 在调用前设置，异常也可能已经产生发送副作用。
+        persist(record) { sendRedirect(record, endpoint) }
+    }
+
+    private fun sendRedirect(record: Record, endpoint: RedirectEndpoint) {
+        if (expired(record)) { cancel(record); reject(record, RoomFailure.EXPIRED); return }
+        val source = source(record.request.source)
+        if (source == null) { cancel(record); reject(record, RoomFailure.STALE_CONNECTION); return }
+        policy.check(record.request, source.second)?.let { cancel(record); reject(record, it); return }
         val result = try { source.first.redirect(record.request.source, endpoint) }
         catch (error: Exception) { interrupted(error); RedirectSubmission.Unknown }
         when (result) {
@@ -214,6 +281,7 @@ class TransferCoordinator(
             is RedirectSubmission.Rejected -> { cancel(record); reject(record, result.reason) }
             RedirectSubmission.Unknown -> unknown(record)
         }
+        if (result == RedirectSubmission.Submitted) persist(record) {}
     }
 
     private fun source(ref: ConnectionRef): Pair<ConnectionTransport, ConnectionState>? {
@@ -230,17 +298,35 @@ class TransferCoordinator(
     private fun expired(record: Record): Boolean = nanoTime() - record.started >= record.request.budget.duration.toNanos()
     private fun unknown(record: Record) {
         record.snapshot = record.snapshot.copy(state = TransferState.UNKNOWN, failure = RoomFailure.OUTCOME_UNKNOWN)
+        persist(record) {}
     }
     private fun reject(record: Record, reason: RoomFailure) {
         record.snapshot = record.snapshot.copy(state = TransferState.REJECTED, failure = reason)
+        persist(record) {}
+    }
+    private fun persist(record: Record, action: () -> Unit) {
+        if (record.persistenceFailed) return
+        check(record.journalCall == null) { "Overlapping transfer checkpoints" }
+        val checkpoint = TransferCheckpoint(record.request, record.snapshot, record.reserveAttempted, record.redirectAttempted, record.created)
+        if (checkpoint == record.durable) { action(); return }
+        val call = try { journal.save(checkpoint) } catch (_: Exception) { persistenceFailure(record); return }
+        when (poll(call)) {
+            is RoomResult.Value -> { record.durable = checkpoint; action() }
+            null -> { record.journalCall = call; record.afterJournal = action; record.saving = checkpoint }
+            else -> persistenceFailure(record)
+        }
+    }
+    private fun persistenceFailure(record: Record) {
+        record.persistenceFailed = true; record.journalCall = null; record.afterJournal = null
+        record.snapshot = record.snapshot.copy(state = TransferState.UNKNOWN, failure = RoomFailure.UNAVAILABLE)
     }
     private fun locksSource(record: Record): Boolean = when (record.snapshot.state) {
         TransferState.SELECTING, TransferState.RESERVING, TransferState.REDIRECTING, TransferState.AWAITING_ADMISSION, TransferState.UNKNOWN -> true
         TransferState.REDIRECT_SUBMITTED -> source(record.request.source) != null
         else -> false
     }
-    private fun needsPolling(record: Record): Boolean = record.selection != null || record.reserve != null || record.lookup != null || record.cancel != null ||
-        record.snapshot.state in setOf(TransferState.AWAITING_ADMISSION, TransferState.UNKNOWN)
+    private fun needsPolling(record: Record): Boolean = !record.persistenceFailed && (record.journalCall != null || record.selection != null || record.reserve != null || record.lookup != null || record.cancel != null ||
+        record.snapshot.state in setOf(TransferState.AWAITING_ADMISSION, TransferState.UNKNOWN))
     private fun interrupted(error: Exception) { if (error is InterruptedException) Thread.currentThread().interrupt() }
     private fun <T> safely(call: () -> RoomCall<T>): RoomCall<T> = try { call() }
         catch (error: Exception) { interrupted(error); RoomCall.completed(RoomResult.Unknown) }

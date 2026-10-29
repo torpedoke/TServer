@@ -24,9 +24,23 @@ import java.net.NetworkInterface
 
 fun main() {
     installLogMirror()
+    configureNativeTemp()
+    System.getenv("TSERVER_COORDINATOR")?.let { exitProcess(ClusterCoordinator.run(java.nio.file.Path.of(it))) }
+    System.getenv("TSERVER_DEPLOYMENT")?.takeIf { System.getenv("TSERVER_ROOM_WORKER") == null }?.let {
+        exitProcess(DeploymentRuntime.run(java.nio.file.Path.of(it)))
+    }
     // 先让引擎进程使用独立的真实工作目录，避免官方相对路径落入项目或玩家安装目录。
     EngineProcess.startIfConfigured()?.let { exitProcess(it) }
     exitProcess(runServer())
+}
+
+/** SQLite's loader cleans its temp directory; independent JVMs must not race on the same DLL files. */
+private fun configureNativeTemp() {
+    if (System.getProperty("org.sqlite.tmpdir") != null) return
+    val root = ServerDirectory.resolve() ?: return
+    val directory = root.resolve("cache/native").resolve("${ProcessHandle.current().pid()}-${java.util.UUID.randomUUID()}")
+    java.nio.file.Files.createDirectories(directory)
+    System.setProperty("org.sqlite.tmpdir",directory.toAbsolutePath().toString())
 }
 
 private fun runServer(): Int {
@@ -38,11 +52,17 @@ private fun runServer(): Int {
     }
     val serverDir = ServerDirectory.resolve()
     serverDir?.let { ServerDirectory.prepare(it) }
-    val configuration = try { ServerConfiguration.load(serverDir) } catch (error: Exception) {
+    val configuration = try { ServerConfiguration.load(serverDir).let { loaded ->
+        System.getenv("TSERVER_ROOM_PORT")?.let { port -> loaded.copy(listenPort = port.toInt(), autoOpen = true,
+            modSync = loaded.modSync.copy(enabled = false), hostPolicy = if (System.getenv("TSERVER_ROOM_WORKER")?.contains("ENTRY") == true)
+                tserver.runtime.RoomHostPolicyMode.NONE else loaded.hostPolicy) } ?: loaded
+    } } catch (error: Exception) {
         System.err.println("服务器配置无效：${error.message}"); return 1
     }
+    val workerControl = WorkerControl.fromEnvironment()
+    val sharedDir = System.getenv("TSERVER_SHARED_HOME")?.let(java.nio.file.Path::of) ?: serverDir
     // Web 配置独立于官方引擎配置；非法值在启动前明确失败，且不回显 token。
-    val webConfiguration = try { WebConfiguration.load(serverDir) } catch (error: Exception) {
+    val webConfiguration = try { WebConfiguration.load(if (System.getenv("TSERVER_ROOM_WORKER") != null) null else serverDir) } catch (error: Exception) {
         System.err.println("Web 配置无效：${error.message}"); return 1
     }
     val commandPrefixes = System.getenv("TSERVER_COMMAND_PREFIXES")?.split(',')?.map { it.trim() }
@@ -63,7 +83,7 @@ private fun runServer(): Int {
     val lock = Any()
     lateinit var controls: HostConsoleCommands<HostedGameRoom>
     // 插件目录只扫描一次：应用插件常驻，房间宿主只取 room 生命周期项，避免两套结论。
-    val catalog = serverDir?.let { root ->
+    val catalog = sharedDir?.let { root ->
         try {
             PluginCatalog.scan(root.resolve("plugins"), configuration.disabledPlugins)
         } catch (error: Exception) {
@@ -85,11 +105,13 @@ private fun runServer(): Int {
     }
     val host = RoomHost {
         val adapter = Official115Adapter(EngineDirectory.resolve(), publicInfoQueryEnabled,
-            serverDir?.resolve("maps"), commandPrefixes, listenPort = configuration.listenPort,
-            modsDir = serverDir?.resolve("mods"), enabledMods = configuration.enabledMods,
+            sharedDir?.resolve("maps"), commandPrefixes, listenPort = configuration.listenPort,
+            modsDir = sharedDir?.resolve("mods"), enabledMods = configuration.enabledMods,
             allowedUnitActions = configuration.allowedUnitActions, serverOnlyActions = configuration.serverOnlyUnitActions,
             spawnUnitTypes = configuration.allowedSpawnTypes)
         activeAdapter = adapter
+        if (workerControl?.entry == true) { adapter.disableMatchStart(); adapter.setEntryChat(workerControl::entryInput) }
+        workerControl?.let { adapter.setRegistrationAdmission(tserver.runtime.room.LedgerRegistrationAdmission(it.ledger)) }
         adapter.setChecksumAdmission(object : tserver.headless.official115.Official115ChecksumAdmissionPolicy {
             override fun allows(connection: Any, name: String?, ip: String?): Boolean =
                 modSync?.allowsChecksumMismatch(connection, name, ip) == true
@@ -102,7 +124,10 @@ private fun runServer(): Int {
             session = GameSession(adapter.ports(), hostPolicy = configuration.hostPolicy.createPolicy(),
                 outcomePolicy = tserver.runtime.MatchOutcomePolicy.STANDARD_ELIMINATION,
                 allowControllerReturn = configuration.allowControllerReturn,
-                startGuard = { start -> modSync?.guardStart(start) ?: start() }),
+                startGuard = { start ->
+                    val guarded = { modSync?.guardStart(start) ?: start() }
+                    workerControl?.guardStart(guarded) ?: guarded()
+                }),
             serverDir = serverDir,
             applicationCatalog = catalog,
             debugPolicy = tserver.runtime.command.DebugCommandPolicy(configuration.debugAllowRoomController),
@@ -141,7 +166,8 @@ private fun runServer(): Int {
     val hostId = java.util.UUID.randomUUID().toString()
     // 应用后端与操作队列都只在当前编排线程使用；HTTP 只投递，不等待房间锁。
     val backend = RoomHostApplicationBackend(hostId, host)
-    val web = WebApplicationRuntime(webConfiguration, backend, serverDir?.resolve("plugins"), catalog, nativeServices = nativeServices)
+    val web = WebApplicationRuntime(webConfiguration, backend,
+        sharedDir?.resolve("plugins")?.takeIf { workerControl == null }, catalog?.takeIf { workerControl == null }, nativeServices = nativeServices)
     val currentScope = java.util.concurrent.atomic.AtomicReference<tserver.runtime.command.CommandScope?>()
     fun updateScope() {
         val report = host.room?.session?.report()
@@ -166,6 +192,7 @@ private fun runServer(): Int {
     Runtime.getRuntime().addShutdownHook(shutdown)
     var exitCode = 0
     try {
+        workerControl?.start()
         // Web 必须先于引擎初始化：房间失败或未自动开房时管理面仍然可用。
         val address = try {
             val available = catalog?.descriptors.orEmpty().map { it.id }.toSet()
@@ -173,7 +200,7 @@ private fun runServer(): Int {
                 "必要插件缺失、被禁用或描述无效：" + (configuration.requiredPlugins - available).sorted().joinToString(",")
             }
             web.start().also {
-                val requiredApplications = configuration.requiredPlugins.filter { id ->
+                val requiredApplications = configuration.requiredPlugins.filter { id -> workerControl == null &&
                     catalog?.forLifecycle(tserver.runtime.plugin.PluginLifecycle.APPLICATION)?.any { it.id == id } == true
                 }.toSet()
                 catalog?.diagnostics?.requireEnabled(requiredApplications, web.enabledApplicationPluginIds())
@@ -280,10 +307,12 @@ private fun runServer(): Int {
             while (host.state != HostState.STOPPED) {
                 if (stopRequested.get()) break
                 synchronized(lock) { cycle.step() }
+                workerControl?.step(host.room?.session) { stopRequested.set(true) }
                 idle.await(100, TimeUnit.MILLISECONDS)
             }
         }
     } finally {
+        workerControl?.close()
         console.close()
         controls.close()
         backend.markStopping()

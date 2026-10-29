@@ -18,6 +18,8 @@ export interface Room {
 }
 
 export interface Snapshot {
+  roomSpecs?: string[];
+  rooms?: { specId: string; instance: string; cluster: string; server: string; role: string; state: string; occupied: number; pending: number; capacity: number }[];
   host: { applicationId: string; revision: number };
   state: string;
   room: Room | null;
@@ -114,6 +116,13 @@ export function parseSnapshot(value: unknown): Snapshot {
     },
     state: text(root.state, "state"),
     room,
+    roomSpecs: Array.isArray(root.roomSpecs) ? root.roomSpecs.map(v => text(v, "roomSpecs")) : [],
+    rooms: Array.isArray(root.rooms) ? root.rooms.map(value => {
+      const r = object(value, "rooms");
+      return { specId: text(r.specId, "specId"), instance: text(r.instance, "instance"), cluster: text(r.cluster, "cluster"),
+        server: text(r.server, "server"), role: text(r.role, "role"), state: text(r.state, "state"),
+        occupied: number(r.occupied, "occupied"), pending: number(r.pending, "pending"), capacity: number(r.capacity, "capacity") };
+    }) : [],
     problem,
     plugins: Array.isArray(root.plugins) ? root.plugins.map(value => {
       const plugin = object(value, "plugin");

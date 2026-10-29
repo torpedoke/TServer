@@ -5,11 +5,46 @@ import org.junit.jupiter.api.Test
 import tserver.room.*
 
 class RoomAdmissionLedgerTest {
+    @Test fun `start cancels unclaimed reservations and publication cannot reopen gate`() {
+        val ledger = RoomAdmissionLedger(roomRef("target"), testCompatibility, testEndpoint, 2, accepting = true)
+        val claimed = ledger.reserve(reservation("claimed")).result().value()
+        val unclaimed = ledger.reserve(reservation("unclaimed")).result().value()
+        val player = connection("target", "player")
+        ledger.claim(claimed.token, player).value()
+        assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), ledger.beginStart())
+        ledger.publish(true, 0)
+        assertEquals(RoomResult.Rejected(RoomFailure.NOT_FOUND), ledger.claim(unclaimed.token, connection("target", "late")))
+        assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), ledger.reserve(reservation("new")).result())
+        assertEquals(RoomResult.Value(Unit), ledger.admit(player))
+        assertEquals(RoomResult.Value(Unit), ledger.beginStart())
+        ledger.endStart()
+        ledger.publish(true, 0)
+        assertTrue(ledger.reserve(reservation("after")).result() is RoomResult.Value)
+    }
+    @Test fun `network thread claims are atomic and start waits for in flight registration`() {
+        val ledger = RoomAdmissionLedger(roomRef("target"), testCompatibility, testEndpoint, 1, accepting = true)
+        val grant = ledger.reserve(reservation("transfer")).result().value()
+        val gate = java.util.concurrent.CountDownLatch(1)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+            val results = (1..2).map { n -> pool.submit<RoomResult<ReservationSnapshot>> {
+                gate.await()
+                ledger.claim(grant.token, connection("target", "p$n"))
+            } }
+            gate.countDown()
+            val claims = results.map { it.get() }
+            assertEquals(1, claims.count { it is RoomResult.Value })
+            assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), ledger.beginStart())
+            assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), ledger.reserve(reservation("next")).result())
+            val winner = claims.filterIsInstance<RoomResult.Value<ReservationSnapshot>>().single().value.connection!!
+            assertEquals(RoomResult.Value(Unit), ledger.admit(winner))
+            assertEquals(RoomResult.Value(Unit), ledger.beginStart())
+        } finally { pool.shutdownNow() }
+    }
     private class Fixture(capacity: Int = 1, mode: AdmissionMode = AdmissionMode.HANDOFF_ONLY, records: Int = 32) {
         var now = 0L
-        var accepting = true
         val ledger = RoomAdmissionLedger(roomRef("target"), testCompatibility, testEndpoint, capacity,
-            accepting = { accepting }, mode = mode, maxRecords = records, nanoTime = { now })
+            accepting = true, mode = mode, maxRecords = records, nanoTime = { now })
         fun reserve(id: String = "transfer") = ledger.reserve(reservation(id)).result()
     }
 
@@ -106,7 +141,7 @@ class RoomAdmissionLedgerTest {
             reservation("bad").copy(compatibility = CompatibilityKey("official115", "different-mods")),
         ).result())
         val grant = f.reserve().value()
-        f.accepting = false
+        f.ledger.publish(false, 0)
         assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), f.ledger.claim(grant.token, connection("target")))
         assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), f.reserve("next"))
     }
@@ -116,7 +151,7 @@ class RoomAdmissionLedgerTest {
         val grant = f.reserve().value()
         val target = connection("target")
         f.ledger.claim(grant.token, target)
-        f.accepting = false
+        f.ledger.publish(false, 0)
         assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), f.ledger.admit(target))
         assertEquals(ReservationState.CLAIMED, f.ledger.lookup(grant.target, grant.transfer).result().value().state)
         f.ledger.left(target)
@@ -124,11 +159,10 @@ class RoomAdmissionLedgerTest {
     }
 
     @Test fun `external occupancy cannot silently overfill a reserved target`() {
-        var aiCount = 0
         val ledger = RoomAdmissionLedger(roomRef("target"), testCompatibility, testEndpoint, 1,
-            existingOccupancy = { aiCount }, accepting = { true })
+            existingOccupancy = 0, accepting = true)
         val grant = ledger.reserve(reservation("transfer")).result().value()
-        aiCount = 1
+        ledger.publish(true, 1)
         assertEquals(RoomResult.Rejected(RoomFailure.FULL), ledger.claim(grant.token, connection("target")))
         assertEquals(0, ledger.capacitySnapshot().available)
     }

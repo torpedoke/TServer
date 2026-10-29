@@ -32,6 +32,10 @@ internal interface Official115Engine : AutoCloseable {
     fun sendPrivateChat(connection: Any, text: String): Boolean = false
     /** 官方 1.15 chat packet 141，严格针对一个现存连接，不触碰 Player 对象。 */
     fun sendTargetedChat(connection: Any, text: String, sender: String?, colorIndex: Int): Boolean = false
+    fun supportsRedirect(): Boolean = false
+    /** 已在官方网络回调中执行，不得等待游戏线程。 */
+    fun rejectRegistration(connection: Any) {}
+    fun sendRedirect(connection: Any, endpoint: tserver.room.RedirectEndpoint): Boolean = false
 
     /** 官方 {@code NetworkEngine.ap()}；成功与否由槽位差集判定，不看是否抛异常。 */
     fun addAi(): Boolean = false
@@ -202,6 +206,7 @@ internal class Official115EngineRuntime(
     private val privateChatMethod = networkType.getMethod("a", connectionType, playerType,
         String::class.java, String::class.java, connectionType)
     private val chatPacketCodec = Official115ChatPacketCodec(loader, connectionType)
+    private val redirectPacketCodec = Official115RedirectPacketCodec(loader)
     private val sendPacketToConnection = networkType.getMethod("a", connectionType, chatPacketCodec.packetClass())
     private val serverFlagField = networkType.getField("C")
     // 房间规则采样：room 对象经 NetworkEngine.ay 取得；加入中开关与单位上限在 NetworkEngine 上。
@@ -361,6 +366,7 @@ internal class Official115EngineRuntime(
     override fun installCallbacks(sink: Official115CallbackSink) = withLoader {
         val net = requireNotNull(network)
         val installedSink = object : Official115CallbackSink {
+            override fun beforeRegistration(connection: Any?, query: String?): String? = sink.beforeRegistration(connection, query)
             override fun controller(connection: Any?): Boolean =
                 connection != null && connection === assignedController && isOnline(connection) && sink.controller(connection)
             override fun chat(connection: Any?, first: String?, second: String?): Boolean = sink.chat(connection, first, second)
@@ -643,6 +649,23 @@ internal class Official115EngineRuntime(
             }
             val packet = chatPacketCodec.encode(text, sender, colorIndex)
             sendPacketToConnection.invoke(net, connection, packet)
+            true
+        }
+    }
+
+    override fun supportsRedirect(): Boolean = true
+
+    override fun rejectRegistration(connection: Any) {
+        val net = network ?: return
+        Official115PlayerModeration(networkType, connectionType).kick(net, connection, "Admission rejected")
+    }
+
+    override fun sendRedirect(connection: Any, endpoint: tserver.room.RedirectEndpoint): Boolean = withLoader {
+        onGameThread {
+            val net = network ?: return@onGameThread false
+            if (!serverFlagField.getBoolean(net) || !connectionType.isInstance(connection) ||
+                !isOnline(connection) || !isInNetworkConnections(net, connection)) return@onGameThread false
+            sendPacketToConnection.invoke(net, connection, redirectPacketCodec.encode(endpoint.wireAddress()))
             true
         }
     }

@@ -35,13 +35,13 @@ class AdminPanelPlugin : ApplicationPlugin {
             try {
                 registered += context.web.get(STATUS_PATH, READ_ACCESS) { call -> status(call) }
                 registered += context.web.post(OPEN_PATH, MANAGE_ACCESS) { call ->
-                    submit(call) { host -> ServerAction.OpenRoom(host) }
+                    submit(call) { host, root -> ServerAction.OpenRoom(host, AdminInput.spec(root)) }
                 }
                 registered += context.web.post(CLOSE_PATH, MANAGE_ACCESS) { call ->
-                    submit(call) { host -> ServerAction.CloseRoom(host) }
+                    submit(call) { host, root -> ServerAction.CloseRoom(host, AdminInput.target(root), AdminInput.drain(root)) }
                 }
                 registered += context.web.post(RESTART_PATH, MANAGE_ACCESS) { call ->
-                    submit(call) { host -> ServerAction.RestartRoom(host) }
+                    submit(call) { host, root -> ServerAction.RestartRoom(host, AdminInput.target(root)) }
                 }
                 registered += context.web.post(RETURN_PATH, MANAGE_ACCESS) { call ->
                     submitReturn(call)
@@ -87,11 +87,11 @@ class AdminPanelPlugin : ApplicationPlugin {
         }
     }
 
-    private fun submit(call: WebCall, action: (HostContext) -> ServerAction): WebResponse {
+    private fun submit(call: WebCall, action: (HostContext, tserver.api.web.WebJson.Object) -> ServerAction): WebResponse {
         val key = AdminInput.idempotencyKey(call.request)
         val root = AdminInput.bodyObject(call.request.body.json())
         val expectedHost = AdminInput.expectedHost(root)
-        return accepted(call.server.submit(key, action(expectedHost)))
+        return accepted(call.server.submit(key, action(expectedHost, root)))
     }
 
     private fun submitReturn(call: WebCall): WebResponse {

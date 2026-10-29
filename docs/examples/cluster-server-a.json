@@ -1,0 +1,11 @@
+{
+  "cluster": "main",
+  "server": "a",
+  "publicHost": "127.0.0.1",
+  "controlPort": 18080,
+  "tokenEnv": "SERVER_A_ADMIN_TOKEN",
+  "coordinator": { "id": "main-coordinator", "url": "http://127.0.0.1:18090", "tokenEnv": "CLUSTER_A_TOKEN" },
+  "rooms": [
+    { "id": "entry", "role": "ENTRY", "backend": "PROTOCOL", "port": 5123, "capacity": 32, "content": "vanilla-115", "routePool": "standard" }
+  ]
+}

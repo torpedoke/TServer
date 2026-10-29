@@ -11,6 +11,14 @@ import java.math.BigDecimal
 
 /** 面板 API 的入参解析：全部失败都以 INVALID_ARGUMENT 交给宿主统一映射 400。 */
 internal object AdminInput {
+    fun spec(root: WebJson.Object): String? = (root.fields["specId"] as? WebJson.String)?.value
+    fun target(root: WebJson.Object): tserver.room.RoomRef? {
+        val o = root.fields["target"] as? WebJson.Object ?: return null
+        return try { tserver.room.RoomRef(tserver.room.ServerRef(tserver.room.ClusterId(o.nonBlankString("cluster")),
+            tserver.room.ServerId(o.nonBlankString("server"))), tserver.room.RoomInstanceId(o.nonBlankString("instance"))) }
+        catch (_: IllegalArgumentException) { fail("房间实例无效") }
+    }
+    fun drain(root: WebJson.Object): Boolean = (root.fields["drain"] as? WebJson.Boolean)?.value ?: false
     const val IDEMPOTENCY_HEADER = "idempotency-key"
     const val MAX_KEY_LENGTH = 128
     const val MAX_DELAY_SECONDS = 3600

@@ -26,6 +26,12 @@ class SessionConnectionTransport(private val room: RoomRef, private val session:
     override fun connection(ref: ConnectionRef): ConnectionState? =
         if (ref.room != room) null else snapshot()?.firstOrNull { it.ref == ref }
 
+    fun connectionForPlayer(player: PlayerId): ConnectionRef? {
+        thread.check()
+        if (refresh() == null) return null
+        return ids.entries.singleOrNull { it.key.player == player }?.let { ConnectionRef(room, it.value) }
+    }
+
     override fun redirect(ref: ConnectionRef, endpoint: RedirectEndpoint): RedirectSubmission {
         thread.check()
         val target = resolve(ref) ?: return RedirectSubmission.Rejected(RoomFailure.STALE_CONNECTION)
