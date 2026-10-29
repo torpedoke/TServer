@@ -165,9 +165,17 @@ export class PanelView {
     element("application-id").textContent = snapshot.host.applicationId;
     element("revision").textContent = String(snapshot.host.revision);
     element("room-name").textContent = snapshot.room ? "游戏房间" : "尚未创建";
-    element("room-state").textContent = snapshot.room
-      ? `房间状态 ${snapshot.room.state}`
-      : "服务器已就绪，可以创建房间";
+    if (snapshot.room) {
+      const units = snapshot.room.units;
+      const unitState = units
+        ? ` · 单位 ${units.count} · tick ${units.tick}`
+        : snapshot.room.unitSampleFailure
+          ? ` · 单位采样 ${snapshot.room.unitSampleFailure}`
+          : "";
+      element("room-state").textContent = `房间状态 ${snapshot.room.state}${unitState}`;
+    } else {
+      element("room-state").textContent = "服务器已就绪，可以创建房间";
+    }
     if (snapshot.roomSpecs?.length) {
       element("room-name").textContent = "部署房间";
       element("room-state").textContent = `${snapshot.rooms?.length ?? 0} 个房间已就绪；选择房间配置后可创建更多房间`;

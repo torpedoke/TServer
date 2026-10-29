@@ -17,6 +17,8 @@ import tserver.api.application.RoomContext
 import tserver.api.application.RoomPlayer
 import tserver.api.application.RoomSnapshot
 import tserver.api.application.RoomState
+import tserver.api.application.RoomUnit
+import tserver.api.application.RoomUnitSnapshot
 import tserver.api.application.ServerAction
 import tserver.api.application.ServerRequestAccess
 import tserver.api.web.PluginWeb
@@ -192,13 +194,18 @@ internal fun sampleSnapshot(
     localServer = localServer,
 )
 
-internal fun sampleRoom(): RoomSnapshot = RoomSnapshot(
+internal fun sampleRoom(
+    unitSnapshot: RoomUnitSnapshot? = null,
+    unitSampleFailure: String? = null,
+): RoomSnapshot = RoomSnapshot(
     context = RoomContext("session-1", 2),
     state = RoomState.LOBBY,
     players = listOf(
         RoomPlayer("p-1", 1, "Alice", true, false),
         RoomPlayer("p-2", 2, "Bob <script>alert(1)</script>", false, true),
     ),
+    unitSnapshot = unitSnapshot,
+    unitSampleFailure = unitSampleFailure,
 )
 
 internal fun sampleOperation(

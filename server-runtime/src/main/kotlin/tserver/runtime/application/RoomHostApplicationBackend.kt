@@ -90,10 +90,12 @@ class RoomHostApplicationBackend<R : ApplicationHostedRoom>(
         val room = when (host.state) {
             HostState.CLOSED, HostState.STOPPED -> null
             HostState.OPEN -> host.room?.roomSnapshot()
-            HostState.CLOSING -> host.room?.roomSnapshot()?.let { RoomSnapshot(it.context, RoomState.CLOSING, it.players) }
+            HostState.CLOSING -> host.room?.roomSnapshot()?.let {
+                RoomSnapshot(it.context, RoomState.CLOSING, it.players, it.unitSnapshot, it.unitSampleFailure)
+            }
             // 未确认释放是显式状态，不能伪装成“没有房间”。
             HostState.CLEANUP_FAILED -> host.room?.roomSnapshot()?.let {
-                RoomSnapshot(it.context, RoomState.CLEANUP_FAILED, it.players)
+                RoomSnapshot(it.context, RoomState.CLEANUP_FAILED, it.players, it.unitSnapshot, it.unitSampleFailure)
             }
         }
         val currentProblem = problem ?: if (host.state == HostState.CLEANUP_FAILED) {
@@ -321,6 +323,8 @@ fun fallbackRoomSnapshot(
     context = context,
     state = roomStateOf(phase),
     players = if (previous != null && previous.context == context) previous.players else emptyList(),
+    unitSnapshot = if (previous != null && previous.context == context) previous.unitSnapshot else null,
+    unitSampleFailure = if (previous != null && previous.context == context) previous.unitSampleFailure else null,
 )
 
 /**
@@ -330,7 +334,12 @@ fun fallbackRoomSnapshot(
  * 应以生命周期报告的 sessionId/generation 为准。
  * 采样与报告不是同一会话/代次时，名册属于旧代次，必须丢弃并等待下一次采样。
  */
-fun MatchSnapshot.toRoomSnapshot(context: RoomContext, phase: EnginePhase): RoomSnapshot {
+fun MatchSnapshot.toRoomSnapshot(
+    context: RoomContext,
+    phase: EnginePhase,
+    unitSnapshot: tserver.api.application.RoomUnitSnapshot? = null,
+    unitSampleFailure: String? = null,
+): RoomSnapshot {
     val sameGeneration = context.sessionId == sessionId.value && context.generation == generation.value
     return RoomSnapshot(
         context = context,
@@ -348,5 +357,7 @@ fun MatchSnapshot.toRoomSnapshot(context: RoomContext, phase: EnginePhase): Room
                 )
             }
         },
+        unitSnapshot = unitSnapshot,
+        unitSampleFailure = unitSampleFailure,
     )
 }

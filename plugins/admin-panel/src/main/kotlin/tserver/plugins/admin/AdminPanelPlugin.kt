@@ -34,6 +34,7 @@ class AdminPanelPlugin : ApplicationPlugin {
             enabled = true
             try {
                 registered += context.web.get(STATUS_PATH, READ_ACCESS) { call -> status(call) }
+                registered += context.web.get(UNITS_PATH, READ_ACCESS) { call -> units(call) }
                 registered += context.web.post(OPEN_PATH, MANAGE_ACCESS) { call ->
                     submit(call) { host, root -> ServerAction.OpenRoom(host, AdminInput.spec(root)) }
                 }
@@ -69,6 +70,17 @@ class AdminPanelPlugin : ApplicationPlugin {
 
     private fun status(call: WebCall): WebResponse =
         WebResponse.json(AdminJson.snapshot(call.server.snapshot()))
+
+    private fun units(call: WebCall): WebResponse {
+        val room = call.server.snapshot().room
+            ?: return WebResponse.json(AdminJson.error("NO_ROOM", "当前没有房间"), status = 404)
+        val snapshot = room.unitSnapshot
+            ?: return WebResponse.json(
+                AdminJson.error("UNIT_SNAPSHOT_UNAVAILABLE", room.unitSampleFailure ?: "单位快照尚未采样"),
+                status = 409,
+            )
+        return WebResponse.json(AdminJson.unitSnapshot(room.context, snapshot, room.unitSampleFailure))
+    }
 
     private fun operation(call: WebCall): WebResponse {
         val applicationId = AdminInput.pathString(call.request, "applicationId")
@@ -130,6 +142,7 @@ class AdminPanelPlugin : ApplicationPlugin {
 
     private companion object {
         const val STATUS_PATH = "/status"
+        const val UNITS_PATH = "/units"
         const val OPEN_PATH = "/room/open"
         const val CLOSE_PATH = "/room/close"
         const val RESTART_PATH = "/room/restart"

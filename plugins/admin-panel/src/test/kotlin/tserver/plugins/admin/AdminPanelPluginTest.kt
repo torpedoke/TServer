@@ -14,6 +14,8 @@ import tserver.api.application.OperationLookup
 import tserver.api.application.OperationState
 import tserver.api.application.OperationSubmission
 import tserver.api.application.RoomContext
+import tserver.api.application.RoomUnit
+import tserver.api.application.RoomUnitSnapshot
 import tserver.api.application.ServerAccessDeniedException
 import tserver.api.application.ServerAction
 import tserver.api.web.WebAccess
@@ -38,6 +40,7 @@ import tserver.room.RoomSpecId
 import tserver.room.ServerId
 import tserver.room.ServerRef
 import java.math.BigDecimal
+import java.time.Instant
 import java.util.concurrent.ExecutionException
 
 class AdminPanelPluginTest {
@@ -65,6 +68,10 @@ class AdminPanelPluginTest {
         assertEquals(
             WebAccess.Permission("server.read"),
             harness.web.route(WebMethod.GET, "/status").route.access,
+        )
+        assertEquals(
+            WebAccess.Permission("server.read"),
+            harness.web.route(WebMethod.GET, "/units").route.access,
         )
         assertEquals(
             WebAccess.Permission("server.read"),
@@ -109,6 +116,8 @@ class AdminPanelPluginTest {
         assertEquals("session-1", room.field("context").asObject().field("sessionId").asText())
         assertEquals(2L, room.field("context").asObject().field("generation").asLong())
         assertEquals("LOBBY", room.field("state").asText())
+        assertEquals(WebJson.Null, room.field("units"))
+        assertEquals(WebJson.Null, room.field("unitSampleFailure"))
 
         val players = room.field("players") as WebJson.Array
         assertEquals(2, players.values.size)
@@ -124,6 +133,60 @@ class AdminPanelPluginTest {
         val problem = json.field("problem").asObject()
         assertEquals("ROOM_OPEN", problem.field("kind").asText())
         assertEquals("端口被占用", problem.field("message").asText())
+    }
+
+    @Test
+    fun `status summarizes units and units endpoint returns the cached list`() {
+        val units = RoomUnitSnapshot(
+            tick = 42,
+            sampledAt = Instant.parse("2026-10-29T12:00:05Z"),
+            units = listOf(
+                RoomUnit(12, "tank", ownerSlot = 1, team = 0, hp = 100.0, maxHp = 120.0,
+                    x = 10.5, y = 20.25, dead = false),
+                RoomUnit(8, "builder", ownerSlot = 0, team = 1, hp = 60.0, maxHp = 60.0,
+                    x = 2.0, y = 3.0, dead = false),
+            ),
+        )
+        val server = FakeServer(snapshotValue = sampleSnapshot(room = sampleRoom(unitSnapshot = units)))
+        val harness = enable(server)
+
+        val status = harness.web.route(WebMethod.GET, "/status").handler
+            .respond(call(server, WebMethod.GET, "/status")).jsonObject()
+            .field("room").asObject().field("units").asObject()
+        assertEquals(42L, status.field("tick").asLong())
+        assertEquals(2L, status.field("count").asLong())
+        assertEquals(
+            listOf(0L, 1L),
+            (status.field("byOwner") as WebJson.Array).values.map { it.asObject().field("ownerSlot").asLong() },
+        )
+
+        val response = harness.web.route(WebMethod.GET, "/units").handler
+            .respond(call(server, WebMethod.GET, "/units"))
+        assertEquals(200, response.status)
+        val body = response.jsonObject()
+        assertEquals("session-1", body.field("context").asObject().field("sessionId").asText())
+        assertEquals(2L, body.field("count").asLong())
+        assertEquals(WebJson.Null, body.field("sampleFailure"))
+        val list = (body.field("units") as WebJson.Array).values.map(WebJson::asObject)
+        assertEquals(listOf(8L, 12L), list.map { it.field("unitId").asLong() })
+        assertEquals("builder", list[0].field("typeKey").asText())
+    }
+
+    @Test
+    fun `units endpoint reports unavailable and empty room states`() {
+        val unavailable = FakeServer(snapshotValue = sampleSnapshot(
+            room = sampleRoom(unitSampleFailure = "RATE_LIMITED"),
+        ))
+        val unavailableResponse = enable(unavailable).web.route(WebMethod.GET, "/units").handler
+            .respond(call(unavailable, WebMethod.GET, "/units"))
+        assertEquals(409, unavailableResponse.status)
+        assertEquals("UNIT_SNAPSHOT_UNAVAILABLE", unavailableResponse.jsonObject().field("error").asText())
+
+        val empty = FakeServer(snapshotValue = sampleSnapshot(room = null))
+        val emptyResponse = enable(empty).web.route(WebMethod.GET, "/units").handler
+            .respond(call(empty, WebMethod.GET, "/units"))
+        assertEquals(404, emptyResponse.status)
+        assertEquals("NO_ROOM", emptyResponse.jsonObject().field("error").asText())
     }
 
     @Test
@@ -551,7 +614,7 @@ class AdminPanelPluginTest {
         val harness = enable()
         val registrations = harness.web.registrations
 
-        assertEquals(7, registrations.size)
+        assertEquals(8, registrations.size)
         assertTrue(registrations.all { it.closes == 0 })
 
         harness.plugin.onDisable()
@@ -568,7 +631,7 @@ class AdminPanelPluginTest {
 
         assertThrows(IllegalStateException::class.java) { AdminPanelPlugin().onEnable(context) }
 
-        assertEquals(3, web.registrations.size)
+        assertEquals(4, web.registrations.size)
         assertTrue(web.registrations.all { it.closes == 1 })
     }
 
@@ -579,7 +642,7 @@ class AdminPanelPluginTest {
 
         assertThrows(IllegalStateException::class.java) { AdminPanelPlugin().onEnable(context) }
 
-        assertEquals(6, web.registrations.size)
+        assertEquals(7, web.registrations.size)
         assertTrue(web.registrations.all { it.closes == 1 })
     }
 }

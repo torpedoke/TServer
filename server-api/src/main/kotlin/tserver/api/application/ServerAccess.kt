@@ -20,10 +20,34 @@ data class RoomPlayer(
     val spectator: Boolean,
 )
 
+/** 房间循环采样后发布的单位基础字段；不包含官方对象，也不会在 HTTP 线程重新读取引擎。 */
+data class RoomUnit(
+    val unitId: Long,
+    val typeKey: String,
+    val ownerSlot: Int?,
+    val team: Int?,
+    val hp: Double,
+    val maxHp: Double,
+    val x: Double,
+    val y: Double,
+    val dead: Boolean,
+)
+
+class RoomUnitSnapshot(
+    val tick: Long,
+    val sampledAt: Instant,
+    units: List<RoomUnit>,
+) {
+    val units: List<RoomUnit> = Collections.unmodifiableList(ArrayList(units))
+}
+
 class RoomSnapshot(
     val context: RoomContext,
     val state: RoomState,
     players: List<RoomPlayer>,
+    val unitSnapshot: RoomUnitSnapshot? = null,
+    /** 最近一次采样的稳定失败枚举；成功采样后清除。 */
+    val unitSampleFailure: String? = null,
 ) {
     val players: List<RoomPlayer> = Collections.unmodifiableList(ArrayList(players))
 }

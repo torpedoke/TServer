@@ -11,10 +11,20 @@ export interface Player {
   spectator: boolean;
 }
 
+export interface UnitSummary {
+  tick: number;
+  sampledAt: string;
+  count: number;
+  byOwner: { ownerSlot: number | null; count: number }[];
+  byType: { typeKey: string; count: number }[];
+}
+
 export interface Room {
   context: { sessionId: string; generation: number };
   state: string;
   players: Player[];
+  units: UnitSummary | null;
+  unitSampleFailure: string | null;
 }
 
 export interface DeploymentRoom {
@@ -128,6 +138,32 @@ export function parseSnapshot(value: unknown): Snapshot {
         spectator: player.spectator === true,
       };
     });
+    let units: UnitSummary | null = null;
+    if (source.units !== null && source.units !== undefined) {
+      const value = object(source.units, "room.units");
+      if (!Array.isArray(value.byOwner) || !Array.isArray(value.byType)) {
+        throw new Error("room.units 汇总响应格式无效");
+      }
+      units = {
+        tick: number(value.tick, "room.units.tick"),
+        sampledAt: text(value.sampledAt, "room.units.sampledAt"),
+        count: number(value.count, "room.units.count"),
+        byOwner: value.byOwner.map(ownerValue => {
+          const owner = object(ownerValue, "room.units.byOwner");
+          return {
+            ownerSlot: owner.ownerSlot === null ? null : number(owner.ownerSlot, "room.units.byOwner.ownerSlot"),
+            count: number(owner.count, "room.units.byOwner.count"),
+          };
+        }),
+        byType: value.byType.map(typeValue => {
+          const type = object(typeValue, "room.units.byType");
+          return {
+            typeKey: text(type.typeKey, "room.units.byType.typeKey"),
+            count: number(type.count, "room.units.byType.count"),
+          };
+        }),
+      };
+    }
     room = {
       context: {
         sessionId: text(context.sessionId, "sessionId"),
@@ -135,6 +171,8 @@ export function parseSnapshot(value: unknown): Snapshot {
       },
       state: text(source.state, "room.state"),
       players,
+      units,
+      unitSampleFailure: nullableText(source.unitSampleFailure, "room.unitSampleFailure"),
     };
   }
   let problem: Snapshot["problem"] = null;
