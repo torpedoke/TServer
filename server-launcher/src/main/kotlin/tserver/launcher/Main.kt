@@ -101,7 +101,11 @@ private fun runServer(): Int {
     // 插件目录只扫描一次：应用插件常驻，房间宿主只取 room 生命周期项，避免两套结论。
     val catalog = sharedDir?.let { root ->
         try {
-            PluginCatalog.scan(root.resolve("plugins"), configuration.disabledPlugins)
+            PluginCatalog.scan(
+                root.resolve("plugins"),
+                disabled = configuration.disabledPlugins,
+                enabledMods = configuration.enabledMods,
+            )
         } catch (error: Exception) {
             System.err.println("插件目录扫描失败：${error.javaClass.simpleName}：${error.message}")
             null

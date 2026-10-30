@@ -67,7 +67,7 @@ class SearchWithdrawCoreJarSettlementTest {
     @Test fun `real core jar persists and replays multi-account settlement`() {
         val plugins = Files.createDirectories(root.resolve("plugins"))
         writeJars(plugins)
-        val catalog = PluginCatalog.scan(plugins)
+        val catalog = PluginCatalog.scan(plugins, enabledMods = setOf("tserver-search-withdraw"))
         assertEquals(setOf(CORE, ADMIN, ROOM), catalog.descriptors.map { it.id }.toSet())
         val native = PluginNativeServices(SqliteStorageBackend(root.resolve("storage")))
         val appHost = ApplicationPluginHost(plugins, catalog, Services(), native)

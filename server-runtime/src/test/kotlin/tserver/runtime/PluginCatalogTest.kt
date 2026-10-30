@@ -190,6 +190,42 @@ class PluginCatalogTest {
     }
 
     @Test
+    fun `required mods keep a plugin disabled until every dependency is enabled`() {
+        PluginTestJars.write(
+            root,
+            id = "mod-gamemode",
+            main = FixturePlugin::class.java,
+            requiresMods = "gamemode-core,unit-pack",
+        )
+
+        val unavailable = PluginCatalog.scan(root, enabledMods = setOf("gamemode-core"))
+        assertTrue(unavailable.descriptors.isEmpty())
+        assertEquals(
+            "REQUIRES_MODS",
+            unavailable.diagnostics.snapshot().single().code,
+        )
+        assertEquals(PluginState.DISABLED, unavailable.diagnostics.snapshot().single().state)
+
+        val enabled = PluginCatalog.scan(root, enabledMods = setOf("gamemode-core", "unit-pack"))
+        assertEquals(listOf("mod-gamemode"), enabled.descriptors.map { it.id })
+        assertEquals(setOf("gamemode-core", "unit-pack"), enabled.descriptors.single().requiredMods)
+    }
+
+    @Test
+    fun `invalid required mod ids reject the descriptor`() {
+        PluginTestJars.write(
+            root,
+            id = "bad-mod-dependency",
+            main = FixturePlugin::class.java,
+            requiresMods = "Valid, bad/id",
+        )
+
+        val catalog = PluginCatalog.scan(root, enabledMods = setOf("valid"))
+        assertTrue(catalog.descriptors.isEmpty())
+        assertEquals("INVALID_DESCRIPTOR", catalog.diagnostics.snapshot().single().code)
+    }
+
+    @Test
     fun `web path defaults to plugin id and explicit short paths are retained`() {
         PluginTestJars.write(root, "default.jar", id = "default-path", main = FixturePlugin::class.java)
         PluginTestJars.write(

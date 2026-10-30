@@ -57,6 +57,7 @@ class PluginCatalog private constructor(descriptors: List<PluginDescriptor>, val
             directory: Path,
             disabled: Set<String> = emptySet(),
             storageImports: Map<String, StorageImportGrant> = emptyMap(),
+            enabledMods: Set<String> = emptySet(),
         ): PluginCatalog {
             val diagnostics = PluginDiagnostics()
             Files.createDirectories(directory)
@@ -79,7 +80,9 @@ class PluginCatalog private constructor(descriptors: List<PluginDescriptor>, val
             }
             val duplicates = parsed.groupBy { it.id }.filterValues { it.size > 1 }.keys
             duplicates.sorted().forEach { id -> logger.warning("插件 ID 重复，拒绝加载：$id") }
-            val webPathCandidates = parsed.filter { it.id !in duplicates && it.id !in disabled }
+            val webPathCandidates = parsed.filter {
+                it.id !in duplicates && it.id !in disabled && enabledMods.containsAll(it.requiredMods)
+            }
             val duplicateWebPaths = webPathCandidates
                 .groupBy { it.webPath }
                 .filterValues { it.size > 1 }
@@ -95,6 +98,16 @@ class PluginCatalog private constructor(descriptors: List<PluginDescriptor>, val
                     descriptor.id in disabled -> {
                         logger.info("插件已禁用：${descriptor.id}")
                         diagnostics.record(descriptor, tserver.api.application.PluginState.DISABLED, "DISABLED", "已由配置禁用")
+                    }
+                    !enabledMods.containsAll(descriptor.requiredMods) -> {
+                        val missing = descriptor.requiredMods - enabledMods
+                        logger.info("插件因依赖的 Mod 未启用而停用：${descriptor.id}，缺少 ${missing.sorted().joinToString(",")}")
+                        diagnostics.record(
+                            descriptor,
+                            tserver.api.application.PluginState.DISABLED,
+                            "REQUIRES_MODS",
+                            "依赖的 Mod 未在 mods.enabled 中启用：" + missing.sorted().joinToString(","),
+                        )
                     }
                     descriptor.webPath in duplicateWebPaths -> diagnostics.record(
                         descriptor,
@@ -204,6 +217,7 @@ internal object PluginDescriptorReader {
                 "共享存储 import 与宿主授权不匹配"
             }
         }
+        val requiredMods = parseIdSet(properties.getProperty("requires-mods"), "requires-mods")
         require(jar.entries().asSequence().none { item ->
             val name = versionedEntryName(item.name)
             name.endsWith(".class") && FORBIDDEN_PACKAGES.any(name::startsWith)
@@ -222,7 +236,20 @@ internal object PluginDescriptorReader {
             storageNamespace = namespace,
             storageMigrations = migrations,
             storageImport = storageImport,
+            requiredMods = requiredMods,
         )
+    }
+
+    private fun parseIdSet(value: String?, key: String): Set<String> {
+        if (value == null || value.isBlank()) return emptySet()
+        val ids = LinkedHashSet<String>()
+        value.split(',').forEach { token ->
+            val id = token.trim()
+            require(id.isNotEmpty()) { "$key 包含空项" }
+            require(id.matches(ID_PATTERN)) { "$key 包含无效 ID：$id" }
+            ids += id
+        }
+        return Collections.unmodifiableSet(ids)
     }
 
     private fun parseServerAccess(value: String?): Set<String> {

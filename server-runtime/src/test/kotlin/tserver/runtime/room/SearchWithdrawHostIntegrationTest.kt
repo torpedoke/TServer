@@ -25,6 +25,7 @@ import tserver.runtime.command.SessionCommands
 import tserver.runtime.message.SessionMessageTransport
 import tserver.runtime.message.SessionMessages
 import tserver.runtime.notification.SessionNotifications
+import tserver.runtime.plugin.PluginCatalog
 import tserver.runtime.plugin.PluginHost
 import java.nio.file.Files
 import java.nio.file.Path
@@ -205,16 +206,17 @@ class SearchWithdrawHostIntegrationTest {
     }
 
     @Test
-    fun `bundled plugin enables next to the core command table`(@TempDir root: Path) {
+    fun `optional plugin enables next to the core command table when its mod is enabled`(@TempDir root: Path) {
         val pluginJar = Path.of(ExtractionRoomPlugin::class.java.protectionDomain.codeSource.location.toURI())
         assertTrue(Files.isRegularFile(pluginJar), "插件 JAR 必须存在：$pluginJar")
         Files.copy(pluginJar, root.resolve("tserver-search-withdraw.jar"))
+        val catalog = PluginCatalog.scan(root, enabledMods = setOf("tserver-search-withdraw"))
         val game = FakeGame().apply { phase = EnginePhase.LOBBY }
         val session = GameSession(game.ports())
         SessionMessages(SessionMessageTransport(session)).use { messages ->
             SessionCommands(session, messages).use { commands ->
                 SessionNotifications(session, messages).use { notifications ->
-                    PluginHost(root, commands, notifications = notifications).use { host ->
+                    PluginHost(root, commands, notifications = notifications, catalog = catalog).use { host ->
                         host.start()
                         assertEquals(
                             setOf("tserver-search-withdraw"),
