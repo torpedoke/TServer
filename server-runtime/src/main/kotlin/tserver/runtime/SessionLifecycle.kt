@@ -50,6 +50,7 @@ class SessionLifecycle(
     private var nextId = 0L
     private var operation: SessionEndOperation? = null
     private var startedAt = 0L
+    private var submitted = false
 
     @Synchronized
     fun status(): SessionEndOperation? = operation
@@ -61,8 +62,7 @@ class SessionLifecycle(
 
     @Synchronized
     fun request(request: SessionEndRequest): OperationResult {
-        if (request.returnDelaySeconds !in 0..3600 ||
-            (request.target != SessionEndTarget.RETURN_TO_LOBBY && request.returnDelaySeconds != 0)) {
+        if (request.returnDelaySeconds !in 0..3600) {
             return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
         }
         val report = host.report()
@@ -87,6 +87,19 @@ class SessionLifecycle(
         // CLOSE 可替代正在进行或状态不确定的返厅；失败后的 CLOSE 会重新尝试资源释放。
         operation = SessionEndOperation(++nextId, request, SessionEndState.PENDING)
         startedAt = nanoTime()
+        submitted = false
+        // 关房延迟只由本会话循环等待；到点后只提交一次 host.destroy。
+        if (request.target == SessionEndTarget.CLOSE && request.returnDelaySeconds > 0) {
+            return OperationResult.Accepted
+        }
+        val result = submitCurrent(request)
+        if (result == OperationResult.Accepted) poll()
+        return result
+    }
+
+    private fun submitCurrent(request: SessionEndRequest): OperationResult {
+        // 在调用引擎前占用提交权；异常后不能自动重发可能已经执行的关房操作。
+        submitted = true
         val result = try {
             when (request.target) {
                 SessionEndTarget.RETURN_TO_LOBBY -> host.returnToLobby(request.returnDelaySeconds)
@@ -108,9 +121,7 @@ class SessionLifecycle(
                     result.reason !in setOf(RejectReason.UNSUPPORTED, RejectReason.INVALID_STATE,
                         RejectReason.DESTROYED, RejectReason.STALE_GENERATION, RejectReason.NOT_AUTHORIZED,
                         RejectReason.INVALID_ARGUMENT))
-            return result
         }
-        poll()
         return result
     }
 
@@ -119,6 +130,20 @@ class SessionLifecycle(
     fun poll(): SessionEndOperation? {
         val current = operation ?: return null
         if (current.state != SessionEndState.PENDING) return current
+        val delayNanos = java.util.concurrent.TimeUnit.SECONDS.toNanos(current.request.returnDelaySeconds.toLong())
+        if (!submitted) {
+            if (nanoTime() - startedAt < delayNanos) return current
+            val report = host.report()
+            if (report.sessionId != current.request.sessionId ||
+                report.generation != current.request.generation) {
+                return current.copy(
+                    state = SessionEndState.FAILED,
+                    failure = SessionEndFailure.CONTEXT_CHANGED,
+                    uncertain = false,
+                ).also { operation = it }
+            }
+            if (submitCurrent(current.request) is OperationResult.Rejected) return operation
+        }
         try { host.pollLifecycle() } catch (error: Exception) {
             if (error is InterruptedException) Thread.currentThread().interrupt()
             LOG.log(Level.WARNING, "会话结束确认失败", error)
@@ -132,14 +157,15 @@ class SessionLifecycle(
                 report.generation.value > current.request.generation.value
             SessionEndTarget.CLOSE -> report.phase == EnginePhase.DESTROYED
         }
-        val delayNanos = java.util.concurrent.TimeUnit.SECONDS.toNanos(current.request.returnDelaySeconds.toLong())
         val confirmationLimit = timeoutNanos.coerceAtMost(Long.MAX_VALUE - delayNanos) + delayNanos
         operation = when {
             completed -> current.copy(state = SessionEndState.COMPLETED)
             !sameSession || report.generation != current.request.generation -> current.copy(
-                state = SessionEndState.FAILED, failure = SessionEndFailure.CONTEXT_CHANGED, uncertain = true)
+                state = SessionEndState.FAILED, failure = SessionEndFailure.CONTEXT_CHANGED,
+                uncertain = submitted)
             nanoTime() - startedAt >= confirmationLimit -> current.copy(
-                state = SessionEndState.FAILED, failure = SessionEndFailure.TIMED_OUT, uncertain = true)
+                state = SessionEndState.FAILED, failure = SessionEndFailure.TIMED_OUT,
+                uncertain = submitted)
             else -> current
         }
         return operation

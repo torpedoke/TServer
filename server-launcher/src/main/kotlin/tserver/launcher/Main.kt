@@ -3,6 +3,7 @@ package tserver.launcher
 import tserver.runtime.application.ApplicationCycle
 import tserver.runtime.application.HostedGameRoom
 import tserver.runtime.application.HostState
+import tserver.runtime.application.PendingRoomTransition
 import tserver.runtime.application.RoomHost
 import tserver.runtime.application.RoomHostApplicationBackend
 
@@ -305,8 +306,37 @@ private fun runServer(): Int {
                 stepRoom = {
                     if (host.state == HostState.OPEN) {
                         val room = requireNotNull(host.room)
-                        try { room.step() }
-                        catch (error: Exception) {
+                        try {
+                            room.step()
+                            when (room.consumeRoomTransition()) {
+                                PendingRoomTransition.CLOSE -> {
+                                    val result = host.close()
+                                    when (host.state) {
+                                        HostState.CLOSING -> println("结束策略：旧房关闭中。")
+                                        HostState.CLOSED -> if (result == OperationResult.Accepted) {
+                                            println("结束策略：旧房已关闭，服务器保持无房间状态。")
+                                        } else {
+                                            println("结束策略：关闭房间失败（${result.toChinese()}）。")
+                                        }
+                                        else -> println("结束策略：关闭房间失败（${result.toChinese()}）。")
+                                    }
+                                }
+                                PendingRoomTransition.RESTART -> {
+                                    val result = host.restart()
+                                    when (host.state) {
+                                        HostState.CLOSING -> println("结束策略：旧房关闭中，确认释放后自动重开。")
+                                        HostState.OPEN -> if (result == OperationResult.Accepted) {
+                                            println("结束策略：旧房已关闭，新房已自动开放。")
+                                        } else {
+                                            println("结束策略：房间重开失败（${result.toChinese()}）。")
+                                        }
+                                        else -> println("结束策略：房间重开失败（${result.toChinese()}）。")
+                                    }
+                                }
+                                null -> Unit
+                            }
+                            updateScope()
+                        } catch (error: Exception) {
                             if (error is InterruptedException) Thread.currentThread().interrupt()
                             java.util.logging.Logger.getLogger("tserver.launcher")
                                 .log(java.util.logging.Level.SEVERE, "房间循环失败，停止当前房间并保留控制台", error)

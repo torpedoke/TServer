@@ -26,7 +26,7 @@ class HostedGameRoomTest {
         }))
         val room = HostedGameRoom(session, null, null)
         room.open()
-        val automation = room.commands.pluginRoomAutomation { true }
+        val automation = room.commands.pluginRoomAutomation("fixture") { true }
         var settling = true
         automation.subscribe { snapshot ->
             if (snapshot.scope.phase == tserver.api.RoomPhase.IN_MATCH) {
@@ -75,6 +75,59 @@ class HostedGameRoomTest {
         } finally {
             room.close()
         }
+    }
+
+    @Test
+    fun `restart mode closes the old room and opens a fresh instance after confirmation`() {
+        val games = mutableListOf<FakeGame>()
+        val rooms = mutableListOf<HostedGameRoom>()
+        val policy = RoomAutoReturnPolicy(
+            resultPolicy = ResultReturnPolicy.STANDARD_ELIMINATION,
+            delaySeconds = 0,
+            endMode = RoomLifecycleModeRegistry.RESTART_ROOM,
+        )
+        val host = RoomHost {
+            val game = FakeGame().also { games += it }
+            HostedGameRoom(
+                GameSession(game.ports(), outcomePolicy = tserver.runtime.MatchOutcomePolicy.STANDARD_ELIMINATION),
+                null,
+                null,
+                autoReturnPolicy = policy,
+            ).also { rooms += it }
+        }
+        assertEquals(OperationResult.Accepted, host.open())
+        val first = requireNotNull(host.room)
+        val firstGame = games.single().apply {
+            phase = EnginePhase.IN_MATCH
+            deferDestroy = true
+            players = listOf(tserver.game.PlayerView(
+                tserver.game.PlayerId("winner"), generation, 0, true, true, 1,
+                ai = false, spectator = false, team = tserver.game.LobbyTeam.Fixed(0),
+                participantId = tserver.game.MatchParticipantId("winner"),
+                matchState = tserver.game.PlayerMatchState(
+                    victory = true,
+                    defeatedByTech = false,
+                    wipedOut = false,
+                    surrendered = false,
+                    sampledTick = 4,
+                ),
+            ))
+        }
+
+        first.step()
+        assertEquals(PendingRoomTransition.RESTART, first.consumeRoomTransition())
+        assertNull(first.consumeRoomTransition())
+        assertEquals(tserver.runtime.SessionEndTarget.CLOSE, first.session.lifecycleStatus()?.request?.target)
+
+        assertTrue(host.restart() is OperationResult.Rejected)
+        assertEquals(HostState.CLOSING, host.state)
+        firstGame.completeDeferredDestroy()
+        assertEquals(OperationResult.Accepted, host.pollClose())
+        assertEquals(HostState.OPEN, host.state)
+        assertNotSame(first, host.room)
+        assertEquals(2, rooms.size)
+        assertEquals(2, games.size)
+        assertEquals(EnginePhase.LOBBY, games.last().phase)
     }
 
     @Test

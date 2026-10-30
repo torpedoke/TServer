@@ -6,6 +6,7 @@ import tserver.game.MatchSnapshot
 import tserver.game.OperationResult
 import tserver.game.RejectReason
 import tserver.runtime.GameSession
+import tserver.runtime.application.RoomLifecycleModeRegistry
 import tserver.runtime.plugin.rethrowFatalPluginError
 import java.util.Collections
 import java.util.logging.Level
@@ -13,9 +14,14 @@ import java.util.logging.Logger
 
 /** 一份插件租约一个实例；只在会话线程借出观察和开局能力。 */
 internal class PluginRoomAutomationAdapter(
+    private val owner: String,
     private val session: GameSession,
+    private val lifecycleModes: RoomLifecycleModeRegistry,
     private val active: () -> Boolean,
 ) : PluginRoomAutomation, AutoCloseable {
+    constructor(session: GameSession, active: () -> Boolean) :
+        this("test-plugin", session, RoomLifecycleModeRegistry(), active)
+
     private val ownerThread = Thread.currentThread()
     private var listener: RoomAutomationListener? = null
     private var current: AutomationSnapshot? = null
@@ -25,6 +31,7 @@ internal class PluginRoomAutomationAdapter(
     // 仅保存已经在当前对局确认过的实例标识；不缓存名册或消息收件人。
     private var confirmedMatchScope: MessageScope? = null
     private var messageFailureReported = false
+    private val lifecycleModeRegistrations = mutableListOf<Registration>()
     private val logger = Logger.getLogger(javaClass.name)
 
     override fun subscribe(listener: RoomAutomationListener): Registration {
@@ -90,6 +97,13 @@ internal class PluginRoomAutomationAdapter(
                 else -> RoomStartResult.FAILED
             }
         }
+    }
+
+    override fun registerLifecycleMode(mode: RoomLifecycleModeDefinition): Registration {
+        check(Thread.currentThread() === ownerThread && active() && !closed) { "房间自动化租约无效" }
+        val registration = lifecycleModes.register(owner, active, mode)
+        lifecycleModeRegistrations += registration
+        return registration
     }
 
     override fun deferAutomaticReturn(snapshot: AutomationSnapshot): Boolean {
@@ -184,6 +198,15 @@ internal class PluginRoomAutomationAdapter(
 
     override fun close() {
         closed = true
+        lifecycleModeRegistrations.asReversed().forEach {
+            try {
+                it.close()
+            } catch (error: Throwable) {
+                rethrowFatalPluginError(error)
+                logger.log(Level.WARNING, "生命周期模式注册清理失败", error)
+            }
+        }
+        lifecycleModeRegistrations.clear()
         listener = null
         current = null
         deferredReturnScope = null

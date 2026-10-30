@@ -12,6 +12,34 @@ import java.util.concurrent.atomic.AtomicReference
 
 class PluginRoomAutomationAdapterTest {
     @Test
+    fun `lifecycle mode registration follows the plugin automation lease`() {
+        val registry = tserver.runtime.application.RoomLifecycleModeRegistry()
+        val adapter = PluginRoomAutomationAdapter("example", GameSession(FakeGame().ports()), registry) { true }
+        val registration = adapter.registerLifecycleMode(tserver.api.RoomLifecycleModeDefinition(
+            name = "decide",
+            description = "测试模式",
+            handler = tserver.api.RoomLifecycleModeHandler { tserver.api.RoomLifecycleAction.CLOSE_ROOM },
+        ))
+        assertEquals(
+            tserver.runtime.application.RoomLifecycleModeResolution.Action(
+                tserver.api.RoomLifecycleAction.CLOSE_ROOM,
+            ),
+            registry.resolve("example:decide", tserver.api.RoomLifecycleModeContext(
+                tserver.api.RoomLifecycleTrigger.MATCH_RESULT, 1, emptyList(),
+            )),
+        )
+
+        adapter.close()
+        assertEquals(
+            tserver.runtime.application.RoomLifecycleModeResolution.Unavailable("模式未注册或所属插件已停用"),
+            registry.resolve("example:decide", tserver.api.RoomLifecycleModeContext(
+                tserver.api.RoomLifecycleTrigger.MATCH_RESULT, 1, emptyList(),
+            )),
+        )
+        registration.close()
+    }
+
+    @Test
     fun `return deferral is scoped to live callback and clears on next successful callback or revocation`() {
         val game = game().apply { phase = EnginePhase.IN_MATCH }
         var active = true

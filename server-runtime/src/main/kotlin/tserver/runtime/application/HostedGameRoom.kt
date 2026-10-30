@@ -61,10 +61,13 @@ class HostedGameRoom(
     private val roster = RoomRosterWatch()
     private val outcomes = MatchOutcomeWatch()
     private val units = RoomUnitWatch(unitSampleInterval, unitSampleClock, unitSampleNanoTime)
-    private val autoReturn = RoomAutoReturn(autoReturnPolicy, autoReturnNanoTime)
+    private val lifecycleModes = RoomLifecycleModeRegistry()
+    private val roomEndMode = autoReturnPolicy.endMode
+    private val autoReturn = RoomAutoReturn(autoReturnPolicy, lifecycleModes, autoReturnNanoTime)
     private var lastEndOperation: Pair<Long, tserver.runtime.SessionEndState>? = null
     private var ioDraining = false
     private var destroyRequested = false
+    private var roomTransitionRequested: PendingRoomTransition? = null
 
     /**
      * 供应用层读取的不可变房间快照，只在房间循环里随已采样的 MatchSnapshot 更新；
@@ -105,8 +108,9 @@ class HostedGameRoom(
         if (opened is Rejected) return opened
         messages = SessionMessages(SessionMessageTransport(session)).also { cleanup += it }
         replies = messages.sender("core-replies", MessageGrants(direct = true), MessageLane.CORE).also { cleanup += it }
-        commands = tserver.runtime.command.SessionCommands(session, messages,
-            debugPolicy).also { cleanup += it }
+        commands = tserver.runtime.command.SessionCommands(
+            session, messages, debugPolicy, lifecycleModes,
+        ).also { cleanup += it }
         // 先注册宿主命令，再启用插件；插件冲突只使该插件启用失败。
         configureCommands(commands)
         notifications = tserver.runtime.notification.SessionNotifications(session, messages).also { cleanup += it }
@@ -122,7 +126,7 @@ class HostedGameRoom(
         refreshRoomSnapshot()
         onOpened()
         println("[房间] 新房已开放；会话=${session.report().sessionId.value}")
-        println("胜负观察：结果依据由会话策略决定；自动返厅由房间策略处理。")
+        println("胜负观察：结果依据由会话策略决定；结束模式=$roomEndMode。")
         return Accepted
     }
 
@@ -214,6 +218,11 @@ class HostedGameRoom(
         // 先交付终局消息，再执行默认结束策略；插件有机会完成结算、暂缓或自行请求返厅。
         messages.drain()
         autoReturn.observe(session, snapshot, commands.isAutomaticReturnDeferred(snapshot))
+        autoReturn.consumeRoomTransition()?.let { transition ->
+            // 关房请求已经提交；外层清理房间时只能轮询，不能再次 destroy。
+            destroyRequested = true
+            roomTransitionRequested = transition
+        }
         val report = session.report()
         val phase = report.phase
         // 插件或零延迟返厅可能已推进代次，不能把旧名册和新阶段拼成一份缓存。
@@ -243,6 +252,11 @@ class HostedGameRoom(
         }
         if (phase != lastPhase) { println("服务器阶段：${phase.toChinese()}"); lastPhase = phase }
     }
+
+    /** 外层房间循环在主线程取走一次关闭或重建请求。 */
+    fun consumeRoomTransition(): PendingRoomTransition? =
+        roomTransitionRequested.also { roomTransitionRequested = null }
+
 }
 
 /**
