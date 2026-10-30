@@ -55,6 +55,17 @@ class SessionLifecycle(
     @Synchronized
     fun status(): SessionEndOperation? = operation
 
+    /** 当前操作的剩余等待秒数，向上取整；结束或没有延迟时为 null。 */
+    @Synchronized
+    fun remainingDelaySeconds(): Int? {
+        val current = operation ?: return null
+        if (current.state != SessionEndState.PENDING || current.request.returnDelaySeconds == 0) return null
+        val duration = java.util.concurrent.TimeUnit.SECONDS.toNanos(current.request.returnDelaySeconds.toLong())
+        val elapsed = (nanoTime() - startedAt).coerceAtLeast(0)
+        val remaining = (duration - elapsed).coerceAtLeast(0)
+        return ((remaining + 999_999_999L) / 1_000_000_000L).toInt()
+    }
+
     @Synchronized
     fun blocksMutations(): Boolean = operation?.let {
         it.state == SessionEndState.PENDING || it.uncertain

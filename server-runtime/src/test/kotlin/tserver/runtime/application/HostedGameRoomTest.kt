@@ -17,6 +17,76 @@ import java.time.Duration
 
 class HostedGameRoomTest {
     @Test
+    fun `restart countdown keeps messages live until the close is due`() {
+        var now = 0L
+        val games = mutableListOf<FakeGame>()
+        val host = RoomHost {
+            val game = FakeGame().also { games += it }
+            HostedGameRoom(
+                GameSession(game.ports(), outcomePolicy = tserver.runtime.MatchOutcomePolicy.STANDARD_ELIMINATION,
+                    lifecycleNanoTime = { now }), null, null,
+                autoReturnPolicy = RoomAutoReturnPolicy(ResultReturnPolicy.STANDARD_ELIMINATION, 10,
+                    endMode = RoomLifecycleModeRegistry.RESTART_ROOM),
+            )
+        }
+        assertEquals(OperationResult.Accepted, host.open())
+        val room = requireNotNull(host.room)
+        val game = games.single()
+        game.phase = EnginePhase.IN_MATCH
+        game.players = listOf(tserver.game.PlayerView(
+            tserver.game.PlayerId("winner"), game.generation, 0, true, true, 1,
+            ai = false, spectator = false, team = tserver.game.LobbyTeam.Fixed(0),
+            participantId = tserver.game.MatchParticipantId("winner"),
+            matchState = tserver.game.PlayerMatchState(true, false, false, sampledTick = 4),
+        ))
+        room.step()
+        assertNull(room.consumeRoomTransition())
+        assertTrue(game.messageFrames.any { it.second.text.contains("10 秒后将关闭并重新开放房间") })
+        now = Duration.ofSeconds(5).toNanos()
+        room.step()
+        assertNull(room.consumeRoomTransition())
+        assertTrue(game.messageFrames.any { it.second.text.contains("5 秒后将关闭并重新开放房间") })
+        assertEquals(EnginePhase.IN_MATCH, game.phase)
+        now = Duration.ofSeconds(10).toNanos()
+        room.step()
+        assertEquals(PendingRoomTransition.RESTART, room.consumeRoomTransition())
+        assertEquals(OperationResult.Accepted, host.restart())
+        assertEquals(EnginePhase.LOBBY, games.last().phase)
+        assertEquals(2, games.size)
+        host.close()
+    }
+
+    @Test
+    fun `stale restart countdown never closes a new match`() {
+        var now = 0L
+        val game = FakeGame()
+        val room = HostedGameRoom(
+            GameSession(game.ports(), outcomePolicy = tserver.runtime.MatchOutcomePolicy.STANDARD_ELIMINATION,
+                lifecycleNanoTime = { now }), null, null,
+            autoReturnPolicy = RoomAutoReturnPolicy(ResultReturnPolicy.STANDARD_ELIMINATION, 10,
+                endMode = RoomLifecycleModeRegistry.RESTART_ROOM),
+        )
+        room.open()
+        game.phase = EnginePhase.IN_MATCH
+        game.players = listOf(tserver.game.PlayerView(
+            tserver.game.PlayerId("winner"), game.generation, 0, true, true, 1,
+            ai = false, spectator = false, team = tserver.game.LobbyTeam.Fixed(0),
+            participantId = tserver.game.MatchParticipantId("winner"),
+            matchState = tserver.game.PlayerMatchState(true, false, false, sampledTick = 4),
+        ))
+        room.step()
+        assertNull(room.consumeRoomTransition())
+        game.generation = MatchGeneration(game.generation.value + 1)
+        game.players = emptyList()
+        now = Duration.ofSeconds(10).toNanos()
+        room.step()
+        assertNull(room.consumeRoomTransition())
+        assertEquals(EnginePhase.IN_MATCH, game.phase)
+        assertEquals(tserver.runtime.SessionEndFailure.CONTEXT_CHANGED, room.session.lifecycleStatus()?.failure)
+        room.close()
+    }
+
+    @Test
     fun `result return runs after plugin settlement and publishes new generation over three rounds`() {
         val game = FakeGame()
         val session = GameSession(game.ports().copy(observation = object : tserver.game.MatchObservation {
