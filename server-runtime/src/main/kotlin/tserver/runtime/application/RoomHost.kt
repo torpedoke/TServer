@@ -18,6 +18,7 @@ interface HostedRoom {
 
     /** 请求释放房间；[Accepted] 仍须结合 [isCloseConfirmed] 才能判定资源确实释放。 */
     fun close(): OperationResult
+    fun pollClose(): OperationResult = close()
 
     /** 房间是否已确认释放；只在 [close] 返回 [Accepted] 后才用于判定。 */
     fun isCloseConfirmed(): Boolean
@@ -112,9 +113,10 @@ class RoomHost<R : HostedRoom>(
         afterClose = 0
         return closeRoom()
     }
-    private fun closeRoom(): OperationResult {
+    private fun closeRoom(polling: Boolean = false): OperationResult {
         val target = currentRoom ?: return Accepted
-        return if (release(target)) {
+        if (!polling && currentState == HostState.CLEANUP_FAILED) closingSince = null
+        return if (release(target, polling)) {
             closingSince = null
             record(HostState.CLOSED, null)
             Accepted
@@ -150,7 +152,7 @@ class RoomHost<R : HostedRoom>(
     fun pollClose(): OperationResult? {
         if (currentState != HostState.CLOSING) return null
         val transition = afterClose
-        val result = closeRoom()
+        val result = closeRoom(polling = true)
         if (result == Accepted) {
             afterClose = 0
             if (transition == 1) return open()
@@ -175,8 +177,8 @@ class RoomHost<R : HostedRoom>(
     }
 
     /** 只尝试一次 close 并核对确认标记；Exception 视为失败，系统级错误标记清理边界后原样抛出。 */
-    private fun release(target: R): Boolean {
-        val closed = capturing("close") { target.close() }
+    private fun release(target: R, polling: Boolean): Boolean {
+        val closed = capturing("close") { if (polling) target.pollClose() else target.close() }
         when (closed) {
             is Outcome.Value -> if (closed.value != Accepted) return false
             is Outcome.Failed -> return false

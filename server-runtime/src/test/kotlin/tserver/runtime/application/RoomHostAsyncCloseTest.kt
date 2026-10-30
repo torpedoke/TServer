@@ -50,6 +50,25 @@ class RoomHostAsyncCloseTest {
         assertEquals(2, creations)
     }
 
+    @Test fun `explicit retry gets a fresh close deadline`() {
+        var now = 0L
+        val room = Room()
+        val host = RoomHost({ room }, { now }, 100)
+        host.open()
+        host.close()
+        now = 101
+        host.pollClose()
+        assertEquals(HostState.CLEANUP_FAILED, host.state)
+        host.close()
+        assertEquals(HostState.CLOSING, host.state)
+        now = 200
+        host.pollClose()
+        assertEquals(HostState.CLOSING, host.state)
+        now = 202
+        host.pollClose()
+        assertEquals(HostState.CLEANUP_FAILED, host.state)
+    }
+
     @Test fun `one close deadline spans polls and timed out resource is retained`() {
         var now = 0L
         val room = Room()

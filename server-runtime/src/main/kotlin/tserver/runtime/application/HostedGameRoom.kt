@@ -69,6 +69,7 @@ class HostedGameRoom(
     private var lastEndOperation: Pair<Long, tserver.runtime.SessionEndState>? = null
     private var ioDraining = false
     private var destroyRequested = false
+    private var adoptingRoomTransition = false
     private var roomTransitionRequested: PendingRoomTransition? = null
     private var roomTransitionOperationId: Long? = null
 
@@ -134,7 +135,11 @@ class HostedGameRoom(
         return Accepted
     }
 
-    override fun close(): OperationResult {
+    override fun close(): OperationResult = closeRoom(polling = false)
+
+    override fun pollClose(): OperationResult = closeRoom(polling = true)
+
+    private fun closeRoom(polling: Boolean): OperationResult {
         ioDraining = false
         setReturnAnnouncementsManaged(false)
         // 关闭前保留一份最近快照，清理失败时管理面仍能看到当时的玩家与阶段。
@@ -147,8 +152,21 @@ class HostedGameRoom(
                 else System.err.println("房间服务清理失败：${error.javaClass.simpleName}：${error.message}")
             }
         }
-        val result = if (!destroyRequested) session.destroy().also { if (it == Accepted) destroyRequested = true }
-            else { session.pollLifecycle(); Accepted }
+        val operation = session.lifecycleStatus()
+        val adopting = adoptingRoomTransition || (!destroyRequested &&
+            operation?.request?.target == tserver.runtime.SessionEndTarget.CLOSE)
+        adoptingRoomTransition = false
+        if (adopting) destroyRequested = true
+        val retry = !polling && !adopting && (operation?.request?.target != tserver.runtime.SessionEndTarget.CLOSE ||
+            operation?.state == tserver.runtime.SessionEndState.FAILED)
+        val result = if (!destroyRequested || retry) {
+            destroyRequested = true
+            session.destroy()
+        } else {
+            val status = session.pollLifecycle()
+            if (status?.state == tserver.runtime.SessionEndState.FAILED) Rejected(tserver.game.RejectReason.RELEASE_FAILED)
+            else Accepted
+        }
         return if (cleanup.isEmpty()) result else Rejected(tserver.game.RejectReason.RELEASE_FAILED)
     }
     override fun isClosePending(): Boolean = ioDraining ||
@@ -301,7 +319,10 @@ class HostedGameRoom(
     fun consumeRoomTransition(): PendingRoomTransition? {
         val transition = roomTransitionRequested ?: return null
         val operation = session.lifecycleStatus()
-        if (operation == null || operation.id != roomTransitionOperationId || operation.state == tserver.runtime.SessionEndState.FAILED) {
+        val report = session.report()
+        if (operation == null || operation.id != roomTransitionOperationId ||
+            operation.request.sessionId != report.sessionId || operation.request.generation != report.generation ||
+            operation.failure == tserver.runtime.SessionEndFailure.CONTEXT_CHANGED) {
             roomTransitionRequested = null
             roomTransitionOperationId = null
             return null
@@ -311,6 +332,7 @@ class HostedGameRoom(
         roomTransitionRequested = null
         roomTransitionOperationId = null
         destroyRequested = true
+        adoptingRoomTransition = true
         return transition
     }
 

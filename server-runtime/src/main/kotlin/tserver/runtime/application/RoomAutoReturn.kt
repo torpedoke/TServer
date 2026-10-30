@@ -125,14 +125,17 @@ internal class RoomAutoReturn(
         if (action == RoomLifecycleAction.OPEN_ROOM) {
             System.err.println("房间结束模式 ${policy.endMode} 返回了只适用于启动的 open_room，改用 return_to_lobby。")
         }
-        val endResult = session.requestEnd(SessionEndRequest(
+        val previousOperationId = session.lifecycleStatus()?.id
+        session.requestEnd(SessionEndRequest(
             report.sessionId,
             report.generation,
             target,
             reason,
             if (reason == SessionEndReason.EMPTY_ROOM) 0 else policy.delaySeconds,
         ))
-        if (endResult == tserver.game.OperationResult.Accepted) {
+        val operation = session.lifecycleStatus()
+        if (operation != null && operation.id != previousOperationId && operation.request.target == SessionEndTarget.CLOSE &&
+            operation.request.sessionId == report.sessionId && operation.request.generation == report.generation) {
             roomTransition = when (action) {
                 RoomLifecycleAction.CLOSE_ROOM -> PendingRoomTransition.CLOSE
                 RoomLifecycleAction.RESTART_ROOM -> PendingRoomTransition.RESTART

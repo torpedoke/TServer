@@ -102,8 +102,15 @@ internal class PluginRoomAutomationAdapter(
     override fun registerLifecycleMode(mode: RoomLifecycleModeDefinition): Registration {
         check(Thread.currentThread() === ownerThread && active() && !closed) { "房间自动化租约无效" }
         val registration = lifecycleModes.register(owner, active, mode)
-        lifecycleModeRegistrations += registration
-        return registration
+        lateinit var tracked: Registration
+        tracked = Registration {
+            synchronized(lifecycleModeRegistrations) {
+                registration.close()
+                lifecycleModeRegistrations.remove(tracked)
+            }
+        }
+        synchronized(lifecycleModeRegistrations) { lifecycleModeRegistrations += tracked }
+        return tracked
     }
 
     override fun deferAutomaticReturn(snapshot: AutomationSnapshot): Boolean {
@@ -198,7 +205,8 @@ internal class PluginRoomAutomationAdapter(
 
     override fun close() {
         closed = true
-        lifecycleModeRegistrations.asReversed().forEach {
+        val registrations = synchronized(lifecycleModeRegistrations) { lifecycleModeRegistrations.toList().asReversed() }
+        registrations.forEach {
             try {
                 it.close()
             } catch (error: Throwable) {
@@ -206,7 +214,7 @@ internal class PluginRoomAutomationAdapter(
                 logger.log(Level.WARNING, "生命周期模式注册清理失败", error)
             }
         }
-        lifecycleModeRegistrations.clear()
+        synchronized(lifecycleModeRegistrations) { lifecycleModeRegistrations.clear() }
         listener = null
         current = null
         deferredReturnScope = null

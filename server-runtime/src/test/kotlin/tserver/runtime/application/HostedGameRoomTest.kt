@@ -17,6 +17,124 @@ import java.time.Duration
 
 class HostedGameRoomTest {
     @Test
+    fun `automatic close confirmation exception is adopted without resubmitting`() {
+        val game = FakeGame()
+        var destroyCalls = 0
+        var failReport = false
+        val lifecycle = object : tserver.game.HostLifecycle by game {
+            override fun destroy(): OperationResult {
+                destroyCalls++
+                return game.destroy().also { failReport = true }
+            }
+            override fun report(): tserver.game.EngineReport {
+                if (failReport) {
+                    failReport = false
+                    error("confirmation unavailable")
+                }
+                return game.report()
+            }
+        }
+        val host = RoomHost {
+            HostedGameRoom(GameSession(game.ports().copy(lifecycle = lifecycle),
+                outcomePolicy = tserver.runtime.MatchOutcomePolicy.STANDARD_ELIMINATION), null, null,
+                autoReturnPolicy = RoomAutoReturnPolicy(ResultReturnPolicy.STANDARD_ELIMINATION, 0,
+                    endMode = RoomLifecycleModeRegistry.CLOSE_ROOM))
+        }
+        assertEquals(OperationResult.Accepted, host.open())
+        val room = requireNotNull(host.room)
+        game.phase = EnginePhase.IN_MATCH
+        game.players = listOf(tserver.game.PlayerView(
+            tserver.game.PlayerId("winner"), game.generation, 0, true, true, 1,
+            ai = false, spectator = false, team = tserver.game.LobbyTeam.Fixed(0),
+            participantId = tserver.game.MatchParticipantId("winner"),
+            matchState = tserver.game.PlayerMatchState(true, false, false, sampledTick = 4),
+        ))
+        assertThrows(IllegalStateException::class.java) { room.step() }
+        assertEquals(1, destroyCalls)
+        assertEquals(OperationResult.Accepted, host.close())
+        assertEquals(1, destroyCalls)
+        assertEquals(HostState.CLOSED, host.state)
+    }
+
+    @Test
+    fun `close confirmation exception does not resubmit destruction during polling`() {
+        val game = FakeGame()
+        var destroyCalls = 0
+        var failReport = false
+        val lifecycle = object : tserver.game.HostLifecycle by game {
+            override fun destroy(): OperationResult {
+                destroyCalls++
+                return game.destroy().also { failReport = true }
+            }
+            override fun report(): tserver.game.EngineReport {
+                if (failReport) {
+                    failReport = false
+                    error("confirmation unavailable")
+                }
+                return game.report()
+            }
+        }
+        val host = RoomHost { HostedGameRoom(GameSession(game.ports().copy(lifecycle = lifecycle)), null, null) }
+        assertEquals(OperationResult.Accepted, host.open())
+        assertTrue(host.close() is OperationResult.Rejected)
+        assertEquals(HostState.CLOSING, host.state)
+        assertEquals(1, destroyCalls)
+        assertEquals(OperationResult.Accepted, host.pollClose())
+        assertEquals(1, destroyCalls)
+        assertEquals(HostState.CLOSED, host.state)
+    }
+
+    @Test
+    fun `automatic close failure is retained without retry until explicitly requested`() {
+        listOf(0, 1).forEach { delay ->
+            var now = 0L
+            var destroyCalls = 0
+            val game = FakeGame().apply { rejectDestroy = true }
+            val lifecycle = object : tserver.game.HostLifecycle by game {
+                override fun destroy(): OperationResult {
+                    destroyCalls++
+                    return game.destroy()
+                }
+            }
+            val host = RoomHost {
+                HostedGameRoom(
+                    GameSession(game.ports().copy(lifecycle = lifecycle),
+                        outcomePolicy = tserver.runtime.MatchOutcomePolicy.STANDARD_ELIMINATION,
+                        lifecycleNanoTime = { now }), null, null,
+                    autoReturnPolicy = RoomAutoReturnPolicy(ResultReturnPolicy.STANDARD_ELIMINATION, delay,
+                        endMode = RoomLifecycleModeRegistry.CLOSE_ROOM),
+                )
+            }
+            assertEquals(OperationResult.Accepted, host.open())
+            val room = requireNotNull(host.room)
+            game.phase = EnginePhase.IN_MATCH
+            game.players = listOf(tserver.game.PlayerView(
+                tserver.game.PlayerId("winner"), game.generation, 0, true, true, 1,
+                ai = false, spectator = false, team = tserver.game.LobbyTeam.Fixed(0),
+                participantId = tserver.game.MatchParticipantId("winner"),
+                matchState = tserver.game.PlayerMatchState(true, false, false, sampledTick = 4),
+            ))
+            room.step()
+            if (delay > 0) {
+                assertNull(room.consumeRoomTransition())
+                now = Duration.ofSeconds(delay.toLong()).toNanos()
+                room.step()
+            }
+            assertEquals(PendingRoomTransition.CLOSE, room.consumeRoomTransition())
+            assertTrue(host.close() is OperationResult.Rejected)
+            assertEquals(HostState.CLEANUP_FAILED, host.state)
+            assertEquals(1, destroyCalls)
+            repeat(3) { host.pollClose() }
+            assertEquals(1, destroyCalls)
+            assertSame(room, host.room)
+            game.rejectDestroy = false
+            assertEquals(OperationResult.Accepted, host.close())
+            assertEquals(2, destroyCalls)
+            assertEquals(HostState.CLOSED, host.state)
+        }
+    }
+
+    @Test
     fun `restart countdown keeps messages live until the close is due`() {
         var now = 0L
         val games = mutableListOf<FakeGame>()
