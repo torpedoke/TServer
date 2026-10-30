@@ -1166,6 +1166,18 @@ class ExtractionRoomPlugin : Plugin {
     /** 宿主已处理本轮胜负事件；这里裁决截止并推进返厅/结算重试。迟到胜负不能覆盖已结算的时间到。 */
     private fun onRoomTick(snapshot: AutomationSnapshot) {
         if (!active) return
+        try {
+            advanceRoomTick(snapshot)
+        } finally {
+            // 首次终局快照尚未落盘，或本轮刚完成重试而待下轮提交自定义延迟返厅。
+            // 不能让宿主默认策略提前推进代次、丢掉这份结算上下文。
+            if (pendingSettlement?.scope == snapshot.scope || pendingReturnScope == snapshot.scope) {
+                roomAutomation?.deferAutomaticReturn(snapshot)
+            }
+        }
+    }
+
+    private fun advanceRoomTick(snapshot: AutomationSnapshot) {
         maybeRequestReturn(snapshot)
         retryPendingSettlement()
         val clock = clock ?: return

@@ -1,6 +1,7 @@
 package tserver.plugins.searchwithdraw
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertInstanceOf
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -295,6 +296,7 @@ class ExtractionRoomPluginTest {
 
             assertEquals(0, fixture.returnCalls)
             assertEquals(0L, store.account("tester")?.pending, "PREPARED 未落盘时不能开始发奖")
+            assertTrue(fixture.automaticReturnDeferred, "快照未落盘时必须阻止宿主自动返厅")
             assertTrue(fixture.fakeMessages.roomTexts.any { "本局事实已保留并自动重试" in it })
 
             failWrites = false
@@ -303,9 +305,11 @@ class ExtractionRoomPluginTest {
             assertEquals(0L, store.account("tester")?.pending)
             assertEquals(9L, store.account("tester")?.coins)
             assertEquals(0, fixture.returnCalls, "返厅应在结算完成后的下一轮回调提交")
+            assertTrue(fixture.automaticReturnDeferred, "保留到自定义延迟返厅被提交")
 
             fixture.tick()
             assertEquals(1, fixture.returnCalls)
+            assertFalse(fixture.automaticReturnDeferred)
             val journal = SettlementJournal(data.resolve("settlement-journal"))
             assertEquals(SettlementJournal.State.COMPLETE, journal.find("sw:session-1:1:1")?.state)
         } finally {
@@ -1389,6 +1393,7 @@ class ExtractionRoomPluginTest {
         var listener: RoomEventListener = RoomEventListener { }
         var automationListener: RoomAutomationListener? = null
         var returnCalls = 0
+        var automaticReturnDeferred = false
         var lastReturnDelay: Int? = null
         var returnResult = RoomReturnResult.ACCEPTED
         val returnResults = ArrayDeque<RoomReturnResult>()
@@ -1418,6 +1423,11 @@ class ExtractionRoomPluginTest {
                 override fun requestStart(snapshot: AutomationSnapshot): RoomStartResult =
                     RoomStartResult.UNAVAILABLE
 
+                override fun deferAutomaticReturn(snapshot: AutomationSnapshot): Boolean {
+                    automaticReturnDeferred = true
+                    return true
+                }
+
                 override fun requestReturnToLobby(snapshot: AutomationSnapshot, delaySeconds: Int): RoomReturnResult {
                     returnCalls++
                     lastReturnDelay = delaySeconds
@@ -1434,6 +1444,7 @@ class ExtractionRoomPluginTest {
 
         /** 模拟宿主房间循环的一轮（真实宿主约每秒 10 轮）。 */
         fun tick(scope: MessageScope = this.scope) {
+            automaticReturnDeferred = false
             requireNotNull(automationListener) { "插件没有订阅房间观察" }.observe(
                 AutomationSnapshot(scope, emptyList()),
             )

@@ -17,6 +17,67 @@ import java.time.Duration
 
 class HostedGameRoomTest {
     @Test
+    fun `result return runs after plugin settlement and publishes new generation over three rounds`() {
+        val game = FakeGame()
+        val session = GameSession(game.ports().copy(observation = object : tserver.game.MatchObservation {
+            override fun snapshot() = game.snapshot().let { snapshot ->
+                snapshot.copy(players = snapshot.players.map { it.copy(generation = game.generation) })
+            }
+        }))
+        val room = HostedGameRoom(session, null, null)
+        room.open()
+        val automation = room.commands.pluginRoomAutomation { true }
+        var settling = true
+        automation.subscribe { snapshot ->
+            if (snapshot.scope.phase == tserver.api.RoomPhase.IN_MATCH) {
+                assertNotNull(session.matchResult(), "结果应先发布再进入插件回调")
+                if (settling) assertTrue(automation.deferAutomaticReturn(snapshot))
+            }
+        }
+        try {
+            repeat(3) { round ->
+                game.phase = EnginePhase.IN_MATCH
+                game.players = listOf(tserver.game.PlayerView(
+                    tserver.game.PlayerId("player"), game.generation, 0, true, true, 1,
+                    ai = false, spectator = false, team = tserver.game.LobbyTeam.Fixed(0),
+                    participantId = tserver.game.MatchParticipantId("winner-$round"),
+                    matchState = tserver.game.PlayerMatchState(true, false, false, sampledTick = 4),
+                ))
+                settling = true
+                room.step()
+                assertEquals(round, game.returnCalls)
+                settling = false
+                room.step()
+                assertEquals(round + 1, game.returnCalls)
+                assertEquals(RoomState.LOBBY, room.roomSnapshot()?.state)
+                assertEquals(game.generation.value, room.roomSnapshot()?.context?.generation)
+                room.step()
+            }
+        } finally {
+            room.close()
+        }
+    }
+
+    @Test
+    fun `hosted room recovers an empty active match without a result event`() {
+        val game = FakeGame()
+        var now = 0L
+        val room = HostedGameRoom(GameSession(game.ports()), null, null, autoReturnNanoTime = { now })
+        room.open()
+        try {
+            game.phase = EnginePhase.IN_MATCH
+            room.step()
+            now = Duration.ofSeconds(30).toNanos()
+            room.step()
+            assertEquals(1, game.returnCalls)
+            assertEquals(RoomState.LOBBY, room.roomSnapshot()?.state)
+            assertEquals(game.generation.value, room.roomSnapshot()?.context?.generation)
+        } finally {
+            room.close()
+        }
+    }
+
+    @Test
     fun `injected room orchestrates open publish and confirmed cleanup without official implementation`() {
         val game = FakeGame()
         var opened = 0

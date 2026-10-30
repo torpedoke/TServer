@@ -56,6 +56,12 @@ class SessionMatchOutcomes(private val policy: MatchOutcomePolicy = MatchOutcome
     @Synchronized
     fun result(): MatchResult? = result
 
+    /** 推断结果已占用一次性结果记录后，仍单独保留随后实际采样到的官方胜利事实。 */
+    @Synchronized
+    fun hasOfficialVictoryAnnouncement(report: EngineReport): Boolean =
+        scope == (report.sessionId to report.generation) &&
+            published.values.any { PlayerMatchEventKind.VICTORY_ANNOUNCED in it }
+
     @Synchronized
     fun observe(report: EngineReport, snapshot: MatchSnapshot): List<MatchEvent> {
         // 不让旧代次或其他会话的快照清掉当前结果。
@@ -110,6 +116,8 @@ class SessionMatchOutcomes(private val policy: MatchOutcomePolicy = MatchOutcome
             winningTeams = explicitWinners
         } else {
             if (policy != MatchOutcomePolicy.STANDARD_ELIMINATION) return events
+            // 全员离线后的淘汰采样不能推出胜者；空房由 RoomAutoReturn 单独处理。
+            if (fresh.none { it.connected && it.remoteHuman }) return events
             val rules = snapshot.matchRules ?: return events
             val active = fresh.filter { player ->
                 val state = requireNotNull(player.matchState)

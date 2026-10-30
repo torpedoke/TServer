@@ -20,6 +20,7 @@ internal class PluginRoomAutomationAdapter(
     private var listener: RoomAutomationListener? = null
     private var current: AutomationSnapshot? = null
     private var submitted: MessageScope? = null
+    private var deferredReturnScope: MessageScope? = null
     private var closed = false
     // 仅保存已经在当前对局确认过的实例标识；不缓存名册或消息收件人。
     private var confirmedMatchScope: MessageScope? = null
@@ -36,6 +37,7 @@ internal class PluginRoomAutomationAdapter(
             if (!registrationClosed && this.listener === listener) {
                 this.listener = null
                 current = null
+                deferredReturnScope = null
             }
             registrationClosed = true
         }
@@ -54,10 +56,13 @@ internal class PluginRoomAutomationAdapter(
         } ?: return
         if (submitted != fact.scope) submitted = null
         current = fact
+        val previousDeferral = deferredReturnScope?.takeIf { it == fact.scope }
+        deferredReturnScope = null
         try {
             callback.observe(fact)
         } catch (error: Throwable) {
             rethrowFatalPluginError(error)
+            if (deferredReturnScope == null) deferredReturnScope = previousDeferral
             Logger.getLogger(javaClass.name).log(Level.WARNING, "房间自动化观察失败", error)
         } finally {
             current = null
@@ -86,6 +91,21 @@ internal class PluginRoomAutomationAdapter(
             }
         }
     }
+
+    override fun deferAutomaticReturn(snapshot: AutomationSnapshot): Boolean {
+        if (Thread.currentThread() !== ownerThread || closed || !active() || current !== snapshot ||
+            snapshot.scope.phase != RoomPhase.IN_MATCH) return false
+        val report = session.report()
+        if (report.phase != EnginePhase.IN_MATCH || report.sessionId.value != snapshot.scope.sessionId ||
+            report.generation.value != snapshot.scope.generation) return false
+        deferredReturnScope = snapshot.scope
+        return true
+    }
+
+    internal fun isAutomaticReturnDeferred(snapshot: MatchSnapshot): Boolean =
+        !closed && active() && listener != null && deferredReturnScope?.let {
+            it.sessionId == snapshot.sessionId.value && it.generation == snapshot.generation.value
+        } == true
 
     override fun requestReturnToLobby(snapshot: AutomationSnapshot, delaySeconds: Int): RoomReturnResult {
         if (Thread.currentThread() !== ownerThread || closed || !active() || current !== snapshot) {
@@ -166,6 +186,7 @@ internal class PluginRoomAutomationAdapter(
         closed = true
         listener = null
         current = null
+        deferredReturnScope = null
         confirmedMatchScope = null
     }
 }

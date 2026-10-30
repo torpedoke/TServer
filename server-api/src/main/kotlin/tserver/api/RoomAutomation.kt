@@ -28,6 +28,13 @@ interface PluginRoomAutomation {
     fun requestStart(snapshot: AutomationSnapshot): RoomStartResult
 
     /**
+     * 在本次对局观察回调内暂缓宿主的结果/空房自动返厅，供结算尚未持久化时使用。
+     * 下次成功回调须再次声明；消息采样中断时保留上次声明，换代、退订或停用自动失效。
+     * 不取消已提交的返厅，不阻止管理员操作；false 表示当前调用无效或宿主不支持。
+     */
+    fun deferAutomaticReturn(snapshot: AutomationSnapshot): Boolean = false
+
+    /**
      * 从当前观察回调请求整局返回战役室。只允许使用同一次 observe 的快照；
      * 宿主持久化代次、阶段与租约校验，ACCEPTED 只代表已提交，完成以
      * [RoomEvent.ReturnedToLobby] 为准。
