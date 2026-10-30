@@ -107,6 +107,44 @@ class RoomAutoReturnTest {
     }
 
     @Test
+    fun `all humans leaving after a surrender returns as empty room without a winner`() {
+        val f = Fixture(RoomAutoReturnPolicy(ResultReturnPolicy.STANDARD_ELIMINATION))
+        f.game.players = listOf(f.player(0), f.player(1))
+        f.observe()
+        f.game.players = listOf(
+            f.player(0).let {
+                it.copy(matchState = it.matchState!!.copy(surrendered = true, sampledTick = 5))
+            },
+            f.player(1).let {
+                it.copy(matchState = it.matchState!!.copy(sampledTick = 5))
+            },
+        )
+        f.observe()
+        f.game.players = listOf(
+            f.player(0, connected = false).let {
+                it.copy(matchState = it.matchState!!.copy(
+                    surrendered = true,
+                    wipedOut = true,
+                    sampledTick = 6,
+                ))
+            },
+            f.player(1, connected = false).let {
+                it.copy(matchState = it.matchState!!.copy(sampledTick = 6))
+            },
+        )
+        f.observe()
+        assertNull(f.session.matchResult(), "全员离线后的采样不能伪造胜者")
+        assertEquals(0, f.game.returnCalls)
+
+        f.now = Duration.ofSeconds(30).toNanos()
+        f.observe()
+        assertEquals(1, f.game.returnCalls)
+        assertEquals(0, f.game.lastReturnDelay)
+        assertEquals(SessionEndReason.EMPTY_ROOM, f.session.lifecycleStatus()?.request?.reason)
+        assertNull(f.session.matchResult())
+    }
+
+    @Test
     fun `plugin deferral preserves result and empty timeout until settlement is ready`() {
         val f = Fixture(RoomAutoReturnPolicy(ResultReturnPolicy.STANDARD_ELIMINATION))
         f.infer()

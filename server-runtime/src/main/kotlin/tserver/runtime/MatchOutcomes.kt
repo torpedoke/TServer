@@ -116,6 +116,8 @@ class SessionMatchOutcomes(private val policy: MatchOutcomePolicy = MatchOutcome
             winningTeams = explicitWinners
         } else {
             if (policy != MatchOutcomePolicy.STANDARD_ELIMINATION) return events
+            // 全员离线后的淘汰采样不能推出胜者；空房由 RoomAutoReturn 单独处理。
+            if (fresh.none { it.connected && it.remoteHuman }) return events
             val rules = snapshot.matchRules ?: return events
             val active = fresh.filter { player ->
                 val state = requireNotNull(player.matchState)

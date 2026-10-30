@@ -45,6 +45,19 @@ class SessionMatchOutcomesTest {
     }
 
     @Test
+    fun `standard inference does not turn an all offline roster into a winner`() {
+        val tracker = SessionMatchOutcomes(MatchOutcomePolicy.STANDARD_ELIMINATION)
+        tracker.observe(report(), snapshot(player(0), player(1)))
+        tracker.observe(report(), snapshot(player(0, tick = 10, surrendered = true), player(1, tick = 10)))
+        val offline = tracker.observe(report(), snapshot(
+            player(0, tick = 20, surrendered = true, wiped = true, connected = false),
+            player(1, tick = 20, connected = false),
+        ))
+        assertTrue(offline.none { it is MatchEvent.Finished })
+        assertNull(tracker.result())
+    }
+
+    @Test
     fun `shared control tech defeat alone is not elimination`() {
         val tracker = SessionMatchOutcomes(MatchOutcomePolicy.STANDARD_ELIMINATION)
         tracker.observe(report(), snapshot(player(0), player(1), shared = true))
