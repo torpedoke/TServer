@@ -157,7 +157,12 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
     private val transferRequests = mutableMapOf<String, TransferId>()
     private val applicationId = UUID.randomUUID().toString()
     private val nativeServices = tserver.runtime.io.PluginNativeServices(tserver.storage.jdbc.SqliteStorageBackend(root.resolve("data/storage")))
-    private val catalog = PluginCatalog.scan(root.resolve("plugins"), ServerConfiguration.load(root).disabledPlugins)
+    private val serverConfiguration = ServerConfiguration.load(root)
+    private val catalog = PluginCatalog.scan(
+        root.resolve("plugins"),
+        disabled = serverConfiguration.disabledPlugins,
+        enabledMods = serverConfiguration.enabledMods,
+    )
     private val applicationBackend = object : ApplicationBackend {
         override fun snapshot() = ApplicationSnapshot(HostContext(applicationId, 0),
             if (stopping.get()) ApplicationState.STOPPING else ApplicationState.READY, null,

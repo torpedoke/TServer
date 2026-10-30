@@ -20,6 +20,7 @@ internal object PluginTestJars {
         namespace: String? = null,
         migrations: String? = null,
         storageImport: String? = null,
+        requiresMods: String? = null,
         resources: Map<String, ByteArray> = emptyMap(),
         extraEntries: Map<String, ByteArray> = emptyMap(),
     ) {
@@ -35,6 +36,7 @@ internal object PluginTestJars {
                 if (namespace != null) append("storage.namespace=$namespace\n")
                 if (migrations != null) append("storage.migrations=$migrations\n")
                 if (storageImport != null) append("storage.import=$storageImport\n")
+                if (requiresMods != null) append("requires-mods=$requiresMods\n")
             }
             jar.write(properties.toByteArray(Charsets.UTF_8))
             jar.closeEntry()
