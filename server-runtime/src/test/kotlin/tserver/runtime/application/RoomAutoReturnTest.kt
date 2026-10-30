@@ -11,7 +11,8 @@ class RoomAutoReturnTest {
         val game = FakeGame().apply { phase = EnginePhase.IN_MATCH; deferReturn = true }
         val session = GameSession(game.ports(), outcomePolicy = MatchOutcomePolicy.STANDARD_ELIMINATION)
         var now = 0L
-        val auto = RoomAutoReturn(policy) { now }
+        val lifecycleModes = RoomLifecycleModeRegistry()
+        val auto = RoomAutoReturn(policy, lifecycleModes) { now }
         fun player(slot: Int = 0, connected: Boolean = true, human: Boolean = true, spectator: Boolean = false) = PlayerView(
             PlayerId("player-$slot"), game.generation, slot, connected, human, slot.toLong(),
             ai = !human, spectator = spectator, team = LobbyTeam.Fixed(slot),
@@ -62,6 +63,55 @@ class RoomAutoReturnTest {
             assertEquals(draw, standard.session.matchResult()?.draw)
             assertTrue(standard.game.players.none { it.matchState?.victory == true })
         }
+    }
+
+    @Test
+    fun `restart mode requests a close and one room rebuild`() {
+        val f = Fixture(RoomAutoReturnPolicy(
+            ResultReturnPolicy.STANDARD_ELIMINATION,
+            delaySeconds = 10,
+            endMode = RoomLifecycleModeRegistry.RESTART_ROOM,
+        ))
+        f.game.deferDestroy = true
+        f.infer()
+        f.observe()
+
+        assertEquals(SessionEndTarget.CLOSE, f.session.lifecycleStatus()?.request?.target)
+        assertEquals(SessionEndReason.INFERRED_RESULT, f.session.lifecycleStatus()?.request?.reason)
+        assertEquals(SessionEndState.PENDING, f.session.lifecycleStatus()?.state)
+        assertNull(f.game.lastReturnDelay)
+        assertEquals(PendingRoomTransition.RESTART, f.auto.consumeRoomTransition())
+        assertNull(f.auto.consumeRoomTransition())
+        assertEquals(EnginePhase.IN_MATCH, f.game.phase)
+    }
+
+    @Test
+    fun `plugin lifecycle mode can select a built in close action from match facts`() {
+        val f = Fixture(RoomAutoReturnPolicy(
+            ResultReturnPolicy.STANDARD_ELIMINATION,
+            delaySeconds = 7,
+            endMode = "example:close-after-result",
+        ))
+        var observedTrigger: tserver.api.RoomLifecycleTrigger? = null
+        var observedPlayers = 0
+        f.lifecycleModes.register("example", { true }, tserver.api.RoomLifecycleModeDefinition(
+            name = "close-after-result",
+            description = "测试自定义模式",
+            handler = tserver.api.RoomLifecycleModeHandler { context ->
+                observedTrigger = context.trigger
+                observedPlayers = context.players.size
+                tserver.api.RoomLifecycleAction.CLOSE_ROOM
+            },
+        ))
+        f.game.deferDestroy = true
+        f.infer()
+        f.observe()
+
+        assertEquals(tserver.api.RoomLifecycleTrigger.MATCH_RESULT, observedTrigger)
+        assertEquals(2, observedPlayers)
+        assertEquals(PendingRoomTransition.CLOSE, f.auto.consumeRoomTransition())
+        assertEquals(SessionEndTarget.CLOSE, f.session.lifecycleStatus()?.request?.target)
+        assertEquals(SessionEndReason.INFERRED_RESULT, f.session.lifecycleStatus()?.request?.reason)
     }
 
     @Test

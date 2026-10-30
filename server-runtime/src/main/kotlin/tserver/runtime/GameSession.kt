@@ -55,9 +55,10 @@ class GameSession(
     queryClock: () -> Long = System::nanoTime,
     /** 同一个门控覆盖房主、控制台和自动开局；不修改锁步/校验语义。 */
     private val startGuard: ((() -> OperationResult) -> OperationResult) = { start -> start() },
+    lifecycleNanoTime: () -> Long = System::nanoTime,
 ) {
     private val unitQueryLimiter = tserver.runtime.gameplay.UnitQueryRateLimiter(unitQueriesPerSecond, queryClock)
-    private val lifecycle = SessionLifecycle(ports.lifecycle)
+    private val lifecycle = SessionLifecycle(ports.lifecycle, nanoTime = lifecycleNanoTime)
     private val outcomes = SessionMatchOutcomes(outcomePolicy)
 
     /** 在会话循环中消费同一份快照；只发布新事件，不触发返厅或关房。 */
@@ -73,6 +74,8 @@ class GameSession(
     fun hasOfficialVictoryAnnouncement(): Boolean = outcomes.hasOfficialVictoryAnnouncement(report())
 
     fun lifecycleStatus(): SessionEndOperation? = lifecycle.status()
+
+    fun lifecycleRemainingDelaySeconds(): Int? = lifecycle.remainingDelaySeconds()
 
     /** 由宿主会话循环调用；不会自行推断胜负或触发结束策略。 */
     fun pollLifecycle(): SessionEndOperation? = lifecycle.poll()
@@ -302,8 +305,8 @@ class GameSession(
     }
 
     /** 由唯一会话循环驱动；网络回调只入队，不能同步调用本方法。 */
-    fun processPendingRoomRequests(): RoomProcessingResult {
-        pollLifecycle()
+    fun processPendingRoomRequests(pollEndLifecycle: Boolean = true): RoomProcessingResult {
+        if (pollEndLifecycle) pollLifecycle()
         val update = if (phase() == EnginePhase.LOBBY) refreshRoomController() else null
         val outcomes = ports.room.drainStartRequests().map { request ->
             RoomRequestOutcome(request, requestStartMatch(request.actor, request.generation))

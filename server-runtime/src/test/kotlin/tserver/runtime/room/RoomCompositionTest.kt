@@ -8,6 +8,51 @@ import tserver.room.*
 import tserver.runtime.application.HostState
 
 class RoomCompositionTest {
+    @Test fun `game room transitions are driven by the multi room host`() {
+        listOf(tserver.runtime.application.RoomLifecycleModeRegistry.CLOSE_ROOM,
+            tserver.runtime.application.RoomLifecycleModeRegistry.RESTART_ROOM).forEach { mode ->
+            val server = ServerRooms(testServer)
+            val spec = GameRoomSpec(RoomSpecId("game"), testCompatibility)
+            val games = mutableListOf<tserver.runtime.FakeGame>()
+            server.register(spec) { ref ->
+                val game = tserver.runtime.FakeGame().also { games += it }
+                val session = tserver.runtime.GameSession(game.ports(),
+                    outcomePolicy = tserver.runtime.MatchOutcomePolicy.STANDARD_ELIMINATION)
+                val room = tserver.runtime.application.HostedGameRoom(session, null, null,
+                    autoReturnPolicy = tserver.runtime.application.RoomAutoReturnPolicy(
+                        tserver.runtime.application.ResultReturnPolicy.STANDARD_ELIMINATION, 0, endMode = mode))
+                GameRoom(ref, spec, room)
+            }
+            val first = server.open(spec.id).value()
+            val game = games.single().apply {
+                phase = tserver.game.EnginePhase.IN_MATCH
+                deferDestroy = true
+                players = listOf(tserver.game.PlayerView(
+                    tserver.game.PlayerId("winner"), generation, 0, true, true, 1,
+                    ai = false, spectator = false, team = tserver.game.LobbyTeam.Fixed(0),
+                    participantId = tserver.game.MatchParticipantId("winner"),
+                    matchState = tserver.game.PlayerMatchState(true, false, false, sampledTick = 4),
+                ))
+            }
+            server.step()
+            assertEquals(HostState.CLOSING, server.hostState(spec.id))
+            assertEquals(1, games.size)
+            server.poll()
+            assertEquals(1, games.size)
+            game.completeDeferredDestroy()
+            server.poll()
+            if (mode == tserver.runtime.application.RoomLifecycleModeRegistry.RESTART_ROOM) {
+                assertEquals(HostState.OPEN, server.hostState(spec.id))
+                assertEquals(2, games.size)
+                assertNotEquals(first, server.snapshots().single().ref)
+            } else {
+                assertEquals(HostState.CLOSED, server.hostState(spec.id))
+                assertTrue(server.snapshots().isEmpty())
+            }
+            assertEquals(RoomResult.Value(Unit), server.shutdown())
+        }
+    }
+
     private class Backend(val transport: TestTransport = TestTransport()) : EntryBackend {
         var opened = 0
         var closed = 0

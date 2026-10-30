@@ -10,6 +10,7 @@ import tserver.runtime.message.SessionMessageTransport
 import tserver.runtime.message.SessionMessages
 import java.util.logging.Logger
 import tserver.runtime.GameSession
+import tserver.runtime.application.RoomLifecycleModeRegistry
 import tserver.runtime.gameplay.PluginGameplayAdapter
 
 /** 每会话一个实例。submit/drain 由会话编排器调用，不从网络回调查询引擎。 */
@@ -18,11 +19,19 @@ class SessionCommands private constructor(
     private val messages: SessionMessages,
     private val ownsMessages: Boolean,
     private val debugPolicy: DebugCommandPolicy,
+    private val lifecycleModes: RoomLifecycleModeRegistry,
 ) : AutoCloseable {
     constructor(session: GameSession, debugPolicy: DebugCommandPolicy = DebugCommandPolicy()) :
-        this(session, SessionMessages(SessionMessageTransport(session)), true, debugPolicy)
+        this(session, SessionMessages(SessionMessageTransport(session)), true, debugPolicy,
+            RoomLifecycleModeRegistry())
     constructor(session: GameSession, messages: SessionMessages, debugPolicy: DebugCommandPolicy = DebugCommandPolicy()) :
-        this(session, messages, false, debugPolicy)
+        this(session, messages, false, debugPolicy, RoomLifecycleModeRegistry())
+    constructor(
+        session: GameSession,
+        messages: SessionMessages,
+        debugPolicy: DebugCommandPolicy,
+        lifecycleModes: RoomLifecycleModeRegistry,
+    ) : this(session, messages, false, debugPolicy, lifecycleModes)
 
     private val callbackTiming = tserver.runtime.CallbackTiming(Logger.getLogger(SessionCommands::class.java.name))
     private val replies: MessageSender = messages.sender("core-commands", MessageGrants(direct = true), MessageLane.CORE)
@@ -45,8 +54,9 @@ class SessionCommands private constructor(
     internal fun isAutomaticReturnDeferred(snapshot: tserver.game.MatchSnapshot): Boolean =
         automation.any { it.isAutomaticReturnDeferred(snapshot) }
 
-    internal fun pluginRoomAutomation(active: () -> Boolean): tserver.api.PluginRoomAutomation =
-        tserver.runtime.room.PluginRoomAutomationAdapter(session, active).also { automation += it }
+    internal fun pluginRoomAutomation(owner: String, active: () -> Boolean): tserver.api.PluginRoomAutomation =
+        tserver.runtime.room.PluginRoomAutomationAdapter(owner, session, lifecycleModes, active)
+            .also { automation += it }
     private val pluginPermissions = mutableMapOf<String, tserver.api.CommandAccess>()
     private val permissions = CommandPermissionPolicy { invocation, permission ->
         when (val source = invocation.source) {

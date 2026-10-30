@@ -22,6 +22,7 @@ class GameRoom(
     val session get() = hosted.session
     val commands get() = hosted.commands
     override fun step() = hosted.step()
+    override fun consumeRoomTransition() = hosted.consumeRoomTransition()
 
     override fun describe(lifecycle: RoomLifecycle): RoomDescriptor {
         val phase = when (hosted.roomSnapshot()?.state) {

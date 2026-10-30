@@ -52,6 +52,7 @@ class HostedGameRoom(
     private val cleanup = mutableListOf<AutoCloseable>()
     private lateinit var messages: SessionMessages
     private lateinit var replies: MessageSender
+    private lateinit var lifecycleMessages: MessageSender
     lateinit var commands: tserver.runtime.command.SessionCommands
         private set
     private lateinit var notifications: tserver.runtime.notification.SessionNotifications
@@ -61,10 +62,16 @@ class HostedGameRoom(
     private val roster = RoomRosterWatch()
     private val outcomes = MatchOutcomeWatch()
     private val units = RoomUnitWatch(unitSampleInterval, unitSampleClock, unitSampleNanoTime)
-    private val autoReturn = RoomAutoReturn(autoReturnPolicy, autoReturnNanoTime)
+    private val lifecycleModes = RoomLifecycleModeRegistry()
+    private val roomEndMode = autoReturnPolicy.endMode
+    private val autoReturn = RoomAutoReturn(autoReturnPolicy, lifecycleModes, autoReturnNanoTime)
+    private val lifecycleCountdown = LifecycleCountdown()
     private var lastEndOperation: Pair<Long, tserver.runtime.SessionEndState>? = null
     private var ioDraining = false
     private var destroyRequested = false
+    private var adoptingRoomTransition = false
+    private var roomTransitionRequested: PendingRoomTransition? = null
+    private var roomTransitionOperationId: Long? = null
 
     /**
      * 供应用层读取的不可变房间快照，只在房间循环里随已采样的 MatchSnapshot 更新；
@@ -105,8 +112,10 @@ class HostedGameRoom(
         if (opened is Rejected) return opened
         messages = SessionMessages(SessionMessageTransport(session)).also { cleanup += it }
         replies = messages.sender("core-replies", MessageGrants(direct = true), MessageLane.CORE).also { cleanup += it }
-        commands = tserver.runtime.command.SessionCommands(session, messages,
-            debugPolicy).also { cleanup += it }
+        lifecycleMessages = messages.sender("core-lifecycle", MessageGrants(broadcast = true), MessageLane.CORE).also { cleanup += it }
+        commands = tserver.runtime.command.SessionCommands(
+            session, messages, debugPolicy, lifecycleModes,
+        ).also { cleanup += it }
         // 先注册宿主命令，再启用插件；插件冲突只使该插件启用失败。
         configureCommands(commands)
         notifications = tserver.runtime.notification.SessionNotifications(session, messages).also { cleanup += it }
@@ -122,11 +131,15 @@ class HostedGameRoom(
         refreshRoomSnapshot()
         onOpened()
         println("[房间] 新房已开放；会话=${session.report().sessionId.value}")
-        println("胜负观察：结果依据由会话策略决定；自动返厅由房间策略处理。")
+        println("胜负观察：结果依据由会话策略决定；结束模式=$roomEndMode。")
         return Accepted
     }
 
-    override fun close(): OperationResult {
+    override fun close(): OperationResult = closeRoom(polling = false)
+
+    override fun pollClose(): OperationResult = closeRoom(polling = true)
+
+    private fun closeRoom(polling: Boolean): OperationResult {
         ioDraining = false
         setReturnAnnouncementsManaged(false)
         // 关闭前保留一份最近快照，清理失败时管理面仍能看到当时的玩家与阶段。
@@ -139,8 +152,21 @@ class HostedGameRoom(
                 else System.err.println("房间服务清理失败：${error.javaClass.simpleName}：${error.message}")
             }
         }
-        val result = if (!destroyRequested) session.destroy().also { if (it == Accepted) destroyRequested = true }
-            else { session.pollLifecycle(); Accepted }
+        val operation = session.lifecycleStatus()
+        val adopting = adoptingRoomTransition || (!destroyRequested &&
+            operation?.request?.target == tserver.runtime.SessionEndTarget.CLOSE)
+        adoptingRoomTransition = false
+        if (adopting) destroyRequested = true
+        val retry = !polling && !adopting && (operation?.request?.target != tserver.runtime.SessionEndTarget.CLOSE ||
+            operation?.state == tserver.runtime.SessionEndState.FAILED)
+        val result = if (!destroyRequested || retry) {
+            destroyRequested = true
+            session.destroy()
+        } else {
+            val status = session.pollLifecycle()
+            if (status?.state == tserver.runtime.SessionEndState.FAILED) Rejected(tserver.game.RejectReason.RELEASE_FAILED)
+            else Accepted
+        }
         return if (cleanup.isEmpty()) result else Rejected(tserver.game.RejectReason.RELEASE_FAILED)
     }
     override fun isClosePending(): Boolean = ioDraining ||
@@ -180,7 +206,20 @@ class HostedGameRoom(
             it.state == tserver.runtime.SessionEndState.COMPLETED } == true
 
     fun step() {
-        val processed = session.processPendingRoomRequests()
+        // 到点后交给 RoomHost 开始关闭；此前保持房间循环和消息服务可用。
+        if (roomTransitionRequested != null && session.lifecycleStatus()?.let {
+                val report = session.report()
+                it.id == roomTransitionOperationId && it.state == tserver.runtime.SessionEndState.PENDING &&
+                    it.request.sessionId == report.sessionId && it.request.generation == report.generation &&
+                    session.lifecycleRemainingDelaySeconds() == 0
+            } == true) return
+        val currentOperation = session.lifecycleStatus()
+        val currentReport = session.report()
+        val waitingForTransition = roomTransitionRequested != null && currentOperation?.let {
+            it.id == roomTransitionOperationId && it.request.sessionId == currentReport.sessionId &&
+                it.request.generation == currentReport.generation && it.state == tserver.runtime.SessionEndState.PENDING
+        } == true
+        val processed = session.processPendingRoomRequests(pollEndLifecycle = !waitingForTransition)
         session.drainTextCommands().forEach(commands::submitPlayer)
         commands.dispatcher.drain()
         val failure = processed.controllerUpdate?.takeIf { it is Rejected }
@@ -214,6 +253,38 @@ class HostedGameRoom(
         // 先交付终局消息，再执行默认结束策略；插件有机会完成结算、暂缓或自行请求返厅。
         messages.drain()
         autoReturn.observe(session, snapshot, commands.isAutomaticReturnDeferred(snapshot))
+        autoReturn.consumeRoomTransition()?.let { transition ->
+            roomTransitionRequested = transition
+            roomTransitionOperationId = session.lifecycleStatus()?.id
+        }
+        val operation = session.lifecycleStatus()
+        val reportForCountdown = session.report()
+        val matching = operation?.takeIf {
+            it.request.sessionId == reportForCountdown.sessionId &&
+                it.request.generation == reportForCountdown.generation && reportForCountdown.phase == EnginePhase.IN_MATCH
+        }
+        val transition = roomTransitionRequested.takeIf { operation?.id == roomTransitionOperationId }
+        val notice = lifecycleCountdown.observe(matching, session.lifecycleRemainingDelaySeconds(), transition)
+        val messageScope = notifications.observedMessageScope()
+        if (notice != null && messageScope != null) {
+            val submission = lifecycleMessages.submit(tserver.runtime.message.MessageRequest(
+                notice, tserver.runtime.message.MessageAudience.Broadcast,
+                lifetime = tserver.runtime.message.MessageLifetime.Stage(messageScope),
+            ))
+            if (submission is MessageSubmission.Rejected) {
+                System.err.println("生命周期倒计时消息入队失败：${submission.reason}")
+            } else if (submission is MessageSubmission.Accepted) {
+                submission.completion.whenComplete { result, error ->
+                    if (error != null || (result != null && result.status in setOf(
+                            tserver.runtime.message.MessageDispatchStatus.REJECTED,
+                            tserver.runtime.message.MessageDispatchStatus.PARTIAL,
+                        ))) {
+                        System.err.println("生命周期倒计时消息发送未完成：${error?.message ?: result?.failure}")
+                    }
+                }
+            }
+            messages.drain()
+        }
         val report = session.report()
         val phase = report.phase
         // 插件或零延迟返厅可能已推进代次，不能把旧名册和新阶段拼成一份缓存。
@@ -243,6 +314,28 @@ class HostedGameRoom(
         }
         if (phase != lastPhase) { println("服务器阶段：${phase.toChinese()}"); lastPhase = phase }
     }
+
+    /** 外层房间循环在主线程取走一次关闭或重建请求。 */
+    fun consumeRoomTransition(): PendingRoomTransition? {
+        val transition = roomTransitionRequested ?: return null
+        val operation = session.lifecycleStatus()
+        val report = session.report()
+        if (operation == null || operation.id != roomTransitionOperationId ||
+            operation.request.sessionId != report.sessionId || operation.request.generation != report.generation ||
+            operation.failure == tserver.runtime.SessionEndFailure.CONTEXT_CHANGED) {
+            roomTransitionRequested = null
+            roomTransitionOperationId = null
+            return null
+        }
+        if (operation.state == tserver.runtime.SessionEndState.PENDING &&
+            (session.lifecycleRemainingDelaySeconds() ?: 0) > 0) return null
+        roomTransitionRequested = null
+        roomTransitionOperationId = null
+        destroyRequested = true
+        adoptingRoomTransition = true
+        return transition
+    }
+
 }
 
 /**

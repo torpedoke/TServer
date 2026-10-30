@@ -12,6 +12,88 @@ import java.util.concurrent.atomic.AtomicReference
 
 class PluginRoomAutomationAdapterTest {
     @Test
+    fun `lifecycle mode registration follows the plugin automation lease`() {
+        val registry = tserver.runtime.application.RoomLifecycleModeRegistry()
+        val adapter = PluginRoomAutomationAdapter("example", GameSession(FakeGame().ports()), registry) { true }
+        val registration = adapter.registerLifecycleMode(tserver.api.RoomLifecycleModeDefinition(
+            name = "decide",
+            description = "测试模式",
+            handler = tserver.api.RoomLifecycleModeHandler { tserver.api.RoomLifecycleAction.CLOSE_ROOM },
+        ))
+        assertEquals(
+            tserver.runtime.application.RoomLifecycleModeResolution.Action(
+                tserver.api.RoomLifecycleAction.CLOSE_ROOM,
+            ),
+            registry.resolve("example:decide", tserver.api.RoomLifecycleModeContext(
+                tserver.api.RoomLifecycleTrigger.MATCH_RESULT, 1, emptyList(),
+            )),
+        )
+
+        adapter.close()
+        assertEquals(
+            tserver.runtime.application.RoomLifecycleModeResolution.Unavailable("模式未注册或所属插件已停用"),
+            registry.resolve("example:decide", tserver.api.RoomLifecycleModeContext(
+                tserver.api.RoomLifecycleTrigger.MATCH_RESULT, 1, emptyList(),
+            )),
+        )
+        registration.close()
+    }
+
+    @Test
+    fun `closed lifecycle registrations are released and old handles cannot revoke replacements`() {
+        val registry = tserver.runtime.application.RoomLifecycleModeRegistry()
+        val adapter = PluginRoomAutomationAdapter("example", GameSession(FakeGame().ports()), registry) { true }
+        val registrationsField = adapter.javaClass.getDeclaredField("lifecycleModeRegistrations").apply { isAccessible = true }
+        fun trackedCount() = (registrationsField.get(adapter) as Collection<*>).size
+        val mode = RoomLifecycleModeDefinition("decide", "测试模式", RoomLifecycleModeHandler { RoomLifecycleAction.CLOSE_ROOM })
+        val context = RoomLifecycleModeContext(RoomLifecycleTrigger.MATCH_RESULT, 1, emptyList())
+
+        repeat(100) {
+            val registration = adapter.registerLifecycleMode(mode)
+            val thread = Thread { registration.close() }
+            thread.start()
+            thread.join()
+            assertEquals(0, trackedCount())
+        }
+        val old = adapter.registerLifecycleMode(mode)
+        old.close()
+        val replacement = adapter.registerLifecycleMode(mode)
+        old.close()
+        assertEquals(1, trackedCount())
+        assertEquals(tserver.runtime.application.RoomLifecycleModeResolution.Action(RoomLifecycleAction.CLOSE_ROOM),
+            registry.resolve("example:decide", context))
+        adapter.close()
+        assertEquals(0, trackedCount())
+        assertTrue(registry.resolve("example:decide", context) is tserver.runtime.application.RoomLifecycleModeResolution.Unavailable)
+        replacement.close()
+    }
+
+    @Test
+    fun `adapter close and registration close may race`() {
+        val registry = tserver.runtime.application.RoomLifecycleModeRegistry()
+        val adapter = PluginRoomAutomationAdapter("example", GameSession(FakeGame().ports()), registry) { true }
+        val mode = RoomLifecycleModeDefinition("decide", "测试模式", RoomLifecycleModeHandler { RoomLifecycleAction.CLOSE_ROOM })
+        val registration = adapter.registerLifecycleMode(mode)
+        val start = java.util.concurrent.CountDownLatch(1)
+        val error = AtomicReference<Throwable>()
+        val thread = Thread {
+            try {
+                start.await()
+                registration.close()
+            } catch (failure: Throwable) {
+                error.set(failure)
+            }
+        }
+        thread.start()
+        start.countDown()
+        adapter.close()
+        thread.join()
+        assertNull(error.get())
+        val context = RoomLifecycleModeContext(RoomLifecycleTrigger.MATCH_RESULT, 1, emptyList())
+        assertTrue(registry.resolve("example:decide", context) is tserver.runtime.application.RoomLifecycleModeResolution.Unavailable)
+    }
+
+    @Test
     fun `return deferral is scoped to live callback and clears on next successful callback or revocation`() {
         val game = game().apply { phase = EnginePhase.IN_MATCH }
         var active = true

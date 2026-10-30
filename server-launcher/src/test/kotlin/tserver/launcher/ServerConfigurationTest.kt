@@ -15,6 +15,7 @@ class ServerConfigurationTest {
     fun `automatic return defaults distinguish vanilla and mod matches`(@TempDir root: Path) {
         val vanilla = ServerConfiguration.load(root).autoReturnPolicy
         assertEquals(tserver.runtime.application.ResultReturnPolicy.STANDARD_ELIMINATION, vanilla.resultPolicy)
+        assertEquals("return_to_lobby", vanilla.endMode)
         assertEquals(10, vanilla.delaySeconds)
         assertEquals(java.time.Duration.ofSeconds(30), vanilla.emptyGrace)
         write(root, "mods.enabled=demo\n")
@@ -29,13 +30,18 @@ class ServerConfigurationTest {
         assertEquals(tserver.runtime.application.ResultReturnPolicy.DISABLED,
             ServerConfiguration.load(root).autoReturnPolicy.resultPolicy)
         assertTrue(ServerConfiguration.load(root).autoReturnPolicy.emptyGrace.isZero)
+        write(root, "room.end.mode=restart_room\n")
+        assertEquals("restart_room", ServerConfiguration.load(root).autoReturnPolicy.endMode)
+        write(root, "room.end.mode=example-plugin:by-round\n")
+        assertEquals("example-plugin:by-round", ServerConfiguration.load(root).autoReturnPolicy.endMode)
     }
 
     @Test
     fun `invalid automatic return settings fail before loading engine`(@TempDir root: Path) {
         for (value in listOf("room.return.result_policy=typo", "room.return.delay_seconds=-1",
             "room.return.delay_seconds=3601", "room.return.delay_seconds=1.5",
-            "room.return.empty_grace_seconds=-1", "room.return.empty_grace_seconds=86401")) {
+            "room.return.empty_grace_seconds=-1", "room.return.empty_grace_seconds=86401",
+            "room.end.mode=restart", "room.end.mode=", "room.end.mode=plugin:", "room.end.mode=Bad:mode")) {
             write(root, value)
             assertThrows(IllegalArgumentException::class.java) { ServerConfiguration.load(root) }
         }

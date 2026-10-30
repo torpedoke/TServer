@@ -11,4 +11,5 @@ interface ManagedRoom : HostedRoom {
     /** 从缓存事实构造描述，不等待网络或数据库。生命周期由宿主提供，不由房间自己宣告释放。 */
     fun describe(lifecycle: RoomLifecycle): RoomDescriptor
     fun step()
+    fun consumeRoomTransition(): tserver.runtime.application.PendingRoomTransition? = null
 }

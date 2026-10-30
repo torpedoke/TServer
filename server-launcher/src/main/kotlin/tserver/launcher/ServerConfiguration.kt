@@ -52,6 +52,8 @@ internal data class ServerConfiguration(
                     "# 自动返厅：auto=无 Mod 时标准淘汰，有 Mod 时仅官方结果；也可 official/standard_elimination/disabled\n" +
                     "room.return.result_policy=auto\nroom.return.delay_seconds=10\n" +
                     "# 连续无在线真人（含观战者）的宽限，0 关闭空房返厅\nroom.return.empty_grace_seconds=30\n" +
+                    "# 自动结束模式：内置 return_to_lobby/close_room/restart_room；插件模式写作 plugin-id:mode\n" +
+                    "room.end.mode=return_to_lobby\n" +
                     "# TXJS relaymod 兼容服务；HTTP 默认游戏端口+2（+1 保留给管理面）\n" +
                     "mods.sync.enabled=true\nmods.sync.bind=0.0.0.0\n" +
                     "# mods.sync.advertise_host=192.168.1.2\n" +
@@ -120,6 +122,11 @@ internal data class ServerConfiguration(
                 "disabled" -> ResultReturnPolicy.DISABLED
                 else -> throw IllegalArgumentException("room.return.result_policy 无效：$value")
             }
+            val endMode = properties.getProperty("room.end.mode", "return_to_lobby").trim()
+            require(endMode == "return_to_lobby" || endMode == "close_room" || endMode == "restart_room" ||
+                endMode.matches(Regex("[a-z][a-z0-9_-]{0,63}:[a-z][a-z0-9_-]{0,63}"))) {
+                "room.end.mode 必须是 return_to_lobby、close_room、restart_room 或 plugin-id:mode，实际为：$endMode"
+            }
             fun seconds(key: String, default: Int, maximum: Int): Int {
                 val value = properties.getProperty(key, default.toString()).trim().toIntOrNull()
                 require(value != null && value in 0..maximum) { "$key 必须是 0..$maximum 的整数" }
@@ -127,7 +134,8 @@ internal data class ServerConfiguration(
             }
             val autoReturn = RoomAutoReturnPolicy(resultPolicy,
                 seconds("room.return.delay_seconds", 10, 3600),
-                Duration.ofSeconds(seconds("room.return.empty_grace_seconds", 30, 86400).toLong()))
+                Duration.ofSeconds(seconds("room.return.empty_grace_seconds", 30, 86400).toLong()),
+                endMode)
             return ServerConfiguration(allow, disabled, gamePort, autoOpen, officialMaps, mods, hostPolicy, actions, debug,
                 modSync = sync, requiredPlugins = required, serverOnlyUnitActions = serverOnly, allowedSpawnTypes = spawnTypes,
                 autoReturnPolicy = autoReturn)

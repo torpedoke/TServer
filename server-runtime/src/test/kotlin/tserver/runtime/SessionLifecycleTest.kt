@@ -29,15 +29,35 @@ class SessionLifecycleTest {
     fun `invalid delays never reach official host or replace lifecycle operation`() {
         val host = Host()
         val lifecycle = SessionLifecycle(host)
-        for (delay in listOf(-1, 3601, Int.MAX_VALUE)) {
+        for (target in SessionEndTarget.entries) for (delay in listOf(-1, 3601, Int.MAX_VALUE)) {
             assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT),
-                lifecycle.request(host.request(SessionEndTarget.RETURN_TO_LOBBY).copy(returnDelaySeconds = delay)))
+                lifecycle.request(host.request(target).copy(returnDelaySeconds = delay)))
         }
-        assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT),
-            lifecycle.request(host.request(SessionEndTarget.CLOSE).copy(returnDelaySeconds = 5)))
         assertEquals(0, host.returnCalls)
         assertEquals(0, host.closeCalls)
         assertEquals(null, lifecycle.status())
+    }
+
+    @Test
+    fun `delayed close submits destroy once after the configured countdown`() {
+        val host = Host()
+        var now = 0L
+        val lifecycle = SessionLifecycle(host, Duration.ofSeconds(30)) { now }
+        val request = host.request(SessionEndTarget.CLOSE).copy(returnDelaySeconds = 5)
+        assertEquals(OperationResult.Accepted, lifecycle.request(request))
+        assertEquals(SessionEndState.PENDING, lifecycle.status()?.state)
+        assertTrue(lifecycle.blocksMutations())
+
+        now = Duration.ofSeconds(4).toNanos()
+        assertEquals(SessionEndState.PENDING, lifecycle.poll()?.state)
+        assertEquals(0, host.closeCalls)
+        assertEquals(OperationResult.Accepted, lifecycle.request(request))
+        assertEquals(0, host.closeCalls)
+
+        now = Duration.ofSeconds(5).toNanos()
+        assertEquals(SessionEndState.COMPLETED, lifecycle.poll()?.state)
+        assertEquals(1, host.closeCalls)
+        assertEquals(EnginePhase.DESTROYED, host.phase)
     }
 
     @Test

@@ -61,7 +61,7 @@ class ServerRooms(val server: ServerRef, private val maxRooms: Int = 64) {
         return RoomResult.Value(Unit)
     }
 
-    /** 不内置自动重启；调用者等关闭确认，再按稳定 RoomSpecId 显式 open。 */
+    /** 推进已提交的异步关闭和重建。 */
     fun poll() {
         thread.check()
         slots.values.forEach { it.host.pollClose() }
@@ -72,7 +72,17 @@ class ServerRooms(val server: ServerRef, private val maxRooms: Int = 64) {
         thread.check()
         slots.values.forEach { slot ->
             if (slot.host.state == HostState.OPEN) {
-                try { slot.host.room?.step() }
+                try {
+                    val room = slot.host.room ?: return@forEach
+                    room.step()
+                    when (room.consumeRoomTransition()) {
+                        tserver.runtime.application.PendingRoomTransition.CLOSE -> slot.host.close()
+                        tserver.runtime.application.PendingRoomTransition.RESTART ->
+                            if (stopping) slot.host.close() else slot.host.restart()
+                        null -> Unit
+                    }
+                    if (slot.host.room?.ref != room.ref) draining.remove(room.ref)
+                }
                 catch (error: Exception) {
                     if (error is InterruptedException) Thread.currentThread().interrupt()
                     java.util.logging.Logger.getLogger(ServerRooms::class.java.name)

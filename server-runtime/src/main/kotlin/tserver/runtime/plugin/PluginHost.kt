@@ -118,7 +118,7 @@ class PluginHost(
             override val dataDirectory = directory.resolve(descriptor.id).also { Files.createDirectories(it) }
             override val logger: Logger = Logger.getLogger("tserver.plugin.${descriptor.id}")
             override val roomAutomation: PluginRoomAutomation =
-                this@PluginHost.commands.pluginRoomAutomation { active }.also {
+                this@PluginHost.commands.pluginRoomAutomation(descriptor.id) { active }.also {
                     registrations.own(it as AutoCloseable)
                 }
             override val gameplay: tserver.api.gameplay.PluginGameplay =
