@@ -8,7 +8,7 @@ import java.nio.file.Path
 import java.util.jar.JarEntry
 import java.util.jar.JarOutputStream
 
-class BundledPluginsTest {
+class BuiltinPluginsTest {
     private fun jar(path: Path, id: String) {
         JarOutputStream(Files.newOutputStream(path)).use { out ->
             out.putNextEntry(JarEntry("tserver-plugin.properties"))
@@ -20,16 +20,16 @@ class BundledPluginsTest {
     @Test fun `fresh home receives only official defaults and repeated startup preserves files`(@TempDir dir: Path) {
         val distribution = Files.createDirectory(dir.resolve("distribution"))
         val home = Files.createDirectory(dir.resolve("home"))
-        BundledPlugins.defaults.forEach { (name, id) -> jar(distribution.resolve(name), id) }
+        BuiltinPlugins.defaults.forEach { (name, id) -> jar(distribution.resolve(name), id) }
         jar(distribution.resolve("tserver-search-withdraw-room.jar"), "tserver-search-withdraw")
-        BundledPlugins.provision(home, distribution)
+        BuiltinPlugins.provision(home, distribution)
         val plugins = home.resolve("plugins")
-        BundledPlugins.defaults.keys.forEach { assertTrue(Files.isRegularFile(plugins.resolve(it))) }
+        BuiltinPlugins.defaults.keys.forEach { assertTrue(Files.isRegularFile(plugins.resolve(it))) }
         assertFalse(Files.exists(plugins.resolve("tserver-search-withdraw-room.jar")))
         val target = plugins.resolve("tserver-room-messages.jar")
         val custom = byteArrayOf(1, 2, 3)
         Files.write(target, custom)
-        BundledPlugins.provision(home, distribution)
+        BuiltinPlugins.provision(home, distribution)
         assertArrayEquals(custom, Files.readAllBytes(target))
     }
 
@@ -37,9 +37,9 @@ class BundledPluginsTest {
         val distribution = Files.createDirectory(dir.resolve("distribution"))
         val home = Files.createDirectory(dir.resolve("home"))
         val plugins = Files.createDirectory(home.resolve("plugins"))
-        BundledPlugins.defaults.forEach { (name, id) -> jar(distribution.resolve(name), id) }
+        BuiltinPlugins.defaults.forEach { (name, id) -> jar(distribution.resolve(name), id) }
         jar(plugins.resolve("custom-messages.jar"), "tserver-room-messages")
-        BundledPlugins.provision(home, distribution)
+        BuiltinPlugins.provision(home, distribution)
         assertFalse(Files.exists(plugins.resolve("tserver-room-messages.jar")))
         assertTrue(Files.exists(plugins.resolve("custom-messages.jar")))
         assertTrue(Files.exists(plugins.resolve("tserver-room-commands.jar")))
@@ -49,7 +49,7 @@ class BundledPluginsTest {
         val distribution = Files.createDirectory(dir.resolve("distribution"))
         val home = Files.createDirectory(dir.resolve("home"))
         jar(distribution.resolve("tserver-room-commands.jar"), "other-plugin")
-        assertThrows(IllegalArgumentException::class.java) { BundledPlugins.provision(home, distribution) }
+        assertThrows(IllegalArgumentException::class.java) { BuiltinPlugins.provision(home, distribution) }
         assertFalse(Files.exists(home.resolve("plugins/tserver-room-commands.jar")))
     }
 }

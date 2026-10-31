@@ -30,7 +30,7 @@ fun main() {
     configureNativeTemp()
     System.getenv("TSERVER_COORDINATOR")?.let { exitProcess(ClusterCoordinator.run(java.nio.file.Path.of(it))) }
     if (System.getenv("TSERVER_ROOM_WORKER") == null) {
-        try { ServerDirectory.resolve()?.let { BundledPlugins.provision(it, BundledPlugins.distributionDirectory()) } }
+        try { ServerDirectory.resolve()?.let { BuiltinPlugins.provision(it, BuiltinPlugins.distributionDirectory()) } }
         catch (error: Exception) {
             System.err.println("[ERROR] 默认插件安装失败：${error.javaClass.simpleName}：${error.message}")
             exitProcess(1)

@@ -6,8 +6,8 @@ import java.nio.file.Path
 import java.util.Properties
 import java.util.jar.JarFile
 
-/** 初始化外置数据目录时只补发行包官方插件；已安装的插件和配置永不覆盖。 */
-internal object BundledPlugins {
+/** 初始化外置数据目录时只补发行包内置插件；已安装的插件和配置永不覆盖。 */
+internal object BuiltinPlugins {
     internal val defaults = linkedMapOf(
         "tserver-room-commands.jar" to "tserver-room-commands",
         "tserver-room-messages.jar" to "tserver-room-messages",
@@ -17,7 +17,7 @@ internal object BundledPlugins {
     )
 
     fun distributionDirectory(): Path? {
-        val location = BundledPlugins::class.java.protectionDomain.codeSource?.location ?: return null
+        val location = BuiltinPlugins::class.java.protectionDomain.codeSource?.location ?: return null
         val jar = Path.of(location.toURI()).toAbsolutePath().normalize()
         if (!jar.fileName.toString().endsWith(".jar")) return null
         return jar.parent?.parent?.resolve("plugins")?.takeIf(Files::isDirectory)
@@ -35,7 +35,7 @@ internal object BundledPlugins {
         for ((name, id) in defaults) {
             val source = distribution.resolve(name)
             if (!Files.isRegularFile(source)) {
-                System.err.println("[WARN] 发行包缺少默认插件：$name")
+                System.err.println("[WARN] 发行包缺少内置插件：$name")
                 continue
             }
             require(pluginId(source) == id) { "发行包内置插件描述无效：$name" }
@@ -44,7 +44,7 @@ internal object BundledPlugins {
             try {
                 Files.copy(source, destination)
                 existingIds.add(id)
-                println("[插件] 已安装默认插件：$id")
+                println("[插件] 已安装内置插件：$id")
             } catch (_: FileAlreadyExistsException) {
                 // 另一个启动过程已创建文件；不覆盖其内容。
             }
@@ -60,6 +60,6 @@ internal object BundledPlugins {
             properties.getProperty("id")?.trim()?.takeIf { it.isNotEmpty() }
         }
     } catch (_: Exception) {
-        null // 非法插件由统一目录扫描器报告，不能阻止其他默认插件安装。
+        null // 非法插件由统一目录扫描器报告，不能阻止其他内置插件安装。
     }
 }

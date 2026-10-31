@@ -21,22 +21,22 @@ val engineDir = engineDirProperty
     .orElse(workspaceEngineDir)
     .map { layout.projectDirectory.dir(it) }
 
-val bundledPlugins = configurations.create("bundledPlugins") {
+val builtinPlugins = configurations.create("builtinPlugins") {
     isCanBeConsumed = false
     isCanBeResolved = true
     isTransitive = false
 }
 dependencies {
-    add(bundledPlugins.name, project(":plugin-room-commands"))
-    add(bundledPlugins.name, project(":plugin-room-messages"))
-    add(bundledPlugins.name, project(":plugin-unit-commands"))
-    add(bundledPlugins.name, project(":plugin-admin-panel"))
-    add(bundledPlugins.name, project(":plugin-auto-start"))
+    add(builtinPlugins.name, project(":plugin-room-commands"))
+    add(builtinPlugins.name, project(":plugin-room-messages"))
+    add(builtinPlugins.name, project(":plugin-unit-commands"))
+    add(builtinPlugins.name, project(":plugin-admin-panel"))
+    add(builtinPlugins.name, project(":plugin-auto-start"))
 }
 
 // 每个内置插件按项目名映射到发行包内的固定文件名。
 // 不能对所有 jar 统一 rename 成一个名字，否则多插件时后一个会覆盖前一个。
-val bundledPluginFileNames = mapOf(
+val builtinPluginFileNames = mapOf(
     "plugin-room-commands" to "tserver-room-commands.jar",
     "plugin-room-messages" to "tserver-room-messages.jar",
     "plugin-unit-commands" to "tserver-unit-commands.jar",
@@ -47,13 +47,13 @@ val bundledPluginFileNames = mapOf(
 distributions {
     main {
         contents {
-            from(bundledPlugins) {
+            from(builtinPlugins) {
                 into("plugins")
                 rename { originalName ->
-                    val projectName = bundledPluginFileNames.keys.firstOrNull { key ->
+                    val projectName = builtinPluginFileNames.keys.firstOrNull { key ->
                         originalName == "$key.jar" || (originalName.startsWith("$key-") && originalName.endsWith(".jar"))
                     }
-                    projectName?.let(bundledPluginFileNames::getValue)
+                    projectName?.let(builtinPluginFileNames::getValue)
                         ?: throw GradleException("内置插件 jar 没有配置发行文件名：$originalName")
                 }
             }
