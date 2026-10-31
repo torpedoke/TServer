@@ -20,6 +20,8 @@ internal data class DeploymentConfiguration(
     val server: ServerRef, val bind: String, val port: Int, val publicHost: String, val token: String,
     val rooms: List<DeployedRoom>, val peers: List<ControlPeer>,
     val coordinator: CoordinatorLink? = null,
+    /** JVM 参数，逐项传给每个 room worker；用于给每个引擎进程固定堆上限。 */
+    val workerJvmArgs: List<String> = emptyList(),
 ) {
     override fun toString() = "DeploymentConfiguration(server=$server, rooms=${rooms.size}, token=<redacted>)"
     companion object {
@@ -63,7 +65,13 @@ internal data class DeploymentConfiguration(
                 CoordinatorLink(ServerId(it.str("id")).value, ClusterConfiguration.uri(it.str("url")), ClusterConfiguration.secret(it))
             }
             require(coordinator == null || peers.isEmpty()) { "coordinator and legacy peers cannot be enabled together" }
-            return DeploymentConfiguration(server, bind, port, publicHost, token, rooms, peers, coordinator)
+            val jvmArgs = o.getAsJsonArray("workerJvmArgs")?.map { it.asString } ?: emptyList()
+            jvmArgs.forEach {
+                require(it.startsWith("-X") && it.length in 2..256 && it.none(Char::isWhitespace) && it.none(Char::isISOControl)) {
+                    "workerJvmArgs 只接受 -X 开头的单个参数，实际为：$it"
+                }
+            }
+            return DeploymentConfiguration(server, bind, port, publicHost, token, rooms, peers, coordinator, jvmArgs)
         }
     }
 }

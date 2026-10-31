@@ -105,7 +105,8 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
                 add("pools", RoomWire.gson.toJsonTree(template.pools.map { it.value }))
                 add("endpoint", RoomWire.endpoint(RedirectEndpoint(config.publicHost, port)))
             }
-            val builder = ProcessBuilder(executable.toString(), "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8", "-cp", cp, "tserver.launcher.MainKt")
+            val builder = ProcessBuilder(listOf(executable.toString()) + config.workerJvmArgs +
+                listOf("-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8", "-cp", cp, "tserver.launcher.MainKt"))
                 .directory(home.toFile()).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(data.resolve("worker.log").toFile()))
             builder.environment().apply {
                 remove("TSERVER_DEPLOYMENT"); remove("TSERVER_COORDINATOR"); remove("TSERVER_ONCE"); remove("TSERVER_LOG_FILE")
