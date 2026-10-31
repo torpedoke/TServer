@@ -42,6 +42,17 @@ class RoomAssemblyTest {
     private fun plan(registry: RoomComponentRegistry, vararg ids: RoomComponentId) =
         RoomAssemblyPlanner(registry).plan(StandardRoomTypes.ROOM, ids.toSet())
 
+    @Test fun `admission remains closed until activation and after close`() {
+        val room = ComposedRoom(ref, plan(RoomComponentRegistry()))
+        assertEquals(AdmissionDecision.CLOSED, room.admissionDecision())
+        assertEquals(OperationResult.Accepted, room.open())
+        assertEquals(AdmissionDecision.CLOSED, room.admissionDecision())
+        assertEquals(OperationResult.Accepted, room.activateAdmission())
+        assertEquals(AdmissionDecision.OPEN, room.admissionDecision())
+        assertEquals(OperationResult.Accepted, room.close())
+        assertEquals(AdmissionDecision.CLOSED, room.admissionDecision())
+    }
+
     @Test fun `empty room has no implicit components or capabilities`() {
         val plan = plan(RoomComponentRegistry())
         assertTrue(plan.components.isEmpty()); assertTrue(plan.capabilities.isEmpty())

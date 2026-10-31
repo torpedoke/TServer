@@ -29,12 +29,13 @@ def waiting(client):
     assert kind == 117, f"expected waiting question, got {kind}"
     version, question, length = struct.unpack(">biH", body[:7])
     text = body[7:7 + length].decode("utf-8")
-    assert version == 1 and question == 2
+    assert version == 1 and question > 0
     assert "等待" in text and "cancel" in text
+    return question
 
 
-def answer(client, text):
-    client.sendall(d.frame(118, struct.pack(">bi", 1, 2) + d.utf(text)))
+def answer(client, question, text):
+    client.sendall(d.frame(118, struct.pack(">bi", 1, question) + d.utf(text)))
 
 
 def redirected(client, game):
@@ -62,13 +63,15 @@ def main():
                                                        content="base", routePool="default")], [peer])))
         d.wait(lambda: d.rpc(a, "directory")["value"])
         with connect(entry) as cancelled:
-            waiting(cancelled)
-            answer(cancelled, "cancel")
+            question = waiting(cancelled)
+            answer(cancelled, question, "cancel")
             assert cancelled.recv(1) == b"", "cancel did not close the entry connection"
         with connect(entry) as unanswered, connect(entry) as client:
             waiting(unanswered)
-            waiting(client)
-            answer(client, "continue")
+            first = waiting(client)
+            answer(client, first, "hi")
+            next_question = waiting(client)
+            assert next_question > first
             client.settimeout(4.5)
             try:
                 kind, _ = d.receive(client)
@@ -78,7 +81,7 @@ def main():
             processes.append((b, *d.launch("b", b, [dict(id="game", port=game, content="base", pools=["default"])], [])))
             redirected(client, game)
             redirected(unanswered, game)
-        print("PASS: waiting notice is not repeated; cancel disconnects; acknowledged and unanswered notices both redirect")
+        print("PASS: answers produce a new question; unanswered questions stay stable; cancel disconnects; both clients redirect")
         print("Artifacts:", d.RUN)
     finally:
         for control, process, log in reversed(processes):

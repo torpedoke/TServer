@@ -55,6 +55,9 @@ class RoomCompositionPluginHost(
     private val contextFactory: ComposedPluginContextFactory? = null,
     private val includeDefaults: Boolean = true,
     excludedDefaults: Set<RoomComponentId> = emptySet(),
+    /** 外层已分配的实例身份；本宿主只开一次房，因此最多使用一次。 */
+    private val roomRef: RoomRef? = null,
+    private val pluginFilter: (PluginDescriptor) -> Boolean = { true },
 ) : AutoCloseable {
     private enum class State { NEW, ASSEMBLING, RUNNING, FAILED, CLOSING, CLOSED }
     private val ownerThread = Thread.currentThread()
@@ -72,6 +75,8 @@ class RoomCompositionPluginHost(
 
     val room: ComposedRoom? get() { checkThread(); return roomHost?.room }
     val isCloseConfirmed: Boolean get() { checkThread(); return state == State.CLOSED }
+    /** 组件清理已提交仍在推进（如引擎异步销毁）：close 会抛错，调用方应在后续循环再次 close。 */
+    val isClosePending: Boolean get() { checkThread(); return roomHost?.state == tserver.runtime.application.HostState.CLOSING }
 
     fun enabledPluginIds(): Set<String> {
         checkThread()
@@ -98,7 +103,10 @@ class RoomCompositionPluginHost(
                     }
                 }
             }
-            val host = ComposedRoomHost(server, plan)
+            val host = roomRef?.let { fixed ->
+                var issued = false
+                ComposedRoomHost(server, plan) { check(!issued) { "Room instance identity was already used" }; issued = true; fixed }
+            } ?: ComposedRoomHost(server, plan)
             roomHost = host
             val result = host.open()
             if (result !is RoomResult.Value) {
@@ -148,7 +156,7 @@ class RoomCompositionPluginHost(
     }
 
     private fun preparePlugins() {
-        val descriptors = catalog.forLifecycle(PluginLifecycle.ROOM)
+        val descriptors = catalog.forLifecycle(PluginLifecycle.ROOM).filter(pluginFilter)
         require(descriptors.size <= 256) { "Room plugin limit exceeded" }
         for (descriptor in descriptors) {
             var loader: URLClassLoader? = null
