@@ -123,5 +123,11 @@ interface PluginRoomCapabilities {
     }
 }
 
+/**
+ * close 时抛出：清理已经提交、仍在推进且无需重发（例如引擎异步销毁）。宿主保留组件，
+ * 在清理期限内再次调用 close 轮询；超过期限按清理失败处理。不能用来掩盖普通失败。
+ */
+class RoomComponentClosePendingException : IllegalStateException("Room component cleanup is still in progress")
+
 /** capability 代理在房间或其提供者租约撤销后明确失效。 */
 class RoomCapabilityRevokedException : IllegalStateException("Room capability lease has been revoked")

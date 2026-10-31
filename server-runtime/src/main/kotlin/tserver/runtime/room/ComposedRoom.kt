@@ -215,6 +215,10 @@ class ComposedRoom(val ref: RoomRef, val plan: RoomAssemblyPlan) : HostedRoom {
                 val item = owned.last()
                 try {
                     item.component.close(CleanupContext(item.provider))
+                } catch (_: RoomComponentClosePendingException) {
+                    // 清理已提交仍在推进：保留组件和它的依赖，由 RoomHost 按期限轮询。
+                    current = ComposedRoomState.CLOSING
+                    return OperationResult.Rejected(RejectReason.RELEASE_FAILED)
                 } catch (error: Throwable) {
                     current = ComposedRoomState.CLEANUP_FAILED
                     failure = "COMPONENT_CLEANUP_${error.javaClass.simpleName}"
@@ -237,6 +241,8 @@ class ComposedRoom(val ref: RoomRef, val plan: RoomAssemblyPlan) : HostedRoom {
     }
 
     override fun isCloseConfirmed(): Boolean { thread.check(); return current == ComposedRoomState.CLOSED && owned.isEmpty() }
+
+    override fun isClosePending(): Boolean { thread.check(); return current == ComposedRoomState.CLOSING }
 
     /** 宿主构造插件作用域视图；来源、声明和授权不能由插件自行选择。 */
     internal fun pluginAccess(expected: RoomRef, declared: Set<RoomCapabilityId>, granted: Set<RoomCapabilityId>, leaseActive: () -> Boolean): PluginRoomCapabilities {

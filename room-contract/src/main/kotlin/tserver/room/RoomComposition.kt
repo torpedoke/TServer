@@ -18,7 +18,8 @@ data class RoomCapabilityId(val value: String, val version: Int = 1) {
 
 /** 不同质量不应被解释为同一布尔值；未知不能被发布为已就绪。 */
 enum class RoomCapabilityState { ABSENT, STARTING, READY, DEGRADED, FAILED, STOPPED, CLOSED }
-enum class ComposedRoomState { NEW, STARTING, READY, DEGRADED, FAILED, CLEANUP_FAILED, CLOSED }
+/** CLOSING：组件报告清理仍在推进（例如官方引擎异步销毁），宿主按期限轮询，不是已释放。 */
+enum class ComposedRoomState { NEW, STARTING, READY, DEGRADED, FAILED, CLOSING, CLEANUP_FAILED, CLOSED }
 
 /**
  * 可接纳用途与生命周期、能力健康分别表达：
@@ -55,6 +56,10 @@ object StandardRoomCapabilities {
 object StandardRoomComponents {
     val ENTRY_PROTOCOL = RoomComponentId("core.entry.protocol")
     val OFFICIAL_GAME = RoomComponentId("core.game.official")
+    /** 官方引擎 + 战役室，但不提供开局与权威对局能力；用于“带 UI 的入口房”。 */
+    val OFFICIAL_LOBBY = RoomComponentId("core.game.official-lobby")
+    /** 入口等待/选房流程；只消费连接、问答能力，可被插件流程替换。 */
+    val ENTRY_FLOW = RoomComponentId("core.entry.flow")
 }
 
 private val ID_PATTERN = Regex("[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*")

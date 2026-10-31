@@ -7,9 +7,18 @@ import tserver.runtime.application.RoomHost
 import java.util.UUID
 
 /** 统一实例身份和清理确认；具体组件工厂只能来自已验证的装配计划。 */
-class ComposedRoomHost(private val server: ServerRef, private val plan: RoomAssemblyPlan) {
+class ComposedRoomHost(
+    private val server: ServerRef,
+    private val plan: RoomAssemblyPlan,
+    /** 外层托管（worker、ServerRooms）已分配实例身份时传入；每次调用必须返回新的实例。 */
+    private val newRef: () -> RoomRef = { RoomRef(server, RoomInstanceId(UUID.randomUUID().toString())) },
+) {
     private val thread = RoomThread()
-    private val host = RoomHost { ComposedRoom(RoomRef(server, RoomInstanceId(UUID.randomUUID().toString())), plan) }
+    private val host = RoomHost {
+        val ref = newRef()
+        require(ref.server == server) { "Room instance belongs to another server" }
+        ComposedRoom(ref, plan)
+    }
     // RoomHost 串行使用；阻止组件回调重入其尚未完成的状态迁移。
     private var busy = false
 
@@ -49,6 +58,19 @@ class ComposedRoomHost(private val server: ServerRef, private val plan: RoomAsse
         busy = true
         try {
             return when (host.close()) {
+                OperationResult.Accepted -> RoomResult.Value(Unit)
+                is OperationResult.Rejected -> RoomResult.Rejected(RoomFailure.NOT_READY)
+            }
+        } finally { busy = false }
+    }
+
+    /** 推进组件报告为 CLOSING 的清理；无在途清理时返回 null。 */
+    fun pollClose(): RoomResult<Unit>? {
+        thread.check()
+        if (busy || host.room?.isBusy == true) return RoomResult.Rejected(RoomFailure.INVALID_STATE)
+        busy = true
+        try {
+            return when (host.pollClose() ?: return null) {
                 OperationResult.Accepted -> RoomResult.Value(Unit)
                 is OperationResult.Rejected -> RoomResult.Rejected(RoomFailure.NOT_READY)
             }
