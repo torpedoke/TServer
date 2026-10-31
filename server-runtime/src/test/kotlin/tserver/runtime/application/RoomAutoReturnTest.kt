@@ -7,7 +7,7 @@ import tserver.runtime.*
 import java.time.Duration
 
 class RoomAutoReturnTest {
-    private class Fixture(policy: RoomAutoReturnPolicy = RoomAutoReturnPolicy()) {
+    private class Fixture(policy: RoomAutoReturnPolicy = RoomAutoReturnPolicy(emptyGrace = Duration.ofSeconds(30))) {
         val game = FakeGame().apply { phase = EnginePhase.IN_MATCH; deferReturn = true }
         val session = GameSession(game.ports(), outcomePolicy = MatchOutcomePolicy.STANDARD_ELIMINATION)
         var now = 0L
@@ -133,6 +133,26 @@ class RoomAutoReturnTest {
     }
 
     @Test
+    fun `default empty grace lasts two minutes and reconnect resets it`() {
+        val f = Fixture(RoomAutoReturnPolicy())
+        f.observe()
+        f.now = Duration.ofSeconds(119).toNanos()
+        f.observe()
+        assertEquals(0, f.game.returnCalls)
+        f.game.players = listOf(f.player())
+        f.observe()
+        f.game.players = emptyList()
+        f.observe()
+        f.now = Duration.ofSeconds(238).toNanos()
+        f.observe()
+        assertEquals(0, f.game.returnCalls)
+        f.now = Duration.ofSeconds(239).toNanos()
+        f.observe()
+        assertEquals(1, f.game.returnCalls)
+        assertEquals(SessionEndReason.EMPTY_ROOM, f.session.lifecycleStatus()?.request?.reason)
+    }
+
+    @Test
     fun `empty room tolerates reconnect and counts spectators but not AI or disconnected humans`() {
         val f = Fixture()
         f.game.players = listOf(f.player(human = false), f.player(1, connected = false))
@@ -158,7 +178,7 @@ class RoomAutoReturnTest {
 
     @Test
     fun `all humans leaving after a surrender returns as empty room without a winner`() {
-        val f = Fixture(RoomAutoReturnPolicy(ResultReturnPolicy.STANDARD_ELIMINATION))
+        val f = Fixture(RoomAutoReturnPolicy(ResultReturnPolicy.STANDARD_ELIMINATION, emptyGrace = Duration.ofSeconds(30)))
         f.game.players = listOf(f.player(0), f.player(1))
         f.observe()
         f.game.players = listOf(

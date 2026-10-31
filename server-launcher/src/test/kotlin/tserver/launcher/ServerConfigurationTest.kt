@@ -17,7 +17,12 @@ class ServerConfigurationTest {
         assertEquals(tserver.runtime.application.ResultReturnPolicy.STANDARD_ELIMINATION, vanilla.resultPolicy)
         assertEquals("return_to_lobby", vanilla.endMode)
         assertEquals(10, vanilla.delaySeconds)
-        assertEquals(java.time.Duration.ofSeconds(30), vanilla.emptyGrace)
+        assertEquals(java.time.Duration.ofSeconds(120), vanilla.emptyGrace)
+        assertTrue(Files.readString(root.resolve("config/server.properties")).contains("room.return.empty_grace_seconds=120"))
+        write(root, "server.port=5123\n")
+        assertEquals(java.time.Duration.ofSeconds(120), ServerConfiguration.load(root).autoReturnPolicy.emptyGrace)
+        write(root, "room.return.empty_grace_seconds=30\n")
+        assertEquals(java.time.Duration.ofSeconds(30), ServerConfiguration.load(root).autoReturnPolicy.emptyGrace)
         write(root, "mods.enabled=demo\n")
         assertEquals(tserver.runtime.application.ResultReturnPolicy.OFFICIAL_ONLY,
             ServerConfiguration.load(root).autoReturnPolicy.resultPolicy)

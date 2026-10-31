@@ -420,6 +420,7 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
             val transport = w.transport()
             transport.snapshot().orEmpty().forEach { state ->
                 val previous = entries[state.ref]?.let(transfers::find)
+                if (previous?.state == TransferState.REJECTED) w.protocol?.notifyWaiting(state.ref, previous.failure)
                 if (previous == null || previous.state == TransferState.REJECTED) {
                     if (now < (retryAt[state.ref] ?: 0)) return@forEach
                     previous?.let { transfers.forget(it.id) }

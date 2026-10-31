@@ -40,6 +40,76 @@ class RoomDeploymentTest {
             assertEquals(d.ref, restored.ref); assertEquals(d.spec, restored.spec); assertEquals(d.capacity, restored.capacity)
         }
     }
+    @Test fun `waiting notice preserves selected pool and heartbeat keeps idle connection alive`() {
+        val port = ServerSocket(0).use { it.localPort }
+        ProtocolEntryBackend(room, port, 2, defaultPool = "default",
+            heartbeatNanos = TimeUnit.MILLISECONDS.toNanos(150), idleNanos = TimeUnit.MILLISECONDS.toNanos(900)).use { entry ->
+            entry.start()
+            Socket("127.0.0.1", port).use { socket ->
+                socket.soTimeout = 3000
+                val output = socket.getOutputStream()
+                val input = DataInputStream(socket.getInputStream())
+                output.write(ProtocolEntryBackend.packet(160) { writeUTF("com.corrodinggames.rts"); writeInt(4) }); output.flush()
+                input.readNBytes(input.readInt().also { assertEquals(161, input.readInt()) })
+                output.write(ProtocolEntryBackend.packet(110) {}); output.flush()
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+                while (entry.snapshot().isEmpty() && System.nanoTime() < deadline) Thread.sleep(10)
+                val connection = entry.snapshot().single().ref
+                assertEquals(RoomResult.Rejected(RoomFailure.INVALID_STATE), entry.notifyWaiting(connection, RoomFailure.NOT_AUTHORIZED))
+                assertEquals(RoomResult.Value(Unit), entry.notifyWaiting(connection, RoomFailure.NOT_READY))
+                assertEquals(RoomResult.Value(Unit), entry.notifyWaiting(connection, RoomFailure.NOT_READY))
+                val firstSize = input.readInt(); assertEquals(117, input.readInt())
+                DataInputStream(ByteArrayInputStream(input.readNBytes(firstSize))).use { payload ->
+                    assertEquals(1, payload.readByte().toInt())
+                    assertEquals(ProtocolEntryBackend.WAITING_QUESTION_ID, payload.readInt())
+                    assertEquals(ProtocolEntryBackend.WAITING_TEXT, payload.readUTF())
+                }
+                output.write(ProtocolEntryBackend.packet(118) { writeByte(1); writeInt(2); writeUTF("continue") }); output.flush()
+                repeat(6) {
+                    val size = input.readInt(); assertEquals(108, input.readInt())
+                    DataInputStream(ByteArrayInputStream(input.readNBytes(size))).use { ping ->
+                        val timestamp = ping.readLong(); ping.readByte()
+                        output.write(ProtocolEntryBackend.packet(109) { writeLong(timestamp); writeByte(1); writeByte(60) }); output.flush()
+                    }
+                }
+                assertEquals("default", entry.selection(connection))
+                assertNotNull(entry.connection(connection))
+                assertEquals(RedirectSubmission.Submitted, entry.redirect(connection, RedirectEndpoint("localhost", 5123)))
+                while (true) {
+                    val size = input.readInt(); val type = input.readInt(); val body = input.readNBytes(size)
+                    if (type == 178) break
+                    assertEquals(108, type)
+                    DataInputStream(ByteArrayInputStream(body)).use { ping ->
+                        val timestamp = ping.readLong()
+                        output.write(ProtocolEntryBackend.packet(109) { writeLong(timestamp); writeByte(1); writeByte(60) }); output.flush()
+                    }
+                }
+            }
+        }
+    }
+
+    @Test fun `waiting question can cancel without being treated as a pool name`() {
+        val port = ServerSocket(0).use { it.localPort }
+        ProtocolEntryBackend(room, port, 2, defaultPool = "default").use { entry ->
+            entry.start()
+            Socket("127.0.0.1", port).use { socket ->
+                socket.soTimeout = 3000
+                val output = socket.getOutputStream()
+                val input = DataInputStream(socket.getInputStream())
+                output.write(ProtocolEntryBackend.packet(160) { writeUTF("com.corrodinggames.rts"); writeInt(4) }); output.flush()
+                val helloSize = input.readInt(); assertEquals(161, input.readInt()); input.readNBytes(helloSize)
+                output.write(ProtocolEntryBackend.packet(110) {}); output.flush()
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+                while (entry.snapshot().isEmpty() && System.nanoTime() < deadline) Thread.sleep(10)
+                val connection = entry.snapshot().single().ref
+                assertEquals(RoomResult.Value(Unit), entry.notifyWaiting(connection, RoomFailure.FULL))
+                val size = input.readInt(); assertEquals(117, input.readInt()); input.readNBytes(size)
+                output.write(ProtocolEntryBackend.packet(118) { writeByte(1); writeInt(2); writeUTF("cancel") }); output.flush()
+                assertEquals(-1, input.read())
+            }
+        }
+    }
+
     @Test fun `protocol entry handles fragmented handshake answer redirect and releases listener`() {
         val port = ServerSocket(0).use { it.localPort }
         ProtocolEntryBackend(room, port, 2).use { entry ->
@@ -57,6 +127,10 @@ class RoomDeploymentTest {
                 val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
                 while (entry.snapshot().firstOrNull()?.let { entry.selection(it.ref) } == null && System.nanoTime() < deadline) Thread.sleep(10)
                 val connection = entry.snapshot().single().ref
+                assertEquals("default", entry.selection(connection))
+                assertEquals(RoomResult.Value(Unit), entry.notifyWaiting(connection, RoomFailure.NOT_FOUND))
+                val noticeSize = input.readInt(); assertEquals(117, input.readInt()); input.readNBytes(noticeSize)
+                output.write(ProtocolEntryBackend.packet(118) { writeByte(1); writeInt(2); writeUTF("continue") }); output.flush()
                 assertEquals("default", entry.selection(connection))
                 assertEquals(RedirectSubmission.Submitted, entry.redirect(connection, RedirectEndpoint("localhost", 5123, "handoff")))
                 val size = input.readInt(); assertEquals(178, input.readInt())

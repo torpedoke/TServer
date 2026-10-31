@@ -27,6 +27,13 @@ fun main() {
     installLogMirror()
     configureNativeTemp()
     System.getenv("TSERVER_COORDINATOR")?.let { exitProcess(ClusterCoordinator.run(java.nio.file.Path.of(it))) }
+    if (System.getenv("TSERVER_ROOM_WORKER") == null) {
+        try { ServerDirectory.resolve()?.let { BundledPlugins.provision(it, BundledPlugins.distributionDirectory()) } }
+        catch (error: Exception) {
+            System.err.println("[ERROR] 默认插件安装失败：${error.javaClass.simpleName}：${error.message}")
+            exitProcess(1)
+        }
+    }
     System.getenv("TSERVER_DEPLOYMENT")?.takeIf { System.getenv("TSERVER_ROOM_WORKER") == null }?.let {
         exitProcess(DeploymentRuntime.run(java.nio.file.Path.of(it)))
     }
