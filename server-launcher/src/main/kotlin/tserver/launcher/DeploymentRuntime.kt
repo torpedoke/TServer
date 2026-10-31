@@ -55,11 +55,27 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
                 builder.registerHostComponent(ProtocolEntryBackend.DEFINITION) {
                     ProtocolEntryBackend(port, template.capacity).also { protocol = it }
                 }
-                val routing = DeploymentEntryRouting(transfers, ref, template.routeCluster ?: config.server.cluster,
-                    template.compatibility) { pool ->
-                    val targetCluster = template.routeCluster ?: config.server.cluster
-                    (clusterAgent?.rooms ?: directory.rooms()).any { it.ref.server.cluster == targetCluster && it.acceptsNewPlayers && pool in it.pools && it.spec.compatibility == template.compatibility }
-                }
+                val targetCluster = template.routeCluster ?: config.server.cluster
+                fun rooms() = clusterAgent?.rooms ?: directory.rooms()
+                val routing = DeploymentEntryRouting(transfers, ref, targetCluster, template.compatibility, availability = { pool ->
+                    val candidates = rooms().filter {
+                        it.ref.server.cluster == targetCluster && pool in it.pools && it.spec.compatibility == template.compatibility
+                    }
+                    val joinableInMatch = candidates.firstNotNullOfOrNull { room ->
+                        room.endpoint?.takeIf {
+                            room.gamePhase == GamePhase.IN_MATCH && room.admission == AdmissionMode.OPEN && room.capacity.available > 0
+                        }
+                    }
+                    when {
+                        candidates.isEmpty() -> PoolAvailability.Missing
+                        candidates.any { it.acceptsNewPlayers } -> PoolAvailability.Ready
+                        // 房间显式开启 joinInMatch 时对局中仍可直接进入，是否接纳由目标与引擎裁决。
+                        joinableInMatch != null -> PoolAvailability.Direct(joinableInMatch)
+                        candidates.all { it.gamePhase == GamePhase.IN_MATCH } -> PoolAvailability.InMatch
+                        candidates.none { it.capacity.available > 0 } -> PoolAvailability.Full
+                        else -> PoolAvailability.Busy
+                    }
+                }, transport = { protocol?.transport })
                 builder.registerHostComponent(EntryFlowComponent.DEFINITION) {
                     EntryFlowComponent(EntryFlowConfig(template.routePool?.let(::PoolId), template.entryStrategy), routing)
                 }
@@ -85,6 +101,7 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
                 addProperty("spec", specId); addProperty("role", template.role.name); addProperty("mode", template.mode.name)
                 addProperty("protocol", template.compatibility.protocol); addProperty("content", template.compatibility.content)
                 addProperty("capacity", template.capacity); addProperty("controlPort", controlPort)
+                if (template.joinInMatch) addProperty("joinInMatch", true)
                 add("pools", RoomWire.gson.toJsonTree(template.pools.map { it.value }))
                 add("endpoint", RoomWire.endpoint(RedirectEndpoint(config.publicHost, port)))
             }

@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicReference
 /** Worker HTTP only accesses atomic admission metadata or posts bounded work to the room loop. */
 internal class WorkerControl private constructor(val ref: RoomRef, private val spec: RoomSpec,
     private val endpoint: RedirectEndpoint, private val pools: Set<PoolId>, capacity: Int,
-    private val token: String, port: Int,
+    private val token: String, port: Int, private val joinInMatch: Boolean = false,
 ) : AutoCloseable {
     val ledger = RoomAdmissionLedger(ref, spec.compatibility, endpoint, capacity, mode = AdmissionMode.OPEN)
     private val archiveStore = DurableControlStore(requireNotNull(ServerDirectory.resolve()).resolve("data/admission.sqlite"))
@@ -118,6 +118,8 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
         val report = session.report()
         val lobby = report.phase == EnginePhase.LOBBY
         if (wasMatch && lobby) ledger.endStart()
+        // joinInMatch：开局门控只保护开局过渡本身；对局中要解除，否则原玩家重连会被 NOT_READY 拒绝。
+        if (report.phase == EnginePhase.IN_MATCH && joinInMatch) ledger.endStart()
         wasMatch = report.phase == EnginePhase.IN_MATCH
         val transport = SessionConnectionTransport(ref, session)
         // Stable transport identity is retained separately below.
@@ -141,7 +143,9 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
         val connections = requireNotNull(current.snapshot()) { "Connection snapshot unavailable" }
         require(gameSnapshot.sessionId == report.sessionId && gameSnapshot.generation == report.generation) { "Stale game snapshot" }
         val remaining = freshness.toNanos() - (System.nanoTime() - sampleStarted)
-        if (remaining > 0) ledger.publish(lobby && !draining && admissionOpen, gameSnapshot.players.count { it.ai == true }, Duration.ofNanos(remaining))
+        // joinInMatch：对局中也开放准入，由引擎决定是否为原玩家重连；默认仍只在大厅接纳。
+        val admitting = (lobby || joinInMatch && !entry) && !draining && admissionOpen
+        if (remaining > 0) ledger.publish(admitting, gameSnapshot.players.count { it.ai == true }, Duration.ofNanos(remaining))
         else ledger.publish(false, gameSnapshot.players.count { it.ai == true })
         repeat(8) {
             val request = queue.poll() ?: return@repeat
@@ -167,7 +171,7 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
         }
         val phase = if (entry) null else if (lobby) GamePhase.LOBBY else if (wasMatch) GamePhase.IN_MATCH else null
         val descriptor = RoomDescriptor(ref, spec, if (draining) RoomLifecycle.DRAINING else RoomLifecycle.READY, phase,
-            if (lobby && !draining && admissionOpen) AdmissionMode.OPEN else AdmissionMode.CLOSED, ledger.capacitySnapshot(), endpoint,
+            if (admitting) AdmissionMode.OPEN else AdmissionMode.CLOSED, ledger.capacitySnapshot(), endpoint,
             current.capabilities + RoomCapability.BATTLEROOM + if (entry) emptySet() else setOf(RoomCapability.AUTHORITATIVE_GAME), pools)
         val value = RoomWire.descriptor(descriptor).apply {
             addProperty("ready", lobby || wasMatch)
@@ -192,7 +196,8 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
                 else EntryRoomSpec(RoomSpecId(o.str("spec")), key, EntryMode.valueOf(o.str("mode")))
             return WorkerControl(ref, spec, RoomWire.endpoint(o.getAsJsonObject("endpoint")),
                 o.getAsJsonArray("pools").map { PoolId(it.asString) }.toSet(), o.get("capacity").asInt,
-                System.getenv("TSERVER_WORKER_TOKEN"), o.get("controlPort").asInt)
+                System.getenv("TSERVER_WORKER_TOKEN"), o.get("controlPort").asInt,
+                o.get("joinInMatch")?.asBoolean ?: false)
         }
     }
 }
