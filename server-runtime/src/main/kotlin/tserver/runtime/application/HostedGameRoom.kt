@@ -48,6 +48,7 @@ class HostedGameRoom(
     unitSampleNanoTime: () -> Long = System::nanoTime,
     autoReturnPolicy: RoomAutoReturnPolicy = RoomAutoReturnPolicy(),
     autoReturnNanoTime: () -> Long = System::nanoTime,
+    private val compositionManagedPlugins: Boolean = false,
 ) : ApplicationHostedRoom {
     private val cleanup = mutableListOf<AutoCloseable>()
     private lateinit var messages: SessionMessages
@@ -134,7 +135,8 @@ class HostedGameRoom(
                 notifications = notifications, catalog = applicationCatalog,
                 requiredPlugins = requiredPlugins,
                 nativeServices = nativeServices,
-                returnAnnouncementsChanged = setReturnAnnouncementsManaged)
+                returnAnnouncementsChanged = setReturnAnnouncementsManaged,
+                compositionManaged = compositionManagedPlugins)
                 .also { cleanup += it }
         }
         plugins?.start()

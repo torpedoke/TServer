@@ -83,7 +83,8 @@ class ComposedRoomHost(
         if (busy || host.room?.isBusy == true) return RoomResult.Rejected(RoomFailure.INVALID_STATE)
         busy = true
         try {
-            return when (host.shutdown()) {
+            val result = if (host.state == HostState.CLOSING) requireNotNull(host.pollClose()) else host.shutdown()
+            return when (result) {
                 OperationResult.Accepted -> RoomResult.Value(Unit)
                 is OperationResult.Rejected -> RoomResult.Rejected(RoomFailure.NOT_READY)
             }

@@ -25,6 +25,7 @@ class PluginHost(
     private val requiredPlugins: Set<String> = emptySet(),
     private val nativeServices: tserver.runtime.io.PluginNativeServices? = null,
     private val returnAnnouncementsChanged: (Boolean) -> Unit = {},
+    private val compositionManaged: Boolean = false,
 ) : AutoCloseable {
     private val logger = Logger.getLogger(PluginHost::class.java.name)
     private val loaded = mutableListOf<Lease>()
@@ -46,7 +47,8 @@ class PluginHost(
         shared.forLifecycle(PluginLifecycle.ROOM).forEach { descriptor ->
             when {
                 descriptor.id in disabled -> logger.info("插件已禁用：${descriptor.id}")
-                descriptor.contributesRoomComponents || descriptor.requiredRoomCapabilities.isNotEmpty() -> {
+                compositionManaged && descriptor.requiresCompositionHost() -> Unit
+                descriptor.requiresCompositionHost() -> {
                     shared.diagnostics.record(descriptor, tserver.api.application.PluginState.FAILED,
                         "COMPOSITION_HOST_REQUIRED", "插件依赖组合式房间宿主；当前官方会话宿主尚未迁移")
                     logger.warning("插件需要组合式房间宿主，未在旧会话路径加载：${descriptor.id}")

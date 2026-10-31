@@ -57,6 +57,7 @@ class RoomCompositionPluginHost(
     excludedDefaults: Set<RoomComponentId> = emptySet(),
     /** 外层已分配的实例身份；本宿主只开一次房，因此最多使用一次。 */
     private val roomRef: RoomRef? = null,
+    private val pluginFilter: (PluginDescriptor) -> Boolean = { true },
 ) : AutoCloseable {
     private enum class State { NEW, ASSEMBLING, RUNNING, FAILED, CLOSING, CLOSED }
     private val ownerThread = Thread.currentThread()
@@ -155,7 +156,7 @@ class RoomCompositionPluginHost(
     }
 
     private fun preparePlugins() {
-        val descriptors = catalog.forLifecycle(PluginLifecycle.ROOM)
+        val descriptors = catalog.forLifecycle(PluginLifecycle.ROOM).filter(pluginFilter)
         require(descriptors.size <= 256) { "Room plugin limit exceeded" }
         for (descriptor in descriptors) {
             var loader: URLClassLoader? = null

@@ -1,5 +1,7 @@
 package tserver.launcher
 
+import tserver.runtime.plugin.requiresCompositionHost
+
 import tserver.runtime.application.ApplicationCycle
 import tserver.runtime.application.HostedGameRoom
 import tserver.runtime.application.HostState
@@ -105,7 +107,7 @@ private fun runServer(): Int {
     } else null
     var activeAdapter: Official115Adapter? = null
     val lock = Any()
-    lateinit var controls: HostConsoleCommands<HostedGameRoom>
+    lateinit var controls: HostConsoleCommands<tserver.runtime.room.ComposedGameRoom>
     // 插件目录只扫描一次：应用插件常驻，房间宿主只取 room 生命周期项，避免两套结论。
     val catalog = sharedDir?.let { root ->
         try {
@@ -131,51 +133,72 @@ private fun runServer(): Int {
         nativeServices.finishClose()
         System.err.println("存储启动准备未完成，未启用插件：${error.javaClass.simpleName}"); return 1
     }
+    val hostId = java.util.UUID.randomUUID().toString()
+    val localServer = workerControl?.ref?.server ?: tserver.room.ServerRef(tserver.room.ClusterId("local"), tserver.room.ServerId(hostId))
+    val compositionRequired = catalog?.forLifecycle(tserver.runtime.plugin.PluginLifecycle.ROOM).orEmpty()
+        .filter { it.requiresCompositionHost() && it.id in configuration.requiredPlugins }.mapTo(linkedSetOf()) { it.id }
     val host = RoomHost {
-        val adapter = Official115Adapter(EngineDirectory.resolve(), publicInfoQueryEnabled,
-            sharedDir?.resolve("maps"), configuration.officialMapsEnabled,
-            commandPrefixes, listenPort = configuration.listenPort,
-            modsDir = sharedDir?.resolve("mods"), enabledMods = configuration.enabledMods,
-            allowedUnitActions = configuration.allowedUnitActions, serverOnlyActions = configuration.serverOnlyUnitActions,
-            spawnUnitTypes = configuration.allowedSpawnTypes)
-        activeAdapter = adapter
-        if (workerControl?.entry == true) { adapter.disableMatchStart(); adapter.setEntryChat(workerControl::entryInput) }
-        workerControl?.let { adapter.setRegistrationAdmission(tserver.runtime.room.LedgerRegistrationAdmission(it.ledger)) }
-        adapter.setChecksumAdmission(object : tserver.headless.official115.Official115ChecksumAdmissionPolicy {
-            override fun allows(connection: Any, name: String?, ip: String?): Boolean =
-                modSync?.allowsChecksumMismatch(connection, name, ip) == true
+        lateinit var composed: tserver.runtime.room.ComposedGameRoom
+        composed = tserver.runtime.room.ComposedGameRoom(localServer,
+            { workerControl?.ref ?: tserver.room.RoomRef(localServer, tserver.room.RoomInstanceId(java.util.UUID.randomUUID().toString())) },
+            if (workerControl?.entry == true) tserver.runtime.room.OfficialRoomMode.LOBBY else tserver.runtime.room.OfficialRoomMode.GAME,
+            tserver.runtime.room.OfficialRoomFactory { _, _ ->
+                val adapter = Official115Adapter(EngineDirectory.resolve(), publicInfoQueryEnabled,
+                    sharedDir?.resolve("maps"), configuration.officialMapsEnabled,
+                    commandPrefixes, listenPort = configuration.listenPort,
+                    modsDir = sharedDir?.resolve("mods"), enabledMods = configuration.enabledMods,
+                    allowedUnitActions = configuration.allowedUnitActions, serverOnlyActions = configuration.serverOnlyUnitActions,
+                    spawnUnitTypes = configuration.allowedSpawnTypes)
+                activeAdapter = adapter
+                if (workerControl?.entry == true) { adapter.disableMatchStart(); adapter.setEntryChat(workerControl::entryInput) }
+                val registration = workerControl?.let { tserver.runtime.room.LedgerRegistrationAdmission(it.ledger) }
+                adapter.setRegistrationAdmission(object : tserver.game.RegistrationAdmission {
+                    override fun beforeRegister(connection: tserver.room.ConnectionId, query: String?): String? =
+                        if (!composed.acceptsRegistration) "Room is not ready" else registration?.beforeRegister(connection, query)
+                    override fun registered(connection: tserver.room.ConnectionId): Boolean =
+                        composed.acceptsRegistration && (registration?.registered(connection) ?: true)
+                    override fun closed(connection: tserver.room.ConnectionId) { registration?.closed(connection) }
+                })
+                adapter.setChecksumAdmission(object : tserver.headless.official115.Official115ChecksumAdmissionPolicy {
+                    override fun allows(connection: Any, name: String?, ip: String?): Boolean =
+                        modSync?.allowsChecksumMismatch(connection, name, ip) == true
 
-            override fun connectionClosed(connection: Any) {
-                modSync?.connectionClosed(connection)
-            }
-        })
-        HostedGameRoom(
-            session = GameSession(adapter.ports(), hostPolicy = configuration.hostPolicy.createPolicy(),
-                outcomePolicy = tserver.runtime.MatchOutcomePolicy.STANDARD_ELIMINATION,
-                allowControllerReturn = configuration.allowControllerReturn,
-                startGuard = { start ->
-                    val guarded = { modSync?.guardStart(start) ?: start() }
-                    workerControl?.guardStart(guarded) ?: guarded()
-                }),
-            serverDir = serverDir,
-            applicationCatalog = catalog,
-            debugPolicy = tserver.runtime.command.DebugCommandPolicy(configuration.debugAllowRoomController),
-            disabledPlugins = configuration.disabledPlugins,
-            setReturnAnnouncementsManaged = adapter::setReturnAnnouncementsManaged,
-            onOpened = { printConnectionMethods(configuration.listenPort) },
-            configureCommands = { controls.install(it.registry) },
-            requiredPlugins = configuration.requiredPlugins.filter { id ->
-                catalog?.forLifecycle(tserver.runtime.plugin.PluginLifecycle.ROOM)?.any { it.id == id } == true
-            }.toSet(),
-            nativeServices = nativeServices,
-            autoReturnPolicy = configuration.autoReturnPolicy,
+                    override fun connectionClosed(connection: Any) {
+                        modSync?.connectionClosed(connection)
+                    }
+                })
+                HostedGameRoom(
+                    session = GameSession(adapter.ports(), hostPolicy = configuration.hostPolicy.createPolicy(),
+                        outcomePolicy = tserver.runtime.MatchOutcomePolicy.STANDARD_ELIMINATION,
+                        allowControllerReturn = configuration.allowControllerReturn,
+                        startGuard = { start ->
+                            val guarded = { modSync?.guardStart(start) ?: start() }
+                            workerControl?.guardStart(guarded) ?: guarded()
+                        }),
+                    serverDir = serverDir,
+                    applicationCatalog = catalog,
+                    debugPolicy = tserver.runtime.command.DebugCommandPolicy(configuration.debugAllowRoomController),
+                    disabledPlugins = configuration.disabledPlugins,
+                    setReturnAnnouncementsManaged = adapter::setReturnAnnouncementsManaged,
+                    onOpened = { printConnectionMethods(configuration.listenPort) },
+                    configureCommands = { controls.install(it.registry) },
+                    requiredPlugins = configuration.requiredPlugins.filter { id ->
+                        catalog?.forLifecycle(tserver.runtime.plugin.PluginLifecycle.ROOM)?.any { it.id == id && !it.requiresCompositionHost() } == true
+                    }.toSet(),
+                    nativeServices = nativeServices,
+                    autoReturnPolicy = configuration.autoReturnPolicy,
+                    compositionManagedPlugins = true,
+                )
+            },
+            if (catalog != null) tserver.runtime.room.ComposedRoomPlugins(sharedDir.resolve("plugins"), catalog, compositionRequired) else null,
         )
+        composed
     }
     var publishedSyncScope: String? = null
     var publishedUnitsChecksum: Long? = null
     fun publishModSync() {
         val adapter = activeAdapter
-        val report = host.room?.session?.report()
+        val report = host.room?.hosted?.session?.report()
         val exports = adapter?.modExports()
         val active = host.state == HostState.OPEN && report != null && exports != null
         val scope = if (active) "${report.sessionId.value}:${report.generation.value}" else null
@@ -193,14 +216,13 @@ private fun runServer(): Int {
             hostUnitsChecksum = publishedUnitsChecksum,
         )
     }
-    val hostId = java.util.UUID.randomUUID().toString()
     // 应用后端与操作队列都只在当前编排线程使用；HTTP 只投递，不等待房间锁。
     val backend = RoomHostApplicationBackend(hostId, host)
     val web = WebApplicationRuntime(webConfiguration, backend,
         sharedDir?.resolve("plugins")?.takeIf { workerControl == null }, catalog?.takeIf { workerControl == null }, nativeServices = nativeServices)
     val currentScope = java.util.concurrent.atomic.AtomicReference<tserver.runtime.command.CommandScope?>()
     fun updateScope() {
-        val report = host.room?.session?.report()
+        val report = host.room?.hosted?.session?.report()
         // 控制台使用宿主作用域；即便关房后暂时没有会话，也能淘汰旧输入。
         currentScope.set(tserver.runtime.command.CommandScope(
             tserver.game.SessionId("$hostId:${host.revision}:${report?.sessionId?.value.orEmpty()}"),
@@ -299,7 +321,7 @@ private fun runServer(): Int {
                             controls.dispatcher.submit(normalized, tserver.runtime.command.CommandInvocation(
                                 tserver.runtime.command.CommandSource.Console, line.scope, reply))
                         } else {
-                            val room = requireNotNull(host.room)
+                            val room = requireNotNull(host.room?.hosted)
                             val report = room.session.report()
                             room.commands.dispatcher.submit(text, tserver.runtime.command.CommandInvocation(
                                 tserver.runtime.command.CommandSource.Console,
@@ -366,7 +388,7 @@ private fun runServer(): Int {
             while (host.state != HostState.STOPPED) {
                 if (stopRequested.get()) break
                 synchronized(lock) { cycle.step() }
-                try { workerControl?.step(host.room?.session) { stopRequested.set(true) } }
+                try { workerControl?.step(host.room?.hosted?.session, host.room?.admissionOpen() == true) { stopRequested.set(true) } }
                 catch (error: Exception) { workerControl?.sampleFailure(error) }
                 idle.await(100, TimeUnit.MILLISECONDS)
             }

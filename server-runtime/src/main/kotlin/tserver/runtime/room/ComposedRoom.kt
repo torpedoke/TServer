@@ -39,8 +39,7 @@ class ComposedRoom(val ref: RoomRef, val plan: RoomAssemblyPlan) : HostedRoom {
     /** 可接纳用途与生命周期、能力健康分别表达；RESTRICTED = 停止新接纳、保留存量。 */
     fun admissionDecision(): AdmissionDecision {
         thread.check()
-        if (gate == Gate.CLOSED || current != ComposedRoomState.READY && current != ComposedRoomState.DEGRADED) return AdmissionDecision.CLOSED
-        if (current == ComposedRoomState.READY) return AdmissionDecision.OPEN
+        if (gate != Gate.OPEN || current != ComposedRoomState.READY && current != ComposedRoomState.DEGRADED) return AdmissionDecision.CLOSED
         reconcile()
         return if (plan.ordered.any { it.definition.admissionCritical && it in invalid }) AdmissionDecision.RESTRICTED
         else AdmissionDecision.OPEN

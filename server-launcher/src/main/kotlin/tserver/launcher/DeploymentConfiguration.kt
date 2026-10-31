@@ -10,6 +10,7 @@ internal data class DeployedRoom(
     val pools: Set<PoolId>, val role: RoomRole, val mode: EntryMode, val backend: String,
     val routePool: String?, val min: Int, val max: Int,
     val routeCluster: ClusterId? = null,
+    val entryStrategy: tserver.runtime.room.entry.EntryWaitStrategy = tserver.runtime.room.entry.EntryWaitStrategy.AUTO_REDIRECT,
 )
 internal data class ControlPeer(val server: ServerRef, val uri: URI, val token: String)
 { override fun toString() = "ControlPeer(server=$server, uri=$uri, token=<redacted>)" }
@@ -35,7 +36,8 @@ internal data class DeploymentConfiguration(
                     r.getAsJsonArray("pools")?.map { PoolId(it.asString) }?.toSet().orEmpty(), role, mode, backend,
                     r.get("routePool")?.asString?.also { PoolId(it) },
                     r.get("min")?.asInt ?: 1, r.get("max")?.asInt ?: 1,
-                    r.get("routeCluster")?.asString?.let(::ClusterId))
+                    r.get("routeCluster")?.asString?.let(::ClusterId),
+                    tserver.runtime.room.entry.EntryWaitStrategy.valueOf(r.get("entryStrategy")?.asString ?: "AUTO_REDIRECT"))
             }
             require(rooms.isNotEmpty() && rooms.size <= 64 && rooms.map { it.id }.distinct().size == rooms.size)
             require(rooms.all { it.min in 0..it.max && it.max in 1..32 && it.port in 1..65535 && it.port + it.max - 1 <= 65535 })

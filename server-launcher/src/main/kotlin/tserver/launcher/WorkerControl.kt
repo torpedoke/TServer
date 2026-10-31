@@ -95,7 +95,7 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
         samplingFailed = true
     }
 
-    fun step(session: GameSession?, stop: () -> Unit) {
+    fun step(session: GameSession?, admissionOpen: Boolean = true, stop: () -> Unit) {
         val parentPid = System.getenv("TSERVER_PARENT_PID")?.toLongOrNull()
         if (parentPid != null) {
             val parent = ProcessHandle.of(parentPid).orElse(null)
@@ -141,7 +141,7 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
         val connections = requireNotNull(current.snapshot()) { "Connection snapshot unavailable" }
         require(gameSnapshot.sessionId == report.sessionId && gameSnapshot.generation == report.generation) { "Stale game snapshot" }
         val remaining = freshness.toNanos() - (System.nanoTime() - sampleStarted)
-        if (remaining > 0) ledger.publish(lobby && !draining, gameSnapshot.players.count { it.ai == true }, Duration.ofNanos(remaining))
+        if (remaining > 0) ledger.publish(lobby && !draining && admissionOpen, gameSnapshot.players.count { it.ai == true }, Duration.ofNanos(remaining))
         else ledger.publish(false, gameSnapshot.players.count { it.ai == true })
         repeat(8) {
             val request = queue.poll() ?: return@repeat
@@ -167,7 +167,7 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
         }
         val phase = if (entry) null else if (lobby) GamePhase.LOBBY else if (wasMatch) GamePhase.IN_MATCH else null
         val descriptor = RoomDescriptor(ref, spec, if (draining) RoomLifecycle.DRAINING else RoomLifecycle.READY, phase,
-            if (lobby && !draining) AdmissionMode.OPEN else AdmissionMode.CLOSED, ledger.capacitySnapshot(), endpoint,
+            if (lobby && !draining && admissionOpen) AdmissionMode.OPEN else AdmissionMode.CLOSED, ledger.capacitySnapshot(), endpoint,
             current.capabilities + RoomCapability.BATTLEROOM + if (entry) emptySet() else setOf(RoomCapability.AUTHORITATIVE_GAME), pools)
         val value = RoomWire.descriptor(descriptor).apply {
             addProperty("ready", lobby || wasMatch)
