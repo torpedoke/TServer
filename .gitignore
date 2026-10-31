@@ -29,5 +29,5 @@ __pycache__/
 # Mods taken out of the running server, kept aside rather than deleted.
 /mods-chest/
 
-# Local SSH credentials, deployment snapshots, and probe output.
-/ssh-local/
+# Local deploy and SSH material: holds live host credentials and web tokens.
+ssh-local/
