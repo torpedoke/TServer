@@ -172,7 +172,9 @@ export class PanelView {
         : snapshot.room.unitSampleFailure
           ? ` · 单位采样 ${snapshot.room.unitSampleFailure}`
           : "";
-      element("room-state").textContent = `房间状态 ${snapshot.room.state}${unitState}`;
+      const sampleState = snapshot.room.sampleQuality && snapshot.room.sampleQuality !== "FRESH"
+        ? ` · 采样 ${snapshot.room.sampleQuality}（玩家数据可能过期）` : "";
+      element("room-state").textContent = `房间状态 ${snapshot.room.state}${unitState}${sampleState}`;
     } else {
       element("room-state").textContent = "服务器已就绪，可以创建房间";
     }
@@ -222,9 +224,10 @@ export class PanelView {
 
   private availableSpecs(status: Snapshot | null): string[] {
     if (!status) return [];
-    const occupied = new Set((status.rooms ?? [])
-      .filter(room => this.isLocalRoom(room, status.localServer))
-      .map(room => room.specId));
+    const occupied = new Set([
+      ...(status.rooms ?? []).filter(room => this.isLocalRoom(room, status.localServer)).map(room => room.specId),
+      ...(status.roomStates ?? []).filter(room => this.isLocalRoom(room, status.localServer)).map(room => room.specId),
+    ]);
     return (status.roomSpecs ?? []).filter(spec => !occupied.has(spec));
   }
 
@@ -248,12 +251,24 @@ export class PanelView {
     this.deploymentCreate.hidden = specs.length === 0;
     this.deploymentOpen.hidden = specs.length === 0;
     this.deploymentOpen.disabled = specs.length === 0;
-    element("room-count").textContent = String(rooms.length);
-    this.deploymentEmpty.hidden = rooms.length > 0;
-    this.deploymentList.hidden = rooms.length === 0;
+    const missing = (snapshot.roomStates ?? []).filter(state => !rooms.some(room =>
+      room.cluster === state.cluster && room.server === state.server && room.instance === state.instance));
+    element("room-count").textContent = String(rooms.length + missing.length);
+    this.deploymentEmpty.hidden = rooms.length + missing.length > 0;
+    this.deploymentList.hidden = rooms.length + missing.length === 0;
     this.deploymentList.replaceChildren();
 
     for (const room of rooms) this.deploymentList.append(this.roomRow(room, snapshot.localServer));
+    for (const room of missing) {
+      const row = document.createElement("article");
+      row.className = "deployment-room";
+      const title = document.createElement("strong");
+      title.textContent = `${room.specId} · ${room.process} · ${room.quality}`;
+      const detail = document.createElement("p");
+      detail.textContent = `${room.cluster}/${room.server} · ${room.instance} · ${room.reason ?? "暂无有效快照"}`;
+      row.append(title, detail);
+      this.deploymentList.append(row);
+    }
     this.repaintIcons?.();
   }
 
@@ -416,7 +431,7 @@ export class PanelView {
     return "neutral";
   }
 
-  private isLocalRoom(room: DeploymentRoom, localServer: Snapshot["localServer"]): boolean {
+  private isLocalRoom(room: { cluster: string; server: string }, localServer: Snapshot["localServer"]): boolean {
     return localServer !== null && room.cluster === localServer.cluster && room.server === localServer.server;
   }
 

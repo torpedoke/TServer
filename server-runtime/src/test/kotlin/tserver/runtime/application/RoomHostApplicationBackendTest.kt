@@ -69,6 +69,18 @@ class RoomHostApplicationBackendTest {
     }
 
     @Test
+    fun `single room identity survives generation change but not recreation`() {
+        val fixture = Fixture()
+        fixture.execute(ServerAction.OpenRoom(fixture.backend.hostContext()))
+        val initial = fixture.backend.snapshot().roomStates.single().ref
+        fixture.room.cached = RoomSnapshot(RoomContext("session-1", 2), RoomState.LOBBY, emptyList())
+        assertEquals(initial, fixture.backend.snapshot().roomStates.single().ref)
+        fixture.execute(ServerAction.CloseRoom(fixture.backend.hostContext()))
+        fixture.execute(ServerAction.OpenRoom(fixture.backend.hostContext()))
+        assertTrue(initial != fixture.backend.snapshot().roomStates.single().ref)
+    }
+
+    @Test
     fun `stale host context is rejected before touching the room`() {
         val fixture = Fixture()
         val stale = HostContext(fixture.applicationId, fixture.host.revision + 1)

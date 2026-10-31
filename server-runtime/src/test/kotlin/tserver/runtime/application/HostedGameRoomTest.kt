@@ -255,7 +255,10 @@ class HostedGameRoomTest {
         try {
             game.phase = EnginePhase.IN_MATCH
             room.step()
-            now = Duration.ofSeconds(30).toNanos()
+            now = Duration.ofSeconds(119).toNanos()
+            room.step()
+            assertEquals(0, game.returnCalls)
+            now = Duration.ofSeconds(120).toNanos()
             room.step()
             assertEquals(1, game.returnCalls)
             assertEquals(RoomState.LOBBY, room.roomSnapshot()?.state)

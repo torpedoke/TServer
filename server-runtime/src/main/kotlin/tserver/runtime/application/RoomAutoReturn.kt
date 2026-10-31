@@ -21,7 +21,7 @@ data class RoomAutoReturnPolicy(
     val resultPolicy: ResultReturnPolicy = ResultReturnPolicy.OFFICIAL_ONLY,
     val delaySeconds: Int = 10,
     /** 零表示关闭空房兜底；在线观战者也算有人。 */
-    val emptyGrace: Duration = Duration.ofSeconds(30),
+    val emptyGrace: Duration = Duration.ofMinutes(2),
     /** 结果或空房触发结束后的房间处置方式。 */
     val endMode: String = RoomLifecycleModeRegistry.RETURN_TO_LOBBY,
 ) {

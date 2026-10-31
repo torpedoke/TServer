@@ -54,9 +54,13 @@ def wait(predicate, seconds=90):
     raise AssertionError("Timed out; inspect " + str(RUN))
 
 
-def launch(name, control, rooms, peers, coordinator=None, extra_environment=None):
+def launch(name, control, rooms, peers, coordinator=None, extra_environment=None, room_configs=None):
     home = RUN / name
     home.mkdir(parents=True, exist_ok=True)
+    for spec_id, properties in (room_configs or {}).items():
+        config = home / "rooms" / spec_id / "config"
+        config.mkdir(parents=True, exist_ok=True)
+        (config / "server.properties").write_text(properties, encoding="utf-8")
     web = port()
     WEB_PORTS[name] = web
     (home / "config").mkdir(exist_ok=True)
@@ -109,13 +113,27 @@ def main():
     peer = dict(cluster="test", server="b", url=f"http://127.0.0.1:{b}", tokenEnv="TSERVER_SMOKE_TOKEN")
     processes = []
     try:
+        disabled = "tserver-room-messages,tserver-room-commands,tserver-auto-start,tserver-unit-commands"
         processes.append(launch("b", b, [dict(id="game1", port=game1, content="base", pools=["default"]),
                                           dict(id="game2", port=game2, content="base", pools=["default"]),
-                                          dict(id="lobby", port=lobby, content="base", role="ENTRY", mode="LOBBY")], []))
+                                          dict(id="lobby", port=lobby, content="base", role="ENTRY", mode="LOBBY")], [],
+                                room_configs={"game2-0": f"plugins.disabled={disabled}\n"}))
         processes.append(launch("a", a, [dict(id="entry", port=entry, role="ENTRY", backend="PROTOCOL",
                                               content="base", routePool="default")], [peer]))
         rooms = wait(lambda: (r if len(r := rpc(b, "directory")["value"]) == 3 else None))
         assert all(r["lifecycle"] == "READY" for r in rooms)
+        builtin = {"tserver-room-messages.jar", "tserver-room-commands.jar", "tserver-auto-start.jar", "tserver-unit-commands.jar"}
+        assert builtin <= {path.name for path in (RUN / "b/plugins").glob("*.jar")}
+        assert not list((RUN / "b/plugins").glob("tserver-search-withdraw*.jar"))
+        log = RUN / "b/rooms/game1-0/worker.log"
+        wait(lambda: log.exists() and all(f"ID={name}" in log.read_text(encoding="utf-8", errors="replace") for name in
+            ["tserver-room-messages", "tserver-room-commands", "tserver-auto-start", "tserver-unit-commands"]))
+        print("PASS: fresh data home provisions and loads official room plugins, without example plugins")
+        clean_log = (RUN / "b/rooms/game2-0/worker.log").read_text(encoding="utf-8", errors="replace")
+        for plugin_id in disabled.split(","):
+            assert f"ID={plugin_id}" not in clean_log, f"disabled plugin unexpectedly enabled: {plugin_id}"
+        assert any(r["spec"] == "game2-0" and r["phase"] == "LOBBY" for r in rooms)
+        print("PASS: room-specific disabled plugins leave a clean, usable official lobby")
         status_request = urllib.request.Request(f"http://127.0.0.1:{WEB_PORTS['b']}/admin/api/v1/status",
                                                 headers={"Authorization": "Bearer " + TOKEN})
         with urllib.request.urlopen(status_request, timeout=5) as response:
@@ -136,6 +154,13 @@ def main():
                 return json.load(response)["state"] == "COMPLETED"
         wait(admin_completed, 15)
         print("PASS: scoped admin operation drains one worker and confirms its observed state")
+        def source_has_game():
+            request = urllib.request.Request(f"http://127.0.0.1:{WEB_PORTS['a']}/admin/api/v1/status",
+                                             headers={"Authorization": "Bearer " + TOKEN})
+            with urllib.request.urlopen(request, timeout=5) as response:
+                status = json.load(response)
+            return any(r["role"] == "GAME" and r["phase"] == "LOBBY" and r["admission"] == "OPEN" for r in status["rooms"])
+        wait(source_has_game)
         with socket.create_connection(("127.0.0.1", entry), timeout=5) as client:
             client.settimeout(15)
             client.sendall(frame(160, utf("com.corrodinggames.rts") + struct.pack(">i", 4)))

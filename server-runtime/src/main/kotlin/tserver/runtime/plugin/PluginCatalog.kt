@@ -218,6 +218,20 @@ internal object PluginDescriptorReader {
             }
         }
         val requiredMods = parseIdSet(properties.getProperty("requires-mods"), "requires-mods")
+        val requiredCapabilities = parseCapabilities(properties.getProperty("room-capabilities.required"))
+        val optionalCapabilities = parseCapabilities(properties.getProperty("room-capabilities.optional"))
+        require(requiredCapabilities.intersect(optionalCapabilities).isEmpty()) { "房间能力不能同时声明 required 和 optional" }
+        require((requiredCapabilities + optionalCapabilities).groupBy { it.value }.values.all { it.size == 1 }) {
+            "同名房间能力不能声明不同版本"
+        }
+        val contributesComponents = when (properties.getProperty("room-components", "false").trim()) {
+            "true" -> true
+            "false" -> false
+            else -> throw IllegalArgumentException("room-components 必须是 true 或 false")
+        }
+        require(lifecycle == PluginLifecycle.ROOM || (!contributesComponents && requiredCapabilities.isEmpty() && optionalCapabilities.isEmpty())) {
+            "房间组件与能力声明只能用于 room 生命周期插件"
+        }
         require(jar.entries().asSequence().none { item ->
             val name = versionedEntryName(item.name)
             name.endsWith(".class") && FORBIDDEN_PACKAGES.any(name::startsWith)
@@ -237,7 +251,24 @@ internal object PluginDescriptorReader {
             storageMigrations = migrations,
             storageImport = storageImport,
             requiredMods = requiredMods,
+            requiredRoomCapabilities = requiredCapabilities,
+            optionalRoomCapabilities = optionalCapabilities,
+            contributesRoomComponents = contributesComponents,
         )
+    }
+
+    private fun parseCapabilities(value: String?): Set<tserver.room.RoomCapabilityId> {
+        if (value.isNullOrBlank()) return emptySet()
+        val parts = value.split(',')
+        require(parts.size <= 128) { "房间能力声明数量超限" }
+        val capabilities = parts.map { item ->
+            val pair = item.trim().split('@')
+            require(pair.size == 2 && pair[0].isNotBlank()) { "房间能力必须为 id@version" }
+            val version = pair[1].toIntOrNull() ?: throw IllegalArgumentException("房间能力版本无效")
+            tserver.room.RoomCapabilityId(pair[0], version)
+        }
+        require(capabilities.distinct().size == capabilities.size) { "房间能力声明重复" }
+        return Collections.unmodifiableSet(LinkedHashSet(capabilities))
     }
 
     private fun parseIdSet(value: String?, key: String): Set<String> {

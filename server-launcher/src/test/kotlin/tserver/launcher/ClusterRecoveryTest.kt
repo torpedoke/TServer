@@ -23,9 +23,13 @@ class ClusterRecoveryTest {
     private val key = CompatibilityKey("official115","base")
     private fun rooms() = JsonArray().apply {
         add(RoomWire.descriptor(RoomDescriptor(room,GameRoomSpec(RoomSpecId("game"),key),RoomLifecycle.READY,GamePhase.LOBBY,
-            AdmissionMode.OPEN,RoomCapacity(1,0,0),RedirectEndpoint("localhost",5123),setOf(RoomCapability.REDIRECT),setOf(PoolId("default")))))
+            AdmissionMode.OPEN,RoomCapacity(1,0,0),RedirectEndpoint("localhost",5123),setOf(RoomCapability.REDIRECT),setOf(PoolId("default")))).apply {
+            addProperty("sampleSchema", 1); addProperty("sampleSequence", 1); addProperty("sampleRemainingNanos", TimeUnit.SECONDS.toNanos(5))
+        })
         add(RoomWire.descriptor(RoomDescriptor(entry,EntryRoomSpec(RoomSpecId("entry"),key,EntryMode.REDIRECT),RoomLifecycle.READY,null,
-            AdmissionMode.OPEN,RoomCapacity(10,0,0),RedirectEndpoint("localhost",5124),setOf(RoomCapability.REDIRECT))))
+            AdmissionMode.OPEN,RoomCapacity(10,0,0),RedirectEndpoint("localhost",5124),setOf(RoomCapability.REDIRECT))).apply {
+            addProperty("sampleSchema", 1); addProperty("sampleSequence", 1); addProperty("sampleRemainingNanos", TimeUnit.SECONDS.toNanos(5))
+        })
     }
     private fun request(vararg fields: Pair<String,Any?>) = RoomWire.obj(*fields)
     private fun call(client: RoomControlClient, op: String, body: JsonObject = JsonObject(), id: String = java.util.UUID.randomUUID().toString()) = client.call(op,body,id).get(5,TimeUnit.SECONDS)
@@ -33,9 +37,14 @@ class ClusterRecoveryTest {
         "coordinator" to "coordinator", "cluster" to "main","server" to "server","instance" to instance,
         "generation" to generation,"callbackToken" to callback))
     private fun context(grant: JsonObject) = request("epoch" to grant.str("epoch"),"lease" to grant.str("lease"))
-    private fun report(client: RoomControlClient, grant: JsonObject, generation: Long, sequence: Long) = call(client,"report",context(grant).apply {
-        addProperty("instance","boot-$generation"); addProperty("generation",generation); addProperty("sequence",sequence); add("rooms",rooms())
-    })
+    private fun report(client: RoomControlClient, grant: JsonObject, generation: Long, sequence: Long): JsonObject {
+        val reply = call(client,"report",context(grant).apply {
+            addProperty("freshnessChallenge", grant.str("freshnessChallenge"))
+            addProperty("instance","boot-$generation"); addProperty("generation",generation); addProperty("sequence",sequence); add("rooms",rooms())
+        })
+        reply.get("value")?.takeIf { it.isJsonObject }?.asJsonObject?.get("freshnessChallenge")?.let { grant.add("freshnessChallenge", it) }
+        return reply
+    }
     @Test fun `member fencing survives coordinator restart and stale epochs cannot report`(@TempDir dir: Path) {
         var now = 0L
         RoomControlServer(InetSocketAddress("127.0.0.1",0),callback) { RoomWire.ok() }.use { target ->
@@ -49,6 +58,7 @@ class ClusterRecoveryTest {
                 RoomControlClient(URI("http://127.0.0.1:${coor.address.port}"),memberToken).use { client ->
                     val first = register(client,1).getAsJsonObject("value"); oldEpoch = first.str("epoch")
                     assertEquals("VALUE",report(client,first,1,0).str("status"))
+                    assertEquals(0L, register(client,1).getAsJsonObject("value").get("reportSequence").asLong)
                     val second = register(client,2).getAsJsonObject("value")
                     assertEquals("NOT_AUTHORIZED",report(client,first,1,1).str("status"))
                     assertEquals("STALE_ROOM",register(client,1).str("status"))
@@ -73,6 +83,68 @@ class ClusterRecoveryTest {
             }
         }
     }
+    @Test fun `never ready remote room is absent and cannot be selected until first valid report`(@TempDir dir: Path) {
+        val configuration = ClusterConfiguration("coordinator", cluster, "127.0.0.1", 0, admin,
+            listOf(ClusterMember(serverRef.server, URI("http://127.0.0.1:12345"), memberToken)), emptyList(), emptyMap())
+        ClusterCoordinator(configuration, DurableControlStore(dir.resolve("coordinator.sqlite"))).use { coor ->
+            coor.start()
+            RoomControlClient(URI("http://127.0.0.1:${coor.address.port}"), memberToken).use { client ->
+                RoomControlClient(URI("http://127.0.0.1:${coor.address.port}"), admin).use { reader ->
+                    val grant = register(client, 1).getAsJsonObject("value")
+                    val initial = call(client, "report", context(grant).apply {
+                        addProperty("freshnessChallenge", grant.str("freshnessChallenge"))
+                        addProperty("instance", "boot-1"); addProperty("generation", 1); addProperty("sequence", 0)
+                        add("rooms", JsonArray())
+                    })
+                    assertEquals("VALUE", initial.str("status"))
+                    grant.add("freshnessChallenge", initial.getAsJsonObject("value").get("freshnessChallenge"))
+                    assertEquals(0, call(reader, "directory").getAsJsonArray("value").size())
+                    val select = context(grant).apply {
+                        addProperty("cluster", "main"); addProperty("pool", "default")
+                        addProperty("protocol", key.protocol); addProperty("content", key.content)
+                    }
+                    assertEquals("NOT_FOUND", call(client, "select", select).str("status"))
+                    assertEquals("VALUE", report(client, grant, 1, 1).str("status"))
+                    assertEquals(room, RoomWire.ref(call(client, "select", select).getAsJsonObject("value")))
+                }
+            }
+        }
+    }
+
+    @Test fun `fresh heartbeats do not renew old room samples`(@TempDir dir: Path) {
+        var now = 0L
+        val configuration = ClusterConfiguration("coordinator",cluster,"127.0.0.1",0,admin,
+            listOf(ClusterMember(serverRef.server,URI("http://127.0.0.1:12345"),memberToken)),emptyList(),emptyMap())
+        ClusterCoordinator(configuration,DurableControlStore(dir.resolve("coordinator.sqlite")),{ now }).use { coor ->
+            coor.start()
+            RoomControlClient(URI("http://127.0.0.1:${coor.address.port}"),memberToken).use { client ->
+                RoomControlClient(URI("http://127.0.0.1:${coor.address.port}"),admin).use { reader ->
+                    val grant = register(client,1).getAsJsonObject("value")
+                    assertEquals("VALUE",report(client,grant,1,0).str("status"))
+                    assertEquals(2,call(reader,"directory").getAsJsonArray("value").size())
+                    now = TimeUnit.SECONDS.toNanos(4)
+                    assertEquals("VALUE",report(client,grant,1,1).str("status"))
+                    now = TimeUnit.SECONDS.toNanos(5)
+                    assertEquals(0,call(reader,"directory").getAsJsonArray("value").size())
+                    val withdrawn = call(client,"report",context(grant).apply {
+                        addProperty("freshnessChallenge",grant.str("freshnessChallenge"))
+                        addProperty("instance","boot-1"); addProperty("generation",1); addProperty("sequence",2); add("rooms",JsonArray())
+                    })
+                    grant.add("freshnessChallenge",withdrawn.getAsJsonObject("value").get("freshnessChallenge"))
+                    assertEquals("VALUE",report(client,grant,1,3).str("status"))
+                    assertEquals(0,call(reader,"directory").getAsJsonArray("value").size())
+                    val refreshed = rooms().apply { forEach { it.asJsonObject.addProperty("sampleSequence",2) } }
+                    val response = call(client,"report",context(grant).apply {
+                        addProperty("freshnessChallenge",grant.str("freshnessChallenge"))
+                        addProperty("instance","boot-1"); addProperty("generation",1); addProperty("sequence",4); add("rooms",refreshed)
+                    })
+                    assertEquals("VALUE",response.str("status"))
+                    assertEquals(2,call(reader,"directory").getAsJsonArray("value").size())
+                }
+            }
+        }
+    }
+
     @Test fun `coordinator persists reservation intent and never replays a write after restart`(@TempDir dir: Path) {
         var reserveCalls = 0
         RoomControlServer(InetSocketAddress("127.0.0.1",0),callback) { o ->
@@ -141,9 +213,12 @@ class ClusterRecoveryTest {
                         "instance" to "boot-1","generation" to 1,"callbackToken" to callback)).getAsJsonObject("value")
                     call(memberB,"report",context(grantB).apply {
                         addProperty("instance","boot-1"); addProperty("generation",1); addProperty("sequence",0)
+                        addProperty("freshnessChallenge", grantB.str("freshnessChallenge"))
                         add("rooms",JsonArray().apply { add(RoomWire.descriptor(RoomDescriptor(otherRoom,GameRoomSpec(RoomSpecId("game"),key),
                             RoomLifecycle.READY,GamePhase.LOBBY,AdmissionMode.OPEN,RoomCapacity(1,0,0),RedirectEndpoint("localhost",5123),
-                            setOf(RoomCapability.REDIRECT),setOf(PoolId("default"))))) })
+                            setOf(RoomCapability.REDIRECT),setOf(PoolId("default")))).apply {
+                                addProperty("sampleSchema", 1); addProperty("sampleSequence", 1); addProperty("sampleRemainingNanos", TimeUnit.SECONDS.toNanos(5))
+                            }) })
                     })
                     RoomControlClient(URI("http://127.0.0.1:$aPort"),memberToken).use { memberA ->
                         val grantA = register(memberA,1).getAsJsonObject("value"); report(memberA,grantA,1,0)

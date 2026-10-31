@@ -3,7 +3,7 @@ plugins {
     id("tserver.application") apply false
 }
 
-// 搜打撤是可选游戏模式，不进入官方服务端发行包。
+// 搜打撤是单独构建的示例插件，不进入官方服务端发行包或默认加载集合。
 val optionalSearchWithdrawPlugins = configurations.create("optionalSearchWithdrawPlugins") {
     isCanBeConsumed = false
     isCanBeResolved = true

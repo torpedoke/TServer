@@ -166,6 +166,31 @@ class PluginHttpServerTest {
         return collected.toByteArray().toString(Charsets.UTF_8)
     }
 
+    /** 读完整响应（头 + Content-Length 正文）；连接被重置时返回已收到的内容。 */
+    private fun readFullResponse(socket: Socket): String {
+        val input = socket.getInputStream()
+        val collected = java.io.ByteArrayOutputStream()
+        val chunk = ByteArray(1024)
+        while (collected.size() < MAX_RAW_RESPONSE_BYTES) {
+            val text = collected.toByteArray().toString(Charsets.ISO_8859_1)
+            val headEnd = text.indexOf("\r\n\r\n")
+            if (headEnd >= 0) {
+                val bodyBytes = collected.size() - (headEnd + 4)
+                val declared = Regex("(?im)^content-length:\\s*(\\d+)\\s*$")
+                    .find(text.substring(0, headEnd))?.groupValues?.get(1)?.toInt()
+                if (declared == null || bodyBytes >= declared) break
+            }
+            val read = try {
+                input.read(chunk)
+            } catch (_: IOException) {
+                -1
+            }
+            if (read < 0) break
+            collected.write(chunk, 0, read)
+        }
+        return collected.toByteArray().toString(Charsets.UTF_8)
+    }
+
     @Test
     fun `serves a public GET route with host controlled headers`() {
         val lease = newLease()
@@ -482,6 +507,53 @@ class PluginHttpServerTest {
         )
         assertEquals(405, post.statusCode())
         assertEquals("GET, HEAD", post.headers().firstValue("allow").orElse(null))
+    }
+
+    @Test
+    fun `unread request body is drained before the exchange closes`() {
+        val lease = newLease()
+        lease.assets("/", "panel/", WebAccess.Public)
+        assets.response = { WebAsset("<html></html>".toByteArray(Charsets.UTF_8), "text/html; charset=utf-8") }
+        start()
+
+        Socket("127.0.0.1", port).use { socket ->
+            socket.soTimeout = 5000
+            val out = socket.getOutputStream()
+            // 405 不读取正文。正文比响应晚到时，残留字节会让关闭变成 RST，
+            // 客户端连已经发出的响应正文都可能收不到。
+            out.write(
+                (
+                    "POST /plugins/$PLUGIN/ui/index.html HTTP/1.1\r\n" +
+                        "Host: 127.0.0.1:$port\r\n" +
+                        "Content-Type: text/plain\r\n" +
+                        "Content-Length: 5\r\n" +
+                        "\r\n"
+                    ).toByteArray(Charsets.US_ASCII)
+            )
+            out.flush()
+            Thread.sleep(100)
+            try {
+                out.write("hello".toByteArray(Charsets.US_ASCII))
+                out.flush()
+            } catch (_: IOException) {
+                // 服务端提前关掉连接同样算这一类失败，交给下面的断言给出结论。
+            }
+
+            val rejected = readFullResponse(socket)
+            assertTrue(rejected.startsWith("HTTP/1.1 405"), "期望 405，实际：${rejected.lineSequence().first()}")
+            assertTrue(
+                rejected.contains("""{"error":"method_not_allowed"}"""),
+                "405 响应正文没有送达：$rejected",
+            )
+
+            // 正文已被读掉，连接可以继续复用，而不是被重置或关闭。
+            out.write(
+                ("GET /$PLUGIN/index.html HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n").toByteArray(Charsets.US_ASCII)
+            )
+            out.flush()
+            val next = readFullResponse(socket)
+            assertTrue(next.startsWith("HTTP/1.1 200"), "期望 200，实际：${next.lineSequence().first()}")
+        }
     }
 
     @Test

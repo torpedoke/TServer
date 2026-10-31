@@ -30,6 +30,9 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
         var poll: CompletableFuture<JsonObject>? = null
         var observed: JsonObject? = null
         var sampled = 0L
+        var pollAt = 0L
+        val state = RoomStateStore(ref, RoomSpecId(specId), template.role)
+        var lastQuality: RoomSampleQuality? = null
         var idleSince = System.nanoTime()
         var stop: CompletableFuture<JsonObject>? = null
         var stopAt = 0L
@@ -74,38 +77,65 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
             println("[房间] $specId instance=${ref.instance.value} pid=${process!!.pid()} port=$port")
         }
         fun step(now: Long) {
-            protocol?.let { return }
-            if (process?.isAlive != true) { observed = null; return }
+            protocol?.let { backend ->
+                state.process(if (backend.isOpen && stopAt == 0L) RoomProcessState.ALIVE else RoomProcessState.EXITED)
+                if (backend.isOpen && stopAt == 0L) {
+                    val d = RoomDescriptor(ref, EntryRoomSpec(RoomSpecId(specId), template.compatibility, EntryMode.REDIRECT),
+                        RoomLifecycle.READY, null, AdmissionMode.OPEN, RoomCapacity(template.capacity, backend.snapshot().size, 0),
+                        RedirectEndpoint(config.publicHost, port), backend.capabilities)
+                    state.sample((state.snapshot().sampleSequence ?: 0) + 1, d, Duration.ofSeconds(5))
+                }
+                return
+            }
+            if (process?.isAlive != true) { state.process(RoomProcessState.EXITED); observed = null; return }
+            state.process(if (stopAt == 0L) RoomProcessState.ALIVE else RoomProcessState.STOPPING)
             if (stopAt != 0L && now - stopAt > Duration.ofSeconds(12).toNanos()) process?.destroy()
             if (stopAt != 0L && now - stopAt > Duration.ofSeconds(15).toNanos()) process?.destroyForcibly()
             val pending = poll
             if (pending != null && pending.isDone) {
                 try {
                     val reply = pending.join()
-                    if (reply.str("status") == "VALUE") { observed = reply.getAsJsonObject("value"); sampled = now }
-                } catch (_: Exception) { }
+                    if (reply.str("status") == "VALUE") {
+                        val value = reply.getAsJsonObject("value")
+                        if (value.get("ready")?.asBoolean == true && value.has("sampleSequence") && value.has("sampleRemainingNanos")) {
+                            val remaining = (value.get("sampleRemainingNanos").asLong - (now - pollAt).coerceAtLeast(0)).coerceIn(0, Duration.ofSeconds(5).toNanos())
+                            val initialAge = Duration.ofNanos(Duration.ofSeconds(5).toNanos() - remaining)
+                            if (state.sample(value.get("sampleSequence").asLong, RoomWire.descriptor(value), Duration.ofNanos(remaining), initialAge)) observed = value
+                        } else if (state.snapshot().sampleSequence != null) state.failed("SNAPSHOT_NOT_READY")
+                    } else state.failed("CONTROL_${reply.str("status")}")
+                } catch (e: Exception) { state.failed("SNAPSHOT_FAILED_${e.javaClass.simpleName}") }
                 poll = null
             }
-            if (poll == null && now - sampled > Duration.ofMillis(500).toNanos()) poll = rpc.call("snapshot", target())
-            if (observed?.get("occupied")?.asInt != 0 || observed?.get("pending")?.asInt != 0) idleSince = now
+            if (poll == null && now - sampled > Duration.ofMillis(500).toNanos()) {
+                pollAt = now; sampled = now; poll = rpc.call("snapshot", target())
+            }
+            val current = state.snapshot()
+            if (current.quality != RoomSampleQuality.FRESH || current.descriptor?.capacity?.let { it.occupied != 0 || it.pending != 0 } != false) idleSince = now
+            if (current.quality != lastQuality) {
+                if (current.quality == RoomSampleQuality.STALE || current.quality == RoomSampleQuality.FAILED)
+                    System.err.println("[UNKNOWN] room=$specId instance=${ref.instance.value} code=${current.reason}")
+                else if (current.quality == RoomSampleQuality.FRESH && lastQuality in setOf(RoomSampleQuality.STALE, RoomSampleQuality.FAILED))
+                    println("[RECOVERED] room=$specId instance=${ref.instance.value} code=SNAPSHOT_RESUMED")
+                lastQuality = current.quality
+            }
+        }
+        fun timedReport(): TimedRoomReport? {
+            val current = state.snapshot()
+            val remaining = state.remainingNanos()
+            if (current.quality != RoomSampleQuality.FRESH || current.process != RoomProcessState.ALIVE || remaining <= 0) return null
+            return TimedRoomReport(current.descriptor ?: return null, current.sampleSequence ?: return null, remaining)
         }
         fun target() = RoomWire.obj().apply { add("target", RoomWire.ref(ref)) }
-        fun descriptor(now: Long): RoomDescriptor? {
-            protocol?.let {
-                return RoomDescriptor(ref, EntryRoomSpec(RoomSpecId(specId), template.compatibility, EntryMode.REDIRECT),
-                    RoomLifecycle.READY, null, AdmissionMode.OPEN, RoomCapacity(template.capacity, it.snapshot().size, 0),
-                    RedirectEndpoint(config.publicHost, port), it.capabilities)
-            }
-            if (now - sampled > Duration.ofSeconds(5).toNanos()) return null
-            return observed?.takeIf { it.get("ready")?.asBoolean == true }?.let(RoomWire::descriptor)
+        fun descriptor(now: Long): RoomDescriptor? = state.snapshot().let {
+            if (it.quality == RoomSampleQuality.FRESH && it.process == RoomProcessState.ALIVE) it.descriptor else null
         }
         fun transport(): ConnectionTransport = protocol ?: object : ConnectionTransport {
             override val capabilities = setOf(RoomCapability.REDIRECT, RoomCapability.DIRECT_MESSAGE)
-            override fun snapshot(): List<ConnectionState> = observed?.getAsJsonArray("connections")?.map {
+            override fun snapshot(): List<ConnectionState>? = if (state.snapshot().let { it.quality != RoomSampleQuality.FRESH || it.process != RoomProcessState.ALIVE }) null else observed?.getAsJsonArray("connections")?.map {
                 ConnectionState(RoomWire.connection(it.asJsonObject), template.role,
                     if (template.role == RoomRole.ENTRY) null else descriptor(System.nanoTime())?.gamePhase)
             }.orEmpty()
-            override fun connection(ref: ConnectionRef) = snapshot().firstOrNull { it.ref == ref }
+            override fun connection(ref: ConnectionRef) = snapshot()?.firstOrNull { it.ref == ref }
             override fun redirect(ref: ConnectionRef, endpoint: RedirectEndpoint): RedirectSubmission {
                 if (connection(ref) == null) return RedirectSubmission.Rejected(RoomFailure.STALE_CONNECTION)
                 rpc.call("redirect", target().apply { add("source", RoomWire.connection(ref)); add("endpoint", RoomWire.endpoint(endpoint)) })
@@ -143,8 +173,13 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
     private val leases = mutableMapOf<RoomRef, Pair<LocalRoomDirectory.Lease, Long>>()
     private val remotePolls = mutableMapOf<ServerRef, CompletableFuture<JsonObject>>()
     private val remoteSampled = mutableMapOf<ServerRef, Long>()
-    private val visible = AtomicReference<JsonArray>(JsonArray())
+    private val remoteSentAt = mutableMapOf<ServerRef, Long>()
+    private val remoteStates = mutableMapOf<RoomRef, RoomStateStore>()
+    private val remoteCurrent = mutableMapOf<ServerRef, Set<RoomRef>>()
+    private data class PublishedDirectory(val rooms: JsonArray, val at: Long)
+    private val visible = AtomicReference(PublishedDirectory(JsonArray(), System.nanoTime()))
     private val applicationRooms = AtomicReference<JsonArray>(JsonArray())
+    private val roomStates = AtomicReference<List<RoomRuntimeState>>(emptyList())
     private val transferView = AtomicReference<JsonArray>(JsonArray())
     private val controls = ArrayBlockingQueue<JsonObject>(64)
     private val operations = ConcurrentHashMap<String, Pair<String, JsonObject>>()
@@ -168,7 +203,7 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
             if (stopping.get()) ApplicationState.STOPPING else ApplicationState.READY, null,
             rooms = applicationRooms.get().map { RoomWire.descriptor(it.asJsonObject) },
             roomSpecs = config.rooms.flatMap { t -> (0 until t.max).map { "${t.id}-$it" } },
-            localServer = config.server)
+            localServer = config.server, roomStates = roomStates.get())
         override fun execute(action: ServerAction): BackendExecution {
             fun failed(f: OperationFailure) = BackendExecution.Finished(BackendResult(OperationState.FAILED, f))
             if (action.expectedHost != HostContext(applicationId, 0)) return failed(OperationFailure.STALE_CONTEXT)
@@ -236,7 +271,15 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
         if (o.str("_principal") == "coordinator" && (clusterAgent?.acceptsCallback(o) != true || o.str("op") !in setOf("reserve","lookup","cancel","operation")))
             return@RoomControlServer RoomWire.reject(RoomFailure.NOT_AUTHORIZED)
         when (o.str("op")) {
-            "directory" -> RoomWire.ok(visible.get())
+            "directory" -> {
+                val published = visible.get()
+                val elapsed = (System.nanoTime() - published.at).coerceAtLeast(0)
+                RoomWire.ok(JsonArray().apply { published.rooms.forEach { element ->
+                    val room = element.asJsonObject.deepCopy()
+                    val remaining = (room.get("sampleRemainingNanos").asLong - elapsed).coerceAtLeast(0)
+                    if (remaining > 0) { room.addProperty("sampleRemainingNanos", remaining); add(room) }
+                } })
+            }
             "cluster" -> RoomWire.ok(RoomWire.obj("mode" to if (clusterAgent == null) "PEERS" else "COORDINATOR",
                 "problem" to clusterAgent?.problem,"instance" to clusterAgent?.instance?.value,"generation" to clusterAgent?.generation))
             "transfers" -> {
@@ -296,9 +339,13 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
                 old?.close(); workers.remove(id); disabled.remove(id); rebuilding.remove(id); backoff.remove(id)
             }
         }
-        workers.values.forEach { w -> w.step(now); w.descriptor(now)?.let(::publish) }
+        workers.values.forEach { w ->
+            w.step(now)
+            val descriptor = w.descriptor(now)
+            if (descriptor != null) publish(descriptor) else leases.remove(w.ref)?.first?.close()
+        }
         clusterAgent?.let { agent ->
-            agent.step(workers.values.mapNotNull { it.descriptor(now) })
+            agent.step(workers.values.mapNotNull { it.timedReport() })
             // Drop withdrawn/expired cluster facts immediately rather than extending them with cached reports.
             val current = agent.rooms.map { it.ref }.toSet()
             leases.keys.filter { it.server != config.server && it !in current }.forEach { leases.remove(it)?.first?.close() }
@@ -309,15 +356,39 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
             if (future?.isDone == true) {
                 try {
                     val response = future.join()
-                    if (response.str("status") == "VALUE") response.getAsJsonArray("value").forEach {
-                        val descriptor = RoomWire.descriptor(it.asJsonObject)
-                        require(descriptor.ref.server == ref); publish(descriptor)
+                    check(response.str("status") == "VALUE")
+                    val reports = response.getAsJsonArray("value").map { RoomWire.timed(it.asJsonObject) }
+                    require(reports.size <= 64 && reports.all { it.descriptor.ref.server == ref } &&
+                        reports.map { it.descriptor.ref }.distinct().size == reports.size)
+                    val elapsed = (now - (remoteSentAt[ref] ?: now)).coerceAtLeast(0)
+                    reports.forEach { report ->
+                        val d = report.descriptor
+                        val state = remoteStates.getOrPut(d.ref) { RoomStateStore(d.ref, d.spec.id, d.spec.role) }
+                        state.process(RoomProcessState.ALIVE)
+                        state.sample(report.sequence, d, Duration.ofNanos((report.remainingNanos - elapsed).coerceAtLeast(0)))
                     }
-                } catch (_: Exception) { }
+                    remoteCurrent[ref] = reports.map { it.descriptor.ref }.toSet()
+                    remoteStates.filterKeys { it.server == ref && it !in remoteCurrent.getValue(ref) }.values
+                        .forEach { it.process(RoomProcessState.UNKNOWN) }
+                    if (remoteStates.size > 2048) remoteStates.keys.filter { it.server == ref && it !in remoteCurrent.getValue(ref) }
+                        .take(remoteStates.size - 2048).forEach(remoteStates::remove)
+                } catch (e: Exception) {
+                    remoteCurrent[ref] = emptySet()
+                    remoteStates.filterKeys { it.server == ref }.values.forEach { it.process(RoomProcessState.UNKNOWN) }
+                    System.err.println("[UNKNOWN] server=${ref.server.value} code=DIRECTORY_UNAVAILABLE type=${e.javaClass.simpleName}")
+                }
                 remotePolls.remove(ref); remoteSampled[ref] = now
             }
-            if (ref !in remotePolls && now - (remoteSampled[ref] ?: 0) > Duration.ofSeconds(1).toNanos())
+            if (ref !in remotePolls && now - (remoteSampled[ref] ?: 0) > Duration.ofSeconds(1).toNanos()) {
+                remoteSentAt[ref] = now
                 remotePolls[ref] = client.call("directory")
+            }
+            val current = remoteCurrent[ref].orEmpty().mapNotNull { key ->
+                remoteStates[key]?.snapshot()?.takeIf { it.quality == RoomSampleQuality.FRESH }?.descriptor
+            }
+            val currentRefs = current.map { it.ref }.toSet()
+            leases.keys.filter { it.server == ref && it !in currentRefs }.forEach { leases.remove(it)?.first?.close() }
+            current.forEach(::publish)
         }
         repeat(8) {
             val o = controls.poll() ?: return@repeat
@@ -349,6 +420,7 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
             val transport = w.transport()
             transport.snapshot().orEmpty().forEach { state ->
                 val previous = entries[state.ref]?.let(transfers::find)
+                if (previous?.state == TransferState.REJECTED) w.protocol?.notifyWaiting(state.ref, previous.failure)
                 if (previous == null || previous.state == TransferState.REJECTED) {
                     if (now < (retryAt[state.ref] ?: 0)) return@forEach
                     previous?.let { transfers.forget(it.id) }
@@ -374,16 +446,18 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
                     "transfer" to status.id.value, "state" to status.state.name, "failure" to status.failure?.name)) }
             }
         }
-        visible.set(JsonArray().apply { workers.values.forEach { worker ->
-            worker.descriptor(now)?.let { descriptor ->
-                add(RoomWire.descriptor(descriptor).apply {
+        val visibleAt = System.nanoTime()
+        val localVisible = JsonArray().apply { workers.values.forEach { worker ->
+            worker.timedReport()?.let { report ->
+                add(RoomWire.timed(report).apply {
                     addProperty("pid", worker.process?.pid())
                     add("connections", JsonArray().apply {
                         worker.transport().snapshot().orEmpty().forEach { add(RoomWire.connection(it.ref)) }
                     })
                 })
             }
-        } })
+        } }
+        visible.set(PublishedDirectory(localVisible, visibleAt))
         val clusterDescriptors = directory.rooms().associateBy { it.ref }.toMutableMap()
         workers.values.forEach { worker -> worker.descriptor(now)?.let { clusterDescriptors[it.ref] = it } }
         applicationRooms.set(JsonArray().apply {
@@ -391,6 +465,9 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
                 add(RoomWire.descriptor(descriptor))
             }
         })
+        val remoteDiagnostics = (clusterAgent?.states ?: remoteStates.values.map { it.snapshot() })
+            .filter { it.ref.server != config.server }
+        roomStates.set(java.util.Collections.unmodifiableList(workers.values.map { it.state.snapshot() } + remoteDiagnostics))
         web.publish()
     }
     private fun execute(o: JsonObject): JsonObject {

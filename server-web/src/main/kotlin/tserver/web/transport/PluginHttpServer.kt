@@ -352,6 +352,9 @@ class PluginHttpServer(
         if (!context.markTimedOut()) return
         if (context.tryClaimResponse()) {
             writeRaw(context, 504, errorPayload("timeout"), MediaTypes.JSON, emptyMap())
+        } else if (!context.responseStarted) {
+            // 写者还停在响应前的正文 drain 上：关闭 exchange 解除阻塞读，此时没有响应字节可截断。
+            context.closeExchange()
         } else {
             // 有写者正在写响应：不能抢着关闭，否则会截断对方已声明的正文。
             context.requestClose()
@@ -429,6 +432,10 @@ class PluginHttpServer(
         val bodyForbidden = status == 204 || status == 304
         val noBody = headRequest || bodyForbidden
         try {
+            // 必须在写响应之前读掉正文：响应正文一关闭，JDK 就会连带关掉请求流，
+            // 而 DrainAmount=0 时 JDK 不替我们 drain，残留字节会让关闭变成 RST。
+            // 超时路径已经过了 deadline，没有看门狗兜底，不能再阻塞。
+            if (!context.timedOut) drainRequestBody(exchange, blocking = true)
             val headers = exchange.responseHeaders
             headers.set("Cache-Control", "no-store")
             headers.set("X-Content-Type-Options", "nosniff")
@@ -437,6 +444,7 @@ class PluginHttpServer(
             if (!bodyForbidden && contentType != null) headers.set("Content-Type", contentType)
             if (status == 401) headers.set("WWW-Authenticate", "Bearer")
             val length = if (noBody || payload == null) -1L else payload.size.toLong()
+            context.markResponseStarted()
             exchange.sendResponseHeaders(status, length)
             if (!noBody && payload != null && payload.isNotEmpty()) {
                 exchange.responseBody.use { it.write(payload) }
@@ -454,6 +462,8 @@ class PluginHttpServer(
         val payload = errorPayload(code)
         val headRequest = exchange.requestMethod.equals("HEAD", ignoreCase = true)
         try {
+            // 这条路径没有请求超时看门狗兜底，只读走已到达的字节，不能阻塞关闭流程。
+            drainRequestBody(exchange, blocking = false)
             val headers = exchange.responseHeaders
             headers.set("Cache-Control", "no-store")
             headers.set("X-Content-Type-Options", "nosniff")
@@ -471,6 +481,40 @@ class PluginHttpServer(
             } catch (_: Exception) {
                 // 关闭失败不掩盖原始结果
             }
+        }
+    }
+
+    /**
+     * 关闭前读掉请求正文。JDK 在正文没读完时就关闭连接，接收缓冲里残留的字节会让 Windows
+     * 以 RST 收尾，客户端可能连已经发出的响应正文都收不到；读走后才是干净的 FIN。
+     * 预算取正文上限：超过上限的正文本就会被拒绝，读一部分同样收在 RST 上，不如不读。
+     * 阻塞模式由 deadline 看门狗关闭 exchange 解除（见 [onDeadline]）。
+     */
+    private fun drainRequestBody(exchange: HttpExchange, blocking: Boolean) {
+        val body = try {
+            exchange.requestBody ?: return
+        } catch (_: Exception) {
+            return
+        }
+        val declared = try {
+            exchange.requestHeaders.getFirst("Content-Length")?.trim()?.toLongOrNull()
+        } catch (_: Exception) {
+            null
+        }
+        if (declared != null && (declared < 0L || declared > config.maxRequestBytes.toLong())) return
+        val buffer = ByteArray(READ_BUFFER_BYTES)
+        var budget = config.maxRequestBytes
+        while (budget > 0) {
+            var limit = minOf(buffer.size, budget)
+            if (!blocking) {
+                // available() 只报告 JDK 已读入缓冲的数据，按它读不会阻塞。
+                val arrived = try { body.available() } catch (_: Exception) { return }
+                if (arrived <= 0) return
+                limit = minOf(limit, arrived)
+            }
+            val read = try { body.read(buffer, 0, limit) } catch (_: Exception) { return }
+            if (read <= 0) return
+            budget -= read
         }
     }
 
@@ -658,6 +702,15 @@ class PluginHttpServer(
         @Volatile
         var timedOut = false
             private set
+
+        /** 响应头是否已发出；此前写者可能在 drain 正文，关闭 exchange 不会截断任何响应字节。 */
+        @Volatile
+        var responseStarted = false
+            private set
+
+        fun markResponseStarted() {
+            responseStarted = true
+        }
 
         fun remainingNanos(): Long = deadlineNanos - System.nanoTime()
 

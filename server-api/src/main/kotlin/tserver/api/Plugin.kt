@@ -12,6 +12,10 @@ interface Plugin {
 }
 
 interface PluginContext {
+    /** 组合式房间宿主尚未接入时明确返回 Unsupported。 */
+    val roomCapabilities: tserver.api.room.PluginRoomCapabilities get() = tserver.api.room.PluginRoomCapabilities.Unsupported
+    /** 可选的资源归属入口；组合式房间宿主在插件停用时逆序释放。 */
+    val resources: tserver.api.application.PluginResources get() = error("宿主未提供插件资源归属能力")
     val roomView: tserver.api.room.PluginRoomView get() = tserver.api.room.PluginRoomView.Unsupported
     val scheduler: tserver.api.schedule.PluginScheduler get() = tserver.api.schedule.PluginScheduler.Unsupported
     val unitOperations: tserver.api.gameplay.PluginUnitOperations get() = tserver.api.gameplay.PluginUnitOperations.Unsupported

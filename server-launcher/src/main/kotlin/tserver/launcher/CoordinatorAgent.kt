@@ -2,6 +2,8 @@ package tserver.launcher
 
 import com.google.gson.*
 import tserver.room.*
+import tserver.runtime.room.RoomStateStore
+import java.time.Duration
 import java.util.UUID
 import java.util.concurrent.*
 
@@ -21,48 +23,74 @@ internal class CoordinatorAgent(override val server: ServerRef, private val link
     private var pending: CompletableFuture<JsonObject>? = null
     private var sentAt = 0L
     private var registering = false
-    var rooms: List<RoomDescriptor> = emptyList(); private set
+    private var freshnessChallenge: String? = null
+    private val roomStates = linkedMapOf<RoomRef, RoomStateStore>()
+    private var currentRooms = emptySet<RoomRef>()
+    val states: List<RoomRuntimeState> get() = roomStates.values.map { it.snapshot() }
+    val rooms: List<RoomDescriptor> get() = if (!live()) emptyList() else currentRooms.mapNotNull { ref ->
+        roomStates[ref]?.snapshot()?.takeIf { it.quality == RoomSampleQuality.FRESH }?.descriptor
+    }
     @Volatile var problem: String? = "REGISTERING"; private set
     private fun live() = lease != null && nanoTime() < validUntil
     fun acceptsCallback(o: JsonObject): Boolean = live() && o.get("epoch")?.asString == epoch && o.get("lease")?.asString == lease
     private fun context(body: JsonObject): JsonObject = body.deepCopy().apply { addProperty("epoch",epoch); addProperty("lease",lease) }
-    fun step(localRooms: List<RoomDescriptor>) {
+    fun step(localRooms: List<TimedRoomReport>) {
         val now = nanoTime()
-        if (!live()) { rooms = emptyList(); problem = "LEASE_UNAVAILABLE" }
+        if (!live()) {
+            currentRooms = emptySet(); roomStates.values.forEach { it.process(RoomProcessState.UNKNOWN) }
+            problem = "LEASE_UNAVAILABLE"
+        }
         val completed = pending
         if (completed?.isDone == true) {
             try {
                 val response = completed.join()
                 if (response.str("status") != "VALUE") {
-                    problem = response.str("status"); lease = null; rooms = emptyList()
+                    problem = response.str("status"); lease = null; currentRooms = emptySet()
                 } else {
                     val value = response.getAsJsonObject("value")
                     require(value.str("coordinator") == link.id)
                     val ttl = value.get("leaseMs").asLong.also { require(it in 3000..60000) }
-                    if (registering) { epoch = value.str("epoch"); lease = value.str("lease"); sequence = 0; nextReport = 0 }
-                    else { require(value.str("epoch") == epoch); rooms = value.getAsJsonArray("rooms").map { RoomWire.descriptor(it.asJsonObject) } }
+                    if (registering) {
+                        epoch = value.str("epoch"); lease = value.str("lease")
+                        val lastSequence = value.get("reportSequence").asLong
+                        require(lastSequence in -1 until Long.MAX_VALUE)
+                        sequence = lastSequence + 1; nextReport = 0
+                    }
+                    else {
+                        require(value.str("epoch") == epoch)
+                        val reports = value.getAsJsonArray("rooms").map { RoomWire.timed(it.asJsonObject) }
+                        val elapsed = (nanoTime() - sentAt).coerceAtLeast(0)
+                        reports.forEach { report ->
+                            val d = report.descriptor
+                            val state = roomStates.getOrPut(d.ref) { RoomStateStore(d.ref, d.spec.id, d.spec.role, nanoTime) }
+                            state.process(RoomProcessState.ALIVE)
+                            state.sample(report.sequence, d, Duration.ofNanos((report.remainingNanos - elapsed).coerceAtLeast(0)))
+                        }
+                        currentRooms = reports.map { it.descriptor.ref }.toSet()
+                        roomStates.filterKeys { it !in currentRooms }.values.forEach { it.process(RoomProcessState.UNKNOWN) }
+                        while (roomStates.size > 2048) roomStates.remove(roomStates.keys.first())
+                    }
+                    freshnessChallenge = value.str("freshnessChallenge")
                     validUntil = sentAt + TimeUnit.MILLISECONDS.toNanos(ttl)
                     problem = if (live()) null else "LEASE_UNAVAILABLE"
                 }
-            } catch (_: Exception) { problem = "CONTROL_UNAVAILABLE" }
+            } catch (_: Exception) { problem = "CONTROL_UNAVAILABLE"; lease = null; currentRooms = emptySet() }
             pending = null
+            // 下一轮才采集报告，确保其剩余预算晚于协调器签发的挑战。
+            return
         }
         if (pending != null || now < nextReport) return
         registering = !live()
         sentAt = now; nextReport = now + TimeUnit.SECONDS.toNanos(1)
         pending = if (registering) rpc.call("register",RoomWire.obj("coordinator" to link.id,"cluster" to server.cluster.value,
             "server" to server.server.value,"instance" to instance.value,"generation" to generation,"callbackToken" to callbackToken))
-        else rpc.call("report",context(RoomWire.obj("instance" to instance.value,"generation" to generation,"sequence" to sequence++).apply {
-            add("rooms",JsonArray().apply { localRooms.forEach { add(RoomWire.descriptor(it)) } })
+        else rpc.call("report",context(RoomWire.obj("instance" to instance.value,"generation" to generation,"sequence" to sequence++, "freshnessChallenge" to freshnessChallenge).apply {
+            add("rooms",JsonArray().apply { localRooms.forEach { add(RoomWire.timed(it)) } })
         }))
     }
     override fun report(presence: ServerPresence): RoomCall<Unit> {
-        require(presence.server == server && presence.instance == instance)
-        require(presence.sequence < Long.MAX_VALUE)
-        sequence = maxOf(sequence,presence.sequence + 1)
-        return invoke("report",RoomWire.obj("instance" to instance.value,"generation" to generation,"sequence" to presence.sequence).apply {
-            add("rooms",JsonArray().apply { presence.rooms.forEach { add(RoomWire.descriptor(it)) } })
-        }) { Unit }
+        // 通用 ServerPresence 不携带采样期限，不能作为可分配的远程事实。
+        return RoomCall.completed(RoomResult.Rejected(RoomFailure.UNSUPPORTED))
     }
     override fun leave(instance: ServerInstanceId): RoomCall<Unit> {
         if (instance != this.instance) return RoomCall.completed(RoomResult.Rejected(RoomFailure.STALE_ROOM))

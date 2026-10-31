@@ -22,6 +22,7 @@ export interface UnitSummary {
 export interface Room {
   context: { sessionId: string; generation: number };
   state: string;
+  sampleQuality?: string;
   players: Player[];
   units: UnitSummary | null;
   unitSampleFailure: string | null;
@@ -46,7 +47,20 @@ export interface DeploymentRoom {
   capacity: number;
 }
 
+export interface RuntimeRoomState {
+  specId: string;
+  instance: string;
+  cluster: string;
+  server: string;
+  role: string;
+  process: string;
+  quality: string;
+  reason: string | null;
+  sampleAgeMillis: number | null;
+}
+
 export interface Snapshot {
+  roomStates?: RuntimeRoomState[];
   roomSpecs?: string[];
   rooms?: DeploymentRoom[];
   localServer: { cluster: string; server: string } | null;
@@ -170,6 +184,7 @@ export function parseSnapshot(value: unknown): Snapshot {
         generation: number(context.generation, "generation"),
       },
       state: text(source.state, "room.state"),
+      sampleQuality: typeof source.sampleQuality === "string" ? source.sampleQuality : undefined,
       players,
       units,
       unitSampleFailure: nullableText(source.unitSampleFailure, "room.unitSampleFailure"),
@@ -209,6 +224,14 @@ export function parseSnapshot(value: unknown): Snapshot {
         pools: Array.isArray(r.pools) ? r.pools.map(pool => text(pool, "pools")) : [],
         endpoint,
         occupied: number(r.occupied, "occupied"), pending: number(r.pending, "pending"), capacity: number(r.capacity, "capacity") };
+    }) : [],
+    roomStates: Array.isArray(root.roomStates) ? root.roomStates.map(value => {
+      const r = object(value, "roomStates");
+      return { specId: text(r.specId, "specId"), instance: text(r.instance, "instance"),
+        cluster: text(r.cluster, "cluster"), server: text(r.server, "server"), role: text(r.role, "role"),
+        process: text(r.process, "process"), quality: text(r.quality, "quality"),
+        reason: nullableText(r.reason, "reason"),
+        sampleAgeMillis: r.sampleAgeMillis == null ? null : number(r.sampleAgeMillis, "sampleAgeMillis") };
     }) : [],
     problem,
     plugins: Array.isArray(root.plugins) ? root.plugins.map(value => {

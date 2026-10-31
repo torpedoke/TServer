@@ -1,0 +1,325 @@
+package tserver.runtime.plugin
+
+import tserver.api.*
+import tserver.api.application.PluginResources
+import tserver.api.application.PluginState
+import tserver.api.room.PluginRoomCapabilities
+import tserver.api.room.RoomComponentContributor
+import tserver.room.*
+import tserver.game.OperationResult
+import tserver.runtime.application.PluginResourceScope
+import tserver.runtime.room.ComposedRoom
+import tserver.runtime.room.ComposedRoomHost
+import tserver.runtime.room.RoomAssemblyPlan
+import tserver.runtime.room.RoomCompositionBuilder
+import java.net.URLClassLoader
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.Collections
+import java.util.logging.Level
+import java.util.logging.Logger
+
+/** 宿主授予，不从插件描述或网络请求直接反序列化为权限。 */
+class RoomPluginGrants(
+    consume: Set<RoomCapabilityId> = emptySet(),
+    provide: Set<RoomCapabilityId> = emptySet(),
+) {
+    val consume: Set<RoomCapabilityId> = Collections.unmodifiableSet(LinkedHashSet(consume))
+    val provide: Set<RoomCapabilityId> = Collections.unmodifiableSet(LinkedHashSet(provide))
+}
+
+/** 额外的服务适配仍须绑定 active；默认上下文不偷偷提供 GameSession、消息或命令。 */
+fun interface ComposedPluginContextFactory {
+    fun create(
+        descriptor: PluginDescriptor,
+        capabilities: PluginRoomCapabilities,
+        resources: PluginResources,
+        active: () -> Boolean,
+    ): PluginContext
+}
+
+/**
+ * P1 的真实插件加载/装配入口，一次宿主拥有一次房间生命周期。
+ * 同一插件实例先贡献组件，房间就绪后再 onEnable；不与旧 PluginHost 重复加载。
+ * 关闭失败保留 Room、贡献者和 ClassLoader，显式再次 close 才重试；不支持热替换。
+ */
+class RoomCompositionPluginHost(
+    private val directory: Path,
+    private val catalog: PluginCatalog,
+    private val builder: RoomCompositionBuilder,
+    private val server: ServerRef,
+    private val type: RoomTypeId,
+    components: Set<RoomComponentId> = emptySet(),
+    grants: Map<String, RoomPluginGrants> = emptyMap(),
+    requiredPlugins: Set<String> = emptySet(),
+    private val contextFactory: ComposedPluginContextFactory? = null,
+    private val includeDefaults: Boolean = true,
+    excludedDefaults: Set<RoomComponentId> = emptySet(),
+) : AutoCloseable {
+    private enum class State { NEW, ASSEMBLING, RUNNING, FAILED, CLOSING, CLOSED }
+    private val ownerThread = Thread.currentThread()
+    private val logger = Logger.getLogger(RoomCompositionPluginHost::class.java.name)
+    private val timing = tserver.runtime.CallbackTiming(logger)
+    private val selectedComponents = components.toSet()
+    private val excluded = excludedDefaults.toSet()
+    private val permissions = grants.toMap()
+    private val required = requiredPlugins.toSet()
+    private val loaded = mutableListOf<Lease>()
+    private val unclaimedLoaders = mutableListOf<URLClassLoader>()
+    private var state = State.NEW
+    private var roomHost: ComposedRoomHost? = null
+    private var callbackDepth = 0
+
+    val room: ComposedRoom? get() { checkThread(); return roomHost?.room }
+    val isCloseConfirmed: Boolean get() { checkThread(); return state == State.CLOSED }
+
+    fun enabledPluginIds(): Set<String> {
+        checkThread()
+        return Collections.unmodifiableSet(loaded.filter { it.active && it.enabled }.mapTo(linkedSetOf()) { it.descriptor.id })
+    }
+
+    /** registerHostComponent 必须在此之前完成；失败后本宿主不能再次 open。 */
+    fun open(): RoomResult<RoomRef> {
+        checkThread()
+        if (state != State.NEW || callbackDepth != 0) return RoomResult.Rejected(RoomFailure.INVALID_STATE)
+        state = State.ASSEMBLING
+        return try {
+            preparePlugins()
+            val plan = builder.plan(type, selectedComponents, includeDefaults, excluded)
+            for (lease in loaded.filter { it.active }) {
+                val missing = lease.descriptor.requiredRoomCapabilities - plan.capabilities
+                if (missing.isNotEmpty()) {
+                    lease.active = false
+                    catalog.diagnostics.record(lease.descriptor, PluginState.FAILED,
+                        "ROOM_CAPABILITY_MISSING", "房间装配未提供插件声明的必需能力")
+                    // 必需性按选中组件图判定：未被选中其组件的插件失败不阻断本房。
+                    check(lease.descriptor.id !in required && lease.descriptor.id !in plan.owners) {
+                        "Required component/plugin dependency is missing"
+                    }
+                }
+            }
+            val host = ComposedRoomHost(server, plan)
+            roomHost = host
+            val result = host.open()
+            if (result !is RoomResult.Value) {
+                state = State.FAILED
+                cleanupAfterOpenFailure()
+                result
+            } else {
+                val instance = requireNotNull(host.room)
+                for (lease in loaded) enable(lease, instance, plan)
+                catalog.diagnostics.requireEnabled(required, enabledPluginIds())
+                check(instance.state == ComposedRoomState.READY) { "Component provider was revoked during plugin activation" }
+                // 准入屏障：全部必需插件启用成功后才开门；READY 只表示组件就绪。
+                check(instance.activateAdmission() == OperationResult.Accepted) { "Admission activation was rejected" }
+                state = State.RUNNING
+                result
+            }
+        } catch (error: Throwable) {
+            state = State.FAILED
+            val cause = pluginFailureCause(error)
+            cleanupAfterOpenFailure(cause)
+            if (cause is InterruptedException) Thread.currentThread().interrupt()
+            if (isFatalPluginError(cause)) throw cause
+            logger.log(Level.WARNING, "[ERROR] Room composition could not be opened", error)
+            RoomResult.Rejected(RoomFailure.FAILED)
+        }
+    }
+
+    fun step(): RoomResult<Unit> {
+        checkThread()
+        if (state != State.RUNNING || callbackDepth != 0) return RoomResult.Rejected(RoomFailure.INVALID_STATE)
+        return try {
+            val result = roomHost?.step() ?: return RoomResult.Rejected(RoomFailure.NOT_READY)
+            val ready = roomHost?.room?.capabilities().orEmpty()
+                .filter { it.state == RoomCapabilityState.READY }.mapTo(mutableSetOf()) { it.id }
+            loaded.filter { it.active && !ready.containsAll(it.descriptor.requiredRoomCapabilities) }.forEach { lease ->
+                lease.active = false
+                catalog.diagnostics.record(lease.descriptor, PluginState.FAILED,
+                    "ROOM_CAPABILITY_REVOKED", "插件的必需房间能力已经失效，等待显式清理")
+            }
+            result
+        } catch (error: Throwable) {
+            state = State.FAILED
+            loaded.forEach { it.active = false }
+            if (error is InterruptedException) Thread.currentThread().interrupt()
+            throw error
+        }
+    }
+
+    private fun preparePlugins() {
+        val descriptors = catalog.forLifecycle(PluginLifecycle.ROOM)
+        require(descriptors.size <= 256) { "Room plugin limit exceeded" }
+        for (descriptor in descriptors) {
+            var loader: URLClassLoader? = null
+            var lease: Lease? = null
+            try {
+                val access = permissions[descriptor.id] ?: RoomPluginGrants()
+                require(access.consume.containsAll(descriptor.requiredRoomCapabilities)) { "Required capability access was not granted" }
+                loader = URLClassLoader(arrayOf(descriptor.file.toUri().toURL()), PluginApiParent(Plugin::class.java.classLoader))
+                unclaimedLoaders += loader
+                val plugin = invokePlugin {
+                    val entry = Class.forName(descriptor.main, true, loader)
+                    require(entry.classLoader === loader && Plugin::class.java.isAssignableFrom(entry)) { "Plugin entry must belong to its own loader" }
+                    entry.getConstructor().newInstance() as Plugin
+                }
+                val owned = Lease(descriptor, plugin, loader, access)
+                lease = owned
+                loaded += owned // 工厂注册之前保留同一加载器与实例。
+                unclaimedLoaders.remove(loader)
+                if (descriptor.contributesRoomComponents) {
+                    require(plugin is RoomComponentContributor) { "room-components requires RoomComponentContributor" }
+                    owned.contribution = invokePlugin {
+                        builder.registerContributor(descriptor.id, plugin, access.provide) { owned.active }
+                    }
+                }
+            } catch (error: Throwable) {
+                val cause = pluginFailureCause(error)
+                lease?.active = false
+                catalog.diagnostics.failed(descriptor, error)
+                if (lease == null && loader != null) {
+                    try { loader.close(); unclaimedLoaders.remove(loader) }
+                    catch (cleanup: Throwable) {
+                        if (isFatalPluginError(pluginFailureCause(cleanup))) throw cleanup
+                        if (cleanup !== cause) cause.addSuppressed(cleanup)
+                    }
+                }
+                // 贡献者失败时其组件若被选中，会在装配期以 COMPONENT_MISSING 显式失败；此处不再按贡献标志阻断。
+                if (isFatalPluginError(cause) || cause is InterruptedException || descriptor.id in required) throw cause
+                logger.log(Level.WARNING, "Plugin assembly preparation failed: ${descriptor.id}", error)
+            }
+        }
+        val discovered = loaded.filter { it.active }.mapTo(mutableSetOf()) { it.descriptor.id }
+        check(discovered.containsAll(required)) { "Required plugins were not prepared" }
+    }
+
+    private fun enable(lease: Lease, instance: ComposedRoom, plan: RoomAssemblyPlan) {
+        if (!lease.active) return
+        val descriptor = lease.descriptor
+        try {
+            val ready = instance.capabilities().filter { it.state == RoomCapabilityState.READY }.mapTo(mutableSetOf()) { it.id }
+            check(ready.containsAll(descriptor.requiredRoomCapabilities)) { "Required room capabilities are not ready" }
+            val declared = descriptor.requiredRoomCapabilities + descriptor.optionalRoomCapabilities
+            val capabilities = builder.capabilitiesForPlugin(instance, instance.ref, declared, lease.grants.consume) { lease.active }
+            val scopedResources = object : PluginResources {
+                override fun own(resource: AutoCloseable): Registration {
+                    checkThread()
+                    check(lease.active) { "Plugin lease is inactive" }
+                    return lease.resources.own(resource)
+                }
+            }
+            val base = contextFactory?.let { factory ->
+                invokePlugin { factory.create(descriptor, capabilities, scopedResources) { lease.active } }
+            } ?: object : PluginContext {
+                override val dataDirectory: Path = directory.resolve(descriptor.id).also { Files.createDirectories(it) }
+                override val logger: Logger = Logger.getLogger("tserver.plugin.${descriptor.id}")
+                override val commands: PluginCommands get() = throw IllegalStateException("Room has no command adapter")
+            }
+            val context = object : PluginContext by base {
+                override val roomCapabilities: PluginRoomCapabilities = capabilities
+                override val resources: PluginResources = scopedResources
+            }
+            lease.enableAttempted = true
+            invokePlugin { timing.measure("plugin ${descriptor.id} onEnable") { lease.plugin.onEnable(context) } }
+            check(lease.active) { "Plugin was revoked during activation" }
+            lease.enabled = true
+            catalog.diagnostics.enabled(descriptor)
+        } catch (error: Throwable) {
+            lease.active = false
+            val cause = pluginFailureCause(error)
+            catalog.diagnostics.failed(descriptor, error)
+            // 必需性按选中组件图判定：本房未选中其组件的插件失败只记录诊断。
+            if (isFatalPluginError(cause) || cause is InterruptedException || descriptor.id in required || descriptor.id in plan.owners) throw cause
+            logger.log(Level.WARNING, "Plugin activation failed: ${descriptor.id}", error)
+        }
+    }
+
+    /** 先停止业务，再经 RoomHost 确认组件全部释放，最后才释放提供者与加载器。 */
+    override fun close() {
+        checkThread()
+        if (state == State.CLOSED) return
+        check(callbackDepth == 0) { "Cannot reenter room plugin shutdown from a plugin callback" }
+        state = State.CLOSING
+        loaded.forEach { it.active = false }
+        var failure: Throwable? = null
+        fun remember(error: Throwable) {
+            val cause = pluginFailureCause(error)
+            if (cause is InterruptedException) Thread.currentThread().interrupt()
+            val previous = failure
+            if (previous == null) failure = cause
+            else if (previous !== cause) {
+                if (isFatalPluginError(cause) && !isFatalPluginError(previous)) {
+                    cause.addSuppressed(previous); failure = cause
+                } else previous.addSuppressed(cause)
+            }
+        }
+        for (lease in loaded.asReversed()) {
+            catalog.diagnostics.closing(lease.descriptor)
+            if (lease.enableAttempted && !lease.disableCalled) {
+                lease.disableCalled = true
+                try { invokePlugin { timing.measure("plugin ${lease.descriptor.id} onDisable") { lease.plugin.onDisable() } } }
+                catch (error: Throwable) { remember(error) }
+            }
+            try { lease.resources.close() } catch (error: Throwable) { remember(error) }
+        }
+        // 资源仍有待重试项时不能物理释放它依赖的组件或 ClassLoader。
+        if (loaded.any { !it.resources.isEmpty() }) throw failure ?: IllegalStateException("Plugin resources are not released")
+        failure?.takeIf(::isFatalPluginError)?.let { throw it }
+        try {
+            val result = roomHost?.shutdown()
+            check(result == null || result is RoomResult.Value) { "Room component cleanup is not confirmed" }
+        } catch (error: Throwable) {
+            remember(error)
+            throw requireNotNull(failure) // 保留全部加载器、贡献者和宿主供显式 close 重试。
+        }
+        for (lease in loaded.asReversed().toList()) {
+            try {
+                lease.contribution?.close()
+                lease.contribution = null
+                lease.loader.close()
+                loaded.remove(lease)
+                catalog.diagnostics.closing(lease.descriptor, complete = true)
+            } catch (error: Throwable) { remember(error) }
+        }
+        for (loader in unclaimedLoaders.toList()) {
+            try { loader.close(); unclaimedLoaders.remove(loader) } catch (error: Throwable) { remember(error) }
+        }
+        try { if (loaded.isEmpty() && unclaimedLoaders.isEmpty()) builder.close() } catch (error: Throwable) { remember(error) }
+        if (loaded.isEmpty() && unclaimedLoaders.isEmpty() && failure == null) state = State.CLOSED
+        failure?.let { throw it }
+    }
+
+    private fun cleanupAfterOpenFailure(primary: Throwable? = null) {
+        try { close() } catch (cleanup: Throwable) {
+            val cleanupCause = pluginFailureCause(cleanup)
+            if (isFatalPluginError(cleanupCause) && primary?.let(::isFatalPluginError) != true) {
+                if (primary != null && primary !== cleanupCause) cleanupCause.addSuppressed(primary)
+                throw cleanupCause
+            }
+            if (primary != null) {
+                if (cleanup !== primary) primary.addSuppressed(cleanup)
+            } else logger.log(Level.WARNING, "Room open failed and cleanup requires an explicit retry", cleanup)
+        }
+    }
+
+    private fun <T> invokePlugin(action: () -> T): T {
+        callbackDepth++
+        return try { action() } finally { callbackDepth-- }
+    }
+
+    private fun checkThread() { check(Thread.currentThread() === ownerThread) { "Room plugin lifecycle requires its owner thread" } }
+
+    private class Lease(
+        val descriptor: PluginDescriptor,
+        val plugin: Plugin,
+        val loader: URLClassLoader,
+        val grants: RoomPluginGrants,
+    ) {
+        var active = true
+        var enabled = false
+        var enableAttempted = false
+        var disableCalled = false
+        val resources = PluginResourceScope()
+        var contribution: AutoCloseable? = null
+    }
+}

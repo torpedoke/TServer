@@ -58,6 +58,9 @@ class RoomHostApplicationBackend<R : ApplicationHostedRoom>(
     private val host: RoomHost<R>,
 ) : ApplicationBackend {
     private val ownerThread: Thread = Thread.currentThread()
+    private val localServer = tserver.room.ServerRef(tserver.room.ClusterId("local"), tserver.room.ServerId(applicationId))
+    private var instanceSequence: Long? = null
+    private var instanceRef: tserver.room.RoomRef? = null
 
     @Volatile
     private var applicationState: ApplicationState = ApplicationState.STARTING
@@ -91,11 +94,11 @@ class RoomHostApplicationBackend<R : ApplicationHostedRoom>(
             HostState.CLOSED, HostState.STOPPED -> null
             HostState.OPEN -> host.room?.roomSnapshot()
             HostState.CLOSING -> host.room?.roomSnapshot()?.let {
-                RoomSnapshot(it.context, RoomState.CLOSING, it.players, it.unitSnapshot, it.unitSampleFailure)
+                RoomSnapshot(it.context, RoomState.CLOSING, it.players, it.unitSnapshot, it.unitSampleFailure, it.sampleQuality)
             }
             // 未确认释放是显式状态，不能伪装成“没有房间”。
             HostState.CLEANUP_FAILED -> host.room?.roomSnapshot()?.let {
-                RoomSnapshot(it.context, RoomState.CLEANUP_FAILED, it.players, it.unitSnapshot, it.unitSampleFailure)
+                RoomSnapshot(it.context, RoomState.CLEANUP_FAILED, it.players, it.unitSnapshot, it.unitSampleFailure, it.sampleQuality)
             }
         }
         val currentProblem = problem ?: if (host.state == HostState.CLEANUP_FAILED) {
@@ -103,7 +106,25 @@ class RoomHostApplicationBackend<R : ApplicationHostedRoom>(
         } else {
             null
         }
-        return ApplicationSnapshot(context, applicationState, room, currentProblem)
+        val activeRoom = host.room
+        if (activeRoom == null) {
+            instanceRef = null
+            instanceSequence = null
+        } else if (instanceSequence != host.instanceSequence) {
+            instanceSequence = host.instanceSequence
+            instanceRef = tserver.room.RoomRef(localServer, tserver.room.RoomInstanceId(java.util.UUID.randomUUID().toString()))
+        }
+        val states = instanceRef?.let { ref ->
+            listOf(tserver.room.RoomRuntimeState(ref, tserver.room.RoomSpecId("single"), tserver.room.RoomRole.GAME,
+                when (host.state) {
+                    HostState.OPEN -> tserver.room.RoomProcessState.ALIVE
+                    HostState.CLOSING -> tserver.room.RoomProcessState.STOPPING
+                    HostState.CLEANUP_FAILED -> tserver.room.RoomProcessState.UNKNOWN
+                    else -> tserver.room.RoomProcessState.STARTING
+                }, room?.sampleQuality ?: tserver.room.RoomSampleQuality.NEVER_SAMPLED,
+                null, null, null, if (host.state == HostState.CLEANUP_FAILED) "CLEANUP_UNCONFIRMED" else null))
+        }.orEmpty()
+        return ApplicationSnapshot(context, applicationState, room, currentProblem, roomStates = states)
     }
 
     override fun execute(action: ServerAction): BackendExecution {
