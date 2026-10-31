@@ -359,7 +359,8 @@ private fun runServer(): Int {
             while (host.state != HostState.STOPPED) {
                 if (stopRequested.get()) break
                 synchronized(lock) { cycle.step() }
-                workerControl?.step(host.room?.session) { stopRequested.set(true) }
+                try { workerControl?.step(host.room?.session) { stopRequested.set(true) } }
+                catch (error: Exception) { workerControl?.sampleFailure(error) }
                 idle.await(100, TimeUnit.MILLISECONDS)
             }
         }

@@ -42,6 +42,13 @@ internal object AdminJson {
             } ?: WebJson.Null),
             "occupied" to number(d.capacity.occupied.toLong()), "pending" to number(d.capacity.pending.toLong()),
             "capacity" to number(d.capacity.limit.toLong())) }),
+        "roomStates" to WebJson.Array(snapshot.roomStates.map { s -> obj(
+            "cluster" to WebJson.String(s.ref.server.cluster.value), "server" to WebJson.String(s.ref.server.server.value),
+            "instance" to WebJson.String(s.ref.instance.value), "specId" to WebJson.String(s.specId.value),
+            "role" to WebJson.String(s.role.name), "process" to WebJson.String(s.process.name),
+            "quality" to WebJson.String(s.quality.name), "reason" to (s.reason?.let(WebJson::String) ?: WebJson.Null),
+            "sampleSequence" to (s.sampleSequence?.let(::number) ?: WebJson.Null),
+            "sampleAgeMillis" to (s.sampleAgeMillis?.let(::number) ?: WebJson.Null)) }),
         "problem" to (snapshot.problem?.let { problem(it) } ?: WebJson.Null),
         "plugins" to WebJson.Array(snapshot.plugins.map {
             obj("id" to (it.id?.let(WebJson::String) ?: WebJson.Null),
@@ -68,6 +75,7 @@ internal object AdminJson {
     fun room(room: RoomSnapshot): WebJson.Object = obj(
         "context" to roomContext(room.context),
         "state" to WebJson.String(room.state.name),
+        "sampleQuality" to WebJson.String(room.sampleQuality.name),
         "players" to WebJson.Array(room.players.map { player(it) }),
         "units" to (room.unitSnapshot?.let { unitSummary(it) } ?: WebJson.Null),
         "unitSampleFailure" to (room.unitSampleFailure?.let(WebJson::String) ?: WebJson.Null),

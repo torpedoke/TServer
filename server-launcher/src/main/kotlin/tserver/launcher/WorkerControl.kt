@@ -18,7 +18,10 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
     val ledger = RoomAdmissionLedger(ref, spec.compatibility, endpoint, capacity, mode = AdmissionMode.OPEN)
     private val archiveStore = DurableControlStore(requireNotNull(ServerDirectory.resolve()).resolve("data/admission.sqlite"))
     private val archive = AdmissionArchive(archiveStore)
-    private val snapshot = AtomicReference(RoomWire.obj("ready" to false))
+    private data class Sample(val value: JsonObject, val sequence: Long, val at: Long)
+    private val snapshot = AtomicReference<Sample?>(null)
+    private var sampleSequence = 0L
+    private val freshness = Duration.ofSeconds(5)
     private val queue = ArrayBlockingQueue<JsonObject>(64)
     private val input = ArrayBlockingQueue<Pair<PlayerId, String>>(64)
     private val selections = mutableMapOf<ConnectionRef, String>()
@@ -32,7 +35,12 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
     private fun handle(o: JsonObject): JsonObject {
         if (RoomWire.ref(o.getAsJsonObject("target")) != ref) return RoomWire.reject(RoomFailure.STALE_ROOM)
         return when (o.str("op")) {
-            "snapshot" -> RoomWire.ok(snapshot.get())
+            "snapshot" -> snapshot.get()?.let { sample ->
+                RoomWire.ok(sample.value.deepCopy().apply {
+                    addProperty("sampleSequence", sample.sequence)
+                    addProperty("sampleRemainingNanos", (freshness.toNanos() - (System.nanoTime() - sample.at)).coerceAtLeast(0))
+                })
+            } ?: RoomWire.ok(RoomWire.obj("ready" to false))
             "reserve" -> {
                 if (entry) return RoomWire.reject(RoomFailure.INVALID_STATE)
                 val r = ReservationRequest(TransferId(o.str("transfer")), RoomWire.connection(o.getAsJsonObject("source")), ref,
@@ -78,6 +86,15 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
         return result
     }
     private var wasMatch = false
+    private var samplingFailed = false
+
+    fun sampleFailure(error: Exception) {
+        ledger.publish(false, 0)
+        snapshot.set(null)
+        if (!samplingFailed) System.err.println("[ERROR] room=${ref.instance.value} code=SNAPSHOT_FAILED type=${error.javaClass.simpleName}")
+        samplingFailed = true
+    }
+
     fun step(session: GameSession?, stop: () -> Unit) {
         val parentPid = System.getenv("TSERVER_PARENT_PID")?.toLongOrNull()
         if (parentPid != null) {
@@ -89,7 +106,7 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
         ledger.maintain()
         archive.capture(ledger.snapshots())
         if (session == null) {
-            ledger.publish(false, 0); snapshot.set(RoomWire.obj("ready" to false))
+            ledger.publish(false, 0); snapshot.set(null)
             repeat(8) {
                 val request = queue.poll() ?: return@repeat
                 val result = if (request.str("op") == "stop") { stop(); RoomWire.ok() } else RoomWire.reject(RoomFailure.NOT_READY)
@@ -97,6 +114,7 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
             }
             return
         }
+        val sampleStarted = System.nanoTime()
         val report = session.report()
         val lobby = report.phase == EnginePhase.LOBBY
         if (wasMatch && lobby) ledger.endStart()
@@ -119,7 +137,12 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
                 }
             }
         }
-        ledger.publish(lobby && !draining, session.snapshot().players.count { it.ai == true })
+        val gameSnapshot = session.snapshot()
+        val connections = requireNotNull(current.snapshot()) { "Connection snapshot unavailable" }
+        require(gameSnapshot.sessionId == report.sessionId && gameSnapshot.generation == report.generation) { "Stale game snapshot" }
+        val remaining = freshness.toNanos() - (System.nanoTime() - sampleStarted)
+        if (remaining > 0) ledger.publish(lobby && !draining, gameSnapshot.players.count { it.ai == true }, Duration.ofNanos(remaining))
+        else ledger.publish(false, gameSnapshot.players.count { it.ai == true })
         repeat(8) {
             val request = queue.poll() ?: return@repeat
             val result = try {
@@ -146,12 +169,15 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
         val descriptor = RoomDescriptor(ref, spec, if (draining) RoomLifecycle.DRAINING else RoomLifecycle.READY, phase,
             if (lobby && !draining) AdmissionMode.OPEN else AdmissionMode.CLOSED, ledger.capacitySnapshot(), endpoint,
             current.capabilities + RoomCapability.BATTLEROOM + if (entry) emptySet() else setOf(RoomCapability.AUTHORITATIVE_GAME), pools)
-        snapshot.set(RoomWire.descriptor(descriptor).apply {
+        val value = RoomWire.descriptor(descriptor).apply {
             addProperty("ready", lobby || wasMatch)
-            add("connections", JsonArray().apply { current.snapshot().orEmpty().forEach { state ->
+            add("connections", JsonArray().apply { connections.forEach { state ->
                 add(RoomWire.connection(state.ref).apply { selections[state.ref]?.let { addProperty("selection", it) } })
             } })
-        })
+        }
+        snapshot.set(Sample(value, ++sampleSequence, sampleStarted))
+        if (samplingFailed) println("[RECOVERED] room=${ref.instance.value} code=SNAPSHOT_RESUMED")
+        samplingFailed = false
     }
     private var activeSession: GameSession? = null
     private var activeTransport: SessionConnectionTransport? = null

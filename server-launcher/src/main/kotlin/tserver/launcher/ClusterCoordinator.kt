@@ -15,11 +15,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal class ClusterCoordinator(private val config: ClusterConfiguration, private val store: DurableControlStore,
     private val nanoTime: () -> Long = System::nanoTime,
 ) : AutoCloseable {
+    private data class TimedEntry(val descriptor: RoomDescriptor, val sequence: Long, val expiresAt: Long)
     private class Member(val id: ServerId, val instance: String, val generation: Long, val lease: String,
         val callback: RoomControlClient, var refreshed: Long) {
         var sequence = -1L
         var reportHash = ""
-        var rooms = emptyList<RoomDescriptor>()
+        var rooms = emptyList<TimedEntry>()
+        val sampleHistory = mutableMapOf<RoomRef, TimedEntry>()
+        var challenge = UUID.randomUUID().toString()
+        var challengeAt = refreshed
     }
     private class Operation(val owner: String, val fingerprint: String, val created: Long,
         @Volatile var result: JsonObject = RoomWire.reject(RoomFailure.OUTCOME_UNKNOWN))
@@ -43,8 +47,14 @@ internal class ClusterCoordinator(private val config: ClusterConfiguration, priv
             live(it) && o.get("epoch")?.asString == epoch && o.get("lease")?.asString == it.lease
         }
     }
-    @Synchronized private fun directory(): List<RoomDescriptor> = members.values.filter(::live).flatMap { it.rooms }
-    private fun directoryJson() = JsonArray().apply { directory().forEach { add(RoomWire.descriptor(it)) } }
+    @Synchronized private fun directory(): List<RoomDescriptor> = members.values.filter(::live)
+        .flatMap { member -> member.rooms.filter { nanoTime() < it.expiresAt }.map { it.descriptor } }
+    @Synchronized private fun directoryJson() = JsonArray().apply {
+        val now = nanoTime()
+        members.values.filter(::live).flatMap { it.rooms }.filter { now < it.expiresAt }.forEach {
+            add(RoomWire.timed(TimedRoomReport(it.descriptor, it.sequence, it.expiresAt - now)))
+        }
+    }
     private fun handle(o: JsonObject): JsonObject {
         val op = o.str("op"); val principal = o.str("_principal")
         if (principal == "admin") return when (op) {
@@ -87,7 +97,7 @@ internal class ClusterCoordinator(private val config: ClusterConfiguration, priv
                 val target = RoomWire.ref(o.getAsJsonObject("target"))
                 val member = synchronized(this) { members[target.server.server]?.takeIf(::live) }
                     ?: run { record.result = RoomWire.reject(RoomFailure.UNAVAILABLE); return record.result }
-                if (op == "reserve" && member.rooms.none { it.ref == target && it.acceptsNewPlayers }) {
+                if (op == "reserve" && directory().none { it.ref == target && it.acceptsNewPlayers }) {
                     record.result = RoomWire.reject(RoomFailure.NOT_READY); return record.result
                 }
                 member.callback.awaitCall(op,o.deepCopy().apply {
@@ -117,19 +127,36 @@ internal class ClusterCoordinator(private val config: ClusterConfiguration, priv
         members.put(member.id,member)?.let { oldMember -> CompletableFuture.runAsync { oldMember.callback.close() } }
         return grant(member)
     }
-    private fun grant(m: Member) = RoomWire.ok(RoomWire.obj("coordinator" to config.id,"epoch" to epoch,"lease" to m.lease,"leaseMs" to config.leaseMillis))
+    private fun grant(m: Member) = RoomWire.ok(RoomWire.obj("coordinator" to config.id,"epoch" to epoch,"lease" to m.lease,"leaseMs" to config.leaseMillis,
+        "freshnessChallenge" to m.challenge, "reportSequence" to m.sequence))
     @Synchronized private fun report(o: JsonObject): JsonObject {
         val member = active(o) ?: return RoomWire.reject(RoomFailure.NOT_AUTHORIZED)
         if (o.str("instance") != member.instance || o.get("generation").asLong != member.generation) return RoomWire.reject(RoomFailure.STALE_ROOM)
         val sequence = o.get("sequence").asLong; require(sequence >= 0)
-        val rooms = o.getAsJsonArray("rooms").map { RoomWire.descriptor(it.asJsonObject) }
-        require(rooms.size <= 64 && rooms.all { it.ref.server == ServerRef(config.cluster,member.id) } &&
-            rooms.map { it.ref }.distinct().size == rooms.size && rooms.map { it.spec.id }.distinct().size == rooms.size)
-        require(directory().count { it.ref.server.server != member.id } + rooms.size <= 1024)
+        val reports = o.getAsJsonArray("rooms").map { RoomWire.timed(it.asJsonObject) }
+        require(reports.size <= 64 && reports.all { it.descriptor.ref.server == ServerRef(config.cluster,member.id) } &&
+            reports.map { it.descriptor.ref }.distinct().size == reports.size && reports.map { it.descriptor.spec.id }.distinct().size == reports.size)
+        require(directory().count { it.ref.server.server != member.id } + reports.size <= 1024)
         val hash = digest(RoomWire.gson.toJson(o.get("rooms")))
         if (sequence < member.sequence || sequence == member.sequence && hash != member.reportHash) return RoomWire.reject(RoomFailure.KEY_CONFLICT)
-        if (sequence > member.sequence) { member.rooms = rooms; member.sequence = sequence; member.reportHash = hash; member.refreshed = nanoTime() }
-        return RoomWire.ok(RoomWire.obj("coordinator" to config.id,"epoch" to epoch,"leaseMs" to config.leaseMillis).apply { add("rooms",directoryJson()) })
+        if (sequence > member.sequence) {
+            if (o.get("freshnessChallenge")?.asString != member.challenge) return RoomWire.reject(RoomFailure.STALE_ROOM)
+            val previous = member.sampleHistory
+            if ((previous.keys + reports.map { it.descriptor.ref }).size > 4096) return RoomWire.reject(RoomFailure.LIMIT_REACHED)
+            if (reports.any { report -> previous[report.descriptor.ref]?.let { report.sequence < it.sequence } == true })
+                return RoomWire.reject(RoomFailure.KEY_CONFLICT)
+            member.rooms = reports.map { report ->
+                val previousEntry = previous[report.descriptor.ref]
+                val deadline = member.challengeAt + report.remainingNanos
+                TimedEntry(report.descriptor, report.sequence,
+                    if (previousEntry?.sequence == report.sequence) minOf(previousEntry.expiresAt, deadline) else deadline)
+            }
+            member.rooms.forEach { member.sampleHistory[it.descriptor.ref] = it }
+            member.sequence = sequence; member.reportHash = hash; member.refreshed = nanoTime()
+            member.challenge = UUID.randomUUID().toString(); member.challengeAt = nanoTime()
+        }
+        return RoomWire.ok(RoomWire.obj("coordinator" to config.id,"epoch" to epoch,"leaseMs" to config.leaseMillis,
+            "freshnessChallenge" to member.challenge).apply { add("rooms",directoryJson()) })
     }
     private fun select(o: JsonObject): JsonObject {
         val target = o.getAsJsonObject("room")?.let { JoinTarget.Room(RoomWire.ref(it)) } ?:
@@ -157,7 +184,7 @@ internal class ClusterCoordinator(private val config: ClusterConfiguration, priv
         val source = RoomWire.connection(o.getAsJsonObject("source"))
         if (owner.startsWith("server:")) {
             val m = active(o) ?: return RoomFailure.NOT_AUTHORIZED
-            if (source.room.server != ServerRef(config.cluster,m.id) || m.rooms.none { it.ref == source.room }) return RoomFailure.NOT_AUTHORIZED
+            if (source.room.server != ServerRef(config.cluster,m.id) || directory().none { it.ref == source.room }) return RoomFailure.NOT_AUTHORIZED
         } else if (owner.startsWith("gateway:")) {
             val sourceCluster = o.getAsJsonArray("path")?.firstOrNull()?.asString ?: return RoomFailure.NOT_AUTHORIZED
             if (source.room.server.cluster.value != sourceCluster) return RoomFailure.NOT_AUTHORIZED

@@ -105,7 +105,7 @@ class AdminPanelPluginTest {
         assertEquals(200, response.status)
         val json = response.jsonObject()
         assertEquals(
-            setOf("host", "state", "room", "localServer", "rooms", "roomSpecs", "problem", "plugins"),
+            setOf("host", "state", "room", "localServer", "rooms", "roomStates", "roomSpecs", "problem", "plugins"),
             json.fields.keys.toSet(),
         )
         assertEquals("app-1", json.field("host").asObject().field("applicationId").asText())

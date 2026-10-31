@@ -704,6 +704,23 @@ async function testObservationWindowEndsExplicitlyAndKeepsPolling() {
   assert.ok(harness.requests.filter(isOperation).length > before, '超出观察期后仍应继续查询');
 }
 
+async function testUnknownDeploymentRoomRemainsVisible() {
+  const harness = createHarness();
+  harness.el('token').value = 'token-A';
+  harness.el('connect').click();
+  await harness.settle();
+  const status = snapshot('app-1', [], null);
+  status.localServer = { cluster: 'test', server: 'a' };
+  status.roomSpecs = ['game-0'];
+  status.rooms = [];
+  status.roomStates = [{ cluster: 'test', server: 'a', specId: 'game-0', instance: 'i-1',
+    role: 'GAME', process: 'ALIVE', quality: 'STALE', reason: 'SNAPSHOT_STALE', sampleAgeMillis: 8000 }];
+  await harness.respond(isStatus, 200, status);
+  assert.ok(harness.el('deployment-room-list').textContent.includes('SNAPSHOT_STALE'));
+  assert.ok(harness.el('deployment-room-list').textContent.includes('game-0'));
+  assert.strictEqual(harness.el('deployment-open').disabled, true);
+}
+
 async function testConsoleReplacesLoginAfterConnect() {
   const harness = createHarness();
   await harness.settle();
@@ -817,6 +834,7 @@ async function main() {
     ['long delay keeps polling past old limit', testLongDelayKeepsPollingPastOldLimit],
     ['observation window ends explicitly and keeps polling',
       testObservationWindowEndsExplicitlyAndKeepsPolling],
+    ['unknown deployment room remains visible', testUnknownDeploymentRoomRemainsVisible],
     ['console replaces login after connect', testConsoleReplacesLoginAfterConnect],
     ['saved token reconnects after reload', testSavedTokenReconnectsAfterReload],
     ['rejected token is forgotten', testRejectedTokenIsForgotten],

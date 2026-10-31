@@ -48,6 +48,7 @@ class RoomSnapshot(
     val unitSnapshot: RoomUnitSnapshot? = null,
     /** 最近一次采样的稳定失败枚举；成功采样后清除。 */
     val unitSampleFailure: String? = null,
+    val sampleQuality: tserver.room.RoomSampleQuality = tserver.room.RoomSampleQuality.NEVER_SAMPLED,
 ) {
     val players: List<RoomPlayer> = Collections.unmodifiableList(ArrayList(players))
 }
@@ -63,6 +64,7 @@ data class ApplicationSnapshot(
     val roomSpecs: List<String> = emptyList(),
     /** 部署宿主的本地身份；用于只读集群目录区分本机与远端房间。 */
     val localServer: tserver.room.ServerRef? = null,
+    val roomStates: List<tserver.room.RoomRuntimeState> = emptyList(),
 ) {
     constructor(context: HostContext, state: ApplicationState, room: RoomSnapshot?, problem: ApplicationProblem?) :
         this(context, state, room, problem, emptyList())

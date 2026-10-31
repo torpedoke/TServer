@@ -11,6 +11,8 @@ import java.security.MessageDigest
 import java.time.Duration
 import java.util.concurrent.*
 
+internal data class TimedRoomReport(val descriptor: RoomDescriptor, val sequence: Long, val remainingNanos: Long)
+
 /** Explicit versioned JSON envelope. No engine objects or domain classes are deserialized by Gson. */
 internal object RoomWire {
     val gson = Gson()
@@ -34,6 +36,18 @@ internal object RoomWire {
         addProperty("occupied", d.capacity.occupied); addProperty("pending", d.capacity.pending)
         d.endpoint?.let { add("endpoint", endpoint(it)) }
         add("capabilities", gson.toJsonTree(d.capabilities.map { it.name })); add("pools", gson.toJsonTree(d.pools.map { it.value }))
+    }
+    fun timed(report: TimedRoomReport) = descriptor(report.descriptor).apply {
+        addProperty("sampleSchema", 1)
+        addProperty("sampleSequence", report.sequence)
+        addProperty("sampleRemainingNanos", report.remainingNanos)
+    }
+    fun timed(o: JsonObject): TimedRoomReport {
+        require(o.get("sampleSchema")?.asInt == 1) { "Unsupported room sample schema" }
+        val seq = o.get("sampleSequence").asLong
+        val remaining = o.get("sampleRemainingNanos").asLong
+        require(seq >= 0 && remaining in 0..TimeUnit.SECONDS.toNanos(5))
+        return TimedRoomReport(descriptor(o), seq, remaining)
     }
     fun descriptor(o: JsonObject): RoomDescriptor {
         val compatibility = CompatibilityKey(o.str("protocol"), o.str("content"))

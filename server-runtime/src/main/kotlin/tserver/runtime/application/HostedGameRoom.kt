@@ -82,8 +82,18 @@ class HostedGameRoom(
      */
     @Volatile
     private var cachedSnapshot: RoomSnapshot? = initialRoomSnapshot()
+    private var lastRoomSampleAt: Long? = null
+    private var roomSampleFailed = false
 
-    override fun roomSnapshot(): RoomSnapshot? = cachedSnapshot
+    override fun roomSnapshot(): RoomSnapshot? = cachedSnapshot?.let {
+        val quality = when {
+            roomSampleFailed -> tserver.room.RoomSampleQuality.FAILED
+            lastRoomSampleAt == null -> tserver.room.RoomSampleQuality.NEVER_SAMPLED
+            System.nanoTime() - lastRoomSampleAt!! >= Duration.ofSeconds(5).toNanos() -> tserver.room.RoomSampleQuality.STALE
+            else -> tserver.room.RoomSampleQuality.FRESH
+        }
+        RoomSnapshot(it.context, it.state, it.players, it.unitSnapshot, it.unitSampleFailure, quality)
+    }
 
     /** 返厅会推进对局代次：编排线程立即刷新缓存，同一批次的后续操作才能看到新上下文。 */
     override fun returnToLobby(delaySeconds: Int): OperationResult =
@@ -186,13 +196,16 @@ class HostedGameRoom(
      * 不向应用层抛错，也不让旧 generation 继续对外发布。
      */
     private fun refreshRoomSnapshot() {
-        val report = try { session.report() } catch (error: Exception) { return }
+        val report = try { session.report() } catch (error: Exception) { roomSampleFailed = true; return }
         val context = RoomContext(report.sessionId.value, report.generation.value)
         val snapshot = try { session.snapshot() } catch (error: Exception) {
+            roomSampleFailed = true
             // 采样失败时仍同步会话/代次，但只有同一代次才保留旧名册。
             cachedSnapshot = fallbackRoomSnapshot(context, report.phase, cachedSnapshot)
             return
         }
+        roomSampleFailed = snapshot.sessionId != report.sessionId || snapshot.generation != report.generation
+        if (!roomSampleFailed) lastRoomSampleAt = System.nanoTime()
         cachedSnapshot = snapshot.toRoomSnapshot(
             context,
             report.phase,
@@ -294,6 +307,8 @@ class HostedGameRoom(
         val context = RoomContext(report.sessionId.value, report.generation.value)
         units.observe(session, context, phase)
         // 复用本轮已采样的快照，避免为应用层再采样一次玩家列表。
+        roomSampleFailed = publishedSnapshot.sessionId != report.sessionId || publishedSnapshot.generation != report.generation
+        if (!roomSampleFailed) lastRoomSampleAt = System.nanoTime()
         cachedSnapshot = publishedSnapshot.toRoomSnapshot(
             context,
             phase,

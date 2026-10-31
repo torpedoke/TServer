@@ -57,6 +57,7 @@ class RoomHost<R : HostedRoom>(
     private var currentRoom: R? = null
     private var currentState: HostState = HostState.CLOSED
     private var currentRevision: Long = 0L
+    private var currentInstanceSequence: Long = 0L
     private var closingSince: Long? = null
     private var afterClose = 0 // 0=close, 1=restart, 2=shutdown
 
@@ -70,6 +71,9 @@ class RoomHost<R : HostedRoom>(
      * 幂等且无变化的调用不递增。调用方用它丢弃旧的控制台排队命令。
      */
     val revision: Long get() = currentRevision
+
+    /** 每次创建实例递增；生命周期或对局代次变化不递增。 */
+    val instanceSequence: Long get() = currentInstanceSequence
 
     /**
      * 从 [HostState.CLOSED] 创建并开放房间：新实例先保存再 open，只有 [Accepted] 才进入 [HostState.OPEN]。
@@ -86,6 +90,7 @@ class RoomHost<R : HostedRoom>(
             is Outcome.Fatal -> throw outcome.error
         }
         // 实例已产生：先保存到协调器，再交给 open()，失败后才能沿同一个对象清理。
+        currentInstanceSequence += 1
         record(HostState.CLOSED, created)
         return when (val outcome = capturing("open") { created.open() }) {
             is Outcome.Value -> {

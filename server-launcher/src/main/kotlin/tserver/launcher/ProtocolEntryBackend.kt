@@ -19,6 +19,7 @@ internal class ProtocolEntryBackend(private val ref: RoomRef, port: Int, private
     private val pool = ThreadPoolExecutor(0, capacity + 1, 15, TimeUnit.SECONDS, SynchronousQueue(),
         ThreadFactory { Thread(it, "protocol-entry").apply { isDaemon = true } })
     @Volatile private var closed = false
+    val isOpen: Boolean get() = !closed && !listener.isClosed
     override val capabilities = setOf(RoomCapability.REDIRECT, RoomCapability.ENTRY_QUESTION)
     fun start() { pool.execute {
         while (!closed) try {

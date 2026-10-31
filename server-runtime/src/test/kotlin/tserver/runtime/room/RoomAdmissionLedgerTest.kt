@@ -5,6 +5,23 @@ import org.junit.jupiter.api.Test
 import tserver.room.*
 
 class RoomAdmissionLedgerTest {
+    @Test fun `expired published gate rejects new claims and registration without losing claims`() {
+        val f = Fixture(capacity = 2, mode = AdmissionMode.OPEN)
+        f.ledger.publish(true, 0, java.time.Duration.ofSeconds(5))
+        val grant = f.reserve().value()
+        val waiting = f.reserve("waiting").value()
+        val player = connection("target", "player")
+        assertTrue(f.ledger.claim(grant.token, player) is RoomResult.Value)
+        f.now = java.time.Duration.ofSeconds(5).toNanos()
+        assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), f.reserve("new"))
+        assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), f.ledger.claim(waiting.token, connection("target", "waiting")))
+        assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), f.ledger.claimDirect(connection("target", "direct")))
+        assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), f.ledger.admit(player))
+        assertEquals(ReservationState.CLAIMED, f.ledger.lookup(grant.target, grant.transfer).result().value().state)
+        f.ledger.publish(true, 0, java.time.Duration.ofSeconds(5))
+        assertEquals(RoomResult.Value(Unit), f.ledger.admit(player))
+    }
+
     @Test fun `start cancels unclaimed reservations and publication cannot reopen gate`() {
         val ledger = RoomAdmissionLedger(roomRef("target"), testCompatibility, testEndpoint, 2, accepting = true)
         val claimed = ledger.reserve(reservation("claimed")).result().value()

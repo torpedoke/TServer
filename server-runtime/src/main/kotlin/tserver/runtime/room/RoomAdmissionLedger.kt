@@ -30,6 +30,8 @@ class RoomAdmissionLedger(
     }
     private var existingOccupancy = existingOccupancy
     private var accepting = accepting
+    private var publishedAt: Long? = null
+    private var validForNanos: Long = 0
     private var starting = false
     private val records = linkedMapOf<TransferId, Record>()
     private val tokens = mutableMapOf<HandoffToken, Record>()
@@ -41,11 +43,16 @@ class RoomAdmissionLedger(
 
     /** 由房间编排线程采样后发布；锁内不读取引擎或执行插件回调。 */
     @Synchronized
-    fun publish(accepting: Boolean, existingOccupancy: Int) {
+    fun publish(accepting: Boolean, existingOccupancy: Int, validFor: java.time.Duration? = null) {
         require(existingOccupancy >= 0)
+        require(validFor == null || (!validFor.isNegative && !validFor.isZero && validFor <= java.time.Duration.ofMinutes(5)))
         this.accepting = accepting && !starting
         this.existingOccupancy = existingOccupancy
+        publishedAt = validFor?.let { nanoTime() }
+        validForNanos = validFor?.toNanos() ?: 0
     }
+
+    private fun gateFresh(): Boolean = publishedAt?.let { nanoTime() - it < validForNanos } ?: true
 
     /** 原子关闭新准入；有握手在途时拒绝开局，调用方可稍后重试。 */
     @Synchronized
@@ -80,7 +87,7 @@ class RoomAdmissionLedger(
                 else -> rejected(RoomFailure.INVALID_STATE)
             }
         }
-        if (!accepting || mode == AdmissionMode.CLOSED) return rejected(RoomFailure.NOT_READY)
+        if (!accepting || !gateFresh() || mode == AdmissionMode.CLOSED) return rejected(RoomFailure.NOT_READY)
         if (request.compatibility != compatibility) return rejected(RoomFailure.INCOMPATIBLE)
         if (records.size >= maxRecords) return rejected(RoomFailure.LIMIT_REACHED)
         if (capacitySnapshot().available == 0) return rejected(RoomFailure.FULL)
@@ -123,7 +130,7 @@ class RoomAdmissionLedger(
             return RoomResult.Value(record.snapshot())
         }
         if (record.state != ReservationState.RESERVED || isKnown(connection)) return RoomResult.Rejected(RoomFailure.INVALID_STATE)
-        if (!accepting || mode == AdmissionMode.CLOSED) return RoomResult.Rejected(RoomFailure.NOT_READY)
+        if (!accepting || !gateFresh() || mode == AdmissionMode.CLOSED) return RoomResult.Rejected(RoomFailure.NOT_READY)
         if (overCapacity()) return RoomResult.Rejected(RoomFailure.FULL)
         record.connection = connection
         record.state = ReservationState.CLAIMED
@@ -137,7 +144,7 @@ class RoomAdmissionLedger(
         if (connection in admitted || connection in directClaims) return RoomResult.Value(Unit)
         if (isKnown(connection)) return RoomResult.Rejected(RoomFailure.INVALID_STATE)
         if (mode != AdmissionMode.OPEN) return RoomResult.Rejected(RoomFailure.NOT_AUTHORIZED)
-        if (!accepting) return RoomResult.Rejected(RoomFailure.NOT_READY)
+        if (!accepting || !gateFresh()) return RoomResult.Rejected(RoomFailure.NOT_READY)
         if (capacitySnapshot().available == 0) return RoomResult.Rejected(RoomFailure.FULL)
         directClaims[connection] = nanoTime()
         return RoomResult.Value(Unit)
@@ -148,7 +155,7 @@ class RoomAdmissionLedger(
         expire()
         if (closed || connection.room != room) return RoomResult.Rejected(RoomFailure.STALE_ROOM)
         if (connection in admitted) return RoomResult.Value(Unit)
-        if ((!accepting && !starting) || mode == AdmissionMode.CLOSED) return RoomResult.Rejected(RoomFailure.NOT_READY)
+        if (!gateFresh() || (!accepting && !starting) || mode == AdmissionMode.CLOSED) return RoomResult.Rejected(RoomFailure.NOT_READY)
         if (overCapacity()) return RoomResult.Rejected(RoomFailure.FULL)
         val record = records.values.firstOrNull { it.connection == connection && it.state == ReservationState.CLAIMED }
         if (record == null && connection !in directClaims) return RoomResult.Rejected(RoomFailure.NOT_FOUND)
