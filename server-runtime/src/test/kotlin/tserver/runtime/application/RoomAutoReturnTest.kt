@@ -38,7 +38,7 @@ class RoomAutoReturnTest {
         f.game.players = listOf(f.player().let { it.copy(matchState = it.matchState!!.copy(victory = true)) })
         repeat(4) { f.observe() }
         assertEquals(1, f.game.returnCalls)
-        assertEquals(10, f.game.lastReturnDelay)
+        assertEquals(30, f.game.lastReturnDelay)
         assertEquals(SessionEndReason.OFFICIAL_RESULT, f.session.lifecycleStatus()?.request?.reason)
         assertEquals(SessionEndState.PENDING, f.session.lifecycleStatus()?.state)
         assertEquals(EnginePhase.IN_MATCH, f.game.phase)

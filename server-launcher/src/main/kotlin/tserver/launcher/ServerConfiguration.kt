@@ -50,7 +50,7 @@ internal data class ServerConfiguration(
                     "# 房主规则：none / first_player；specified_uid 尚未实现（TODO）\n" +
                     "room.host_policy=first_player\n" +
                     "# 自动返厅：auto=无 Mod 时标准淘汰，有 Mod 时仅官方结果；也可 official/standard_elimination/disabled\n" +
-                    "room.return.result_policy=auto\nroom.return.delay_seconds=10\n" +
+                    "room.return.result_policy=auto\nroom.return.delay_seconds=30\n" +
                     "# 连续无在线真人（含观战者）的宽限，0 关闭空房返厅\nroom.return.empty_grace_seconds=120\n" +
                     "# 自动结束模式：内置 return_to_lobby/close_room/restart_room；插件模式写作 plugin-id:mode\n" +
                     "room.end.mode=return_to_lobby\n" +
@@ -133,7 +133,7 @@ internal data class ServerConfiguration(
                 return value
             }
             val autoReturn = RoomAutoReturnPolicy(resultPolicy,
-                seconds("room.return.delay_seconds", 10, 3600),
+                seconds("room.return.delay_seconds", 30, 3600),
                 Duration.ofSeconds(seconds("room.return.empty_grace_seconds", 120, 86400).toLong()),
                 endMode)
             return ServerConfiguration(allow, disabled, gamePort, autoOpen, officialMaps, mods, hostPolicy, actions, debug,

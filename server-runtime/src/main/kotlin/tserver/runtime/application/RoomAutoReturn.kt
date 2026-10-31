@@ -19,7 +19,7 @@ enum class PendingRoomTransition { CLOSE, RESTART }
 
 data class RoomAutoReturnPolicy(
     val resultPolicy: ResultReturnPolicy = ResultReturnPolicy.OFFICIAL_ONLY,
-    val delaySeconds: Int = 10,
+    val delaySeconds: Int = 30,
     /** 零表示关闭空房兜底；在线观战者也算有人。 */
     val emptyGrace: Duration = Duration.ofMinutes(2),
     /** 结果或空房触发结束后的房间处置方式。 */

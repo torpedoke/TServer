@@ -7,23 +7,23 @@ class RoomCommandsPlugin : Plugin {
     override fun onEnable(context: PluginContext) {
         context.commands.register(PluginCommand(
             name = "return",
-            description = "让整局返回战役室，默认 5 秒；延迟可写 0、0s 或其他整数秒",
+            description = "让整局返回战役室，默认 15 秒；延迟可写 0、0s 或其他整数秒",
             access = CommandAccess.ROOM_CONTROLLER,
             phases = setOf(RoomPhase.IN_MATCH),
             aliases = listOf("returnRoom", "回房", "返回战役室"),
             arguments = listOf(TextArgument(
                 name = "延迟",
                 optional = true,
-                defaultValue = "5s",
+                defaultValue = "15s",
                 type = TextArgumentType.INTEGER_SECONDS,
                 purpose = "返厅延迟秒数；0 表示立即返回",
-                example = "5s",
+                example = "15s",
             )),
-            examples = listOf("return 5s"),
+            examples = listOf("return 15s"),
         )) { call ->
-            val delay = parseDelay(call.argument("延迟") ?: "5s")
+            val delay = parseDelay(call.argument("延迟") ?: "15s")
             if (delay == null) return@register CommandResponse(ReplyStatus.REJECTED,
-                "延迟必须为 0 到 3600 的整数秒，例如 return 5s；0 或 0s 表示立即返回。")
+                "延迟必须为 0 到 3600 的整数秒，例如 return 15s；0 或 0s 表示立即返回。")
             when (call.room.requestReturnToLobby(delay)) {
                 RoomReturnResult.ACCEPTED -> CommandResponse(ReplyStatus.ACCEPTED,
                     if (delay == 0) "已请求整局立即返回战役室。" else "已请求整局在 $delay 秒后返回战役室。")

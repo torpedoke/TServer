@@ -16,7 +16,7 @@ class ServerConfigurationTest {
         val vanilla = ServerConfiguration.load(root).autoReturnPolicy
         assertEquals(tserver.runtime.application.ResultReturnPolicy.STANDARD_ELIMINATION, vanilla.resultPolicy)
         assertEquals("return_to_lobby", vanilla.endMode)
-        assertEquals(10, vanilla.delaySeconds)
+        assertEquals(30, vanilla.delaySeconds)
         assertEquals(java.time.Duration.ofSeconds(120), vanilla.emptyGrace)
         assertTrue(Files.readString(root.resolve("config/server.properties")).contains("room.return.empty_grace_seconds=120"))
         write(root, "server.port=5123\n")
