@@ -479,4 +479,50 @@ class PluginRoomAutomationAdapterTest {
         assertEquals(RoomReturnResult.ACCEPTED, result)
         assertEquals(1, game.lastReturnDelay)
     }
+
+    @Test
+    fun `lobby callback may transfer the host and refreshes keep the new owner`() {
+        val game = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            players = listOf(
+                PlayerView(PlayerId("one"), generation, 0, true, true, 1, ai = false, spectator = false),
+                PlayerView(PlayerId("two"), generation, 1, true, true, 2, ai = false, spectator = false),
+            )
+        }
+        val session = GameSession(game.ports())
+        session.refreshRoomController()
+        assertEquals(PlayerId("one"), game.controller)
+        val adapter = PluginRoomAutomationAdapter(session) { true }
+        val results = mutableListOf<RoomHostTransferResult>()
+        adapter.subscribe { snapshot ->
+            assertEquals("one", snapshot.controller)
+            results += adapter.requestControllerTransfer(snapshot.copy(), "two")
+            results += adapter.requestControllerTransfer(snapshot, "two")
+            results += adapter.requestControllerTransfer(snapshot, "missing")
+        }
+        adapter.observe(game.snapshot())
+        assertEquals(listOf(RoomHostTransferResult.STALE, RoomHostTransferResult.ACCEPTED,
+            RoomHostTransferResult.NOT_ALLOWED), results)
+        assertEquals(PlayerId("two"), game.controller)
+        // 自动选主每轮运行；手动房主不能被刷回最早进房的玩家。
+        session.refreshRoomController()
+        assertEquals(PlayerId("two"), game.controller)
+    }
+
+    @Test
+    fun `in match callbacks cannot transfer the host`() {
+        val game = FakeGame().apply {
+            phase = EnginePhase.IN_MATCH
+            players = listOf(
+                PlayerView(PlayerId("one"), generation, 0, true, true, 1, ai = false, spectator = false),
+                PlayerView(PlayerId("two"), generation, 1, true, true, 2, ai = false, spectator = false),
+            )
+        }
+        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports())) { true }
+        var result: RoomHostTransferResult? = null
+        adapter.subscribe { result = adapter.requestControllerTransfer(it, "two") }
+        adapter.observe(game.snapshot())
+        assertEquals(RoomHostTransferResult.WRONG_PHASE, result)
+        assertNull(game.controller)
+    }
 }

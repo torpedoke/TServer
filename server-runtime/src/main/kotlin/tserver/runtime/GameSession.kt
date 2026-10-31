@@ -348,14 +348,54 @@ class GameSession(
         return ports.room.kickPlayer(request)
     }
 
+    /**
+     * 插件显式转让的房主；只在会话线程读写。非空且该玩家仍在线时不参与自动选主，
+     * 否则每轮刷新都会把房主改回策略结果。玩家离开后自动失效。
+     */
+    private var manualController: PlayerId? = null
+
     /** 由会话编排器在战役室名册变化后串行调用；不缓存另一套授权事实。 */
     fun refreshRoomController(): OperationResult {
         if (lifecycle.blocksMutations()) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         if (phase() != EnginePhase.LOBBY) return rejectedForPhase()
         val snapshot = snapshot()
+        val manual = manualController
+        if (manual != null) {
+            if (!eligibleController(snapshot, manual)) {
+                // 让位者已离开：恢复自动选主，不保留失效的手动房主。
+                manualController = null
+            } else if (snapshot.controller == manual) {
+                return OperationResult.Accepted
+            } else {
+                return ports.room.assignController(RoomControllerAssignment(manual, snapshot.generation))
+            }
+        }
         val selected = hostPolicy.select(snapshot)
         if (selected == snapshot.controller) return OperationResult.Accepted
         return ports.room.assignController(RoomControllerAssignment(selected, snapshot.generation))
+    }
+
+    /**
+     * 只允许在战役室把房主让给当前在线真人（`.afk` 夺权等插件流程）。
+     * 成功后手动房主保持到该玩家离开，期间自动选主不再改写。
+     */
+    fun transferControllerTo(player: PlayerId): OperationResult {
+        if (lifecycle.blocksMutations()) return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        if (phase() != EnginePhase.LOBBY) return rejectedForPhase()
+        val snapshot = snapshot()
+        if (!eligibleController(snapshot, player)) return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+        if (snapshot.controller == player) {
+            manualController = player
+            return OperationResult.Accepted
+        }
+        val result = ports.room.assignController(RoomControllerAssignment(player, snapshot.generation))
+        if (result == OperationResult.Accepted) manualController = player
+        return result
+    }
+
+    private fun eligibleController(snapshot: MatchSnapshot, player: PlayerId): Boolean = snapshot.players.any {
+        it.id == player && it.generation == snapshot.generation && it.connected &&
+            it.remoteHuman && it.ai != true
     }
 
     /** 仅供已认证连接产生的开局请求；调用者不能从聊天参数自行声明 actor。 */

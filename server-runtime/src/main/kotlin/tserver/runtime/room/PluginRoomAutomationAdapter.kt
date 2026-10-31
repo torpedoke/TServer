@@ -153,6 +153,24 @@ internal class PluginRoomAutomationAdapter(
         }
     }
 
+    override fun requestControllerTransfer(snapshot: AutomationSnapshot, playerId: String): RoomHostTransferResult {
+        if (Thread.currentThread() !== ownerThread || closed || !active() || current !== snapshot) {
+            return RoomHostTransferResult.STALE
+        }
+        if (snapshot.scope.phase != RoomPhase.LOBBY) return RoomHostTransferResult.WRONG_PHASE
+        // transferControllerTo 重新采样并校验阶段、代次与目标在线状态，不使用旧快照。
+        return when (val result = session.transferControllerTo(tserver.game.PlayerId(playerId))) {
+            OperationResult.Accepted -> RoomHostTransferResult.ACCEPTED
+            is OperationResult.Rejected -> when (result.reason) {
+                RejectReason.STALE_GENERATION, RejectReason.DESTROYED -> RoomHostTransferResult.STALE
+                RejectReason.INVALID_STATE -> RoomHostTransferResult.WRONG_PHASE
+                RejectReason.NOT_AUTHORIZED -> RoomHostTransferResult.NOT_ALLOWED
+                RejectReason.UNSUPPORTED -> RoomHostTransferResult.UNSUPPORTED
+                else -> RoomHostTransferResult.FAILED
+            }
+        }
+    }
+
     private fun sample(snapshot: MatchSnapshot, observedScope: MessageScope? = null): AutomationSnapshot? {
         val report = session.report()
         if (snapshot.sessionId != report.sessionId || snapshot.generation != report.generation) {
@@ -200,7 +218,7 @@ internal class PluginRoomAutomationAdapter(
         val players = snapshot.players.filter { it.generation == report.generation }.map {
             AutomationPlayer(it.id.value, it.slot, it.connected, it.remoteHuman, it.ai, it.spectator)
         }.sortedBy { it.id }
-        return AutomationSnapshot(scope, Collections.unmodifiableList(players))
+        return AutomationSnapshot(scope, Collections.unmodifiableList(players), snapshot.controller?.value)
     }
 
     override fun close() {

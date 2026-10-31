@@ -13,6 +13,52 @@ import tserver.api.*
 
 class SessionCommandsTest {
     @Test
+    fun `plugin command can transfer the host only from a player source`() {
+        val host = PlayerId("host")
+        val guest = PlayerId("guest")
+        val game = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            controller = host
+            players = listOf(host, guest).mapIndexed { slot, id ->
+                PlayerView(id, generation, slot, true, true, slot.toLong())
+            }
+        }
+        val commands = SessionCommands(GameSession(game.ports()))
+        val results = mutableListOf<RoomHostTransferResult>()
+        commands.pluginCommands("afk") { true }.register(PluginCommand(
+            name = "afk",
+            description = "发起夺权",
+            access = CommandAccess.EVERYONE,
+            phases = setOf(RoomPhase.LOBBY),
+        ), PluginCommandHandler { call ->
+            results += call.room.requestControllerTransfer()
+            CommandResponse(ReplyStatus.SUCCESS, "ok")
+        })
+        val replies = mutableListOf<CommandMessage>()
+        fun execute(source: CommandSource): CommandMessage {
+            commands.dispatcher.submit("afk", CommandInvocation(source,
+                CommandScope(game.report().sessionId, game.generation), CommandReply { replies += it }))
+            commands.dispatcher.drain()
+            return replies.last()
+        }
+
+        assertEquals(CommandStatus.SUCCESS, execute(CommandSource.Player(guest)).status)
+        assertEquals(RoomHostTransferResult.ACCEPTED, results.last())
+        assertEquals(guest, game.controller)
+
+        // 控制台没有可转让的玩家来源；未知玩家不能被转让。
+        execute(CommandSource.Console)
+        assertEquals(RoomHostTransferResult.NOT_ALLOWED, results.last())
+        assertEquals(guest, game.controller)
+
+        commands.dispatcher.submit("afk", CommandInvocation(CommandSource.Player(PlayerId("stranger")),
+            CommandScope(game.report().sessionId, game.generation), CommandReply { replies += it }))
+        commands.dispatcher.drain()
+        assertEquals(RoomHostTransferResult.NOT_ALLOWED, results.last())
+        assertEquals(guest, game.controller)
+    }
+
+    @Test
     fun `match diagnostics only suggest commands executable in the current phase`() {
         val game = FakeGame().apply { phase = EnginePhase.IN_MATCH }
         SessionCommands(GameSession(game.ports())).use { commands ->

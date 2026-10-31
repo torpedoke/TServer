@@ -10,7 +10,12 @@ data class AutomationPlayer(
     val spectator: Boolean?,
 )
 
-data class AutomationSnapshot(val scope: MessageScope, val players: List<AutomationPlayer>)
+data class AutomationSnapshot(
+    val scope: MessageScope,
+    val players: List<AutomationPlayer>,
+    /** 宿主快照中的当前房主；null 表示无房主。用于插件判断房主是否仍在场。 */
+    val controller: String? = null,
+)
 
 fun interface RoomAutomationListener { fun observe(snapshot: AutomationSnapshot) }
 
@@ -76,4 +81,12 @@ interface PluginRoomAutomation {
      */
     fun requestReturnToLobby(snapshot: AutomationSnapshot, delaySeconds: Int = 0): RoomReturnResult =
         RoomReturnResult.UNAVAILABLE
+
+    /**
+     * 在本次观察回调内把房主让给当前在线的真人（如 `.afk` 夺权到期）。
+     * 只允许战役室；宿主重新校验阶段、代次与目标在线状态。
+     * 成功后的手动房主优先于自动选主，直到该玩家离开，避免每轮刷新把房主改回。
+     */
+    fun requestControllerTransfer(snapshot: AutomationSnapshot, playerId: String): RoomHostTransferResult =
+        RoomHostTransferResult.UNSUPPORTED
 }

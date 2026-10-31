@@ -306,6 +306,26 @@ class SessionCommands private constructor(
                                         }
                                     }
                                 }
+
+                                override fun requestControllerTransfer(): tserver.api.RoomHostTransferResult {
+                                    if (!callActive || !active() || Thread.currentThread() !== executionThread) {
+                                        return tserver.api.RoomHostTransferResult.STALE
+                                    }
+                                    // 只允许玩家把自己设为房主；控制台没有可转让的玩家来源。
+                                    val player = (context.invocation.source as? CommandSource.Player)?.id
+                                        ?: return tserver.api.RoomHostTransferResult.NOT_ALLOWED
+                                    return when (val result = session.transferControllerTo(player)) {
+                                        tserver.game.OperationResult.Accepted -> tserver.api.RoomHostTransferResult.ACCEPTED
+                                        is tserver.game.OperationResult.Rejected -> when (result.reason) {
+                                            tserver.game.RejectReason.STALE_GENERATION, tserver.game.RejectReason.DESTROYED ->
+                                                tserver.api.RoomHostTransferResult.STALE
+                                            tserver.game.RejectReason.INVALID_STATE -> tserver.api.RoomHostTransferResult.WRONG_PHASE
+                                            tserver.game.RejectReason.NOT_AUTHORIZED -> tserver.api.RoomHostTransferResult.NOT_ALLOWED
+                                            tserver.game.RejectReason.UNSUPPORTED -> tserver.api.RoomHostTransferResult.UNSUPPORTED
+                                            else -> tserver.api.RoomHostTransferResult.FAILED
+                                        }
+                                    }
+                                }
                             }
                         }
                         val response = try { callbackTiming.measure("plugin $owner command") { handler.execute(call) } } finally { callActive = false }

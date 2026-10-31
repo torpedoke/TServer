@@ -94,16 +94,42 @@ class RoomHostPolicyTest {
     }
 
     @Test
-    fun `only current online controller and current generation may request start`() {
+    fun `manual transfer keeps its target while online and falls back after leaving`() {
         val fake = FakeGame().apply {
             phase = EnginePhase.LOBBY
             players = listOf(player("first", 1), player("second", 2))
         }
         val session = GameSession(fake.ports())
         session.refreshRoomController()
-        assertEquals(OperationResult.Rejected(RejectReason.STALE_GENERATION), session.requestStartMatch(PlayerId("first"), MatchGeneration(0)))
-        assertEquals(OperationResult.Rejected(RejectReason.NOT_AUTHORIZED), session.requestStartMatch(PlayerId("second"), fake.generation))
-        assertEquals(OperationResult.Accepted, session.requestStartMatch(PlayerId("first"), fake.generation))
-        assertEquals(1, fake.startCalls)
+        assertEquals(PlayerId("first"), fake.controller)
+
+        assertEquals(OperationResult.Accepted, session.transferControllerTo(PlayerId("second")))
+        assertEquals(PlayerId("second"), fake.controller)
+        // 自动选主每轮都会运行；手动房主不能被刷回最早进房的玩家。
+        repeat(3) { assertEquals(OperationResult.Accepted, session.refreshRoomController()) }
+        assertEquals(PlayerId("second"), fake.controller)
+
+        fake.players = fake.players.filter { it.id != PlayerId("second") }
+        session.refreshRoomController()
+        assertEquals(PlayerId("first"), fake.controller)
+    }
+
+    @Test
+    fun `transfer requires lobby and an online human`() {
+        val fake = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            players = listOf(player("first", 1), player("offline", 2, connected = false), player("ai", 3, human = false))
+        }
+        val session = GameSession(fake.ports())
+        session.refreshRoomController()
+        assertEquals(OperationResult.Rejected(RejectReason.NOT_AUTHORIZED),
+            session.transferControllerTo(PlayerId("missing")))
+        assertEquals(OperationResult.Rejected(RejectReason.NOT_AUTHORIZED),
+            session.transferControllerTo(PlayerId("offline")))
+        assertEquals(OperationResult.Rejected(RejectReason.NOT_AUTHORIZED),
+            session.transferControllerTo(PlayerId("ai")))
+        fake.phase = EnginePhase.IN_MATCH
+        assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE),
+            session.transferControllerTo(PlayerId("first")))
     }
 }

@@ -116,7 +116,17 @@ interface CommandCall {
 
 enum class RoomReturnResult { ACCEPTED, WRONG_PHASE, NOT_ALLOWED, STALE, INVALID_ARGUMENT, UNAVAILABLE, FAILED }
 
+enum class RoomHostTransferResult { ACCEPTED, WRONG_PHASE, NOT_ALLOWED, STALE, UNSUPPORTED, FAILED }
+
 interface RoomActions {
     /** delaySeconds 为 0–3600 的整数秒；0 立即处理。ACCEPTED 不代表已完成。 */
     fun requestReturnToLobby(delaySeconds: Int = 0): RoomReturnResult
+
+    /**
+     * 把房主让给本次命令的玩家来源（如 `.afk` 夺权）。只允许玩家来源，控制台返回 NOT_ALLOWED。
+     * 只在战役室生效；宿主校验目标仍在线的真人与当前代次后执行。
+     * 成功后的手动房主优先于自动选主，直到该玩家离开战役室，避免被轮询改回。
+     * ACCEPTED 只代表已提交，以之后的房间控制者事实为准。
+     */
+    fun requestControllerTransfer(): RoomHostTransferResult = RoomHostTransferResult.UNSUPPORTED
 }
