@@ -46,6 +46,11 @@ class PluginHost(
         shared.forLifecycle(PluginLifecycle.ROOM).forEach { descriptor ->
             when {
                 descriptor.id in disabled -> logger.info("插件已禁用：${descriptor.id}")
+                descriptor.contributesRoomComponents || descriptor.requiredRoomCapabilities.isNotEmpty() -> {
+                    shared.diagnostics.record(descriptor, tserver.api.application.PluginState.FAILED,
+                        "COMPOSITION_HOST_REQUIRED", "插件依赖组合式房间宿主；当前官方会话宿主尚未迁移")
+                    logger.warning("插件需要组合式房间宿主，未在旧会话路径加载：${descriptor.id}")
+                }
                 nativeServices?.ready(descriptor) == false -> Unit
                 else -> enable(descriptor)
             }

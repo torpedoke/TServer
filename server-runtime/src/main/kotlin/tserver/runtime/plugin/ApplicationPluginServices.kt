@@ -24,6 +24,10 @@ data class PluginDescriptor(
     val storageImport: String? = null,
     /** 只有在 `mods.enabled` 中同时启用的 Mod；缺依赖时整个插件保持停用。 */
     val requiredMods: Set<String> = emptySet(),
+    /** 组合式房间的能力依赖；声明与宿主授权分别校验。 */
+    val requiredRoomCapabilities: Set<tserver.room.RoomCapabilityId> = emptySet(),
+    val optionalRoomCapabilities: Set<tserver.room.RoomCapabilityId> = emptySet(),
+    val contributesRoomComponents: Boolean = false,
 )
 
 /** 只读取当前插件 jar 中的精确条目；实现必须先限长再读取，不借用父加载器资源。 */
