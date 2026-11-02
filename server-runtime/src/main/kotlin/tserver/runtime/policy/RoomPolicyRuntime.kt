@@ -38,6 +38,7 @@ class RoomPolicyRuntime(
     /** 宿主时钟的唯一读取点；策略事实里的时间戳必须与保护期限使用同一时钟。 */
     fun now(): Instant = clock.instant()
 
+    internal fun belongsTo(ref: RoomRef): Boolean = room == ref
     fun selection(): PolicySelection = currentSelection
     fun select(selection: PolicySelection) { checkThread(); currentSelection = selection; revision++ }
     fun revision(): Long = revision

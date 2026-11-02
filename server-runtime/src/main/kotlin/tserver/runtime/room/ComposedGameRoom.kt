@@ -17,6 +17,7 @@ data class ComposedRoomPlugins(
     val nativeServices: tserver.runtime.io.PluginNativeServices? = null,
     val policySelection: tserver.api.policy.PolicySelection = tserver.api.policy.PolicySelection(),
     val connectionAdmissionSelection: tserver.api.policy.ConnectionAdmissionSelection = tserver.api.policy.ConnectionAdmissionSelection(),
+    val resolvedSpec: ResolvedRoomSpec? = null,
 )
 
 class ComposedGameRoom(
@@ -38,6 +39,28 @@ class ComposedGameRoom(
     private var host: ComposedRoomHost? = null
     private var cached: RoomSnapshot? = null
     private var closed = false
+    val resolvedSpec: ResolvedRoomSpec? get() = plugins?.resolvedSpec
+    var appliedRevision: Long? = null
+        private set
+    private var configurationState = "AWAITING_HOST_VALIDATION"
+
+    fun configurationReport(): String {
+        thread.check()
+        val spec = resolvedSpec ?: return "RoomSpec：兼容调用入口；状态=$configurationState"
+        return buildString {
+            append("RoomSpec ${spec.specId} schema=${spec.schema} type=${spec.roomType.value}\n")
+            append("desired=${spec.desiredRevision} applied=${appliedRevision ?: "none"} state=$configurationState mode=${spec.applyMode}\n")
+            append("digest=${spec.effectiveDigest}\n")
+            spec.recommendationImports.forEach { report ->
+                val imported = report.imported
+                append("import=${imported.owner}:${imported.name}@${imported.version}#${imported.digest} applied=${report.appliedFields} overridden=${report.overriddenFields}\n")
+            }
+            spec.effectiveValues.toSortedMap().forEach { (field, value) ->
+                val sources = spec.fieldSources[field].orEmpty().joinToString { "${it.kind}:${it.label}" }
+                append("$field=$value [$sources]\n")
+            }
+        }.trimEnd()
+    }
     @Volatile private var accepting = false
     val acceptsRegistration: Boolean get() = accepting
     val roomPolicyRuntime: tserver.runtime.policy.RoomPolicyRuntime? get() { thread.check(); return policyRuntime }
@@ -49,28 +72,47 @@ class ComposedGameRoom(
     override fun open(): OperationResult {
         thread.check()
         check(builder == null)
-        val assembly = RoomCompositionBuilder().also { builder = it }
+        val spec = resolvedSpec
+        val assembly = RoomCompositionBuilder(
+            maxComponents = spec?.limits?.maxComponents ?: 256,
+            maxPerPlugin = spec?.limits?.maxComponentsPerPlugin ?: 32,
+        ).also { builder = it }
         assembly.registerHostComponent(OfficialGameComponent.definition(mode)) {
             OfficialGameComponent(mode, factory).also { component = it }
         }
         val ref = newRef()
         roomRef = ref
-        policyRuntime = tserver.runtime.policy.RoomPolicyRuntime(ref, plugins?.policySelection ?: tserver.api.policy.PolicySelection())
-        requestAdmission = ConnectionAdmissionRuntime(ref, plugins?.connectionAdmissionSelection
-            ?: tserver.api.policy.ConnectionAdmissionSelection(), supported = deferredRegistrationSupported)
-        val type = if (mode == OfficialRoomMode.GAME) StandardRoomTypes.GAME else StandardRoomTypes.ROOM
-        val components = setOf(OfficialGameComponent.definition(mode).id)
+        val policies = spec?.policySelection ?: plugins?.policySelection ?: tserver.api.policy.PolicySelection()
+        val connectionPolicies = spec?.connectionAdmissionSelection ?: plugins?.connectionAdmissionSelection
+            ?: tserver.api.policy.ConnectionAdmissionSelection()
+        policyRuntime = tserver.runtime.policy.RoomPolicyRuntime(ref, policies)
+        requestAdmission = ConnectionAdmissionRuntime(ref, connectionPolicies, supported = deferredRegistrationSupported,
+            maxPending = spec?.limits?.connectionMaxPending ?: 64,
+            maxRequestsPerStep = spec?.limits?.connectionMaxRequestsPerStep ?: 8)
+        val type = spec?.roomType ?: if (mode == OfficialRoomMode.GAME) StandardRoomTypes.GAME else StandardRoomTypes.ROOM
+        val components = spec?.components ?: if (mode == OfficialRoomMode.GAME) emptySet()
+            else setOf(OfficialGameComponent.definition(mode).id)
+        val selectedProviders = spec?.selectedPolicyProviders ?: buildSet {
+            policies.controller?.let { add(it.owner) }; policies.automaticEnd?.let { add(it.owner) }
+            (policies.startGates + policies.admissionGates + connectionPolicies.policies).forEach { add(it.owner) }
+        }
         val result = if (plugins != null) {
-            RoomCompositionPluginHost(plugins.directory, plugins.catalog, assembly, server, type,
+            val available = roomPluginHostCapabilities(sessionServicesAvailable = true,
+                nativeServicesAvailable = plugins.nativeServices != null, policiesAvailable = true,
+                connectionAdmissionAvailable = deferredRegistrationSupported)
+            val lifecycle = spec?.createPluginHost(plugins.directory, plugins.catalog, assembly, server, ref,
+                nativeServices = plugins.nativeServices, policyRuntime = policyRuntime,
+                connectionAdmission = requestAdmission, sessionServices = { hosted?.pluginSessionServices },
+                availableHostCapabilities = available,
+            ) ?: RoomCompositionPluginHost(plugins.directory, plugins.catalog, assembly, server, type,
                 components = components,
                 grants = plugins.catalog.descriptors.associate { it.id to defaultRoomPluginGrants(it) },
-                requiredPlugins = plugins.required, roomRef = ref,
-                nativeServices = plugins.nativeServices,
-                policyRuntime = policyRuntime,
-                connectionAdmission = requestAdmission,
-                selectedPolicyProviders = plugins.connectionAdmissionSelection.policies.mapTo(linkedSetOf()) { it.owner },
-                pluginFilter = { it.requiresCompositionHost() },
-            ).also { pluginHost = it }.open()
+                requiredPlugins = plugins.required + selectedProviders, roomRef = ref,
+                nativeServices = plugins.nativeServices, policyRuntime = policyRuntime,
+                connectionAdmission = requestAdmission, selectedPolicyProviders = selectedProviders,
+                sessionServices = { hosted?.pluginSessionServices }, availableHostCapabilities = available,
+            )
+            lifecycle.also { pluginHost = it }.open()
         } else {
             ComposedRoomHost(server, assembly.plan(type, components)) { ref }.also { host = it }.open().also {
                 if (it is RoomResult.Value) check(host!!.room!!.activateAdmission() == OperationResult.Accepted)
@@ -80,6 +122,11 @@ class ComposedGameRoom(
         cached = hosted?.roomSnapshot()
         publishAdmissionFacts()
         accepting = result is RoomResult.Value && admissionOpen()
+        if (result is RoomResult.Value) {
+            appliedRevision = spec?.desiredRevision
+            configurationState = "APPLIED"
+            hosted?.publishOpened()
+        } else configurationState = "OPEN_FAILED"
         return if (result is RoomResult.Value) OperationResult.Accepted else OperationResult.Rejected(RejectReason.OPEN_FAILED)
     }
 
@@ -140,6 +187,7 @@ class ComposedGameRoom(
             requestAdmission = null
             roomRef = null
             closed = true
+            configurationState = "CLOSED"
             return OperationResult.Accepted
         } catch (error: Exception) {
             if (error is InterruptedException) Thread.currentThread().interrupt()

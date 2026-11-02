@@ -50,12 +50,32 @@ class HostedGameRoom(
     unitSampleNanoTime: () -> Long = System::nanoTime,
     private val autoReturnPolicy: RoomAutoReturnPolicy = RoomAutoReturnPolicy(),
     autoReturnNanoTime: () -> Long = System::nanoTime,
-    private val compositionManagedPlugins: Boolean = false,
     private val roomRef: RoomRef? = null,
     private val policyRuntime: RoomPolicyRuntime? = null,
     private val connectionAdmission: tserver.runtime.room.ConnectionAdmissionRuntime? = null,
 ) : ApplicationHostedRoom {
+    private var pluginsManagedExternally = false
+    private var openedPublished = false
     private val cleanup = mutableListOf<AutoCloseable>()
+
+    /** The enclosing composition owns plugin loading; this object only lends session services. */
+    internal fun managePluginsExternally() {
+        check(!::commands.isInitialized) { "Plugin ownership must be chosen before opening the session" }
+        pluginsManagedExternally = true
+    }
+
+    internal val pluginSessionServices: tserver.runtime.plugin.RoomPluginSessionServices?
+        get() = if (::commands.isInitialized && ::notifications.isInitialized)
+            tserver.runtime.plugin.RoomPluginSessionServices(commands, notifications, setReturnAnnouncementsManaged) else null
+
+    /** Publish readiness only after the outer plugin admission barrier succeeds. */
+    internal fun publishOpened() {
+        if (openedPublished) return
+        openedPublished = true
+        onOpened()
+        println("[房间] 新房已开放；会话=${session.report().sessionId.value}")
+        println("胜负观察：结果依据由会话策略决定；结束模式=${autoReturnPolicy.endMode}。")
+    }
     private lateinit var messages: SessionMessages
     private lateinit var replies: MessageSender
     private lateinit var lifecycleMessages: MessageSender
@@ -134,22 +154,19 @@ class HostedGameRoom(
         // 先注册宿主命令，再启用插件；插件冲突只使该插件启用失败。
         configureCommands(commands)
         session.installPublishedRoomView { notifications.policyViewSnapshot() }
-        val plugins = serverDir?.let {
+        val plugins = serverDir?.takeUnless { pluginsManagedExternally }?.let {
             tserver.runtime.plugin.PluginHost(it.resolve("plugins"), commands, disabledPlugins,
                 notifications = notifications, catalog = applicationCatalog,
                 requiredPlugins = requiredPlugins,
                 nativeServices = nativeServices,
                 returnAnnouncementsChanged = setReturnAnnouncementsManaged,
-                compositionManaged = compositionManagedPlugins,
                 policyRuntime = policyRuntime,
                 connectionAdmission = connectionAdmission)
                 .also { cleanup += it }
         }
         plugins?.start()
         refreshRoomSnapshot()
-        onOpened()
-        println("[房间] 新房已开放；会话=${session.report().sessionId.value}")
-        println("胜负观察：结果依据由会话策略决定；结束模式=${autoReturnPolicy.endMode}。")
+        if (!pluginsManagedExternally) publishOpened()
         return Accepted
     }
 

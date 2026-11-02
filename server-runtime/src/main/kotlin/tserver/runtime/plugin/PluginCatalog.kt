@@ -43,6 +43,9 @@ class PluginCatalog private constructor(descriptors: List<PluginDescriptor>, val
         Collections.unmodifiableList(descriptors.filter { it.lifecycle == lifecycle })
 
     companion object {
+        /** Empty discovery snapshot without filesystem side effects. */
+        fun empty(): PluginCatalog = PluginCatalog(emptyList(), PluginDiagnostics())
+
         private val logger = Logger.getLogger(PluginCatalog::class.java.name)
 
         /**
@@ -181,6 +184,7 @@ internal object PluginDescriptorReader {
         }
         val id = value("id")
         require(id.matches(ID_PATTERN)) { "插件 ID 无效" }
+        require(id != "core") { "插件 ID 不能使用保留命名空间：core" }
         val configuredWebPath = properties.getProperty("web-path")
         val webPath = configuredWebPath?.trim() ?: id
         require(webPath.isNotEmpty()) { "插件 Web 路径不能为空" }
@@ -257,6 +261,10 @@ internal object PluginDescriptorReader {
             val name = versionedEntryName(item.name)
             name.endsWith(".class") && FORBIDDEN_PACKAGES.any(name::startsWith)
         }) { "插件不能打包宿主 API、实现或官方游戏类" }
+        val roomMetadata = RoomPluginMetadata.parse(id, properties, contributesComponents)
+        require(lifecycle == PluginLifecycle.ROOM || (!roomMetadata.hasComponentDeclaration && roomMetadata.providers.isEmpty() && roomMetadata.recommendations.isEmpty())) {
+            "房间组件、策略提供者和推荐元数据只能用于 room 生命周期插件"
+        }
         PluginDescriptor(
             file = file,
             id = id,
@@ -276,6 +284,8 @@ internal object PluginDescriptorReader {
             optionalRoomCapabilities = optionalCapabilities,
             contributesRoomComponents = contributesComponents,
             requiredHostCapabilities = requiredHost,
+            apiVersion = api,
+            roomSpecMetadata = roomMetadata,
         )
     }
 

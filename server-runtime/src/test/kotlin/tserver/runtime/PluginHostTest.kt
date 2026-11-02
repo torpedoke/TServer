@@ -10,7 +10,7 @@ import tserver.runtime.command.*
 import tserver.runtime.message.SessionMessageTransport
 import tserver.runtime.message.SessionMessages
 import tserver.runtime.notification.SessionNotifications
-import tserver.runtime.application.PluginResourceScope
+import tserver.runtime.plugin.RoomPluginResourceScope
 import tserver.runtime.plugin.PluginCatalog
 import tserver.runtime.plugin.PluginHost
 import example.plugin.FixturePlugin
@@ -177,13 +177,16 @@ class PluginHostTest {
         CommandInvocation(player?.let { CommandSource.Player(PlayerId(it)) } ?: CommandSource.Console,
             CommandScope(game.report().sessionId, game.generation), CommandReply { replies += it })
 
-    private fun registrationScopeOf(host: PluginHost): PluginResourceScope {
-        val loadedField = PluginHost::class.java.getDeclaredField("loaded")
+    private fun registrationScopeOf(host: PluginHost): RoomPluginResourceScope {
+        val engineField = PluginHost::class.java.getDeclaredField("engine")
+        engineField.isAccessible = true
+        val engine = requireNotNull(engineField.get(host))
+        val loadedField = engine.javaClass.getDeclaredField("loaded")
         loadedField.isAccessible = true
-        val lease = requireNotNull((loadedField.get(host) as List<*>).single())
-        val scopeField = lease.javaClass.getDeclaredField("registrations")
+        val lease = requireNotNull((loadedField.get(engine) as List<*>).single())
+        val scopeField = lease.javaClass.getDeclaredField("resources")
         scopeField.isAccessible = true
-        return scopeField.get(lease) as PluginResourceScope
+        return scopeField.get(lease) as RoomPluginResourceScope
     }
 
     @Test

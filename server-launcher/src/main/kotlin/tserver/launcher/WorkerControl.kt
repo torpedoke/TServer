@@ -48,6 +48,7 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
     private val results = ConcurrentHashMap<String, Pair<String, JsonObject>>()
     @Volatile private var draining = false
     private val server = RoomControlServer(InetSocketAddress("127.0.0.1", port), token, handler = ::handle)
+    val specId: String get() = spec.id.value
     val entry get() = spec.role == RoomRole.ENTRY
     fun start() = server.start()
     private fun handle(o: JsonObject): JsonObject {

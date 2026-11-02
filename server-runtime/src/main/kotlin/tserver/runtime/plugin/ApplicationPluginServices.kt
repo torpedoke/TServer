@@ -30,6 +30,8 @@ data class PluginDescriptor(
     val contributesRoomComponents: Boolean = false,
     /** 公共宿主能力需求；声明不是调用授权。 */
     val requiredHostCapabilities: Set<tserver.api.HostCapability> = emptySet(),
+    val apiVersion: Int = tserver.api.PluginApiLevel.CURRENT,
+    val roomSpecMetadata: RoomPluginMetadata = RoomPluginMetadata(),
 )
 
 /** 只读取当前插件 jar 中的精确条目；实现必须先限长再读取，不借用父加载器资源。 */

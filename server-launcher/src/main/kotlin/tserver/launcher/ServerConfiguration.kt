@@ -36,6 +36,7 @@ internal data class ServerConfiguration(
     ),
     val policySelection: tserver.api.policy.PolicySelection = tserver.api.policy.PolicySelection(),
     val connectionAdmissionSelection: tserver.api.policy.ConnectionAdmissionSelection = tserver.api.policy.ConnectionAdmissionSelection(),
+    val roomSpecInput: RoomSpecInput = RoomSpecInput.EMPTY,
 ) {
     /** Call before backend/socket creation. A room-wide boolean gate is not this capability. */
     fun validateConnectionAdmissionBackend(backend: String, deferredBackendSupported: Boolean = false) {
@@ -152,7 +153,8 @@ internal data class ServerConfiguration(
             return ServerConfiguration(allow, disabled, gamePort, autoOpen, officialMaps, mods, hostPolicy, actions, debug,
                 modSync = sync, requiredPlugins = required, serverOnlyUnitActions = serverOnly, allowedSpawnTypes = spawnTypes,
                 autoReturnPolicy = autoReturn, policySelection = policySelection(properties),
-                connectionAdmissionSelection = connectionAdmissionSelection(properties))
+                connectionAdmissionSelection = connectionAdmissionSelection(properties),
+                roomSpecInput = RoomSpecConfiguration.parse(properties))
         }
 
         private fun connectionAdmissionSelection(properties: Properties): tserver.api.policy.ConnectionAdmissionSelection {

@@ -179,12 +179,27 @@ class HostConsoleCommandsTest {
     }
 
     @Test
+    fun `room configuration reports applied state and stays console only`() {
+        val host = RoomHost { Room() }.apply { open() }
+        val scope = CommandScope(SessionId("host"), MatchGeneration(0))
+        val replies = mutableListOf<CommandMessage>()
+        HostConsoleCommands(host, roomConfiguration = { "desired=2 applied=1 state=AWAITING_HOST_VALIDATION" }) { scope }.use { controls ->
+            assertEquals(CommandStatus.DENIED, controls.dispatcher.submit("room config",
+                CommandInvocation(CommandSource.Player(PlayerId("guest")), scope, CommandReply { replies += it })).status)
+            controls.dispatcher.submit("room config", CommandInvocation(CommandSource.Console, scope, CommandReply { replies += it }))
+            controls.dispatcher.drain()
+            assertEquals("desired=2 applied=1 state=AWAITING_HOST_VALIDATION", replies.last().text)
+        }
+        host.close()
+    }
+
+    @Test
     fun `host definitions declare host domain and console source`() {
         val host = RoomHost { Room() }.apply { open() }
         val scope = CommandScope(SessionId("host"), MatchGeneration(0))
         HostConsoleCommands(host) { scope }.use { controls ->
             assertEquals(setOf(
-                "room open", "room close", "room restart", "room help", "shutdown",
+                "room open", "room close", "room restart", "room help", "room config", "room recommendations", "shutdown",
                 "server restart", "host status", "help", "status", "plugins",
             ), controls.declaredDefinitions.map { it.name }.toSet())
             controls.declaredDefinitions.forEach { definition ->

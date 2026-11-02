@@ -1,6 +1,5 @@
 package tserver.launcher
 
-import tserver.runtime.plugin.requiresCompositionHost
 
 import tserver.runtime.application.ApplicationCycle
 import tserver.runtime.application.HostedGameRoom
@@ -124,6 +123,20 @@ private fun runServer(): Int {
             null
         }
     }
+    val resolvedRoomSpec = try {
+        val lobbyOnly = workerControl?.entry == true
+        configuration.resolveRoomSpec(catalog ?: PluginCatalog.empty(),
+            specId = workerControl?.specId ?: "default",
+            type = if (lobbyOnly) tserver.room.StandardRoomTypes.ROOM else tserver.room.StandardRoomTypes.GAME,
+            components = if (lobbyOnly) setOf(tserver.room.StandardRoomComponents.OFFICIAL_LOBBY) else emptySet(),
+            builtinComponents = setOf(if (lobbyOnly) tserver.room.StandardRoomComponents.OFFICIAL_LOBBY
+                else tserver.room.StandardRoomComponents.OFFICIAL_GAME),
+            supportedTypes = if (lobbyOnly) setOf(tserver.room.StandardRoomTypes.ROOM)
+                else setOf(tserver.room.StandardRoomTypes.GAME, tserver.room.StandardRoomTypes.ROOM),
+        )
+    } catch (error: Exception) {
+        System.err.println("房间配置无效：${error.message}"); modSync?.close(); return 1
+    }
     val nativeServices = try {
         tserver.runtime.io.PluginNativeServices(serverDir?.let {
             tserver.storage.jdbc.SqliteStorageBackend(it.resolve("data/storage"))
@@ -138,8 +151,6 @@ private fun runServer(): Int {
     }
     val hostId = java.util.UUID.randomUUID().toString()
     val localServer = workerControl?.ref?.server ?: tserver.room.ServerRef(tserver.room.ClusterId("local"), tserver.room.ServerId(hostId))
-    val compositionRequired = catalog?.forLifecycle(tserver.runtime.plugin.PluginLifecycle.ROOM).orEmpty()
-        .filter { it.requiresCompositionHost() && it.id in configuration.requiredPlugins }.mapTo(linkedSetOf()) { it.id }
     val host = RoomHost {
         lateinit var composed: tserver.runtime.room.ComposedGameRoom
         composed = tserver.runtime.room.ComposedGameRoom(localServer,
@@ -206,22 +217,19 @@ private fun runServer(): Int {
                     setReturnAnnouncementsManaged = adapter::setReturnAnnouncementsManaged,
                     onOpened = { printConnectionMethods(configuration.listenPort) },
                     configureCommands = { controls.install(it.registry) },
-                    requiredPlugins = configuration.requiredPlugins.filter { id ->
-                        catalog?.forLifecycle(tserver.runtime.plugin.PluginLifecycle.ROOM)?.any { it.id == id && !it.requiresCompositionHost() } == true
-                    }.toSet(),
                     nativeServices = nativeServices,
                     autoReturnPolicy = configuration.autoReturnPolicy,
-                    compositionManagedPlugins = true,
                     roomRef = composed.roomInstanceRef,
                     policyRuntime = composed.roomPolicyRuntime,
                 )
             },
-            if (catalog != null) tserver.runtime.room.ComposedRoomPlugins(
-                sharedDir.resolve("plugins"), catalog, compositionRequired,
+            tserver.runtime.room.ComposedRoomPlugins(
+                serverDir?.resolve("plugins") ?: java.nio.file.Path.of("."), catalog ?: PluginCatalog.empty(), resolvedRoomSpec.requiredPlugins,
                 nativeServices = nativeServices,
                 policySelection = configuration.policySelection,
                 connectionAdmissionSelection = configuration.connectionAdmissionSelection,
-            ) else null,
+                resolvedSpec = resolvedRoomSpec,
+            ),
             deferredRegistrationSupported = true,
         )
         composed
@@ -264,7 +272,12 @@ private fun runServer(): Int {
     val restartServer: (() -> OperationResult)? = if (EngineProcess.isSupervisedWorker()) {
         { host.shutdown().also { if (it == Accepted || host.state == HostState.CLOSING) restartRequested = true } }
     } else null
-    controls = HostConsoleCommands(host, restartServer, pluginHealth = { catalog?.diagnostics?.snapshot().orEmpty() }) { currentScope.get() }
+    controls = HostConsoleCommands(host, restartServer,
+        pluginHealth = { catalog?.diagnostics?.snapshot().orEmpty() },
+        roomRecommendations = { roomRecommendationReport(catalog ?: PluginCatalog.empty()) },
+        roomConfiguration = { host.room?.configurationReport() ?:
+            "RoomSpec ${resolvedRoomSpec.specId} desired=${resolvedRoomSpec.desiredRevision} applied=none state=ROOM_CLOSED digest=${resolvedRoomSpec.effectiveDigest}" },
+    ) { currentScope.get() }
     val console = ConsoleCommandInput(System.`in`.reader(Charsets.UTF_8), { currentScope.get() })
     // 退出/Hook：先关 HTTP 并撤销插件与队列，再回收房间；Hook 只记录，不改变退出码。
     val stopRequested = java.util.concurrent.atomic.AtomicBoolean(false)

@@ -12,10 +12,22 @@ internal class HostConsoleCommands<R : HostedRoom>(
     private val host: RoomHost<R>,
     private val restartServer: (() -> OperationResult)? = null,
     private val pluginHealth: () -> List<tserver.api.application.PluginHealth> = { emptyList() },
+    private val roomConfiguration: () -> String = { "当前房间没有已解析的 RoomSpec。" },
+    private val roomRecommendations: () -> String = { "没有可导入的房间推荐。" },
     private val currentScope: () -> CommandScope?,
 ) : AutoCloseable {
     private val registry = CommandRegistry()
     private val definitions: List<CommandDefinition> = listOf(
+        hostCommand("room recommendations") {
+            description = "列出插件提供的推荐及可固定导入的版本摘要"
+            permission = "tserver.host.control"
+            execute { CommandMessage(CommandStatus.SUCCESS, roomRecommendations()) }
+        },
+        hostCommand("room config") {
+            description = "查看房间有效配置、来源与实际应用版本"
+            permission = "tserver.host.control"
+            execute { CommandMessage(CommandStatus.SUCCESS, roomConfiguration()) }
+        },
         hostCommand("plugins") {
             description = "查看插件启用状态、失败原因和命令冲突"
             permission = "tserver.host.control"

@@ -115,6 +115,11 @@ class ConnectionAdmissionRuntime(
             }
         }
     }
+    internal fun matchesSelection(selection: ConnectionAdmissionSelection): Boolean {
+        owner()
+        return synchronized(lock) { selected == selection.policies }
+    }
+
     fun select(selection: ConnectionAdmissionSelection) {
         owner(); synchronized(lock) { selected = selection.policies.toSet(); configurationRevision++ }
     }

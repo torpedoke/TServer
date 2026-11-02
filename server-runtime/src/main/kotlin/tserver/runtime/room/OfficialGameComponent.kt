@@ -25,6 +25,7 @@ class OfficialGameComponent(private val mode: OfficialRoomMode, private val fact
         thread.check()
         val target = factory.create(context.room, mode)
         hosted = target
+        target.managePluginsExternally()
         check(target.open() == OperationResult.Accepted) { "Official room could not be opened" }
         context.publish(StandardRoomCapabilityContracts.GAME_ENGINE, object : RoomGameEngineCapability {})
         context.publish(StandardRoomCapabilityContracts.BATTLEROOM, object : RoomBattleRoomCapability {})

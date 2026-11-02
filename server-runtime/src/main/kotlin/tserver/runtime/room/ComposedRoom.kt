@@ -36,6 +36,12 @@ class ComposedRoom(val ref: RoomRef, val plan: RoomAssemblyPlan) : HostedRoom {
         return OperationResult.Accepted
     }
 
+    /** Permanent close of this instance's admission barrier; retained components may still be cleaning up. */
+    internal fun deactivateAdmission() {
+        thread.check()
+        gate = Gate.CLOSED
+    }
+
     /** 可接纳用途与生命周期、能力健康分别表达；RESTRICTED = 停止新接纳、保留存量。 */
     fun admissionDecision(): AdmissionDecision {
         thread.check()
