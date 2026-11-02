@@ -10,6 +10,28 @@ import tserver.game.*
 import tserver.runtime.command.*
 
 class HostConsoleCommandsTest {
+    @Test
+    fun diagnosticsAreConsoleOnlyAndReadTheInjectedPublication() {
+        val host = RoomHost { Room() }
+        val scope = CommandScope(SessionId("host"), MatchGeneration(0))
+        var reads = 0
+        val replies = mutableListOf<CommandMessage>()
+        HostConsoleCommands(host, roomDiagnostics = { reads++; tserver.api.application.RoomDiagnosticsReport.Unsupported }) { scope }.use { controls ->
+            assertEquals(CommandStatus.DENIED, controls.dispatcher.submit("room diagnostics",
+                CommandInvocation(CommandSource.Player(PlayerId("guest")), scope, CommandReply { replies += it })).status)
+            controls.dispatcher.drain()
+            assertEquals(0, reads)
+            controls.dispatcher.submit("tserver:room diagnostics",
+                CommandInvocation(CommandSource.Console, scope, CommandReply { replies += it }))
+            controls.dispatcher.drain()
+            assertEquals(1, reads)
+            assertEquals(CommandStatus.SUCCESS, replies.last().status)
+            assertTrue(replies.last().text.contains("LOCAL_ONLY"))
+            assertTrue(replies.last().text.contains("UNSUPPORTED"))
+            assertEquals(HostState.CLOSED, host.state)
+        }
+    }
+
     private class Room : HostedRoom {
         var closed = false
         override fun open() = OperationResult.Accepted
@@ -199,7 +221,7 @@ class HostConsoleCommandsTest {
         val scope = CommandScope(SessionId("host"), MatchGeneration(0))
         HostConsoleCommands(host) { scope }.use { controls ->
             assertEquals(setOf(
-                "room open", "room close", "room restart", "room help", "room config", "room recommendations", "shutdown",
+                "room open", "room close", "room restart", "room help", "room config", "room recommendations", "room diagnostics", "shutdown",
                 "server restart", "host status", "help", "status", "plugins",
             ), controls.declaredDefinitions.map { it.name }.toSet())
             controls.declaredDefinitions.forEach { definition ->

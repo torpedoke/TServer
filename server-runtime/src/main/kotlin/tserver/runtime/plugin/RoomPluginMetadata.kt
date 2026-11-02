@@ -1,6 +1,7 @@
 package tserver.runtime.plugin
 
 import tserver.api.policy.PolicyId
+import tserver.api.presentation.*
 import tserver.room.RoomComponentId
 import tserver.runtime.room.RoomSpecPolicyDomain
 import java.nio.charset.StandardCharsets
@@ -15,7 +16,10 @@ class RoomPluginMetadata(
     recommendations: Map<String, RoomPluginRecommendation> = emptyMap(),
     /** Missing declaration preserves legacy runtime discovery; an explicit empty list declares none. */
     val hasComponentDeclaration: Boolean = components.isNotEmpty(),
+    presentationProviders: Map<PresentationSlot, Set<PresentationId>> = emptyMap(),
 ) {
+    val presentationProviders: Map<PresentationSlot, Set<PresentationId>> = Collections.unmodifiableMap(
+        presentationProviders.mapValues { Collections.unmodifiableSet(LinkedHashSet(it.value)) })
     val components: Set<RoomComponentId> = Collections.unmodifiableSet(LinkedHashSet(components))
     val providers: Map<RoomSpecPolicyDomain, Set<PolicyId>> = Collections.unmodifiableMap(
         providers.mapValues { Collections.unmodifiableSet(LinkedHashSet(it.value)) })
@@ -31,6 +35,11 @@ class RoomPluginMetadata(
             val providers = RoomSpecPolicyDomain.entries.mapNotNull { domain ->
                 val key = "room.policy.providers.${domain.key}"
                 properties.getProperty(key)?.let { raw -> domain to tokens(raw).map { policy(owner, it) }.toSet() }
+            }.toMap()
+            val presentationProviders = PresentationSlot.entries.mapNotNull { slot ->
+                properties.getProperty("room.presentation.providers.${slot.key}")?.let { raw ->
+                    slot to tokens(raw).map { presentation(owner, it) }.toSet()
+                }
             }.toMap()
             val names = tokens(properties.getProperty("room.recommendations"))
             require(names.all { it.matches(Regex("[a-z][a-z0-9_-]{0,63}")) }) { "Invalid recommendation name" }
@@ -50,6 +59,12 @@ class RoomPluginMetadata(
                             require(raw == "true" || raw == "false") { "Invalid include_defaults" }
                             fields[field] = raw
                         }
+                        in PresentationSlot.entries.map { "presentations.${it.key}" } -> {
+                            val slot = PresentationSlot.entries.single { "presentations.${it.key}" == field }
+                            val id = raw.takeUnless { it == "@default" }?.let { presentation(owner, it) }
+                            require(id == null || id in presentationProviders[slot].orEmpty()) { "Recommendation presentation must be declared by $owner" }
+                            fields[field] = id?.toString() ?: "default"
+                        }
                         else -> {
                             val domain = RoomSpecPolicyDomain.entries.singleOrNull { "policies.${it.key}" == field }
                                 ?: throw IllegalArgumentException("Unsupported recommendation field: $field (recommendations cannot grant authority)")
@@ -66,17 +81,18 @@ class RoomPluginMetadata(
             val known = buildSet {
                 add("room.components.ids"); add("room.recommendations")
                 RoomSpecPolicyDomain.entries.forEach { add("room.policy.providers.${it.key}") }
+                PresentationSlot.entries.forEach { add("room.presentation.providers.${it.key}") }
                 recommendations.forEach { (name, recommendation) -> recommendation.fields.keys.forEach { add("room.recommendation.$name.$it") } }
             }
             require(properties.stringPropertyNames().none {
                 reservedMetadataKey(it) && it !in known
             }) { "Unknown room metadata field or undeclared recommendation" }
-            return RoomPluginMetadata(componentIds, providers, recommendations, hasComponentDeclaration)
+            return RoomPluginMetadata(componentIds, providers, recommendations, hasComponentDeclaration, presentationProviders)
         }
 
         // The legacy plural room.policies.* namespace remains inert for compatibility.
         private fun reservedMetadataKey(key: String): Boolean =
-            listOf("room.components", "room.policy", "room.recommendation", "room.recommendations").any {
+            listOf("room.components", "room.policy", "room.presentation", "room.recommendation", "room.recommendations").any {
                 key == it || key.startsWith("$it.")
             }
 
@@ -86,6 +102,11 @@ class RoomPluginMetadata(
             val values = raw.split(',').map(String::trim)
             require(values.size <= 128 && values.none(String::isEmpty) && values.distinct().size == values.size) { "Invalid or duplicate metadata list" }
             return values
+        }
+        private fun presentation(owner: String, raw: String): PresentationId {
+            val parts = raw.split(':')
+            require(parts.size == 2 && parts[0] == owner) { "Presentation ID must belong to descriptor owner: $owner" }
+            return PresentationId(parts[0], parts[1])
         }
         private fun policy(owner: String, raw: String): PolicyId {
             val parts = raw.split(':')

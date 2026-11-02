@@ -106,6 +106,7 @@ public final class tserver/api/HostCapability : java/lang/Enum {
 	public static final field IO Ltserver/api/HostCapability;
 	public static final field MESSAGES Ltserver/api/HostCapability;
 	public static final field POLICIES Ltserver/api/HostCapability;
+	public static final field PRESENTATION Ltserver/api/HostCapability;
 	public static final field RESOURCES Ltserver/api/HostCapability;
 	public static final field ROOM_AUTOMATION Ltserver/api/HostCapability;
 	public static final field ROOM_CAPABILITIES Ltserver/api/HostCapability;
@@ -247,6 +248,7 @@ public abstract interface class tserver/api/PluginContext {
 	public abstract fun getLogger ()Ljava/util/logging/Logger;
 	public fun getMessages ()Ltserver/api/PluginMessages;
 	public fun getPolicies ()Ltserver/api/policy/PluginPolicies;
+	public fun getPresentation ()Ltserver/api/presentation/PluginPresentation;
 	public fun getResources ()Ltserver/api/application/PluginResources;
 	public fun getRoomAutomation ()Ltserver/api/PluginRoomAutomation;
 	public fun getRoomCapabilities ()Ltserver/api/room/PluginRoomCapabilities;
@@ -269,6 +271,7 @@ public final class tserver/api/PluginContext$DefaultImpls {
 	public static fun getIo (Ltserver/api/PluginContext;)Ltserver/api/io/PluginIo;
 	public static fun getMessages (Ltserver/api/PluginContext;)Ltserver/api/PluginMessages;
 	public static fun getPolicies (Ltserver/api/PluginContext;)Ltserver/api/policy/PluginPolicies;
+	public static fun getPresentation (Ltserver/api/PluginContext;)Ltserver/api/presentation/PluginPresentation;
 	public static fun getResources (Ltserver/api/PluginContext;)Ltserver/api/application/PluginResources;
 	public static fun getRoomAutomation (Ltserver/api/PluginContext;)Ltserver/api/PluginRoomAutomation;
 	public static fun getRoomCapabilities (Ltserver/api/PluginContext;)Ltserver/api/room/PluginRoomCapabilities;
@@ -715,6 +718,19 @@ public final class tserver/api/UnsupportedCapabilityException : java/lang/Unsupp
 	public final fun getCapabilityId ()Ljava/lang/String;
 }
 
+public final class tserver/api/application/AdmissionDiagnostic {
+	public fun <init> (Ljava/lang/String;I)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()I
+	public final fun copy (Ljava/lang/String;I)Ltserver/api/application/AdmissionDiagnostic;
+	public static synthetic fun copy$default (Ltserver/api/application/AdmissionDiagnostic;Ljava/lang/String;IILjava/lang/Object;)Ltserver/api/application/AdmissionDiagnostic;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getCount ()I
+	public final fun getState ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
 public abstract interface class tserver/api/application/ApplicationPlugin {
 	public fun onDisable ()V
 	public abstract fun onEnable (Ltserver/api/application/ApplicationPluginContext;)V
@@ -810,6 +826,14 @@ public final class tserver/api/application/ApplicationState : java/lang/Enum {
 	public static fun values ()[Ltserver/api/application/ApplicationState;
 }
 
+public final class tserver/api/application/DiagnosticsAvailability : java/lang/Enum {
+	public static final field AVAILABLE Ltserver/api/application/DiagnosticsAvailability;
+	public static final field UNSUPPORTED Ltserver/api/application/DiagnosticsAvailability;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/application/DiagnosticsAvailability;
+	public static fun values ()[Ltserver/api/application/DiagnosticsAvailability;
+}
+
 public final class tserver/api/application/HostContext {
 	public fun <init> (Ljava/lang/String;J)V
 	public final fun component1 ()Ljava/lang/String;
@@ -819,6 +843,33 @@ public final class tserver/api/application/HostContext {
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getApplicationId ()Ljava/lang/String;
 	public final fun getRevision ()J
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/application/IntentDiagnostic {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/time/Instant;JJ)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()Ljava/lang/String;
+	public final fun component5 ()Ljava/lang/String;
+	public final fun component6 ()Ljava/lang/String;
+	public final fun component7 ()Ljava/time/Instant;
+	public final fun component8 ()J
+	public final fun component9 ()J
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/time/Instant;JJ)Ltserver/api/application/IntentDiagnostic;
+	public static synthetic fun copy$default (Ltserver/api/application/IntentDiagnostic;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/time/Instant;JJILjava/lang/Object;)Ltserver/api/application/IntentDiagnostic;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAcceptedAt ()Ljava/time/Instant;
+	public final fun getAction ()Ljava/lang/String;
+	public final fun getBlocker ()Ljava/lang/String;
+	public final fun getFailure ()Ljava/lang/String;
+	public final fun getId ()Ljava/lang/String;
+	public final fun getOwner ()Ljava/lang/String;
+	public final fun getRemainingMillis ()J
+	public final fun getRevision ()J
+	public final fun getState ()Ljava/lang/String;
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
 }
@@ -971,6 +1022,18 @@ public final class tserver/api/application/PluginResources$Unsupported : tserver
 	public fun own (Ljava/lang/AutoCloseable;)Ltserver/api/Registration;
 }
 
+public final class tserver/api/application/PluginRuntimeDiagnostic {
+	public fun <init> (Ljava/lang/String;ZZZLjava/lang/String;Ljava/util/List;Ljava/util/List;Ljava/util/List;)V
+	public final fun getActive ()Z
+	public final fun getConsume ()Ljava/util/List;
+	public final fun getEnabled ()Z
+	public final fun getId ()Ljava/lang/String;
+	public final fun getPolicyDomains ()Ljava/util/List;
+	public final fun getProvide ()Ljava/util/List;
+	public final fun getRequired ()Z
+	public final fun getState ()Ljava/lang/String;
+}
+
 public final class tserver/api/application/PluginState : java/lang/Enum {
 	public static final field CLOSED Ltserver/api/application/PluginState;
 	public static final field DISABLED Ltserver/api/application/PluginState;
@@ -981,6 +1044,109 @@ public final class tserver/api/application/PluginState : java/lang/Enum {
 	public static fun getEntries ()Lkotlin/enums/EnumEntries;
 	public static fun valueOf (Ljava/lang/String;)Ltserver/api/application/PluginState;
 	public static fun values ()[Ltserver/api/application/PluginState;
+}
+
+public final class tserver/api/application/PolicyDecisionDiagnostic {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JLjava/time/Instant;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()Ljava/lang/String;
+	public final fun component5 ()J
+	public final fun component6 ()Ljava/time/Instant;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JLjava/time/Instant;)Ltserver/api/application/PolicyDecisionDiagnostic;
+	public static synthetic fun copy$default (Ltserver/api/application/PolicyDecisionDiagnostic;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JLjava/time/Instant;ILjava/lang/Object;)Ltserver/api/application/PolicyDecisionDiagnostic;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getConfigurationRevision ()J
+	public final fun getDecision ()Ljava/lang/String;
+	public final fun getDomain ()Ljava/lang/String;
+	public final fun getObservedAt ()Ljava/time/Instant;
+	public final fun getProvider ()Ljava/lang/String;
+	public final fun getReason ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/application/PolicyProviderDiagnostic {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;ZZZZ)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Z
+	public final fun component4 ()Z
+	public final fun component5 ()Z
+	public final fun component6 ()Z
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;ZZZZ)Ltserver/api/application/PolicyProviderDiagnostic;
+	public static synthetic fun copy$default (Ltserver/api/application/PolicyProviderDiagnostic;Ljava/lang/String;Ljava/lang/String;ZZZZILjava/lang/Object;)Ltserver/api/application/PolicyProviderDiagnostic;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getActive ()Z
+	public final fun getAuthorized ()Z
+	public final fun getDomain ()Ljava/lang/String;
+	public final fun getId ()Ljava/lang/String;
+	public final fun getRegistered ()Z
+	public final fun getSelected ()Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/application/PresentationDiagnostic {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;ZZZZLjava/lang/String;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Z
+	public final fun component4 ()Z
+	public final fun component5 ()Z
+	public final fun component6 ()Z
+	public final fun component7 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;ZZZZLjava/lang/String;)Ltserver/api/application/PresentationDiagnostic;
+	public static synthetic fun copy$default (Ltserver/api/application/PresentationDiagnostic;Ljava/lang/String;Ljava/lang/String;ZZZZLjava/lang/String;ILjava/lang/Object;)Ltserver/api/application/PresentationDiagnostic;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getActive ()Z
+	public final fun getAuthorized ()Z
+	public final fun getLastOutcome ()Ljava/lang/String;
+	public final fun getProvider ()Ljava/lang/String;
+	public final fun getRegistered ()Z
+	public final fun getSelected ()Z
+	public final fun getSlot ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/application/ProtectionDiagnostic {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/time/Instant;J)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()Ljava/time/Instant;
+	public final fun component5 ()J
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/time/Instant;J)Ltserver/api/application/ProtectionDiagnostic;
+	public static synthetic fun copy$default (Ltserver/api/application/ProtectionDiagnostic;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/time/Instant;JILjava/lang/Object;)Ltserver/api/application/ProtectionDiagnostic;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getDeadline ()Ljava/time/Instant;
+	public final fun getKind ()Ljava/lang/String;
+	public final fun getProvider ()Ljava/lang/String;
+	public final fun getRemainingMillis ()J
+	public final fun getScope ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/application/RoomConfigurationDiagnostic {
+	public fun <init> (Ljava/lang/String;JLjava/lang/Long;Ljava/lang/String;Ljava/lang/String;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()J
+	public final fun component3 ()Ljava/lang/Long;
+	public final fun component4 ()Ljava/lang/String;
+	public final fun component5 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;JLjava/lang/Long;Ljava/lang/String;Ljava/lang/String;)Ltserver/api/application/RoomConfigurationDiagnostic;
+	public static synthetic fun copy$default (Ltserver/api/application/RoomConfigurationDiagnostic;Ljava/lang/String;JLjava/lang/Long;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Ltserver/api/application/RoomConfigurationDiagnostic;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAppliedRevision ()Ljava/lang/Long;
+	public final fun getDesiredRevision ()J
+	public final fun getDigest ()Ljava/lang/String;
+	public final fun getSpecId ()Ljava/lang/String;
+	public final fun getState ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
 }
 
 public final class tserver/api/application/RoomContext {
@@ -994,6 +1160,35 @@ public final class tserver/api/application/RoomContext {
 	public final fun getSessionId ()Ljava/lang/String;
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/application/RoomDiagnosticsReport {
+	public static final field Companion Ltserver/api/application/RoomDiagnosticsReport$Companion;
+	public fun <init> (Ltserver/api/application/DiagnosticsAvailability;Ljava/util/List;)V
+	public synthetic fun <init> (Ltserver/api/application/DiagnosticsAvailability;Ljava/util/List;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun getAvailability ()Ltserver/api/application/DiagnosticsAvailability;
+	public final fun getRooms ()Ljava/util/List;
+}
+
+public final class tserver/api/application/RoomDiagnosticsReport$Companion {
+	public final fun getUnsupported ()Ltserver/api/application/RoomDiagnosticsReport;
+}
+
+public final class tserver/api/application/RoomDiagnosticsSnapshot {
+	public fun <init> (Ltserver/room/RoomRef;Ljava/lang/String;Ljava/time/Instant;JLtserver/api/application/RoomConfigurationDiagnostic;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;)V
+	public synthetic fun <init> (Ltserver/room/RoomRef;Ljava/lang/String;Ljava/time/Instant;JLtserver/api/application/RoomConfigurationDiagnostic;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun getAdmission ()Ljava/util/List;
+	public final fun getConfiguration ()Ltserver/api/application/RoomConfigurationDiagnostic;
+	public final fun getDecisions ()Ljava/util/List;
+	public final fun getOperations ()Ljava/util/List;
+	public final fun getPlugins ()Ljava/util/List;
+	public final fun getPresentations ()Ljava/util/List;
+	public final fun getProtections ()Ljava/util/List;
+	public final fun getProviders ()Ljava/util/List;
+	public final fun getRoom ()Ltserver/room/RoomRef;
+	public final fun getSampledAt ()Ljava/time/Instant;
+	public final fun getSequence ()J
+	public final fun getState ()Ljava/lang/String;
 }
 
 public final class tserver/api/application/RoomPlayer {
@@ -1144,12 +1339,22 @@ public abstract interface class tserver/api/application/ServerRequestAccess : ts
 	public abstract fun submit (Ljava/lang/String;Ltserver/api/application/ServerAction;)Ltserver/api/application/OperationSubmission;
 }
 
+public final class tserver/api/application/ServerRequestAccess$DefaultImpls {
+	public static fun roomDiagnostics (Ltserver/api/application/ServerRequestAccess;)Ltserver/api/application/RoomDiagnosticsReport;
+}
+
 public abstract interface class tserver/api/application/ServerView {
+	public fun roomDiagnostics ()Ltserver/api/application/RoomDiagnosticsReport;
 	public abstract fun snapshot ()Ltserver/api/application/ApplicationSnapshot;
+}
+
+public final class tserver/api/application/ServerView$DefaultImpls {
+	public static fun roomDiagnostics (Ltserver/api/application/ServerView;)Ltserver/api/application/RoomDiagnosticsReport;
 }
 
 public final class tserver/api/application/ServerView$Unsupported : tserver/api/application/ServerView {
 	public static final field INSTANCE Ltserver/api/application/ServerView$Unsupported;
+	public fun roomDiagnostics ()Ltserver/api/application/RoomDiagnosticsReport;
 	public fun snapshot ()Ltserver/api/application/ApplicationSnapshot;
 }
 
@@ -2764,6 +2969,152 @@ public final class tserver/api/policy/StartFacts {
 
 public abstract interface class tserver/api/policy/StartGatePolicy {
 	public abstract fun decide (Ltserver/api/policy/StartFacts;)Ltserver/api/policy/GateDecision;
+}
+
+public final class tserver/api/presentation/LifecyclePresentationAction : java/lang/Enum {
+	public static final field CLOSE_ROOM Ltserver/api/presentation/LifecyclePresentationAction;
+	public static final field RESTART_ROOM Ltserver/api/presentation/LifecyclePresentationAction;
+	public static final field RETURN_TO_LOBBY Ltserver/api/presentation/LifecyclePresentationAction;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/presentation/LifecyclePresentationAction;
+	public static fun values ()[Ltserver/api/presentation/LifecyclePresentationAction;
+}
+
+public abstract interface class tserver/api/presentation/PluginPresentation {
+	public abstract fun register (Ltserver/api/presentation/PresentationSlot;Ljava/lang/String;Ltserver/api/presentation/PresentationProvider;)Ltserver/api/Registration;
+}
+
+public final class tserver/api/presentation/PluginPresentation$Unsupported : tserver/api/presentation/PluginPresentation {
+	public static final field INSTANCE Ltserver/api/presentation/PluginPresentation$Unsupported;
+	public fun register (Ltserver/api/presentation/PresentationSlot;Ljava/lang/String;Ltserver/api/presentation/PresentationProvider;)Ltserver/api/Registration;
+}
+
+public final class tserver/api/presentation/PresentationId {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;)Ltserver/api/presentation/PresentationId;
+	public static synthetic fun copy$default (Ltserver/api/presentation/PresentationId;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Ltserver/api/presentation/PresentationId;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getName ()Ljava/lang/String;
+	public final fun getOwner ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/api/presentation/PresentationNotice {
+	public abstract fun getScope ()Ltserver/api/MessageScope;
+	public abstract fun getSlot ()Ltserver/api/presentation/PresentationSlot;
+}
+
+public final class tserver/api/presentation/PresentationNotice$LifecycleCountdown : tserver/api/presentation/PresentationNotice {
+	public fun <init> (Ltserver/api/MessageScope;JLtserver/api/presentation/LifecyclePresentationAction;I)V
+	public final fun component1 ()Ltserver/api/MessageScope;
+	public final fun component2 ()J
+	public final fun component3 ()Ltserver/api/presentation/LifecyclePresentationAction;
+	public final fun component4 ()I
+	public final fun copy (Ltserver/api/MessageScope;JLtserver/api/presentation/LifecyclePresentationAction;I)Ltserver/api/presentation/PresentationNotice$LifecycleCountdown;
+	public static synthetic fun copy$default (Ltserver/api/presentation/PresentationNotice$LifecycleCountdown;Ltserver/api/MessageScope;JLtserver/api/presentation/LifecyclePresentationAction;IILjava/lang/Object;)Ltserver/api/presentation/PresentationNotice$LifecycleCountdown;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAction ()Ltserver/api/presentation/LifecyclePresentationAction;
+	public final fun getOperationId ()J
+	public final fun getRemainingSeconds ()I
+	public fun getScope ()Ltserver/api/MessageScope;
+	public fun getSlot ()Ltserver/api/presentation/PresentationSlot;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/presentation/PresentationNotice$ReturnToLobby : tserver/api/presentation/PresentationNotice {
+	public fun <init> (Ltserver/api/MessageScope;JLtserver/api/presentation/ReturnPresentationState;Ljava/lang/Integer;Ltserver/api/RoomReturnFailure;)V
+	public synthetic fun <init> (Ltserver/api/MessageScope;JLtserver/api/presentation/ReturnPresentationState;Ljava/lang/Integer;Ltserver/api/RoomReturnFailure;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ltserver/api/MessageScope;
+	public final fun component2 ()J
+	public final fun component3 ()Ltserver/api/presentation/ReturnPresentationState;
+	public final fun component4 ()Ljava/lang/Integer;
+	public final fun component5 ()Ltserver/api/RoomReturnFailure;
+	public final fun copy (Ltserver/api/MessageScope;JLtserver/api/presentation/ReturnPresentationState;Ljava/lang/Integer;Ltserver/api/RoomReturnFailure;)Ltserver/api/presentation/PresentationNotice$ReturnToLobby;
+	public static synthetic fun copy$default (Ltserver/api/presentation/PresentationNotice$ReturnToLobby;Ltserver/api/MessageScope;JLtserver/api/presentation/ReturnPresentationState;Ljava/lang/Integer;Ltserver/api/RoomReturnFailure;ILjava/lang/Object;)Ltserver/api/presentation/PresentationNotice$ReturnToLobby;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getDelaySeconds ()Ljava/lang/Integer;
+	public final fun getFailure ()Ltserver/api/RoomReturnFailure;
+	public final fun getOperationId ()J
+	public fun getScope ()Ltserver/api/MessageScope;
+	public fun getSlot ()Ltserver/api/presentation/PresentationSlot;
+	public final fun getState ()Ltserver/api/presentation/ReturnPresentationState;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/presentation/PresentationNotice$Welcome : tserver/api/presentation/PresentationNotice {
+	public fun <init> (Ltserver/api/MessageScope;Ltserver/api/RoomMember;Z)V
+	public final fun component1 ()Ltserver/api/MessageScope;
+	public final fun component2 ()Ltserver/api/RoomMember;
+	public final fun component3 ()Z
+	public final fun copy (Ltserver/api/MessageScope;Ltserver/api/RoomMember;Z)Ltserver/api/presentation/PresentationNotice$Welcome;
+	public static synthetic fun copy$default (Ltserver/api/presentation/PresentationNotice$Welcome;Ltserver/api/MessageScope;Ltserver/api/RoomMember;ZILjava/lang/Object;)Ltserver/api/presentation/PresentationNotice$Welcome;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getPlayer ()Ltserver/api/RoomMember;
+	public final fun getReconnected ()Z
+	public fun getScope ()Ltserver/api/MessageScope;
+	public fun getSlot ()Ltserver/api/presentation/PresentationSlot;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/presentation/PresentationOutput {
+	public fun <init> (Ljava/lang/String;Ltserver/api/MessageColor;)V
+	public synthetic fun <init> (Ljava/lang/String;Ltserver/api/MessageColor;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ltserver/api/MessageColor;
+	public final fun copy (Ljava/lang/String;Ltserver/api/MessageColor;)Ltserver/api/presentation/PresentationOutput;
+	public static synthetic fun copy$default (Ltserver/api/presentation/PresentationOutput;Ljava/lang/String;Ltserver/api/MessageColor;ILjava/lang/Object;)Ltserver/api/presentation/PresentationOutput;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getColor ()Ltserver/api/MessageColor;
+	public final fun getText ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/api/presentation/PresentationProvider {
+	public abstract fun present (Ltserver/api/presentation/PresentationNotice;)Ltserver/api/presentation/PresentationOutput;
+}
+
+public final class tserver/api/presentation/PresentationSelection {
+	public fun <init> ()V
+	public fun <init> (Ltserver/api/presentation/PresentationId;Ltserver/api/presentation/PresentationId;Ltserver/api/presentation/PresentationId;)V
+	public synthetic fun <init> (Ltserver/api/presentation/PresentationId;Ltserver/api/presentation/PresentationId;Ltserver/api/presentation/PresentationId;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ltserver/api/presentation/PresentationId;
+	public final fun component2 ()Ltserver/api/presentation/PresentationId;
+	public final fun component3 ()Ltserver/api/presentation/PresentationId;
+	public final fun copy (Ltserver/api/presentation/PresentationId;Ltserver/api/presentation/PresentationId;Ltserver/api/presentation/PresentationId;)Ltserver/api/presentation/PresentationSelection;
+	public static synthetic fun copy$default (Ltserver/api/presentation/PresentationSelection;Ltserver/api/presentation/PresentationId;Ltserver/api/presentation/PresentationId;Ltserver/api/presentation/PresentationId;ILjava/lang/Object;)Ltserver/api/presentation/PresentationSelection;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getLifecycleCountdown ()Ltserver/api/presentation/PresentationId;
+	public final fun getReturnToLobby ()Ltserver/api/presentation/PresentationId;
+	public final fun getWelcome ()Ltserver/api/presentation/PresentationId;
+	public fun hashCode ()I
+	public final fun selected (Ltserver/api/presentation/PresentationSlot;)Ltserver/api/presentation/PresentationId;
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/presentation/PresentationSlot : java/lang/Enum {
+	public static final field LIFECYCLE_COUNTDOWN Ltserver/api/presentation/PresentationSlot;
+	public static final field RETURN_TO_LOBBY Ltserver/api/presentation/PresentationSlot;
+	public static final field WELCOME Ltserver/api/presentation/PresentationSlot;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public final fun getKey ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/presentation/PresentationSlot;
+	public static fun values ()[Ltserver/api/presentation/PresentationSlot;
+}
+
+public final class tserver/api/presentation/ReturnPresentationState : java/lang/Enum {
+	public static final field COMPLETED Ltserver/api/presentation/ReturnPresentationState;
+	public static final field FAILED Ltserver/api/presentation/ReturnPresentationState;
+	public static final field STARTED Ltserver/api/presentation/ReturnPresentationState;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/presentation/ReturnPresentationState;
+	public static fun values ()[Ltserver/api/presentation/ReturnPresentationState;
 }
 
 public final class tserver/api/room/ConnectionView {

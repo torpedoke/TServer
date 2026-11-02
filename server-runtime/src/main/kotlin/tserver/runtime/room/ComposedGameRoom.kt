@@ -1,6 +1,8 @@
 package tserver.runtime.room
 
 import tserver.api.application.RoomSnapshot
+import tserver.api.application.RoomDiagnosticsSnapshot
+import tserver.api.application.RoomConfigurationDiagnostic
 import tserver.game.OperationResult
 import tserver.game.RejectReason
 import tserver.room.*
@@ -38,6 +40,8 @@ class ComposedGameRoom(
     private var pluginHost: RoomCompositionPluginHost? = null
     private var host: ComposedRoomHost? = null
     private var cached: RoomSnapshot? = null
+    @Volatile private var cachedDiagnostics: RoomDiagnosticsSnapshot? = null
+    private var diagnosticSequence = 0L
     private var closed = false
     val resolvedSpec: ResolvedRoomSpec? get() = plugins?.resolvedSpec
     var appliedRevision: Long? = null
@@ -65,6 +69,7 @@ class ComposedGameRoom(
     val acceptsRegistration: Boolean get() = accepting
     val roomPolicyRuntime: tserver.runtime.policy.RoomPolicyRuntime? get() { thread.check(); return policyRuntime }
     val connectionAdmissionRuntime: ConnectionAdmissionRuntime? get() { thread.check(); return requestAdmission }
+    val roomPresentationRuntime: tserver.runtime.notification.RoomPresentationRuntime? get() { thread.check(); return pluginHost?.presentationRuntime }
     val roomInstanceRef: RoomRef? get() { thread.check(); return roomRef }
     val hosted: HostedGameRoom? get() { thread.check(); return component?.hosted }
     val composition: ComposedRoom? get() { thread.check(); return pluginHost?.room ?: host?.room }
@@ -127,6 +132,7 @@ class ComposedGameRoom(
             configurationState = "APPLIED"
             hosted?.publishOpened()
         } else configurationState = "OPEN_FAILED"
+        publishDiagnostics()
         return if (result is RoomResult.Value) OperationResult.Accepted else OperationResult.Rejected(RejectReason.OPEN_FAILED)
     }
 
@@ -136,6 +142,7 @@ class ComposedGameRoom(
         accepting = result is RoomResult.Value && admissionOpen()
         cached = hosted?.roomSnapshot() ?: cached
         publishAdmissionFacts()
+        publishDiagnostics()
         check(result is RoomResult.Value && composition?.state == ComposedRoomState.READY) { "Room component failed" }
     }
 
@@ -163,10 +170,27 @@ class ComposedGameRoom(
     }
 
     /** Called once after the current room step and IO completions, never from a network callback. */
-    fun stepConnectionAdmission() { thread.check(); requestAdmission?.step() }
+    fun stepConnectionAdmission() { thread.check(); requestAdmission?.step(); publishDiagnostics() }
 
     fun consumeRoomTransition(): PendingRoomTransition? = hosted?.consumeRoomTransition()
     fun admissionOpen(): Boolean = !closed && composition?.admissionDecision() == AdmissionDecision.OPEN
+    /** Cross-thread readers only observe the last owner-thread publication. */
+    override fun roomDiagnostics(): RoomDiagnosticsSnapshot? = cachedDiagnostics
+
+    private fun publishDiagnostics() {
+        thread.check()
+        val ref = roomRef ?: return
+        val configuration = resolvedSpec?.let { spec -> RoomConfigurationDiagnostic(spec.specId,
+            spec.desiredRevision, appliedRevision, spec.effectiveDigest, configurationState) }
+        cachedDiagnostics = pluginHost?.diagnostics(configuration) ?: RoomDiagnosticsSnapshot(ref,
+            if (closed) "CLOSED" else host?.state?.name ?: "NEW",
+            policyRuntime?.now() ?: java.time.Instant.now(), ++diagnosticSequence, configuration, emptyList(),
+            policyRuntime?.diagnosticProviders().orEmpty() + requestAdmission?.diagnosticProviders().orEmpty(),
+            policyRuntime?.diagnosticDecisions().orEmpty() + requestAdmission?.diagnosticDecisions().orEmpty(),
+            policyRuntime?.diagnosticProtections().orEmpty(), policyRuntime?.diagnosticIntents().orEmpty(),
+            requestAdmission?.diagnosticStates().orEmpty())
+    }
+
     override fun roomSnapshot(): RoomSnapshot? = hosted?.roomSnapshot()?.also { cached = it } ?: cached
     override fun returnToLobby(delaySeconds: Int) = hosted?.returnToLobby(delaySeconds) ?: OperationResult.Rejected(RejectReason.INVALID_STATE)
     override fun lifecycleOperation() = hosted?.lifecycleOperation()
@@ -175,21 +199,29 @@ class ComposedGameRoom(
         thread.check()
         if (closed) return OperationResult.Accepted
         accepting = false
+        configurationState = "CLOSING"
         requestAdmission?.close()
         cached = hosted?.roomSnapshot() ?: cached
         try {
             val plugins = pluginHost
             if (plugins != null) plugins.close()
-            else if (host?.shutdown()?.let { it !is RoomResult.Value } == true) return OperationResult.Rejected(RejectReason.RELEASE_FAILED)
+            else if (host?.shutdown()?.let { it !is RoomResult.Value } == true) {
+                configurationState = "CLOSE_FAILED"
+                publishDiagnostics()
+                return OperationResult.Rejected(RejectReason.RELEASE_FAILED)
+            }
             builder?.close()
             policyRuntime?.close()
+            closed = true
+            configurationState = "CLOSED"
+            publishDiagnostics()
             policyRuntime = null
             requestAdmission = null
             roomRef = null
-            closed = true
-            configurationState = "CLOSED"
             return OperationResult.Accepted
         } catch (error: Exception) {
+            configurationState = "CLOSE_FAILED"
+            publishDiagnostics()
             if (error is InterruptedException) Thread.currentThread().interrupt()
             return OperationResult.Rejected(RejectReason.RELEASE_FAILED)
         }

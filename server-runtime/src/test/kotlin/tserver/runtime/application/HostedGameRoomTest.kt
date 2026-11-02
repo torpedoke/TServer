@@ -359,7 +359,8 @@ class HostedGameRoomTest {
         assertEquals(OperationResult.Accepted, host.close())
         assertTrue(room.isCloseConfirmed())
         assertNull(host.room)
-        assertEquals(listOf(false), announcementChanges)
+        // Host semantic presentation takes ownership once and restores the protocol default on cleanup.
+        assertEquals(listOf(true, false), announcementChanges)
     }
 
     @Test

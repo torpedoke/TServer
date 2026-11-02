@@ -20,6 +20,20 @@ class AutomaticEndIntentLedgerTest {
     private var now = 0L
     private fun ledger(capacity: Int = 256) = AutomaticEndIntentLedger(room, { now }, { Instant.EPOCH.plusNanos(now) }, capacity = capacity)
         .also { it.observeScope(scope) }
+    @Test fun diagnosticsRetainFinalStateWithoutOperationKeyOrPlayerFacts() {
+        val ledger = ledger()
+        val plan = offer(ledger, proposal.copy(operationKey = "secret-operation-key"))
+        now = Duration.ofSeconds(3).toNanos()
+        val projection = ledger.diagnostics().single()
+        assertEquals(plan.id, projection.id)
+        assertEquals(7000L, projection.remainingMillis)
+        assertFalse(projection.toString().contains("secret"))
+        ledger.forOwner("plugin") { true }.cancel(scope, "secret-operation-key")
+        assertEquals("CANCELLED", ledger.diagnostics().single().state)
+        val replacement = ledger()
+        assertTrue(replacement.diagnostics().isEmpty())
+    }
+
     private fun offer(ledger: AutomaticEndIntentLedger, p: AutomaticEndDecision.Propose = proposal,
                       e: AutomaticEndEvidence = evidence, revision: Long = 1, active: () -> Boolean = { true }) =
         ledger.offer("plugin", scope, PolicyId("plugin", "deadline"), AutomaticEndIntentSource.SELECTED_POLICY,

@@ -10,7 +10,7 @@ do not rebuild it with the current SDK or update it when bumping the API baselin
 - Contents: descriptor + one plugin class + standard JAR manifest; no SDK classes.
 
 The class initializer sets tserver.test.api5.initialized. onEnable references the
-API-5-only MATCH_RESULT enum constant. API 6 and API 7 hosts must reject its descriptor before
+API-5-only MATCH_RESULT enum constant. API 6, API 7 and API 8 hosts must reject its descriptor before
 initializing the class, report API_MISMATCH and the supported range, and never
 attempt to invoke onEnable. This tests rejection, not compatibility with API 5.
 
@@ -36,7 +36,7 @@ then package classes and the API-5 descriptor with the JDK jar tool.
 
 Compiled with javac using only the distributed API-6 SDK on its classpath, then
 packaged without SDK/runtime/engine classes. These frozen bytes are also tested
-unchanged on the API-7 host; do not rebuild the fixture with the newer SDK. The integration test loads these bytes
+unchanged on the API-7/API-8 hosts; do not rebuild the fixture with the newer SDK. The integration test loads these bytes
 through PluginCatalog and PluginHost, explicitly selects the provider and drives
 a fake backend with real-start-shaped facts. This is not a real-client or full G1 test.
 

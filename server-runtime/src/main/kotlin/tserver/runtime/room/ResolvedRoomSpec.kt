@@ -3,6 +3,7 @@ package tserver.runtime.room
 import tserver.api.policy.ConnectionAdmissionSelection
 import tserver.api.policy.PolicyId
 import tserver.api.policy.PolicySelection
+import tserver.api.presentation.*
 import tserver.room.*
 import tserver.runtime.plugin.RoomPluginGrants
 import java.util.Collections
@@ -49,7 +50,9 @@ class RoomPluginAuthorization(
     provide: Set<RoomCapabilityId> = emptySet(),
     policyDomains: Set<RoomSpecPolicyDomain> = RoomSpecPolicyDomain.entries.toSet(),
     val budget: RoomPluginBudget = RoomPluginBudget(),
+    presentationSlots: Set<PresentationSlot> = emptySet(),
 ) {
+    val presentationSlots = roomSpecSet(presentationSlots)
     val consume = roomSpecSet(consume)
     val provide = roomSpecSet(provide)
     val policyDomains = roomSpecSet(policyDomains)
@@ -57,6 +60,7 @@ class RoomPluginAuthorization(
     fun intersect(ceiling: RoomPluginAuthorization): RoomPluginAuthorization = RoomPluginAuthorization(
         consume.intersect(ceiling.consume), provide.intersect(ceiling.provide),
         policyDomains.intersect(ceiling.policyDomains), budget.intersect(ceiling.budget),
+        presentationSlots.intersect(ceiling.presentationSlots),
     )
 }
 
@@ -85,6 +89,7 @@ class RoomSpecDefaults(
     val connectionAdmissionSupported: Boolean = true,
     val limits: RoomSpecBudgets = RoomSpecBudgets(),
     val hardBudgetLimits: RoomSpecBudgets = RoomSpecBudgets(),
+    val presentationSelection: PresentationSelection = PresentationSelection(),
 ) {
     val components = roomSpecSet(components)
     val excludedDefaults = roomSpecSet(excludedDefaults)
@@ -139,7 +144,8 @@ class ResolvedRoomSpec(
     effectiveValues: Map<String, String>,
     val effectiveDigest: String,
     val limits: RoomSpecBudgets = RoomSpecBudgets(),
-    runtimeChecks: Set<String> = setOf("component-graph", "capability-contracts", "policy-registrations", "service-readiness"),
+    runtimeChecks: Set<String> = setOf("component-graph", "capability-contracts", "policy-registrations", "service-readiness", "presentation-registrations"),
+    val presentationSelection: PresentationSelection = PresentationSelection(),
 ) {
     val components = roomSpecSet(components)
     val excludedDefaults = roomSpecSet(excludedDefaults)
@@ -155,6 +161,7 @@ class ResolvedRoomSpec(
     })
     val connectionAdmissionGrants: Set<String> = roomSpecSet(this.authorizations.filterValues {
         RoomSpecPolicyDomain.CONNECTION_ADMISSION in it.policyDomains }.keys)
+    val presentationGrants: Map<String, Set<PresentationSlot>> = roomSpecMap(this.authorizations.mapValues { it.value.presentationSlots })
     val budgets: Map<String, RoomPluginBudget> = roomSpecMap(this.authorizations.mapValues { it.value.budget })
     val policySelection = freezeSelection(policySelection)
     val connectionAdmissionSelection = connectionAdmissionSelection.copy()

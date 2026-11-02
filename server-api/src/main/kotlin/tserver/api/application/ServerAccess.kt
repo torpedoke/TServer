@@ -72,6 +72,9 @@ interface ServerView {
     /** 请求范围实现必须校验 server.read；无权限时抛 ServerAccessDeniedException。 */
     fun snapshot(): ApplicationSnapshot
 
+    /** Same read authorization as snapshot(); only previously published room diagnostics. */
+    fun roomDiagnostics(): RoomDiagnosticsReport = RoomDiagnosticsReport.Unsupported
+
     /** 宿主未借出服务器视图时的安全占位：查询按稳定能力 ID 拒绝，不伪造空快照。 */
     object Unsupported : ServerView {
         override fun snapshot(): ApplicationSnapshot =

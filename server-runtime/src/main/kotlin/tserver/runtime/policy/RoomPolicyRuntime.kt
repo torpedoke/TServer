@@ -3,6 +3,7 @@ package tserver.runtime.policy
 import tserver.api.RoomResultSource
 import tserver.api.MessageScope
 import tserver.api.Registration
+import tserver.api.application.*
 import tserver.api.policy.*
 import tserver.api.room.ConnectionView
 import tserver.api.room.RoomViewSnapshot
@@ -28,6 +29,7 @@ class RoomPolicyRuntime(
 ) : AutomaticEndProtectionRegistry {
     private val ownerThread = Thread.currentThread()
     private val registry = PolicyRegistry(ownerThread)
+    private val lastDecisions = linkedMapOf<PolicyDomain, PolicyDecisionDiagnostic>()
     private val protections = ProtectionRegistry(clock, nanoTime, protectionLimit)
     internal val intents = AutomaticEndIntentLedger(room, nanoTime, clock::instant)
     @Volatile private var currentSelection = selection
@@ -45,6 +47,7 @@ class RoomPolicyRuntime(
 
     fun observeScope(scope: MessageScope, logicalMatchId: String? = null) {
         checkThread()
+        if (currentScope != scope) lastDecisions.clear()
         currentScope = scope
         protections.observeScope(scope, logicalMatchId)
         intents.observeScope(scope)
@@ -70,6 +73,7 @@ class RoomPolicyRuntime(
     fun close() {
         checkThread()
         registry.clear()
+        lastDecisions.clear()
         protections.clear()
         intents.close()
         currentScope = null
@@ -90,10 +94,19 @@ class RoomPolicyRuntime(
 
     fun evaluateController(scope: MessageScope, connections: List<ConnectionView>, currentController: String?, default: () -> ControllerDecision): ControllerEvaluation {
         checkThread()
-        val id = currentSelection.controller ?: return ControllerEvaluation(default(), revision)
-        val entry = registry.selected<ControllerPolicy>(PolicyDomain.CONTROLLER, id)
-            ?: return ControllerEvaluation(ControllerDecision.UseDefault, revision, PolicyFailure.NOT_SELECTED)
-        return ControllerEvaluation(registry.controller(entry, ControllerFacts(room, scope, revision, immutable(connections), currentController)), revision)
+        val id = currentSelection.controller
+        val entry = id?.let { registry.selected<ControllerPolicy>(PolicyDomain.CONTROLLER, it) }
+        val evaluation = when {
+            id == null -> ControllerEvaluation(default(), revision)
+            entry == null -> ControllerEvaluation(ControllerDecision.UseDefault, revision, PolicyFailure.NOT_SELECTED)
+            else -> ControllerEvaluation(registry.controller(entry, ControllerFacts(room, scope, revision, immutable(connections), currentController)), revision)
+        }
+        recordDecision(PolicyDomain.CONTROLLER, id, when (evaluation.decision) {
+            ControllerDecision.UseDefault -> "USE_DEFAULT"
+            ControllerDecision.NoController -> "NO_CONTROLLER"
+            is ControllerDecision.Assign -> "ASSIGN"
+        }, evaluation.failure?.name ?: id?.let(registry::failure), evaluation.revision)
+        return evaluation
     }
 
     fun evaluateStart(scope: MessageScope, phase: GamePhase, view: RoomViewSnapshot): GateEvaluation {
@@ -103,13 +116,13 @@ class RoomPolicyRuntime(
         val facts = StartFacts(room, scope, configured, phase, view)
         for (id in currentSelection.startGates.sortedBy(PolicyId::toString)) {
             val entry = registry.selected<StartGatePolicy>(PolicyDomain.START_GATE, id)
-                ?: return GateEvaluation(GateDecision.Deny(GateReason.UNKNOWN), configured, PolicyFailure.NOT_SELECTED, registered)
+                ?: return recordGate(PolicyDomain.START_GATE, id, GateEvaluation(GateDecision.Deny(GateReason.UNKNOWN), configured, PolicyFailure.NOT_SELECTED, registered))
             val decision = registry.start(entry, facts)
             if (configured != revision || registered != registry.revision || !registry.contains(PolicyDomain.START_GATE, id))
-                return GateEvaluation(GateDecision.Deny(GateReason.FACTS_UNAVAILABLE), configured, registryRevision = registered)
-            if (decision is GateDecision.Deny) return GateEvaluation(decision, configured, registryRevision = registered)
+                return recordGate(PolicyDomain.START_GATE, id, GateEvaluation(GateDecision.Deny(GateReason.FACTS_UNAVAILABLE), configured, registryRevision = registered))
+            if (decision is GateDecision.Deny) return recordGate(PolicyDomain.START_GATE, id, GateEvaluation(decision, configured, registryRevision = registered))
         }
-        return GateEvaluation(GateDecision.Allow, configured, registryRevision = registered)
+        return recordGate(PolicyDomain.START_GATE, null, GateEvaluation(GateDecision.Allow, configured, registryRevision = registered))
     }
 
     fun evaluateAdmission(scope: MessageScope, view: RoomViewSnapshot, requestedConnections: List<ConnectionView>): GateEvaluation {
@@ -119,13 +132,13 @@ class RoomPolicyRuntime(
         val facts = AdmissionFacts(room, scope, configured, view, immutable(requestedConnections))
         for (id in currentSelection.admissionGates.sortedBy(PolicyId::toString)) {
             val entry = registry.selected<AdmissionGatePolicy>(PolicyDomain.ADMISSION_GATE, id)
-                ?: return GateEvaluation(GateDecision.Deny(GateReason.UNKNOWN), configured, PolicyFailure.NOT_SELECTED, registered)
+                ?: return recordGate(PolicyDomain.ADMISSION_GATE, id, GateEvaluation(GateDecision.Deny(GateReason.UNKNOWN), configured, PolicyFailure.NOT_SELECTED, registered))
             val decision = registry.admission(entry, facts)
             if (configured != revision || registered != registry.revision || !registry.contains(PolicyDomain.ADMISSION_GATE, id))
-                return GateEvaluation(GateDecision.Deny(GateReason.FACTS_UNAVAILABLE), configured, registryRevision = registered)
-            if (decision is GateDecision.Deny) return GateEvaluation(decision, configured, registryRevision = registered)
+                return recordGate(PolicyDomain.ADMISSION_GATE, id, GateEvaluation(GateDecision.Deny(GateReason.FACTS_UNAVAILABLE), configured, registryRevision = registered))
+            if (decision is GateDecision.Deny) return recordGate(PolicyDomain.ADMISSION_GATE, id, GateEvaluation(decision, configured, registryRevision = registered))
         }
-        return GateEvaluation(GateDecision.Allow, configured, registryRevision = registered)
+        return recordGate(PolicyDomain.ADMISSION_GATE, null, GateEvaluation(GateDecision.Allow, configured, registryRevision = registered))
     }
 
     fun isCurrent(evaluation: GateEvaluation): Boolean {
@@ -150,13 +163,13 @@ class RoomPolicyRuntime(
             resultSource, recordedResult?.copy(winners = immutable(recordedResult.winners), losers = immutable(recordedResult.losers)),
             emptyDuration, matchStartedAt, matchElapsed, matchId, configurationRevision,
             immutable(protectionFacts), continuousEmptyDuration)
-        if (id == null) return AutomaticEndEvaluation(default(), configurationRevision, usedDefault = true, registryRevision = registryRevision)
+        if (id == null) return recordAutomatic(AutomaticEndEvaluation(default(), configurationRevision, usedDefault = true, registryRevision = registryRevision))
         val entry = registry.selected<AutomaticEndPolicy>(PolicyDomain.AUTOMATIC_END, id)
-            ?: return AutomaticEndEvaluation(AutomaticEndDecision.Wait, configurationRevision, PolicyFailure.NOT_SELECTED, id, registryRevision = registryRevision)
+            ?: return recordAutomatic(AutomaticEndEvaluation(AutomaticEndDecision.Wait, configurationRevision, PolicyFailure.NOT_SELECTED, id, registryRevision = registryRevision))
         val decision = registry.automaticEnd(entry, facts)
-        return if (decision == AutomaticEndDecision.UseDefault) {
+        return recordAutomatic(if (decision == AutomaticEndDecision.UseDefault) {
             AutomaticEndEvaluation(default(), configurationRevision, provider = id, usedDefault = true, registryRevision = registryRevision)
-        } else AutomaticEndEvaluation(decision, configurationRevision, provider = id, registryRevision = registryRevision)
+        } else AutomaticEndEvaluation(decision, configurationRevision, provider = id, registryRevision = registryRevision))
     }
 
     /** A provider may revoke itself or change selection during its callback; old decisions cannot execute. */
@@ -197,6 +210,50 @@ class RoomPolicyRuntime(
 
     fun protectionSnapshot(): List<AutomaticEndProtection> { checkThread(); return protections.snapshot() }
 
+    /** Owner-thread projection; request threads consume the host's published snapshot. */
+    fun diagnosticProviders(): List<PolicyProviderDiagnostic> {
+        checkThread()
+        val selected = linkedMapOf<PolicyDomain, Set<PolicyId>>(
+            PolicyDomain.CONTROLLER to setOfNotNull(currentSelection.controller),
+            PolicyDomain.START_GATE to currentSelection.startGates,
+            PolicyDomain.ADMISSION_GATE to currentSelection.admissionGates,
+            PolicyDomain.AUTOMATIC_END to setOfNotNull(currentSelection.automaticEnd),
+        )
+        return selected.flatMap { (domain, ids) ->
+            (registry.ids(domain) + ids).distinct().sortedBy(PolicyId::toString).map { id ->
+                PolicyProviderDiagnostic(domain.name, id.toString(), registry.registered(domain, id),
+                    id in ids, true, registry.contains(domain, id))
+            }
+        }
+    }
+
+    fun diagnosticDecisions(): List<PolicyDecisionDiagnostic> { checkThread(); return lastDecisions.values.toList() }
+    fun diagnosticProtections(): List<ProtectionDiagnostic> { checkThread(); return protections.diagnostics() }
+    fun diagnosticIntents(): List<IntentDiagnostic> { checkThread(); return intents.diagnostics() }
+
+    private fun recordDecision(domain: PolicyDomain, provider: PolicyId?, decision: String, reason: String?, configured: Long) {
+        lastDecisions[domain] = PolicyDecisionDiagnostic(domain.name, provider?.toString(), decision, reason, configured, now())
+    }
+
+    private fun recordGate(domain: PolicyDomain, provider: PolicyId?, evaluation: GateEvaluation): GateEvaluation {
+        val denied = evaluation.decision as? GateDecision.Deny
+        recordDecision(domain, provider, if (denied == null) "ALLOW" else "DENY",
+            evaluation.failure?.name ?: provider?.let(registry::failure) ?: denied?.reason?.name, evaluation.revision)
+        return evaluation
+    }
+
+    private fun recordAutomatic(evaluation: AutomaticEndEvaluation): AutomaticEndEvaluation {
+        val code = when (val decision = evaluation.decision) {
+            AutomaticEndDecision.Wait -> "WAIT"
+            AutomaticEndDecision.UseDefault -> "USE_DEFAULT"
+            is AutomaticEndDecision.Propose -> decision.action.name
+        }
+        recordDecision(PolicyDomain.AUTOMATIC_END, evaluation.provider, code,
+            evaluation.failure?.name ?: evaluation.provider?.let(registry::failure)
+                ?: if (evaluation.usedDefault) "DEFAULT_POLICY" else null, evaluation.revision)
+        return evaluation
+    }
+
     /** Effective unprotected part of an already observed interval; protection changes are timestamped at source. */
     internal fun unprotectedEmptyNanos(scope: MessageScope, since: Long, until: Long): Long {
         checkThread()
@@ -209,6 +266,7 @@ class RoomPolicyRuntime(
 
     private class PolicyRegistry(private val ownerThread: Thread) {
         private val entries = LinkedHashMap<PolicyId, Entry<*>>()
+        private val failures = linkedMapOf<PolicyDomain, Pair<PolicyId, String>>()
         var revision = 0L
             private set
         fun <P : Any> register(owner: String, active: () -> Boolean, domain: PolicyDomain, name: String, policy: P): Registration {
@@ -223,13 +281,19 @@ class RoomPolicyRuntime(
             var closed = false
             return Registration {
                 check(Thread.currentThread() === ownerThread) { "policy registration must close on the room thread" }
-                if (!closed && entries[id] === entry) { entries.remove(id); revision++ }
+                if (!closed && entries[id] === entry) { entries.remove(id); failures.entries.removeIf { it.value.first == id }; revision++ }
                 closed = true
             }
         }
         fun contains(domain: PolicyDomain, id: PolicyId) = entries[id]?.let { it.domain == domain && safeActive(it.active) } == true
-        fun revokeOwner(owner: String) { if (entries.entries.removeIf { it.key.owner == owner }) revision++ }
-        fun clear() { entries.clear(); revision++ }
+        fun registered(domain: PolicyDomain, id: PolicyId) = entries[id]?.domain == domain
+        fun ids(domain: PolicyDomain) = entries.values.filter { it.domain == domain }.map { it.id }
+        fun failure(id: PolicyId): String? = failures.values.firstOrNull { it.first == id }?.second
+        fun revokeOwner(owner: String) {
+            if (entries.entries.removeIf { it.key.owner == owner }) revision++
+            failures.entries.removeIf { it.value.first.owner == owner }
+        }
+        fun clear() { entries.clear(); failures.clear(); revision++ }
         fun <P : Any> selected(domain: PolicyDomain, id: PolicyId): Entry<P>? {
             val entry = entries[id]?.takeIf { it.domain == domain && safeActive(it.active) } ?: return null
             @Suppress("UNCHECKED_CAST")
@@ -239,16 +303,29 @@ class RoomPolicyRuntime(
         fun start(e: Entry<StartGatePolicy>, f: StartFacts) = call(e, GateDecision.Deny(GateReason.UNKNOWN)) { e.policy.decide(f) }
         fun admission(e: Entry<AdmissionGatePolicy>, f: AdmissionFacts) = call(e, GateDecision.Deny(GateReason.UNKNOWN)) { e.policy.decide(f) }
         fun automaticEnd(e: Entry<AutomaticEndPolicy>, f: AutomaticEndFacts) = call(e, AutomaticEndDecision.Wait) { e.policy.decide(f) }
-        private inline fun <T> call(entry: Entry<*>, fallback: T, block: () -> T): T = try {
-            if (!safeActive(entry.active)) fallback else block()
+        private inline fun <T : Any> call(entry: Entry<*>, fallback: T, block: () -> T?): T = try {
+            if (!safeActive(entry.active)) {
+                failures[entry.domain] = entry.id to "OWNER_INACTIVE"
+                fallback
+            } else {
+                val result = block()
+                if (result == null) {
+                    failures[entry.domain] = entry.id to "INVALID_RESULT"
+                    fallback
+                } else {
+                    failures.remove(entry.domain)
+                    result
+                }
+            }
         } catch (error: Throwable) {
             if (error is VirtualMachineError || error is ThreadDeath) throw error
-            LOG.log(Level.WARNING, "Room policy ${entry.id} failed", error)
+            failures[entry.domain] = entry.id to "CALLBACK_FAILED"
+            LOG.log(Level.WARNING, "Room policy callback failed: " + entry.id)
             fallback
         }
         private fun safeActive(active: () -> Boolean): Boolean = try { active() } catch (error: Throwable) {
             if (error is VirtualMachineError || error is ThreadDeath) throw error
-            LOG.log(Level.WARNING, "Policy owner activity check failed", error); false
+            LOG.log(Level.WARNING, "Policy owner activity check failed"); false
         }
         companion object {
             private val LOG = Logger.getLogger(PolicyRegistry::class.java.name)

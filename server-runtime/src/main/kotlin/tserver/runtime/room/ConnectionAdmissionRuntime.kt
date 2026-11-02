@@ -1,5 +1,8 @@
 package tserver.runtime.room
 
+import tserver.api.application.AdmissionDiagnostic
+import tserver.api.application.PolicyProviderDiagnostic
+import tserver.api.application.PolicyDecisionDiagnostic
 import tserver.api.MessageScope
 import tserver.api.Registration
 import tserver.api.io.CancellationSignal
@@ -85,6 +88,7 @@ class ConnectionAdmissionRuntime(
     private var providersUnavailable = false
     private var sample: Sample? = null
     private var closed = false
+    private var lastDecision: PolicyDecisionDiagnostic? = null
 
     init { require(maxPending > 0 && maxPendingBytes > 0 && maxHistory >= maxPending && maxRequestsPerStep > 0 && maxPendingPerConnection > 0 && maxPendingPerOwner > 0 && !stepBudget.isNegative && !stepBudget.isZero) }
     private fun rethrowFatal(error: Throwable) {
@@ -132,6 +136,7 @@ class ConnectionAdmissionRuntime(
         validFor: Duration = Duration.ofSeconds(5)) {
         owner(); require(!validFor.isNegative && !validFor.isZero && validFor <= Duration.ofMinutes(5))
         synchronized(lock) {
+            if (sample?.scope != scope) lastDecision = null
             sample = Sample(scope, phase, quality, factsRevision, nanoTime(), validFor.toNanos())
             if (quality != RoomSampleQuality.FRESH) invalidateEvidence()
         }
@@ -233,6 +238,29 @@ class ConnectionAdmissionRuntime(
     fun revokeOwner(owner: String) {
         owner(); if (providers.keys.removeAll { it.owner == owner }) synchronized(lock) { registryRevision++ }
     }
+    fun diagnosticProviders(): List<PolicyProviderDiagnostic> {
+        owner()
+        return (providers.keys + selected).sortedBy(PolicyId::toString).map { id ->
+            PolicyProviderDiagnostic("CONNECTION_ADMISSION", id.toString(), id in providers,
+                id in selected, true, providers[id]?.let(::providerActive) == true)
+        }
+    }
+
+    fun diagnosticStates(): List<AdmissionDiagnostic> {
+        owner()
+        return synchronized(lock) {
+            records.values.groupingBy { it.state }.eachCount().entries.sortedBy { it.key.ordinal }
+                .map { AdmissionDiagnostic(it.key.name, it.value) }
+        }
+    }
+
+    fun diagnosticDecisions(): List<PolicyDecisionDiagnostic> { owner(); return listOfNotNull(lastDecision) }
+
+    private fun recordDecision(provider: PolicyId?, decision: String, reason: ConnectionAdmissionReason? = null) {
+        lastDecision = PolicyDecisionDiagnostic("CONNECTION_ADMISSION", provider?.toString(), decision,
+            reason?.name, configurationRevision, instant())
+    }
+
     fun step() {
         owner()
         // Lease callbacks belong exclusively to the host thread and never run under the inbox lock.
@@ -243,19 +271,30 @@ class ConnectionAdmissionRuntime(
             records.values.filter { it.pending() || it.state == ConnectionAdmissionState.ALLOWED }.forEach { r ->
                 invalid(r, now)?.let { stop(r, it) }
                 if (r.pending() || r.state == ConnectionAdmissionState.ALLOWED) {
-                    if (selected.any { it !in available }) stop(r, ConnectionAdmissionReason.PROVIDER_UNAVAILABLE)
+                    if (selected.any { it !in available }) {
+                        stop(r, ConnectionAdmissionReason.PROVIDER_UNAVAILABLE)
+                        recordDecision(selected.first { it !in available }, "DENY", r.reason)
+                    }
                     else {
                         r.enqueued.forEach { (id, vote) -> r.votes[id] = vote }; r.enqueued.clear()
-                        val denial = r.votes.values.filterIsInstance<ConnectionAdmissionDecision.Deny>().firstOrNull()
-                        if (denial != null) stop(r, denial.reason)
-                        else if (r.state == ConnectionAdmissionState.WAITING && r.votes.values.all { it != null }) r.state = ConnectionAdmissionState.ALLOWED
+                        val denial = r.votes.entries.firstOrNull { it.value is ConnectionAdmissionDecision.Deny }
+                        if (denial != null) {
+                            stop(r, (denial.value as ConnectionAdmissionDecision.Deny).reason)
+                            recordDecision(denial.key, "DENY", r.reason)
+                        } else if (r.state == ConnectionAdmissionState.WAITING && r.votes.values.all { it != null }) {
+                            r.state = ConnectionAdmissionState.ALLOWED
+                            recordDecision(null, "ALLOW")
+                        }
                     }
                 }
             }
             records.values.filter { it.state == ConnectionAdmissionState.QUEUED }.take(maxRequestsPerStep).forEach { r ->
                 r.state = ConnectionAdmissionState.WAITING
                 selected.forEach { r.votes[it] = null }
-                if (selected.isEmpty()) r.state = ConnectionAdmissionState.ALLOWED
+                if (selected.isEmpty()) {
+                    r.state = ConnectionAdmissionState.ALLOWED
+                    recordDecision(null, "ALLOW")
+                }
             }
             records.values.filter { it.state == ConnectionAdmissionState.WAITING }.map { r ->
                 r to selected.filter { it !in r.invoked }.mapNotNull { available[it] }
@@ -291,7 +330,10 @@ class ConnectionAdmissionRuntime(
                 try { provider.policy.evaluate(facts, completion) }
                 catch (error: Throwable) {
                     rethrowFatal(error)
-                    synchronized(lock) { if (r.pending()) stop(r, ConnectionAdmissionReason.HANDLER_FAILED) }
+                    synchronized(lock) { if (r.pending()) {
+                        stop(r, ConnectionAdmissionReason.HANDLER_FAILED)
+                        recordDecision(provider.id, "DENY", r.reason)
+                    } }
                 }
             }
         }

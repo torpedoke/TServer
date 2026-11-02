@@ -28,17 +28,34 @@ class CommandDispatcher(
             .log(java.util.logging.Level.WARNING, "命令系统异常", it)
     },
 ) : AutoCloseable {
+    /** A queue cut plus explicitly admitted captured inputs; guarded by the queue lock. */
+    internal class Boundary internal constructor(
+        internal val owner: CommandDispatcher,
+        internal val acceptedThrough: Long,
+    ) {
+        internal var drained = false
+    }
+
     private data class Pending(
         val entry: RegisteredCommand,
         val context: CommandContext,
+        val sequence: Long,
+        val boundary: Boundary?,
     )
     private val queue = ArrayDeque<Pending>()
     private val draining = AtomicBoolean(false)
     private var closed = false
+    private var acceptedSequence = 0L
 
     /** ACCEPTED 只作为同步返回值；失败和实际执行结果定向回复，避免结果早于接收提示。 */
-    fun submit(text: String, invocation: CommandInvocation): CommandMessage {
-        val response = try { prepare(text, invocation) } catch (error: Exception) {
+    fun submit(text: String, invocation: CommandInvocation): CommandMessage = submit(text, invocation, null)
+
+    /** Only the host's previously captured text may join this cut after fact/policy callbacks. */
+    internal fun submitCaptured(text: String, invocation: CommandInvocation, boundary: Boundary): CommandMessage =
+        submit(text, invocation, boundary)
+
+    private fun submit(text: String, invocation: CommandInvocation, boundary: Boundary?): CommandMessage {
+        val response = try { prepare(text, invocation, boundary) } catch (error: Exception) {
             report(error)
             CommandMessage(CommandStatus.FAILED, "命令处理失败")
         }
@@ -46,9 +63,11 @@ class CommandDispatcher(
         return response
     }
 
-    private fun prepare(text: String, invocation: CommandInvocation): CommandMessage {
+    private fun prepare(text: String, invocation: CommandInvocation, boundary: Boundary?): CommandMessage {
         synchronized(queue) {
             if (closed) return CommandMessage(CommandStatus.STALE, "命令系统已关闭")
+            if (boundary != null && (boundary.owner !== this || boundary.drained))
+                return CommandMessage(CommandStatus.STALE, "命令输入边界已失效")
             if (queue.size >= limits.queueCapacity || queue.count {
                     it.context.invocation.source.key == invocation.source.key
                 } >= limits.pendingPerSource) return CommandMessage(CommandStatus.BUSY, "命令队列已满")
@@ -103,10 +122,12 @@ class CommandDispatcher(
         }
         synchronized(queue) {
             if (closed || !entry.active.get()) return CommandMessage(CommandStatus.STALE, "命令已失效")
+            if (boundary != null && (boundary.owner !== this || boundary.drained))
+                return CommandMessage(CommandStatus.STALE, "命令输入边界已失效")
             if (queue.size >= limits.queueCapacity || queue.count {
                     it.context.invocation.source.key == invocation.source.key
                 } >= limits.pendingPerSource) return CommandMessage(CommandStatus.BUSY, "命令队列已满")
-            queue.addLast(Pending(entry, CommandContext(invocation, values.toMap())))
+            queue.addLast(Pending(entry, CommandContext(invocation, values.toMap()), ++acceptedSequence, boundary))
         }
         return CommandMessage(CommandStatus.ACCEPTED, "请求已接收")
     }
@@ -150,14 +171,26 @@ class CommandDispatcher(
             text, group, offending.text, offending.start, candidates)
     }
 
+    /** Keep entries queued for quota/close accounting; capture their membership, not only a count. */
+    internal fun captureBoundary(): Boundary = synchronized(queue) { Boundary(this, acceptedSequence) }
+
     /** 单次处理数量有上限，避免持续输入饿死会话循环。 */
-    fun drain(maxCommands: Int = 16): Int {
+    fun drain(maxCommands: Int = 16): Int = drain(captureBoundary(), maxCommands)
+
+    internal fun drain(boundary: Boundary, maxCommands: Int = 16): Int {
         require(maxCommands > 0)
+        require(boundary.owner === this) { "命令输入边界不属于此队列" }
         check(draining.compareAndSet(false, true)) { "不能并发或递归执行命令队列" }
         var count = 0
         try {
-            repeat(maxCommands) {
-                val pending = synchronized(queue) { queue.pollFirst() } ?: return count
+            val batch = synchronized(queue) {
+                check(!boundary.drained) { "命令输入边界已执行" }
+                boundary.drained = true
+                queue.filter { it.sequence <= boundary.acceptedThrough || it.boundary === boundary }.take(maxCommands)
+            }
+            for (pending in batch) {
+                // close() may have cleared later entries while an earlier command was executing.
+                if (!synchronized(queue) { queue.remove(pending) }) continue
                 val invocation = pending.context.invocation
                 val result = try {
                     when {

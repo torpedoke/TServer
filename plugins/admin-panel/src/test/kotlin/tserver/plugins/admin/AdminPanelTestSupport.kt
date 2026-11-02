@@ -110,6 +110,15 @@ internal class FakeServer(
     val lookedUp: MutableList<OperationId> = mutableListOf()
     var snapshotCalls: Int = 0
     var snapshotFailure: RuntimeException? = null
+    var diagnosticsValue = tserver.api.application.RoomDiagnosticsReport.Unsupported
+    var diagnosticsFailure: RuntimeException? = null
+    var diagnosticsCalls = 0
+
+    override fun roomDiagnostics(): tserver.api.application.RoomDiagnosticsReport {
+        diagnosticsCalls++
+        diagnosticsFailure?.let { throw it }
+        return diagnosticsValue
+    }
 
     override fun snapshot(): ApplicationSnapshot {
         snapshotCalls += 1

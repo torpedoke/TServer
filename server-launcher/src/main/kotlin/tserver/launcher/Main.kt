@@ -275,6 +275,7 @@ private fun runServer(): Int {
     controls = HostConsoleCommands(host, restartServer,
         pluginHealth = { catalog?.diagnostics?.snapshot().orEmpty() },
         roomRecommendations = { roomRecommendationReport(catalog ?: PluginCatalog.empty()) },
+        roomDiagnostics = { web.publishedView.roomDiagnostics() },
         roomConfiguration = { host.room?.configurationReport() ?:
             "RoomSpec ${resolvedRoomSpec.specId} desired=${resolvedRoomSpec.desiredRevision} applied=none state=ROOM_CLOSED digest=${resolvedRoomSpec.effectiveDigest}" },
     ) { currentScope.get() }

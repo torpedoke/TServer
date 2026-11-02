@@ -39,6 +39,8 @@ interface PluginContext {
     val messages: PluginMessages get() = PluginMessages.Unsupported
     val events: PluginEvents get() = PluginEvents.Unsupported
     val announcements: PluginAnnouncements get() = PluginAnnouncements.Unsupported
+    /** Typed presentation is independent of lifecycle authority and ordinary chat/command replies. */
+    val presentation: tserver.api.presentation.PluginPresentation get() = tserver.api.presentation.PluginPresentation.Unsupported
     val roomAutomation: PluginRoomAutomation get() = PluginRoomAutomation.Unsupported
 
     /**

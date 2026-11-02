@@ -461,6 +461,63 @@ class RoomSpecConfigurationTest {
         }
     }
 
+    @Test fun presentationSelectionRequiresExplicitGrantAndBecomesRequired() {
+        jar("p", "room.presentation.providers.welcome=p:welcome")
+        val catalog = PluginCatalog.scan(root)
+        assertThrows(IllegalArgumentException::class.java) { resolve("room.spec.presentations.welcome=p:welcome", catalog) }
+        val spec = resolve("""
+            room.spec.presentations.welcome=p:welcome
+            room.spec.grants.p.presentation_slots=welcome
+        """.trimIndent(), catalog)
+        assertEquals(tserver.api.presentation.PresentationId("p", "welcome"), spec.presentationSelection.welcome)
+        assertEquals(setOf("p"), spec.requiredPlugins)
+        assertEquals(setOf(tserver.api.presentation.PresentationSlot.WELCOME), spec.presentationGrants.getValue("p"))
+        assertTrue("presentation-registrations" in spec.runtimeChecks)
+    }
+
+    @Test fun presentationInheritanceBuiltinEmptyAndDisabledProviderRemainDistinct() {
+        jar("p", "room.presentation.providers.welcome=p:welcome")
+        val catalog = PluginCatalog.scan(root)
+        val server = props("""
+            room.spec.presentations.welcome=p:welcome
+            room.spec.grants.p.presentation_slots=welcome
+        """.trimIndent())
+        fun resolved(value: String) = RoomSpecConfiguration.resolve(props(value), catalog, serverDefaults = server)
+        assertNotNull(resolved("room.spec.presentations.welcome=@inherit").presentationSelection.welcome)
+        assertNull(resolved("room.spec.presentations.welcome=@default").presentationSelection.welcome)
+        for (config in listOf("room.spec.presentations.welcome=", "room.spec.plugins.disabled=p", "room.spec.grants.p.presentation_slots="))
+            assertThrows(IllegalArgumentException::class.java) { resolved(config) }
+        assertThrows(IllegalArgumentException::class.java) { resolve("room.spec.presentations.unknown=p:welcome", catalog) }
+    }
+
+    @Test fun presentationRecommendationIsExplicitAndCannotGrantItselfAuthority() {
+        jar("p", """
+            room.presentation.providers.welcome=p:welcome
+            room.recommendations=baseline
+            room.recommendation.baseline.presentations.welcome=p:welcome
+        """.trimIndent())
+        val catalog = PluginCatalog.scan(root)
+        assertNull(resolve("", catalog).presentationSelection.welcome)
+        assertThrows(IllegalArgumentException::class.java) { resolve("room.spec.recommendations.import=${pin(catalog, "p")}", catalog) }
+        val spec = resolve("""
+            room.spec.recommendations.import=${pin(catalog, "p")}
+            room.spec.grants.p.presentation_slots=welcome
+        """.trimIndent(), catalog)
+        assertNotNull(spec.presentationSelection.welcome)
+        assertEquals(setOf("presentations.welcome"), spec.recommendationImports.single().appliedFields)
+    }
+
+    @Test fun presentationGrantCannotEnlargeAnExplicitLowerLayerCeiling() {
+        jar("p", "room.presentation.providers.welcome=p:welcome")
+        val catalog = PluginCatalog.scan(root)
+        assertThrows(IllegalArgumentException::class.java) {
+            RoomSpecConfiguration.resolve(props("""
+                room.spec.presentations.welcome=p:welcome
+                room.spec.grants.p.presentation_slots=welcome,return_to_lobby
+            """.trimIndent()), catalog, serverDefaults = props("room.spec.grants.p.presentation_slots=return_to_lobby"))
+        }
+    }
+
     private fun resolve(text: String, catalog: PluginCatalog) = RoomSpecConfiguration.resolve(props(text), catalog)
     private fun props(text: String) = Properties().apply { text.reader().use(::load) }
     private fun recommendation(owner: String, name: String) = "room.policy.providers.controller=$owner:$name\nroom.recommendations=baseline\nroom.recommendation.baseline.policies.controller=$owner:$name"

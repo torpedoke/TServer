@@ -41,21 +41,36 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
         var entryHost: tserver.runtime.plugin.RoomCompositionPluginHost? = null
         var entrySpec: ResolvedRoomSpec? = null
         var entryAppliedRevision: Long? = null
+        var entryDiagnostics: RoomDiagnosticsSnapshot? = null
+        private fun publishEntryDiagnostics(source: tserver.runtime.plugin.RoomCompositionPluginHost? = entryHost,
+            configurationState: String? = null) {
+            if (source == null) return // Keep the last immutable terminal publication after resources are released.
+            entryDiagnostics = source.diagnostics(entrySpec?.let { resolved ->
+                RoomConfigurationDiagnostic(resolved.specId, resolved.desiredRevision, entryAppliedRevision,
+                    resolved.effectiveDigest, configurationState ?: entryRoomConfigurationState(stopAt != 0L, hasEntryResources,
+                        source.isClosePending, source.lastFailure, source.room?.state))
+            })
+        }
         var entryBuilder: RoomCompositionBuilder? = null
         val hasEntryResources: Boolean get() = entryHost != null || entryBuilder != null
         private fun closeEntry() {
             val host = entryHost
+            var cleanupPending = false
             try {
                 host?.close()
                 if (host == null || host.isCloseConfirmed) {
+                    publishEntryDiagnostics(host, "CLOSED")
                     entryBuilder?.close()
                     entryBuilder = null
                     entryHost = null
                     protocol = null
                 }
             } catch (error: Exception) {
+                cleanupPending = true
                 if (error is InterruptedException) Thread.currentThread().interrupt()
                 if (host?.isClosePending != true) System.err.println("入口房插件/组件清理待重试：$specId ${error.message}")
+            } finally {
+                publishEntryDiagnostics(configurationState = if (cleanupPending) "CLEANUP_PENDING" else null)
             }
         }
         fun start() {
@@ -104,6 +119,7 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
                     nativeServices = nativeServices)
                 entryHost = host
                 check(host.open() is RoomResult.Value) { "Entry assembly failed; admission remains closed" }
+                publishEntryDiagnostics()
                 return
             }
             Files.createDirectories(home)
@@ -164,6 +180,7 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
                         RedirectEndpoint(config.publicHost, port), backend.transport.capabilities)
                     state.sample((state.snapshot().sampleSequence ?: 0) + 1, d, Duration.ofSeconds(5))
                 } else requestStop()
+                publishEntryDiagnostics()
                 return
             }
             if (process?.isAlive != true) { state.process(RoomProcessState.EXITED); observed = null; return }
@@ -283,6 +300,8 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
             rooms = applicationRooms.get().map { RoomWire.descriptor(it.asJsonObject) },
             roomSpecs = config.rooms.flatMap { t -> (0 until t.max).map { "${t.id}-$it" } },
             localServer = config.server, roomStates = roomStates.get())
+        override fun roomDiagnostics() = localProtocolDiagnostics(
+            config.rooms.any { it.backend == "PROTOCOL" }, workers.values.mapNotNull { it.entryDiagnostics })
         override fun execute(action: ServerAction): BackendExecution {
             fun failed(f: OperationFailure) = BackendExecution.Finished(BackendResult(OperationState.FAILED, f))
             if (action.expectedHost != HostContext(applicationId, 0)) return failed(OperationFailure.STALE_CONTEXT)
@@ -346,7 +365,8 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
     private val retryAt = mutableMapOf<ConnectionRef, Long>()
     private val backoff = mutableMapOf<String, Long>()
     private val server = RoomControlServer(InetSocketAddress(config.bind, config.port), config.token,
-        clusterAgent?.let { mapOf("coordinator" to it.callbackToken) }.orEmpty()) { o ->
+        clusterAgent?.let { mapOf("coordinator" to it.callbackToken) }.orEmpty(),
+        preserveResponseNulls = { it.str("op") == "room-diagnostics" }) { o ->
         if (o.str("_principal") == "coordinator" && (clusterAgent?.acceptsCallback(o) != true || o.str("op") !in setOf("reserve","lookup","cancel","operation")))
             return@RoomControlServer RoomWire.reject(RoomFailure.NOT_AUTHORIZED)
         when (o.str("op")) {
@@ -359,6 +379,7 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
                     if (remaining > 0) { room.addProperty("sampleRemainingNanos", remaining); add(room) }
                 } })
             }
+            "room-diagnostics" -> publishedDiagnostics(o.get("spec")?.asString)
             "cluster" -> RoomWire.ok(RoomWire.obj("mode" to if (clusterAgent == null) "PEERS" else "COORDINATOR",
                 "problem" to clusterAgent?.problem,"instance" to clusterAgent?.instance?.value,"generation" to clusterAgent?.generation))
             "transfers" -> {
@@ -395,6 +416,12 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
             }
         }
     }
+    /** Control reads share the application cache and never inspect a worker or wait for its owner. */
+    private fun publishedDiagnostics(specId: String?): JsonObject {
+        val backends = config.rooms.flatMap { t -> (0 until t.max).map { slot -> (t.id + "-" + slot) to t.backend } }.toMap()
+        return roomDiagnosticsResponse(web.publishedView.roomDiagnostics(), specId, backends)
+    }
+
     private fun publish(d: RoomDescriptor) {
         val old = leases[d.ref]
         if (old == null) {
@@ -678,3 +705,15 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
         } catch (e: Exception) { System.err.println("部署失败：${e.javaClass.simpleName}：${e.message}"); 1 }
     }
 }
+
+/** Pure projection; unavailable official/remote diagnostics are never fabricated. */
+internal fun roomDiagnosticsResponse(report: RoomDiagnosticsReport, specId: String?, backends: Map<String, String>): JsonObject {
+    if (specId == null) return RoomWire.ok(roomDiagnosticsJson(report))
+    val backend = backends[specId] ?: return RoomWire.reject(RoomFailure.NOT_FOUND)
+    if (backend != "PROTOCOL") return RoomWire.reject(RoomFailure.UNSUPPORTED)
+    return RoomWire.ok(roomDiagnosticsJson(RoomDiagnosticsReport(report.availability,
+        report.rooms.filter { it.configuration?.specId == specId })))
+}
+
+internal fun localProtocolDiagnostics(supported: Boolean, snapshots: List<RoomDiagnosticsSnapshot>): RoomDiagnosticsReport =
+    if (supported) RoomDiagnosticsReport(DiagnosticsAvailability.AVAILABLE, snapshots) else RoomDiagnosticsReport.Unsupported

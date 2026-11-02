@@ -25,7 +25,7 @@ class FrozenPluginApiRejectionTest {
         assertTrue(catalog.descriptors.isEmpty())
         val diagnostic = catalog.diagnostics.snapshot().single()
         assertEquals("API_MISMATCH", diagnostic.code)
-        assertTrue(diagnostic.detail.contains("6..7"))
+        assertTrue(diagnostic.detail.contains("6..8"))
         assertTrue(diagnostic.detail.contains("5"))
         val session = GameSession(FakeGame().ports())
         SessionMessages(SessionMessageTransport(session)).use { messages ->

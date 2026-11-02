@@ -356,6 +356,33 @@ class UnifiedRoomPluginHostTest {
         } finally { host.close(); forget(directory, "entry") }
     }
 
+    @Test fun diagnosticCacheIsCrossThreadReadableAndIsolatedBetweenRooms(@TempDir root: Path) {
+        val directory = root.resolve("plugins")
+        fixture(directory, "consumer")
+        val catalog = PluginCatalog.scan(directory)
+        val first = gameRoom(root, catalog, FakeGame(), setOf("consumer"))
+        val second = gameRoom(root, catalog, FakeGame(), setOf("consumer"))
+        try {
+            assertEquals(OperationResult.Accepted, first.open())
+            assertEquals(OperationResult.Accepted, second.open())
+            val initial = requireNotNull(first.roomDiagnostics())
+            assertEquals("ACTIVE", initial.plugins.single().state)
+            assertTrue(initial.plugins.single().enabled)
+            assertTrue(initial.plugins.single().active)
+            assertSame(initial, java.util.concurrent.CompletableFuture.supplyAsync { first.roomDiagnostics() }.get())
+            assertThrows(UnsupportedOperationException::class.java) {
+                (initial.plugins as MutableList<*>).clear()
+            }
+            assertEquals(OperationResult.Accepted, first.close())
+            assertEquals("CLOSED", first.roomDiagnostics()!!.state)
+            assertFalse(first.roomDiagnostics()!!.plugins.single().active)
+            second.step()
+            assertEquals("ACTIVE", second.roomDiagnostics()!!.plugins.single().state, "Shared catalog cannot overwrite room lease state")
+            assertTrue(initial.plugins.single().active, "Prior publications must remain immutable")
+            assertNotEquals(first.roomDiagnostics()!!.room, second.roomDiagnostics()!!.room)
+        } finally { first.close(); second.close(); forget(directory, "consumer") }
+    }
+
     private fun gameRoom(root: Path, catalog: PluginCatalog, game: FakeGame, required: Set<String>,
         native: PluginNativeServices? = null, onOpened: () -> Unit = {}): ComposedGameRoom =
         ComposedGameRoom(server, ::ref, OfficialRoomMode.GAME, OfficialRoomFactory { _, _ ->

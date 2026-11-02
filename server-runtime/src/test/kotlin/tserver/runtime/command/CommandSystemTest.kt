@@ -10,6 +10,118 @@ class CommandSystemTest {
         limits: CommandLimits = CommandLimits(), guard: CommandExecutionGuard = CommandExecutionGuard { null }) =
         CommandDispatcher(registry, policy, guard, CommandAdmissionPolicy { true }, limits)
 
+    @Test fun explicitCutSkipsFactAndParserSubmissionsAndDefersHandlerSubmissions() {
+        val registry = CommandRegistry()
+        val executed = mutableListOf<String>()
+        lateinit var dispatcher: CommandDispatcher
+        registry.register("custom", command("mark") {
+            permission = "view"
+            val label = required("label", CommandTypes.text)
+            execute { context ->
+                executed += context[label]
+                if (context[label] == "before") dispatcher.submit("mark handler", invocation)
+                CommandMessage(CommandStatus.SUCCESS, "done")
+            }
+        })
+        registry.register("custom", command("captured") {
+            permission = "view"
+            val label = required("label", CommandArgumentType { text, _ ->
+                dispatcher.submit("mark parser", invocation)
+                ArgumentResult.Value(text)
+            })
+            execute { context -> executed += context[label]; CommandMessage(CommandStatus.SUCCESS, "done") }
+        })
+        dispatcher = dispatcher(registry)
+        assertEquals(CommandStatus.ACCEPTED, dispatcher.submit("mark before", invocation).status)
+        val boundary = dispatcher.captureBoundary()
+        assertEquals(CommandStatus.ACCEPTED, dispatcher.submit("mark fact", invocation).status)
+        assertEquals(CommandStatus.ACCEPTED, dispatcher.submitCaptured("captured input", invocation, boundary).status)
+
+        assertEquals(2, dispatcher.drain(boundary))
+        assertEquals(listOf("before", "input"), executed)
+        assertEquals(3, dispatcher.drain())
+        assertEquals(listOf("before", "input", "fact", "parser", "handler"), executed)
+    }
+
+    @Test fun explicitCutPreservesCapacityAndLimitWithRemainderAvailableToTheNextBoundary() {
+        val registry = CommandRegistry()
+        val executed = mutableListOf<String>()
+        registry.register("custom", command("mark") {
+            permission = "view"
+            val label = required("label", CommandTypes.text)
+            execute { context -> executed += context[label]; CommandMessage(CommandStatus.SUCCESS, "done") }
+        })
+        val dispatcher = dispatcher(registry, limits = CommandLimits(queueCapacity = 3, pendingPerSource = 3))
+        dispatcher.submit("mark before", invocation)
+        val boundary = dispatcher.captureBoundary()
+        dispatcher.submit("mark callback", invocation)
+        dispatcher.submitCaptured("mark captured", invocation, boundary)
+        assertEquals(CommandStatus.BUSY, dispatcher.submit("mark overflow", invocation).status)
+        assertEquals(1, dispatcher.drain(boundary, maxCommands = 1))
+        assertEquals(listOf("before"), executed)
+        assertEquals(CommandStatus.STALE, dispatcher.submitCaptured("mark reuse", invocation, boundary).status)
+        assertThrows(IllegalStateException::class.java) { dispatcher.drain(boundary) }
+        assertEquals(2, dispatcher.drain())
+        assertEquals(listOf("before", "callback", "captured"), executed)
+    }
+
+    @Test fun rejectedCapturedTextCannotMakeAnUnrelatedCallbackEligible() {
+        val registry = CommandRegistry()
+        var calls = 0
+        registry.register("custom", command("probe") {
+            permission = "view"
+            execute { calls++; CommandMessage(CommandStatus.SUCCESS, "done") }
+        })
+        val dispatcher = dispatcher(registry)
+        val boundary = dispatcher.captureBoundary()
+        dispatcher.submit("probe", invocation)
+        assertNotEquals(CommandStatus.ACCEPTED, dispatcher.submitCaptured("missing-command", invocation, boundary).status)
+        assertEquals(0, dispatcher.drain(boundary))
+        assertEquals(0, calls)
+        assertEquals(1, dispatcher.drain())
+        assertEquals(1, calls)
+    }
+
+    @Test fun closingDuringSlicedDrainRepliesOnceToUnexecutedCommands() {
+        val registry = CommandRegistry()
+        var calls = 0
+        lateinit var dispatcher: CommandDispatcher
+        registry.register("custom", command("stop") {
+            permission = "view"
+            execute { calls++; dispatcher.close(); CommandMessage(CommandStatus.SUCCESS, "closed") }
+        })
+        dispatcher = dispatcher(registry)
+        dispatcher.submit("stop", invocation)
+        val boundary = dispatcher.captureBoundary()
+        dispatcher.submit("stop", invocation)
+        dispatcher.submitCaptured("stop", invocation, boundary)
+        assertEquals(1, dispatcher.drain(boundary))
+        assertEquals(1, calls)
+        assertEquals(2, messages.count { it.status == CommandStatus.STALE })
+        assertEquals(1, messages.count { it.status == CommandStatus.SUCCESS })
+        assertEquals(0, dispatcher.drain())
+    }
+
+    @Test fun commandsEnqueuedByACommandWaitForTheNextBoundary() {
+        val registry = CommandRegistry()
+        lateinit var dispatcher: CommandDispatcher
+        var calls = 0
+        registry.register("custom", command("again") {
+            permission = "view"
+            execute {
+                calls++
+                if (calls == 1) dispatcher.submit("again", invocation)
+                CommandMessage(CommandStatus.SUCCESS, "done")
+            }
+        })
+        dispatcher = dispatcher(registry)
+        dispatcher.submit("again", invocation)
+        assertEquals(1, dispatcher.drain())
+        assertEquals(1, calls)
+        assertEquals(1, dispatcher.drain())
+        assertEquals(2, calls)
+    }
+
     @Test
     fun `typed arguments aliases namespace and generated usage share one definition`() {
         val registry = CommandRegistry()

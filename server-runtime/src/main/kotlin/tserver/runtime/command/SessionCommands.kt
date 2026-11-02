@@ -91,7 +91,13 @@ class SessionCommands private constructor(
     }
     val dispatcher = CommandDispatcher(registry, permissions, guard, CommandRateLimit())
 
-    fun submitPlayer(input: tserver.game.PlayerTextCommand): CommandMessage {
+    fun submitPlayer(input: tserver.game.PlayerTextCommand): CommandMessage =
+        dispatcher.submit(input.text, playerInvocation(input))
+
+    internal fun submitPlayer(input: tserver.game.PlayerTextCommand, boundary: CommandDispatcher.Boundary): CommandMessage =
+        dispatcher.submitCaptured(input.text, playerInvocation(input), boundary)
+
+    private fun playerInvocation(input: tserver.game.PlayerTextCommand): CommandInvocation {
         // Capture the currently authenticated connection at acceptance time. A reply may cross
         // match generations, but can never be redirected to a later reconnect.
         val recipients = session.messageSnapshot()?.recipients.orEmpty()
@@ -110,18 +116,17 @@ class SessionCommands private constructor(
                 }
             }
         }
-        return dispatcher.submit(input.text,
-            CommandInvocation(CommandSource.Player(input.player), CommandScope(input.sessionId, input.generation),
-                CommandReply { message ->
-                    session.completeTextCommand(input, when (message.status) {
-                        CommandStatus.SUCCESS, CommandStatus.ACCEPTED -> tserver.game.RoomRequestResult.Accepted
-                        CommandStatus.FAILED -> tserver.game.RoomRequestResult.Unknown(tserver.game.RoomRequestUnknownReason.EXECUTION_UNCERTAIN)
-                        CommandStatus.STALE -> tserver.game.RoomRequestResult.Rejected(tserver.game.RejectReason.STALE_GENERATION)
-                        else -> tserver.game.RoomRequestResult.Rejected(tserver.game.RejectReason.INVALID_STATE)
-                    })
-                    if (target != null && sender != null) enqueueReply(sender, target, message.text)
-                },
-            ))
+        return CommandInvocation(CommandSource.Player(input.player), CommandScope(input.sessionId, input.generation),
+            CommandReply { message ->
+                session.completeTextCommand(input, when (message.status) {
+                    CommandStatus.SUCCESS, CommandStatus.ACCEPTED -> tserver.game.RoomRequestResult.Accepted
+                    CommandStatus.FAILED -> tserver.game.RoomRequestResult.Unknown(tserver.game.RoomRequestUnknownReason.EXECUTION_UNCERTAIN)
+                    CommandStatus.STALE -> tserver.game.RoomRequestResult.Rejected(tserver.game.RejectReason.STALE_GENERATION)
+                    else -> tserver.game.RoomRequestResult.Rejected(tserver.game.RejectReason.INVALID_STATE)
+                })
+                if (target != null && sender != null) enqueueReply(sender, target, message.text)
+            },
+        )
     }
 
     /** Compatibility-constructor tests can explicitly drive the private message queue. */

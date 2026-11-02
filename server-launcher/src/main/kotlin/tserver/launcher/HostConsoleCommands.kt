@@ -14,10 +14,16 @@ internal class HostConsoleCommands<R : HostedRoom>(
     private val pluginHealth: () -> List<tserver.api.application.PluginHealth> = { emptyList() },
     private val roomConfiguration: () -> String = { "当前房间没有已解析的 RoomSpec。" },
     private val roomRecommendations: () -> String = { "没有可导入的房间推荐。" },
+    private val roomDiagnostics: () -> tserver.api.application.RoomDiagnosticsReport = { tserver.api.application.RoomDiagnosticsReport.Unsupported },
     private val currentScope: () -> CommandScope?,
 ) : AutoCloseable {
     private val registry = CommandRegistry()
     private val definitions: List<CommandDefinition> = listOf(
+        hostCommand("room diagnostics") {
+            description = "查看本机已发布的房间诊断；远端 F2 未实现"
+            permission = "tserver.host.control"
+            execute { CommandMessage(CommandStatus.SUCCESS, roomDiagnosticsText(roomDiagnostics())) }
+        },
         hostCommand("room recommendations") {
             description = "列出插件提供的推荐及可固定导入的版本摘要"
             permission = "tserver.host.control"
@@ -47,7 +53,7 @@ internal class HostConsoleCommands<R : HostedRoom>(
             permission = "tserver.host.control"
             examples("room help", "room help close")
             val child = optional("子命令", CommandTypes.choices(
-                listOf("open", "close", "restart", "help").associateWith { it }, ignoreCase = true))
+                listOf("open", "close", "restart", "config", "recommendations", "diagnostics", "help").associateWith { it }, ignoreCase = true))
             execute { context -> roomHelp(context[child], context.invocation) }
         },
         operation("shutdown", "关闭服务端", "清理当前房间并退出服务端；清理失败时保留控制台", host::shutdown,
@@ -195,3 +201,35 @@ private fun HostState.chinese(): String = when (this) {
     HostState.CLEANUP_FAILED -> "清理失败，禁止创建新房"
     HostState.STOPPED -> "已关服"
 }
+
+/** Explicit DTO projection: never reflects plugin objects or Throwable values. */
+internal fun roomDiagnosticsJson(report: tserver.api.application.RoomDiagnosticsReport): com.google.gson.JsonObject {
+    fun room(s: tserver.api.application.RoomDiagnosticsSnapshot): Map<String, Any?> = linkedMapOf(
+        "room" to mapOf("cluster" to s.room.server.cluster.value, "server" to s.room.server.server.value, "instance" to s.room.instance.value),
+        "state" to s.state, "sampledAt" to s.sampledAt.toString(), "sequence" to s.sequence,
+        "configuration" to s.configuration?.let { mapOf("specId" to it.specId, "desiredRevision" to it.desiredRevision, "appliedRevision" to it.appliedRevision, "digest" to it.digest, "state" to it.state) },
+        "plugins" to s.plugins.map { mapOf("id" to it.id, "enabled" to it.enabled, "active" to it.active, "required" to it.required, "state" to it.state, "consume" to it.consume, "provide" to it.provide, "policyDomains" to it.policyDomains) },
+        "providers" to s.providers.map { mapOf("domain" to it.domain, "id" to it.id, "registered" to it.registered, "selected" to it.selected, "authorized" to it.authorized, "active" to it.active) },
+        "decisions" to s.decisions.map { mapOf("domain" to it.domain, "provider" to it.provider, "decision" to it.decision, "reason" to it.reason, "configurationRevision" to it.configurationRevision, "observedAt" to it.observedAt.toString()) },
+        "protections" to s.protections.map { mapOf("provider" to it.provider, "kind" to it.kind, "scope" to it.scope, "deadline" to it.deadline.toString(), "remainingMillis" to it.remainingMillis) },
+        "operations" to s.operations.map { mapOf("id" to it.id, "owner" to it.owner, "state" to it.state, "failure" to it.failure, "blocker" to it.blocker, "action" to it.action, "acceptedAt" to it.acceptedAt?.toString(), "remainingMillis" to it.remainingMillis, "revision" to it.revision) },
+        "admission" to s.admission.map { mapOf("state" to it.state, "count" to it.count) },
+        "presentations" to s.presentations.map { mapOf("slot" to it.slot, "provider" to it.provider, "registered" to it.registered, "selected" to it.selected, "authorized" to it.authorized, "active" to it.active, "lastOutcome" to it.lastOutcome) },
+    )
+    fun value(item: Any?): com.google.gson.JsonElement = when (item) {
+        null -> com.google.gson.JsonNull.INSTANCE
+        is String -> com.google.gson.JsonPrimitive(item)
+        is Boolean -> com.google.gson.JsonPrimitive(item)
+        is Number -> com.google.gson.JsonPrimitive(item)
+        is List<*> -> com.google.gson.JsonArray().apply { item.forEach { add(value(it)) } }
+        is Map<*, *> -> com.google.gson.JsonObject().apply { item.forEach { (key, fieldValue) -> add(key as String, value(fieldValue)) } }
+        else -> error("INVALID_DIAGNOSTIC_TYPE")
+    }
+    return value(linkedMapOf(
+        "availability" to report.availability.name, "scope" to "LOCAL_ONLY", "remoteAvailability" to "UNSUPPORTED", "isolatedWorkerAvailability" to "UNSUPPORTED",
+        "rooms" to report.rooms.map(::room),
+    )).asJsonObject
+}
+
+internal fun roomDiagnosticsText(report: tserver.api.application.RoomDiagnosticsReport): String =
+    "房间诊断 scope=LOCAL_ONLY remote=UNSUPPORTED（远端 F2 未实现）" + System.lineSeparator() + roomDiagnosticsJson(report).toString()

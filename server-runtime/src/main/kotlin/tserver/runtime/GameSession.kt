@@ -48,6 +48,12 @@ data class LobbyRequestOutcome(val request: LobbyRequest, val result: OperationR
 
 data class PlayerKickOutcome(val request: PlayerKickRequest, val result: OperationResult)
 
+/** Immutable queue cut captured before plugin callbacks; arrivals during a boundary wait for the next. */
+internal class RoomInputBatch(
+    val starts: List<ControllerStartRequest>, val lobby: List<LobbyRequest>,
+    val kicks: List<PlayerKickRequest>, val text: List<tserver.game.PlayerTextCommand>,
+)
+
 data class RoomProcessingResult(
     val controllerUpdate: OperationResult?,
     val startRequests: List<RoomRequestOutcome>,
@@ -475,23 +481,28 @@ class GameSession(
         LobbyTeam.Auto -> true
     }
 
-    /** 由唯一会话循环驱动；网络回调只入队，不能同步调用本方法。 */
-    fun processPendingRoomRequests(pollEndLifecycle: Boolean = true): RoomProcessingResult {
+    /** Compatibility entry; production separates capture/fact delivery from policy execution. */
+    fun processPendingRoomRequests(pollEndLifecycle: Boolean = true): RoomProcessingResult =
+        processCapturedRoomRequests(captureRoomInput(pollEndLifecycle, captureText = false))
+
+    internal fun captureRoomInput(pollEndLifecycle: Boolean = true, captureText: Boolean = true): RoomInputBatch {
         ports.room.dispatchRequestNotifications()
         if (pollEndLifecycle) pollLifecycle()
+        return RoomInputBatch(ports.room.drainStartRequests().toList(), ports.room.drainLobbyRequests().toList(),
+            ports.room.drainKickRequests().toList(), if (captureText) ports.room.drainTextCommands().toList() else emptyList())
+    }
+
+    internal fun processCapturedRoomRequests(input: RoomInputBatch): RoomProcessingResult {
         val update = if (phase() == EnginePhase.LOBBY) refreshRoomController() else null
-        val outcomes = processQueuedBatch(ports.room.drainStartRequests(),
+        val outcomes = processQueuedBatch(input.starts,
             { request, result -> ports.room.completeStartRequest(request, result) },
-            { request, submission -> requestStartMatch(request.actor, request.generation, submission) },
-            ::RoomRequestOutcome)
-        val lobbyOutcomes = processQueuedBatch(ports.room.drainLobbyRequests(),
+            { request, submission -> requestStartMatch(request.actor, request.generation, submission) }, ::RoomRequestOutcome)
+        val lobbyOutcomes = processQueuedBatch(input.lobby,
             { request, result -> ports.room.completeLobbyRequest(request, result) },
-            { request, submission -> applyLobbyAction(request, submission) },
-            ::LobbyRequestOutcome)
-        val kicks = processQueuedBatch(ports.room.drainKickRequests(),
+            { request, submission -> applyLobbyAction(request, submission) }, ::LobbyRequestOutcome)
+        val kicks = processQueuedBatch(input.kicks,
             { request, result -> ports.room.completeKickRequest(request, result) },
-            { request, submission -> kickPlayer(request, submission) },
-            ::PlayerKickOutcome)
+            { request, submission -> kickPlayer(request, submission) }, ::PlayerKickOutcome)
         return RoomProcessingResult(update, outcomes, lobbyOutcomes, kicks)
     }
 
@@ -537,7 +548,7 @@ class GameSession(
             val room = ports.room.messageSnapshot() ?: return OperationResult.Rejected(RejectReason.INVALID_STATE)
             if (room.sessionId != report.sessionId || room.generation != report.generation) return OperationResult.Rejected(RejectReason.STALE_GENERATION)
             val scope = MessageScope(report.sessionId.value, room.instanceId, report.generation.value, RoomPhase.LOBBY)
-            val connections = snapshot.players.map { p -> ConnectionView(
+            val connections = snapshot.players.filter { it.connected && it.generation == snapshot.generation }.map { p -> ConnectionView(
                 p.id.value, null, p.name, p.slot, (p.team as? LobbyTeam.Fixed)?.index,
                 p.id == snapshot.controller, p.remoteHuman, p.ai, p.spectator, p.participantId?.value,
             ) }

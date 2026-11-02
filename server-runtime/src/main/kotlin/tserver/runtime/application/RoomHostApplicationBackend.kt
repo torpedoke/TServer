@@ -34,6 +34,9 @@ interface ApplicationHostedRoom : HostedRoom {
     /** 房间循环最近一次发布的不可变快照；只读缓存，不触发采样。 */
     fun roomSnapshot(): RoomSnapshot?
 
+    /** Latest room-owner publication; never samples or waits. */
+    fun roomDiagnostics(): tserver.api.application.RoomDiagnosticsSnapshot? = null
+
     /** 由已校验的宿主/房间上下文调用；延迟参数由调用方校验。 */
     fun returnToLobby(delaySeconds: Int): OperationResult
 
@@ -110,9 +113,17 @@ class RoomHostApplicationBackend<R : ApplicationHostedRoom>(
         if (activeRoom == null) {
             instanceRef = null
             instanceSequence = null
-        } else if (instanceSequence != host.instanceSequence) {
-            instanceSequence = host.instanceSequence
-            instanceRef = tserver.room.RoomRef(localServer, tserver.room.RoomInstanceId(java.util.UUID.randomUUID().toString()))
+        } else {
+            // Only read the room-owner publication. Composed rooms already publish their real identity here.
+            val publishedRef = activeRoom.roomDiagnostics()?.room
+            if (instanceSequence != host.instanceSequence) {
+                instanceSequence = host.instanceSequence
+                instanceRef = publishedRef ?: tserver.room.RoomRef(localServer,
+                    tserver.room.RoomInstanceId(java.util.UUID.randomUUID().toString()))
+            } else if (publishedRef != null) {
+                // Replace the legacy fallback when the first real publication becomes available.
+                instanceRef = publishedRef
+            }
         }
         val states = instanceRef?.let { ref ->
             listOf(tserver.room.RoomRuntimeState(ref, tserver.room.RoomSpecId("single"), tserver.room.RoomRole.GAME,
@@ -125,6 +136,16 @@ class RoomHostApplicationBackend<R : ApplicationHostedRoom>(
                 null, null, null, if (host.state == HostState.CLEANUP_FAILED) "CLEANUP_UNCONFIRMED" else null))
         }.orEmpty()
         return ApplicationSnapshot(context, applicationState, room, currentProblem, roomStates = states)
+    }
+
+    override fun roomDiagnostics(): tserver.api.application.RoomDiagnosticsReport {
+        requireOwnerThread()
+        val diagnostics = if (host.state in setOf(HostState.CLOSED, HostState.STOPPED)) null
+            else host.room?.roomDiagnostics()
+        if (host.room != null && host.state !in setOf(HostState.CLOSED, HostState.STOPPED) && diagnostics == null)
+            return tserver.api.application.RoomDiagnosticsReport.Unsupported
+        return tserver.api.application.RoomDiagnosticsReport(
+            tserver.api.application.DiagnosticsAvailability.AVAILABLE, listOfNotNull(diagnostics))
     }
 
     override fun execute(action: ServerAction): BackendExecution {

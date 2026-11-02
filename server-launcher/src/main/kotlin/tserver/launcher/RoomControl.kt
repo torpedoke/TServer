@@ -64,7 +64,12 @@ internal fun JsonObject.str(key: String): String = requireNotNull(get(key)) { "M
 
 /** Bounded authenticated control service. Handlers never include credentials in error output. */
 internal class RoomControlServer(bind: InetSocketAddress, token: String,
-    private val credentials: Map<String, String> = emptyMap(), private val handler: (JsonObject) -> JsonObject) : AutoCloseable {
+    private val credentials: Map<String, String> = emptyMap(),
+    private val preserveResponseNulls: (JsonObject) -> Boolean = { false },
+    private val handler: (JsonObject) -> JsonObject) : AutoCloseable {
+    constructor(bind: InetSocketAddress, token: String, credentials: Map<String, String>,
+        handler: (JsonObject) -> JsonObject) : this(bind, token, credentials, { false }, handler)
+
     private val secret = "Bearer $token".toByteArray(UTF_8)
     private val executor = ThreadPoolExecutor(2, 4, 30, TimeUnit.SECONDS, ArrayBlockingQueue(64),
         ThreadFactory { Thread(it, "room-control").apply { isDaemon = true } }, ThreadPoolExecutor.AbortPolicy())
@@ -86,14 +91,17 @@ internal class RoomControlServer(bind: InetSocketAddress, token: String,
                 }
                 val bytes = exchange.requestBody.readNBytes(65537)
                 if (bytes.size > 65536) { exchange.sendResponseHeaders(413, -1); return@createContext }
+                var preserveNulls = false
                 val result = try {
                     val request = JsonParser.parseString(String(bytes, UTF_8)).asJsonObject
                     require(request.get("version").asInt == 1)
                     require(request.str("requestId").matches(Regex("[A-Za-z0-9_.-]{1,128}")))
                     request.addProperty("_principal", principal)
+                    preserveNulls = preserveResponseNulls(request)
                     handler(request)
                 } catch (_: Exception) { RoomWire.reject(RoomFailure.INVALID_ARGUMENT) }
-                val output = RoomWire.gson.toJson(result).toByteArray(UTF_8)
+                // New response contracts can opt in without changing legacy optional-field encoding.
+                val output = (if (preserveNulls) result.toString() else RoomWire.gson.toJson(result)).toByteArray(UTF_8)
                 exchange.responseHeaders.set("Content-Type", "application/json; charset=utf-8")
                 exchange.sendResponseHeaders(200, output.size.toLong())
                 exchange.responseBody.write(output)

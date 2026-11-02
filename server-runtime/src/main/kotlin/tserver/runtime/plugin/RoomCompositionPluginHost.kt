@@ -1,11 +1,16 @@
 package tserver.runtime.plugin
 
 import tserver.api.*
+import tserver.api.application.RoomDiagnosticsSnapshot
+import tserver.api.application.RoomConfigurationDiagnostic
+import tserver.api.application.PluginRuntimeDiagnostic
+import tserver.api.application.PolicyProviderDiagnostic
 import tserver.api.application.PluginResources
 import tserver.api.application.PluginState
 import tserver.api.policy.*
 import tserver.api.room.*
 import tserver.api.service.PluginServiceRegistry
+import tserver.api.presentation.*
 import tserver.room.*
 import tserver.game.OperationResult
 import tserver.runtime.io.IoScope
@@ -38,7 +43,7 @@ fun roomPluginHostCapabilities(
     }
     if (notificationsAvailable) {
         add(HostCapability.ROOM_VIEW); add(HostCapability.MESSAGES)
-        add(HostCapability.EVENTS); add(HostCapability.ANNOUNCEMENTS)
+        add(HostCapability.EVENTS); add(HostCapability.ANNOUNCEMENTS); add(HostCapability.PRESENTATION)
     }
     if (nativeServicesAvailable) {
         add(HostCapability.IO); add(HostCapability.SCHEDULER)
@@ -94,6 +99,8 @@ class RoomCompositionPluginHost(
     policyGrants: Map<String, Set<PolicyDomain>>? = null,
     connectionAdmissionGrants: Set<String>? = null,
     pluginBudgets: Map<String, RoomPluginBudget> = emptyMap(),
+    presentationSelection: PresentationSelection = PresentationSelection(),
+    presentationGrants: Map<String, Set<PresentationSlot>> = emptyMap(),
 ) : AutoCloseable {
     private enum class State { NEW, ASSEMBLING, RUNNING, FAILED, CLOSING, CLOSED }
     private val ownerThread = Thread.currentThread()
@@ -106,10 +113,17 @@ class RoomCompositionPluginHost(
     private val allowedPolicies = policyGrants?.mapValues { it.value.toSet() }
     private val allowedAdmission = connectionAdmissionGrants?.toSet()
     private val budgets = pluginBudgets.toMap()
-    private val required = requiredPlugins.toSet() + selectedPolicyProviders
+    private val allowedPresentations = presentationGrants.mapValues { it.value.toSet() }
+    val presentationRuntime = tserver.runtime.notification.RoomPresentationRuntime(presentationSelection)
+    private val required = requiredPlugins.toSet() + selectedPolicyProviders +
+        PresentationSlot.entries.mapNotNull { presentationSelection.selected(it)?.owner }
     private val loaded = mutableListOf<Lease>()
     private val unclaimedLoaders = mutableListOf<URLClassLoader>()
     private var state = State.NEW
+    private var diagnosticSequence = 0L
+    private var diagnosticRoom = roomRef
+    private val diagnosticFailures = linkedMapOf<String, String>()
+    private val configuredDescriptors = catalog.forLifecycle(PluginLifecycle.ROOM).filter(pluginFilter)
     private var roomHost: ComposedRoomHost? = null
     private var callbackDepth = 0
     private var resolvedSession: RoomPluginSessionServices? = null
@@ -132,6 +146,51 @@ class RoomCompositionPluginHost(
         return Collections.unmodifiableSet(loaded.filter { it.active && it.enabled }.mapTo(linkedSetOf()) { it.descriptor.id })
     }
 
+    /** Called only by the owner; HTTP and CLI read immutable application publications. */
+    fun diagnostics(configuration: RoomConfigurationDiagnostic? = null): RoomDiagnosticsSnapshot {
+        checkThread()
+        val ref = diagnosticRoom ?: roomHost?.room?.ref ?: error("Room identity is not assigned")
+        val installed = catalog.forLifecycle(PluginLifecycle.ROOM)
+        val enabled = configuredDescriptors.mapTo(hashSetOf()) { it.id }
+        val observed = policyRuntime?.diagnosticProviders().orEmpty() + connectionAdmission?.diagnosticProviders().orEmpty()
+        val advertised = installed.flatMap { descriptor -> descriptor.roomSpecMetadata.providers.flatMap { (domain, ids) ->
+            ids.map { PolicyProviderDiagnostic(domain.name, it.toString(), false, false, false, false) }
+        } }
+        val providers = (observed + advertised).distinctBy { it.domain to it.id }.map { provider ->
+            val owner = provider.id.substringBefore(':')
+            val authorized = if (provider.domain == "CONNECTION_ADMISSION")
+                connectionAdmission != null && (allowedAdmission == null || owner in allowedAdmission)
+            else policyRuntime != null && (allowedPolicies == null ||
+                PolicyDomain.entries.any { it.name == provider.domain && it in allowedPolicies[owner].orEmpty() })
+            provider.copy(authorized = authorized)
+        }
+        val plugins = installed.map { descriptor ->
+            val lease = loaded.firstOrNull { it.descriptor.id == descriptor.id }
+            val grants = permissions[descriptor.id] ?: RoomPluginGrants()
+            val status = diagnosticFailures[descriptor.id] ?: when {
+                descriptor.id !in enabled -> "DISABLED"
+                state == State.CLOSED -> "CLOSED"
+                lease?.active == true && lease.enabled -> "ACTIVE"
+                lease != null && !lease.active -> "REVOKED"
+                lease != null -> "PREPARED"
+                else -> "INSTALLED"
+            }
+            PluginRuntimeDiagnostic(descriptor.id, descriptor.id in enabled,
+                lease?.active == true && lease.enabled, descriptor.id in required, status,
+                grants.consume.map { it.value }.sorted(), grants.provide.map { it.value }.sorted(),
+                providers.filter { it.id.substringBefore(':') == descriptor.id && it.authorized }.map { it.domain }.distinct().sorted())
+        }
+        val presentations = presentationRuntime.diagnostics().map { presentation ->
+            val owner = presentation.provider?.substringBefore(':')
+            presentation.copy(authorized = owner == null || allowedPresentations[owner].orEmpty().any { it.key == presentation.slot })
+        }
+        return RoomDiagnosticsSnapshot(ref, if (lastFailure != null && state == State.CLOSED) "FAILED" else state.name,
+            policyRuntime?.now() ?: java.time.Instant.now(), ++diagnosticSequence, configuration, plugins, providers,
+            policyRuntime?.diagnosticDecisions().orEmpty() + connectionAdmission?.diagnosticDecisions().orEmpty(),
+            policyRuntime?.diagnosticProtections().orEmpty(), policyRuntime?.diagnosticIntents().orEmpty(),
+            connectionAdmission?.diagnosticStates().orEmpty(), presentations)
+    }
+
     fun open(): RoomResult<RoomRef> {
         checkThread()
         if (state != State.NEW || callbackDepth != 0) return RoomResult.Rejected(RoomFailure.INVALID_STATE)
@@ -141,6 +200,7 @@ class RoomCompositionPluginHost(
             val plan = builder.plan(type, selectedComponents, includeDefaults, excluded)
             for (lease in loaded.filter { it.active }) {
                 if (!plan.capabilities.containsAll(lease.descriptor.requiredRoomCapabilities)) {
+                    diagnosticFailures[lease.descriptor.id] = "ROOM_CAPABILITY_MISSING"
                     deactivate(lease)
                     catalog.diagnostics.record(lease.descriptor, PluginState.FAILED,
                         "ROOM_CAPABILITY_MISSING", "Room assembly does not provide required capabilities")
@@ -155,6 +215,7 @@ class RoomCompositionPluginHost(
             } ?: ComposedRoomHost(server, plan)
             roomHost = host
             val result = host.open()
+            diagnosticRoom = host.room?.ref ?: diagnosticRoom
             if (result !is RoomResult.Value) {
                 lastFailure = "COMPONENT_OPEN_FAILED"
                 state = State.FAILED
@@ -167,6 +228,8 @@ class RoomCompositionPluginHost(
                 catalog.diagnostics.requireEnabled(required + plan.owners.filterNotNull(), enabledPluginIds())
                 check(instance.state == ComposedRoomState.READY) { "Component provider was revoked during activation" }
                 validatePolicySelections()
+                check(resolvedSession != null || PresentationSlot.entries.none { presentationRuntime.selection.selected(it) != null }) { "Presentation requires session notification support" }
+                presentationRuntime.validateSelections()
                 check(instance.activateAdmission() == OperationResult.Accepted) { "Admission activation was rejected" }
                 state = State.RUNNING
                 result
@@ -186,6 +249,7 @@ class RoomCompositionPluginHost(
 
     private fun resolveSession() {
         resolvedSession = sessionServices() ?: commands?.let { RoomPluginSessionServices(it, notifications) }
+        resolvedSession?.installPresentation?.invoke(presentationRuntime)
     }
 
     private fun validatePolicySelections() {
@@ -233,17 +297,19 @@ class RoomCompositionPluginHost(
     }
 
     private fun preparePlugins() {
-        val descriptors = catalog.forLifecycle(PluginLifecycle.ROOM).filter(pluginFilter)
+        val descriptors = configuredDescriptors
         require(descriptors.size <= 256) { "Room plugin limit exceeded" }
         for (descriptor in descriptors) {
             val missing = descriptor.requiredHostCapabilities - hostCapabilities
             if (missing.isNotEmpty()) {
+                diagnosticFailures[descriptor.id] = "CAPABILITY_MISSING"
                 catalog.diagnostics.record(descriptor, PluginState.FAILED, "CAPABILITY_MISSING",
                     "Room host lacks required capabilities: " + missing.joinToString { it.id })
                 check(descriptor.id !in required) { "Required plugin host capability is missing" }
                 continue
             }
             if (nativeServices?.ready(descriptor) == false) {
+                diagnosticFailures[descriptor.id] = "NATIVE_SERVICES_UNAVAILABLE"
                 check(descriptor.id !in required) { "Required plugin native services are not ready" }
                 continue
             }
@@ -283,6 +349,7 @@ class RoomCompositionPluginHost(
                 }
             } catch (error: Throwable) {
                 val cause = pluginFailureCause(error)
+                diagnosticFailures[descriptor.id] = "PREPARATION_FAILED"
                 lease?.active = false
                 catalog.diagnostics.failed(descriptor, error)
                 try {
@@ -346,6 +413,7 @@ class RoomCompositionPluginHost(
             catalog.diagnostics.enabled(descriptor)
         } catch (error: Throwable) {
             val cause = pluginFailureCause(error)
+            diagnosticFailures[descriptor.id] = if (error is MissingActualCapabilities) "CAPABILITY_MISSING" else "ACTIVATION_FAILED"
             if (error !is MissingActualCapabilities) catalog.diagnostics.failed(descriptor, error)
             try { rollback(lease) } catch (cleanup: Throwable) {
                 val combined = combine(cause, cleanup)
@@ -372,6 +440,12 @@ class RoomCompositionPluginHost(
     private fun createContext(lease: Lease, base: PluginContext, capabilities: PluginRoomCapabilities,
         resources: PluginResources): PluginContext {
         val descriptor = lease.descriptor
+        val rawPresentation = if (resolvedSession?.notifications == null || allowedPresentations[descriptor.id].isNullOrEmpty()) PluginPresentation.Unsupported else
+            presentationRuntime.forOwner(descriptor.id, allowedPresentations[descriptor.id].orEmpty()) { lease.active }
+        val presentation = if (rawPresentation === PluginPresentation.Unsupported) rawPresentation else object : PluginPresentation {
+            override fun register(slot: PresentationSlot, name: String, provider: PresentationProvider): Registration =
+                own(lease) { rawPresentation.register(slot, name, provider) }
+        }
         val domains = allowedPolicies?.get(descriptor.id) ?: if (allowedPolicies == null) PolicyDomain.entries.toSet() else emptySet()
         val rawPolicies = policyRuntime?.forOwner(descriptor.id) { lease.active } ?: PluginPolicies.Unsupported
         val policies = if (policyRuntime == null || domains.isEmpty()) PluginPolicies.Unsupported else object : PluginPolicies {
@@ -416,6 +490,7 @@ class RoomCompositionPluginHost(
                     HostCapability.MESSAGES -> messages !== PluginMessages.Unsupported
                     HostCapability.EVENTS -> events !== PluginEvents.Unsupported
                     HostCapability.ANNOUNCEMENTS -> announcements !== PluginAnnouncements.Unsupported
+                    HostCapability.PRESENTATION -> presentation !== PluginPresentation.Unsupported
                     HostCapability.GAMEPLAY -> gameplay !== tserver.api.gameplay.PluginGameplay.Unsupported
                     HostCapability.UNIT_OPERATIONS -> unitOperations !== tserver.api.gameplay.PluginUnitOperations.Unsupported
                     HostCapability.ROOM_VIEW -> roomView !== PluginRoomView.Unsupported
@@ -430,6 +505,7 @@ class RoomCompositionPluginHost(
             }
             override val announcements: PluginAnnouncements = if (base.announcements === PluginAnnouncements.Unsupported) base.announcements else PluginAnnouncements {
                 checkActive(lease)
+                check(presentationRuntime.selection.returnToLobby == null) { "Legacy return claims conflict with the explicitly selected presentation slot" }
                 ownRegistration(lease.announcementResources, base.announcements.claimReturnAnnouncements())
             }
             override val events: PluginEvents = if (base.events === PluginEvents.Unsupported) base.events else object : PluginEvents {
@@ -441,6 +517,7 @@ class RoomCompositionPluginHost(
             override val roomAutomation: PluginRoomAutomation = if (base.roomAutomation === PluginRoomAutomation.Unsupported) base.roomAutomation else object : PluginRoomAutomation by base.roomAutomation {
                 override fun subscribe(listener: RoomAutomationListener): Registration = own(lease) { base.roomAutomation.subscribe(listener) }
             }
+            override val presentation: PluginPresentation = presentation
             override val services: PluginServiceRegistry = services
             override val connectionAdmission: PluginConnectionAdmission = ownedAdmission
             override val policies: PluginPolicies = policies
@@ -461,6 +538,7 @@ class RoomCompositionPluginHost(
         lease.active = false
         var failure: Throwable? = null
         fun attempt(action: () -> Unit) { try { action() } catch (error: Throwable) { failure = combine(failure, error) } }
+        attempt { presentationRuntime.revokeOwner(lease.descriptor.id) }
         attempt { policyRuntime?.revokeOwner(lease.descriptor.id) }
         attempt { connectionAdmission?.revokeOwner(lease.descriptor.id) }
         attempt { lease.ioOwner?.close(); lease.ioClosed = true }

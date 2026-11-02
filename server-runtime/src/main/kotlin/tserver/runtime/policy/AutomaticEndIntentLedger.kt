@@ -1,5 +1,7 @@
 package tserver.runtime.policy
 
+import tserver.api.application.IntentDiagnostic
+
 import tserver.api.MessageScope
 import tserver.api.Registration
 import tserver.api.policy.*
@@ -174,6 +176,14 @@ internal class AutomaticEndIntentLedger(
         if (plan.state == AutomaticEndIntentState.PLANNED && plan.blocker != blocker) {
             plan.blocker = blocker
             changed(plan)
+        }
+    }
+
+    fun diagnostics(): List<IntentDiagnostic> {
+        checkThread()
+        return (records.values + refusals.values).map { plan ->
+            IntentDiagnostic(plan.id, plan.identity.owner, plan.state.name, plan.failure?.name,
+                plan.blocker.name, plan.proposal.action.name, plan.acceptedAt, remaining(plan).toMillis(), plan.revision)
         }
     }
 

@@ -3,6 +3,7 @@ package tserver.launcher
 import tserver.api.policy.ConnectionAdmissionSelection
 import tserver.api.policy.PolicyId
 import tserver.api.policy.PolicySelection
+import tserver.api.presentation.*
 import tserver.room.*
 import tserver.runtime.plugin.PluginCatalog
 import tserver.runtime.plugin.PluginLifecycle
@@ -32,7 +33,7 @@ object RoomSpecConfiguration {
         "excluded_defaults", "plugins.enabled", "plugins.disabled", "plugins.required", "recommendations.import")
     private val budgetKeys = setOf("max_components", "max_components_per_plugin", "max_resources_per_plugin",
         "connection_max_pending", "connection_max_requests_per_step")
-    private val ownerKey = Regex("grants\\.([a-z][a-z0-9_-]{0,63})\\.(consume|provide|policy_domains|budget\\.max_components|budget\\.max_resources)")
+    private val ownerKey = Regex("grants\\.([a-z][a-z0-9_-]{0,63})\\.(consume|provide|policy_domains|presentation_slots|budget\\.max_components|budget\\.max_resources)")
     private val versionKey = Regex("plugins\\.versions\\.([a-z][a-z0-9_-]{0,63})")
     private val pluginId = Regex("[a-z][a-z0-9_-]{0,63}")
 
@@ -103,11 +104,13 @@ object RoomSpecConfiguration {
             "policies.admission_gates" to join(defaults.policySelection.admissionGates.map { it.toString() }),
             "policies.connection_admission" to join(defaults.connectionAdmissionSelection.policies.map { it.toString() }),
         )
+        PresentationSlot.entries.forEach { builtin["presentations.${it.key}"] = defaults.presentationSelection.selected(it)?.toString() ?: "default" }
         putBudgets(builtin, defaults.limits)
         for (owner in available.keys + defaults.authorizations.keys) {
             putAuthorization(builtin, owner, defaults.authorizations[owner] ?: defaults.defaultAuthorization)
         }
         val reset = LinkedHashMap(builtin).apply {
+            PresentationSlot.entries.forEach { put("presentations.${it.key}", "default") }
             singleDomains.forEach { put("policies.${it.key}", "default") }
             RoomSpecPolicyDomain.entries.filter { it !in singleDomains }.forEach { put("policies.${it.key}", "") }
         }
@@ -217,11 +220,12 @@ object RoomSpecConfiguration {
             val prefix = "grants.$owner."
             val requestedAuth = RoomPluginAuthorization(capabilities(values[prefix + "consume"].orEmpty()), capabilities(values[prefix + "provide"].orEmpty()),
                 domains(values[prefix + "policy_domains"].orEmpty()),
-                RoomPluginBudget(integer(values, prefix + "budget.max_components"), integer(values, prefix + "budget.max_resources")))
+                RoomPluginBudget(integer(values, prefix + "budget.max_components"), integer(values, prefix + "budget.max_resources")),
+                presentationSlots(values[prefix + "presentation_slots"].orEmpty()))
             val ceiling = defaults.hardLimits[owner] ?: defaults.defaultHardLimit
             var effective = if (ceiling == null) requestedAuth else requestedAuth.intersect(ceiling)
             effective = RoomPluginAuthorization(effective.consume, effective.provide, effective.policyDomains,
-                effective.budget.intersect(RoomPluginBudget(limits.maxComponentsPerPlugin, limits.maxResourcesPerPlugin)))
+                effective.budget.intersect(RoomPluginBudget(limits.maxComponentsPerPlugin, limits.maxResourcesPerPlugin)), effective.presentationSlots)
             // Permissions are intersections across explicit configuration layers as well as host caps.
             for ((layer, _) in layers) {
                 fun restriction(suffix: String): String? = when (val state = layer.values[prefix + suffix]) {
@@ -235,6 +239,7 @@ object RoomSpecConfiguration {
                     restriction("policy_domains")?.let { effective.policyDomains.intersect(domains(it)) } ?: effective.policyDomains,
                     RoomPluginBudget(minOf(effective.budget.maxComponents, restriction("budget.max_components")?.toInt() ?: Int.MAX_VALUE),
                         minOf(effective.budget.maxResources, restriction("budget.max_resources")?.toInt() ?: Int.MAX_VALUE)),
+                    restriction("presentation_slots")?.let { effective.presentationSlots.intersect(presentationSlots(it)) } ?: effective.presentationSlots,
                 )
             }
             val descriptor = available.getValue(owner)
@@ -267,7 +272,18 @@ object RoomSpecConfiguration {
         }
         val connection = ConnectionAdmissionSelection(selected.getValue(RoomSpecPolicyDomain.CONNECTION_ADMISSION))
         require(defaults.connectionAdmissionSupported || connection.policies.isEmpty()) { "Connection admission is unsupported by this backend" }
-        val providers = selected.values.flatten().map { it.owner }.toSet()
+        val presentations = PresentationSlot.entries.associateWith { slot ->
+            value("presentations.${slot.key}").takeUnless { it == "default" }?.let(::presentationId)
+        }
+        presentations.forEach { (slot, id) -> if (id != null) {
+            require(id.owner in enabled) { "Selected presentation provider is unknown or disabled: $id" }
+            require(slot in authorizations.getValue(id.owner).presentationSlots) { "Presentation slot not authorized: $id / $slot" }
+            val declared = available.getValue(id.owner).roomSpecMetadata.presentationProviders
+            require(declared.isEmpty() || id in declared[slot].orEmpty()) { "Undeclared presentation provider: $id / $slot" }
+        } }
+        val presentationSelection = PresentationSelection(presentations[PresentationSlot.WELCOME],
+            presentations[PresentationSlot.LIFECYCLE_COUNTDOWN], presentations[PresentationSlot.RETURN_TO_LOBBY])
+        val providers = selected.values.flatten().map { it.owner }.toSet() + presentations.values.filterNotNull().map { it.owner }
         required += providers
         values["plugins.enabled"] = join(enabled)
         if (requested != enabled) sources["plugins.enabled"] = sources["plugins.enabled"].orEmpty() + sources["plugins.disabled"].orEmpty()
@@ -292,10 +308,12 @@ object RoomSpecConfiguration {
             enabled, disabled, required, authorizations, PolicySelection(
                 selected.getValue(RoomSpecPolicyDomain.CONTROLLER).singleOrNull(), selected.getValue(RoomSpecPolicyDomain.AUTOMATIC_END).singleOrNull(),
                 selected.getValue(RoomSpecPolicyDomain.START_GATE), selected.getValue(RoomSpecPolicyDomain.ADMISSION_GATE)), connection,
-            providers, plugins, reports, sources, values, roomConfigurationDigest(values), limits)
+            providers, plugins, reports, sources, values, roomConfigurationDigest(values), limits,
+            presentationSelection = presentationSelection)
     }
 
     private fun known(key: String): Boolean = key in basicKeys || RoomSpecPolicyDomain.entries.any { key == "policies.${it.key}" } ||
+        PresentationSlot.entries.any { key == "presentations.${it.key}" } ||
         (key.startsWith("budgets.") && key.removePrefix("budgets.") in budgetKeys) || ownerKey.matches(key) || versionKey.matches(key)
 
     private fun normalize(key: String, value: String): String = when {
@@ -313,11 +331,21 @@ object RoomSpecConfiguration {
             require(singleDomains.none { key == "policies.${it.key}" } || ids.size == 1) { "Single policy expected: $key (use @default for built-in)" }
             join(ids.map { it.toString() })
         }
+        key.startsWith("presentations.") -> presentationId(value).toString()
+        key.endsWith(".presentation_slots") -> join(presentationSlots(value).map { it.key })
         key.endsWith(".consume") || key.endsWith(".provide") -> join(capabilities(value).map { "${it.value}@${it.version}" })
         key.endsWith(".policy_domains") -> join(domains(value).map { it.key })
         key == "recommendations.import" -> join(tokens(value))
         else -> value.also { require(it.isNotEmpty()) { "Empty value: $key" } }
     }
+
+    private fun presentationId(raw: String): PresentationId {
+        val parts = raw.split(':'); require(parts.size == 2) { "Presentation requires owner:name (or @default): $raw" }
+        return PresentationId(parts[0], parts[1])
+    }
+    private fun presentationSlots(raw: String): Set<PresentationSlot> = tokens(raw).map { token ->
+        PresentationSlot.entries.singleOrNull { it.key == token } ?: throw IllegalArgumentException("Unknown presentation slot: $token")
+    }.toSet()
 
     private fun domains(raw: String): Set<RoomSpecPolicyDomain> = tokens(raw).map { token ->
         RoomSpecPolicyDomain.entries.singleOrNull { it.key == token || it.name == token }
@@ -364,6 +392,7 @@ object RoomSpecConfiguration {
         values[prefix + "consume"] = join(authorization.consume.map { "${it.value}@${it.version}" })
         values[prefix + "provide"] = join(authorization.provide.map { "${it.value}@${it.version}" })
         values[prefix + "policy_domains"] = join(authorization.policyDomains.map { it.key })
+        values[prefix + "presentation_slots"] = join(authorization.presentationSlots.map { it.key })
         values[prefix + "budget.max_components"] = authorization.budget.maxComponents.toString()
         values[prefix + "budget.max_resources"] = authorization.budget.maxResources.toString()
     }

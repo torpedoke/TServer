@@ -1,5 +1,6 @@
 package tserver.runtime.policy
 
+import tserver.api.application.ProtectionDiagnostic
 import tserver.api.MessageScope
 import tserver.api.RoomPhase
 import tserver.api.policy.*
@@ -118,6 +119,17 @@ internal class ProtectionRegistry(
     @Synchronized fun snapshot(): List<AutomaticEndProtection> {
         expire(nanoTime())
         return active.values.map { it.protection } + held.map { it.protection }
+    }
+
+    @Synchronized fun diagnostics(): List<ProtectionDiagnostic> {
+        val now = nanoTime()
+        expire(now)
+        fun project(protection: AutomaticEndProtection, expires: Long) = ProtectionDiagnostic(
+            protection.owner.toString(), protection.kind.name,
+            protection.scope.phase.name + ":" + protection.scope.generation,
+            protection.deadline, (expires - now).coerceAtLeast(0) / 1_000_000,
+        )
+        return active.values.map { project(it.protection, it.expires) } + held.map { project(it.protection, it.expires) }
     }
 
     /** Union of overlapping protected intervals, including an acquire/close entirely between observations. */

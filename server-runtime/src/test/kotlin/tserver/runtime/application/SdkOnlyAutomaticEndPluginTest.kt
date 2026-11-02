@@ -32,7 +32,7 @@ class SdkOnlyAutomaticEndPluginTest {
         assertEquals("ba14dedb60755ea99a3bd9e6f126057bcf67badced6cddfeb8f514536d270b8f",
             java.security.MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(directory.resolve("deadline.jar")))
                 .joinToString("") { "%02x".format(it) })
-        assertEquals(7, tserver.api.PluginApiLevel.CURRENT)
+        assertEquals(8, tserver.api.PluginApiLevel.CURRENT)
         val catalog = PluginCatalog.scan(directory)
         assertEquals(listOf("external-deadline"), catalog.descriptors.map { it.id })
         var nanos = 0L

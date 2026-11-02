@@ -8,4 +8,5 @@ class RoomPluginSessionServices(
     val commands: SessionCommands,
     val notifications: SessionNotifications? = null,
     val returnAnnouncementsChanged: (Boolean) -> Unit = {},
+    val installPresentation: (tserver.runtime.notification.RoomPresentationRuntime) -> Unit = { notifications?.installPresentationRuntime(it) },
 )

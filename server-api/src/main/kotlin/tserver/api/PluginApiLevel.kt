@@ -2,7 +2,7 @@ package tserver.api
 
 /** Single compatibility baseline for the public plugin API. */
 object PluginApiLevel {
-    const val CURRENT: Int = 7
+    const val CURRENT: Int = 8
     const val MINIMUM: Int = 6
 }
 
@@ -30,6 +30,7 @@ enum class HostCapability(val id: String) {
     SERVICES("core.services"),
     AUTOMATIC_END_INTENTS("core.room.automatic-end-intents"),
     CONNECTION_ADMISSION("core.room.connection-admission"),
+    PRESENTATION("core.room.presentation"),
 }
 
 class UnsupportedCapabilityException(val capability: HostCapability) :

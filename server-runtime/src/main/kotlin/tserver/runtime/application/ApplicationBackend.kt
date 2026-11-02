@@ -11,6 +11,8 @@ import tserver.api.application.ServerAction
  * 需要异步确认时返回 Pending，poll 只检查已发布结果，不阻塞、不重发操作。
  */
 interface ApplicationBackend {
+    /** Only reads an owner-published immutable cache. */
+    fun roomDiagnostics(): tserver.api.application.RoomDiagnosticsReport = tserver.api.application.RoomDiagnosticsReport.Unsupported
     fun snapshot(): ApplicationSnapshot
     fun execute(action: ServerAction): BackendExecution
 }

@@ -17,6 +17,29 @@ import java.util.jar.JarEntry
 import java.util.jar.JarOutputStream
 
 class RoomPluginMetadataTest {
+    @Test fun presentationDeclarationsRemainOwnedAndCannotGrantOrSelectThemselves() {
+        val metadata = parse("""
+            room.presentation.providers.welcome=p:welcome
+            room.recommendations=baseline
+            room.recommendation.baseline.presentations.welcome=p:welcome
+        """.trimIndent())
+        assertEquals(setOf(tserver.api.presentation.PresentationId("p", "welcome")),
+            metadata.presentationProviders[tserver.api.presentation.PresentationSlot.WELCOME])
+        for (bad in listOf(
+            "room.presentation.providers.welcome=q:welcome",
+            "room.presentation.providers.unknown=p:welcome",
+            "room.presentation.selected.welcome=p:welcome"
+        )) assertThrows(IllegalArgumentException::class.java) { parse(bad) }
+        assertThrows(IllegalArgumentException::class.java) { parse("""
+            room.recommendations=baseline
+            room.recommendation.baseline.presentations.welcome=p:undeclared
+        """.trimIndent()) }
+        assertThrows(IllegalArgumentException::class.java) { parse("""
+            room.recommendations=baseline
+            room.recommendation.baseline.grants.p.presentation_slots=welcome
+        """.trimIndent()) }
+    }
+
     @Test fun componentAndPolicyNamesBelongToDescriptorOwner() {
         val metadata = parse("room.components.ids=p.flow\nroom.policy.providers.controller=p:leader", true)
         assertEquals(setOf(RoomComponentId("p.flow")), metadata.components)

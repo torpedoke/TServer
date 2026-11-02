@@ -21,7 +21,7 @@ class PluginCatalogTest {
     @Test
     fun `only supported API baseline is accepted`() {
         PluginTestJars.write(root, "current.jar", id = "current", main = FixturePlugin::class.java)
-        for (version in listOf("1", "2", "3", "4", "5", "8", "invalid")) {
+        for (version in listOf("1", "2", "3", "4", "5", (PluginApiLevel.CURRENT + 1).toString(), "invalid")) {
             PluginTestJars.write(root, "v$version.jar", id = "v$version", main = FixturePlugin::class.java, api = version)
         }
         assertEquals(listOf("current"), PluginCatalog.scan(root).descriptors.map { it.id })

@@ -212,6 +212,7 @@ internal object PluginDescriptorReader {
             tserver.api.HostCapability.GAMEPLAY,
             tserver.api.HostCapability.UNIT_OPERATIONS,
             tserver.api.HostCapability.ANNOUNCEMENTS,
+            tserver.api.HostCapability.PRESENTATION,
             tserver.api.HostCapability.EVENTS,
             tserver.api.HostCapability.MESSAGES,
             tserver.api.HostCapability.COMMANDS,

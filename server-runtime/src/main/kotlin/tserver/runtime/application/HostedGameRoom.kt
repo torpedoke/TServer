@@ -66,7 +66,8 @@ class HostedGameRoom(
 
     internal val pluginSessionServices: tserver.runtime.plugin.RoomPluginSessionServices?
         get() = if (::commands.isInitialized && ::notifications.isInitialized)
-            tserver.runtime.plugin.RoomPluginSessionServices(commands, notifications, setReturnAnnouncementsManaged) else null
+            tserver.runtime.plugin.RoomPluginSessionServices(commands, notifications, notifications::setLegacyReturnClaimed,
+                notifications::installPresentationRuntime) else null
 
     /** Publish readiness only after the outer plugin admission barrier succeeds. */
     internal fun publishOpened() {
@@ -78,7 +79,6 @@ class HostedGameRoom(
     }
     private lateinit var messages: SessionMessages
     private lateinit var replies: MessageSender
-    private lateinit var lifecycleMessages: MessageSender
     lateinit var commands: tserver.runtime.command.SessionCommands
         private set
     private lateinit var notifications: tserver.runtime.notification.SessionNotifications
@@ -146,8 +146,10 @@ class HostedGameRoom(
         if (opened is Rejected) return opened
         messages = SessionMessages(SessionMessageTransport(session)).also { cleanup += it }
         notifications = tserver.runtime.notification.SessionNotifications(session, messages).also { cleanup += it }
+        notifications.installPresentationRuntime(tserver.runtime.notification.RoomPresentationRuntime())
+        // The host owns semantic return output; the official adapter retains only its protocol suppression hook.
+        setReturnAnnouncementsManaged(true)
         replies = messages.sender("core-replies", MessageGrants(direct = true), MessageLane.CORE).also { cleanup += it }
-        lifecycleMessages = messages.sender("core-lifecycle", MessageGrants(broadcast = true), MessageLane.CORE).also { cleanup += it }
         commands = tserver.runtime.command.SessionCommands(
             session, messages, debugPolicy,
         ).also { cleanup += it }
@@ -159,7 +161,7 @@ class HostedGameRoom(
                 notifications = notifications, catalog = applicationCatalog,
                 requiredPlugins = requiredPlugins,
                 nativeServices = nativeServices,
-                returnAnnouncementsChanged = setReturnAnnouncementsManaged,
+                returnAnnouncementsChanged = notifications::setLegacyReturnClaimed,
                 policyRuntime = policyRuntime,
                 connectionAdmission = connectionAdmission)
                 .also { cleanup += it }
@@ -263,21 +265,19 @@ class HostedGameRoom(
             it.id == roomTransitionOperationId && it.request.sessionId == currentReport.sessionId &&
                 it.request.generation == currentReport.generation && it.state == tserver.runtime.SessionEndState.PENDING
         } == true
-        val processed = session.processPendingRoomRequests(pollEndLifecycle = !waitingForTransition)
-        session.drainTextCommands().forEach(commands::submitPlayer)
-        commands.dispatcher.drain()
-        val failure = processed.controllerUpdate?.takeIf { it is Rejected }
-        if (failure != null && failure != lastControllerFailure) println("房间控制权更新：${failure.toChinese()}")
-        lastControllerFailure = failure
+        // Reconcile and freeze one input cut before any room business callback.
+        notifications.beginPresentationBoundary()
+        val inputs = session.captureRoomInput(pollEndLifecycle = !waitingForTransition)
+        val commandBoundary = commands.dispatcher.captureBoundary()
         val snapshot = try { session.snapshot() } catch (error: Exception) {
             autoReturn.observationUnavailable()
             throw error
         }
         val matchEvents = session.pollMatchEvents(snapshot)
         matchEvents.forEach(::printMatchEvent)
-        notifications.observe(snapshot, matchEvents)
-        // 插件回调前先发布本轮对局作用域，插件才能签发与自动结束同 scope 的保护。
+        // Publish intent scope before room-view and event callbacks; decisions run after those facts.
         autoReturn.observeScope(session)
+        notifications.observe(snapshot, matchEvents)
         commands.observePlugins(snapshot, notifications.observedMessageScope())
         outcomes.observe(snapshot)
         roster.observe(snapshot)
@@ -285,6 +285,14 @@ class HostedGameRoom(
             println("房间控制者：${snapshot.controller?.value ?: "无"}")
             lastController = snapshot.controller
         }
+        // Controller/start/UI processing reads plugin state updated by this boundary’s fact callbacks.
+        val processed = session.processCapturedRoomRequests(inputs)
+        // Parse/authorize captured text against the refreshed controller; callback submissions stay outside this cut.
+        inputs.text.forEach { commands.submitPlayer(it, commandBoundary) }
+        commands.dispatcher.drain(commandBoundary)
+        val failure = processed.controllerUpdate?.takeIf { it is Rejected }
+        if (failure != null && failure != lastControllerFailure) println("房间控制权更新：${failure.toChinese()}")
+        lastControllerFailure = failure
         processed.startRequests.forEach { outcome ->
             println("玩家 ${outcome.request.actor.value} 请求开局：${outcome.result.toChinese()}")
             reportRejection(session, replies, outcome.request.actor, "开局请求", outcome.result)
@@ -301,7 +309,9 @@ class HostedGameRoom(
         }
         // 先交付终局消息，再执行默认结束策略；插件有机会完成结算、暂缓或自行请求返厅。
         messages.drain()
-        autoReturn.observe(session, snapshot)
+        // Commands/UI may mutate the roster or scope; automatic decisions must use fresh facts.
+        val decisionSnapshot = session.snapshot()
+        autoReturn.observe(session, decisionSnapshot)
         autoReturn.consumeRoomTransition()?.let { transition ->
             roomTransitionRequested = transition
             roomTransitionOperationId = session.lifecycleStatus()?.id
@@ -315,25 +325,18 @@ class HostedGameRoom(
         val transition = roomTransitionRequested.takeIf { operation?.id == roomTransitionOperationId }
         val notice = lifecycleCountdown.observe(matching, session.lifecycleRemainingDelaySeconds(), transition)
         val messageScope = notifications.observedMessageScope()
-        if (notice != null && messageScope != null) {
-            val submission = lifecycleMessages.submit(tserver.runtime.message.MessageRequest(
-                notice, tserver.runtime.message.MessageAudience.Broadcast,
-                lifetime = tserver.runtime.message.MessageLifetime.Stage(messageScope),
-            ))
-            if (submission is MessageSubmission.Rejected) {
-                System.err.println("生命周期倒计时消息入队失败：${submission.reason}")
-            } else if (submission is MessageSubmission.Accepted) {
-                submission.completion.whenComplete { result, error ->
-                    if (error != null || (result != null && result.status in setOf(
-                            tserver.runtime.message.MessageDispatchStatus.REJECTED,
-                            tserver.runtime.message.MessageDispatchStatus.PARTIAL,
-                        ))) {
-                        System.err.println("生命周期倒计时消息发送未完成：${error?.message ?: result?.failure}")
-                    }
-                }
+        if (notice != null && messageScope != null && matching != null) {
+            val action = when {
+                matching.request.target == tserver.runtime.SessionEndTarget.RETURN_TO_LOBBY -> tserver.api.presentation.LifecyclePresentationAction.RETURN_TO_LOBBY
+                transition == PendingRoomTransition.RESTART -> tserver.api.presentation.LifecyclePresentationAction.RESTART_ROOM
+                else -> tserver.api.presentation.LifecyclePresentationAction.CLOSE_ROOM
             }
-            messages.drain()
+            notifications.queuePresentation(tserver.api.presentation.PresentationNotice.LifecycleCountdown(
+                messageScope, matching.id, action, requireNotNull(session.lifecycleRemainingDelaySeconds())))
         }
+        notifications.queueLifecyclePresentation()
+        notifications.flushPresentations()
+        messages.drain()
         val report = session.report()
         val phase = report.phase
         // 插件或零延迟返厅可能已推进代次，不能把旧名册和新阶段拼成一份缓存。
