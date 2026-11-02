@@ -35,7 +35,15 @@ internal data class ServerConfiguration(
         resultPolicy = if (enabledMods.isEmpty()) ResultReturnPolicy.STANDARD_ELIMINATION else ResultReturnPolicy.OFFICIAL_ONLY,
     ),
     val policySelection: tserver.api.policy.PolicySelection = tserver.api.policy.PolicySelection(),
+    val connectionAdmissionSelection: tserver.api.policy.ConnectionAdmissionSelection = tserver.api.policy.ConnectionAdmissionSelection(),
 ) {
+    /** Call before backend/socket creation. A room-wide boolean gate is not this capability. */
+    fun validateConnectionAdmissionBackend(backend: String, deferredBackendSupported: Boolean = false) {
+        require(connectionAdmissionSelection.policies.isEmpty() ||
+            (backend != "PROTOCOL" && deferredBackendSupported)) {
+            "Connection admission policies are UNSUPPORTED by backend $backend (deferred registration required)"
+        }
+    }
     companion object {
         /** 官方 PC 1.15 的默认端口；旧配置缺少 server.port 时沿用它。 */
         const val DEFAULT_LISTEN_PORT: Int = 5123
@@ -58,6 +66,8 @@ internal data class ServerConfiguration(
                     "# 房间策略：controller/automatic_end 只接受一个指定提供者，gates 为逗号分隔集合，空值表示不启用\n" +
                     "room.policies.controller=\nroom.policies.automatic_end=\n" +
                     "room.policies.start_gates=\nroom.policies.admission_gates=\n" +
+                    "# 请求级策略仅支持已安装异步注册桥接的后端；不是房间总门\n" +
+                    "room.policies.connection_admission=\n" +
                     "# TXJS relaymod 兼容服务；HTTP 默认游戏端口+2（+1 保留给管理面）\n" +
                     "mods.sync.enabled=true\nmods.sync.bind=0.0.0.0\n" +
                     "# mods.sync.advertise_host=192.168.1.2\n" +
@@ -141,7 +151,20 @@ internal data class ServerConfiguration(
                 endMode)
             return ServerConfiguration(allow, disabled, gamePort, autoOpen, officialMaps, mods, hostPolicy, actions, debug,
                 modSync = sync, requiredPlugins = required, serverOnlyUnitActions = serverOnly, allowedSpawnTypes = spawnTypes,
-                autoReturnPolicy = autoReturn, policySelection = policySelection(properties))
+                autoReturnPolicy = autoReturn, policySelection = policySelection(properties),
+                connectionAdmissionSelection = connectionAdmissionSelection(properties))
+        }
+
+        private fun connectionAdmissionSelection(properties: Properties): tserver.api.policy.ConnectionAdmissionSelection {
+            val key = "room.policies.connection_admission"
+            val text = properties.getProperty(key)?.trim().orEmpty()
+            val values = if (text.isEmpty()) emptyList() else text.split(',').map { value ->
+                val parts = value.trim().split(':')
+                require(parts.size == 2) { "$key 必须为 plugin-id:name" }
+                tserver.api.policy.PolicyId(parts[0], parts[1])
+            }
+            require(values.distinct().size == values.size) { "$key 包含重复策略" }
+            return tserver.api.policy.ConnectionAdmissionSelection(values.toSet())
         }
 
         private fun policySelection(properties: Properties): tserver.api.policy.PolicySelection {

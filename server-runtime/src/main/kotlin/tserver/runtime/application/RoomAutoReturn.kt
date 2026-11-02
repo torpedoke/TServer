@@ -23,6 +23,9 @@ import tserver.runtime.SessionEndRequest
 import tserver.runtime.SessionEndState
 import tserver.runtime.SessionEndTarget
 import tserver.runtime.policy.RoomPolicyRuntime
+import tserver.runtime.policy.AutomaticEndIntentExecutor
+import tserver.runtime.policy.AutomaticEndEvidence
+import tserver.api.policy.AutomaticEndIntentSource
 import java.time.Duration
 
 enum class ResultReturnPolicy { DISABLED, OFFICIAL_ONLY, STANDARD_ELIMINATION }
@@ -62,15 +65,16 @@ internal class RoomAutoReturn(
     private var lastEmptySample: Long? = null
     private var effectiveEmptyNanos = 0L
     private var factsRevision = 0L
-    private val attempted = linkedMapOf<IntentKey, AutomaticEndDecision.Propose>()
     private var roomTransition: PendingRoomTransition? = null
 
-    private data class IntentKey(val provider: tserver.api.policy.PolicyId?, val scope: MessageScope, val key: String)
 
     /** Publish the scope before plugin callbacks, even when the default rule would currently Wait. */
     fun observeScope(session: GameSession) {
         val report = session.report()
-        if (report.phase != EnginePhase.IN_MATCH) return
+        val ledger = session.automaticEndIntentLedger()
+        ledger.reconcile(session::lifecycleStatus)
+        ledger.dispatchNotifications()
+        if (report.phase != EnginePhase.IN_MATCH) { ledger.observeScope(null); return }
         matchScope(session, report)?.let(session::observePolicyScope)
     }
 
@@ -79,6 +83,8 @@ internal class RoomAutoReturn(
 
     fun observe(session: GameSession, snapshot: MatchSnapshot) {
         val report = session.report()
+        val ledger = session.automaticEndIntentLedger()
+        ledger.reconcile(session::lifecycleStatus)
         if (snapshot.sessionId != report.sessionId || snapshot.generation != report.generation) {
             observationUnavailable()
             return
@@ -86,7 +92,7 @@ internal class RoomAutoReturn(
         if (report.phase != EnginePhase.IN_MATCH) {
             scope = null
             matchId = null
-            attempted.clear()
+            ledger.observeScope(null)
             roomTransition = null
             clearEmptyEvidence()
             return
@@ -157,48 +163,26 @@ internal class RoomAutoReturn(
             protectionFacts = protected,
             continuousEmptyDuration = Duration.ofNanos(emptySince?.let { (now - it).coerceAtLeast(0) } ?: 0),
         )
-        val decision = (evaluation?.decision ?: default()) as? AutomaticEndDecision.Propose ?: return
-        // A policy decision is only an intention. Existing effects, revoked leases and changed scopes still win.
-        if (evaluation != null && !policyRuntime.isCurrent(evaluation)) return
-        if (session.lifecycleStatus()?.let { it.state == SessionEndState.PENDING || it.uncertain } == true) return
-        val recheckedReport = session.report()
-        if (recheckedReport.sessionId != report.sessionId || recheckedReport.generation != report.generation ||
-            recheckedReport.phase != EnginePhase.IN_MATCH || recheckedReport.matchTimeOrigin != origin ||
-            matchScope(session, recheckedReport) != currentScope) return
-        // Recheck connection facts before destructive execution. A callback cannot authorize from stale input.
-        val latest = try { session.snapshot() } catch (_: Exception) { observationUnavailable(); return }
-        if (latest.sessionId != report.sessionId || latest.generation != report.generation ||
-            latest.connections() != snapshot.connections() || latest.hasOnlineHuman() != present) {
-            observationUnavailable()
-            return
+        val decision = (evaluation?.decision ?: default()) as? AutomaticEndDecision.Propose
+        val evidence = AutomaticEndEvidence(origin?.matchId, snapshot.connections(), recorded)
+        if (decision != null) {
+            val usedDefault = evaluation?.usedDefault ?: true
+            val reason = if (usedDefault) defaultReason else SessionEndReason.POLICY
+            if (reason != null) {
+                val owner = if (usedDefault) "@host" else requireNotNull(evaluation?.provider).owner
+                ledger.offer(owner, currentScope, evaluation?.provider,
+                    if (usedDefault) AutomaticEndIntentSource.DEFAULT_POLICY else AutomaticEndIntentSource.SELECTED_POLICY,
+                    decision, reason, factsRevision, policyRuntime?.revision() ?: 0, evidence,
+                    authority = { evaluation == null || policyRuntime?.isCurrent(evaluation) == true })
+            }
         }
-        val protectionNow = policyRuntime?.protectionSnapshot().orEmpty()
-        if (protectionNow.any { applies(it, currentScope, present) }) return
-        val usedDefault = evaluation?.usedDefault ?: true
-        val reason = if (usedDefault) defaultReason ?: return else SessionEndReason.POLICY
-        val owner = if (usedDefault) null else requireNotNull(evaluation.provider)
-        val intentKey = IntentKey(owner, currentScope, decision.operationKey)
-        val previous = attempted[intentKey]
-        if (previous != null) {
-            if (previous != decision) LOG.warning("Automatic-end intent parameter conflict: ${intentKey.provider}/${intentKey.key}")
-            return
-        }
-        // Bounded one-shot attempts until the D2 durable intent/receipt ledger is introduced.
-        if (attempted.size >= MAX_ATTEMPTS) { LOG.warning("Automatic-end attempt limit reached"); return }
-        attempted[intentKey] = decision
-        val target = when (decision.action) {
-            AutomaticEndAction.RETURN_TO_LOBBY -> SessionEndTarget.RETURN_TO_LOBBY
-            AutomaticEndAction.CLOSE_ROOM, AutomaticEndAction.RESTART_ROOM -> SessionEndTarget.CLOSE
-        }
-        val previousOperationId = session.lifecycleStatus()?.id
-        session.requestEnd(SessionEndRequest(report.sessionId, report.generation, target, reason, secondsCeiling(decision.delay)))
-        val accepted = session.lifecycleStatus()
-        if (accepted != null && accepted.id != previousOperationId && accepted.request.target == SessionEndTarget.CLOSE &&
-            accepted.request.sessionId == report.sessionId && accepted.request.generation == report.generation) {
-            roomTransition = when (decision.action) {
-                AutomaticEndAction.CLOSE_ROOM -> PendingRoomTransition.CLOSE
-                AutomaticEndAction.RESTART_ROOM -> PendingRoomTransition.RESTART
-                AutomaticEndAction.RETURN_TO_LOBBY -> null
+        // Wait creates nothing, but an already accepted plan keeps its first deadline until explicitly cancelled.
+        // Re-evaluation cannot erase accepted/unknown identities or reset a protected countdown.
+        for (plan in ledger.planned(currentScope)) {
+            val submitted = AutomaticEndIntentExecutor.execute(session, policyRuntime, ledger, plan, currentScope)
+            if (submitted && plan.proposal.action != AutomaticEndAction.RETURN_TO_LOBBY) {
+                roomTransition = if (plan.proposal.action == AutomaticEndAction.CLOSE_ROOM)
+                    PendingRoomTransition.CLOSE else PendingRoomTransition.RESTART
             }
         }
     }
@@ -250,7 +234,6 @@ internal class RoomAutoReturn(
     private fun MatchSnapshot.hasOnlineHuman(): Boolean = players.any { it.connected && it.remoteHuman && it.generation == generation }
 
     private companion object {
-        const val MAX_ATTEMPTS = 256
         val LOG = java.util.logging.Logger.getLogger(RoomAutoReturn::class.java.name)
     }
 }

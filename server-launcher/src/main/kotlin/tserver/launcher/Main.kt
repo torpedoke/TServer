@@ -69,6 +69,8 @@ private fun runServer(): Int {
     } } catch (error: Exception) {
         System.err.println("服务器配置无效：${error.message}"); return 1
     }
+    try { configuration.validateConnectionAdmissionBackend("OFFICIAL", deferredBackendSupported = true) }
+    catch (error: IllegalArgumentException) { System.err.println("准入配置无效：" + error.message); return 1 }
     val workerControl = WorkerControl.fromEnvironment()
     val sharedDir = System.getenv("TSERVER_SHARED_HOME")?.let(java.nio.file.Path::of) ?: serverDir
     // Web 配置独立于官方引擎配置；非法值在启动前明确失败，且不回显 token。
@@ -106,6 +108,7 @@ private fun runServer(): Int {
         )
     } else null
     var activeAdapter: Official115Adapter? = null
+    var localAdmission: tserver.runtime.room.StandaloneAdmissionController? = null
     val lock = Any()
     lateinit var controls: HostConsoleCommands<tserver.runtime.room.ComposedGameRoom>
     // 插件目录只扫描一次：应用插件常驻，房间宿主只取 room 生命周期项，避免两套结论。
@@ -142,7 +145,7 @@ private fun runServer(): Int {
         composed = tserver.runtime.room.ComposedGameRoom(localServer,
             { workerControl?.ref ?: tserver.room.RoomRef(localServer, tserver.room.RoomInstanceId(java.util.UUID.randomUUID().toString())) },
             if (workerControl?.entry == true) tserver.runtime.room.OfficialRoomMode.LOBBY else tserver.runtime.room.OfficialRoomMode.GAME,
-            tserver.runtime.room.OfficialRoomFactory { _, _ ->
+            tserver.runtime.room.OfficialRoomFactory { roomRef, _ ->
                 val adapter = Official115Adapter(EngineDirectory.resolve(), publicInfoQueryEnabled,
                     sharedDir?.resolve("maps"), configuration.officialMapsEnabled,
                     commandPrefixes, listenPort = configuration.listenPort,
@@ -151,13 +154,29 @@ private fun runServer(): Int {
                     spawnUnitTypes = configuration.allowedSpawnTypes)
                 activeAdapter = adapter
                 if (workerControl?.entry == true) { adapter.disableMatchStart(); adapter.setEntryChat(workerControl::entryInput) }
-                val registration = workerControl?.let { tserver.runtime.room.LedgerRegistrationAdmission(it.ledger) }
-                adapter.setRegistrationAdmission(object : tserver.game.RegistrationAdmission {
+                val admissionRuntime = requireNotNull(composed.connectionAdmissionRuntime)
+                workerControl?.attachConnectionAdmission(admissionRuntime, advanceRuntime = false)
+                val ledger = workerControl?.ledger ?: tserver.runtime.room.RoomAdmissionLedger(
+                    roomRef, tserver.room.CompatibilityKey("official-115", "local"),
+                    tserver.room.RedirectEndpoint("127.0.0.1", configuration.listenPort), capacity = 0,
+                    mode = tserver.room.AdmissionMode.OPEN)
+                val registration = tserver.runtime.room.LedgerRegistrationAdmission(ledger, admissionRuntime)
+                adapter.setRegistrationAdmission(object : tserver.game.DeferredRegistrationAdmission {
+                    override fun enqueue(attempt: tserver.game.RegistrationAttempt): tserver.game.DeferredRegistrationTicket {
+                        val ticket = registration.enqueue(attempt)
+                        return object : tserver.game.DeferredRegistrationTicket {
+                            override fun poll(): tserver.game.DeferredRegistrationDecision =
+                                if (composed.acceptsRegistration) ticket.poll()
+                                else tserver.game.DeferredRegistrationDecision.Deny("Room is not ready")
+                            override fun validateAllow(): Boolean = composed.acceptsRegistration && ticket.validateAllow()
+                            override fun cancel() = ticket.cancel()
+                        }
+                    }
                     override fun beforeRegister(connection: tserver.room.ConnectionId, query: String?): String? =
-                        if (!composed.acceptsRegistration) "Room is not ready" else registration?.beforeRegister(connection, query)
+                        if (!composed.acceptsRegistration) "Room is not ready" else registration.beforeRegister(connection, query)
                     override fun registered(connection: tserver.room.ConnectionId): Boolean =
-                        composed.acceptsRegistration && (registration?.registered(connection) ?: true)
-                    override fun closed(connection: tserver.room.ConnectionId) { registration?.closed(connection) }
+                        composed.acceptsRegistration && registration.registered(connection)
+                    override fun closed(connection: tserver.room.ConnectionId) { registration.closed(connection) }
                 })
                 adapter.setChecksumAdmission(object : tserver.headless.official115.Official115ChecksumAdmissionPolicy {
                     override fun allows(connection: Any, name: String?, ip: String?): Boolean =
@@ -167,15 +186,19 @@ private fun runServer(): Int {
                         modSync?.connectionClosed(connection)
                     }
                 })
-                HostedGameRoom(
-                    session = GameSession(adapter.ports(), hostPolicy = configuration.hostPolicy.createPolicy(),
+                val session = GameSession(adapter.ports(), hostPolicy = configuration.hostPolicy.createPolicy(),
                         policyRuntime = composed.roomPolicyRuntime,
                         outcomePolicy = tserver.runtime.MatchOutcomePolicy.STANDARD_ELIMINATION,
                         allowControllerReturn = configuration.allowControllerReturn,
                         startGuard = { start ->
                             val guarded = { modSync?.guardStart(start) ?: start() }
-                            workerControl?.guardStart(guarded) ?: guarded()
-                        }),
+                            workerControl?.guardStart(guarded) ?: localAdmission?.guardStart(guarded) ?: guarded()
+                        })
+                if (workerControl == null) localAdmission = tserver.runtime.room.StandaloneAdmissionController(
+                    ledger, session, adapter::registrationCapacity, { composed.acceptsRegistration })
+                HostedGameRoom(
+                    session = session,
+                    connectionAdmission = admissionRuntime,
                     serverDir = serverDir,
                     applicationCatalog = catalog,
                     debugPolicy = tserver.runtime.command.DebugCommandPolicy(configuration.debugAllowRoomController),
@@ -197,7 +220,9 @@ private fun runServer(): Int {
                 sharedDir.resolve("plugins"), catalog, compositionRequired,
                 nativeServices = nativeServices,
                 policySelection = configuration.policySelection,
+                connectionAdmissionSelection = configuration.connectionAdmissionSelection,
             ) else null,
+            deferredRegistrationSupported = true,
         )
         composed
     }
@@ -397,10 +422,14 @@ private fun runServer(): Int {
                 synchronized(lock) { cycle.step() }
                 try { workerControl?.step(host.room?.hosted?.session, host.room?.admissionOpen() == true) { stopRequested.set(true) } }
                 catch (error: Exception) { workerControl?.sampleFailure(error) }
+                if (workerControl == null) localAdmission?.step()
+                host.room?.stepConnectionAdmission()
+                activeAdapter?.pollDeferredRegistrations()
                 idle.await(100, TimeUnit.MILLISECONDS)
             }
         }
     } finally {
+        localAdmission?.close()
         workerControl?.close()
         console.close()
         controls.close()

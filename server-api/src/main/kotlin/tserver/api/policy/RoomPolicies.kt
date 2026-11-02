@@ -80,7 +80,15 @@ data class StartFacts(
     val revision: Long,
     val phase: GamePhase,
     val view: RoomViewSnapshot,
-)
+) {
+    /** Successful direct backend sampling is a prerequisite to invoking this callback. */
+    val sampleQuality: RoomSampleQuality get() = RoomSampleQuality.FRESH
+    val source: PolicyFactSource get() = PolicyFactSource.BACKEND_SNAPSHOT
+    val factsRevision: Long get() = view.revision
+    val configurationRevision: Long get() = revision
+}
+
+enum class PolicyFactSource { BACKEND_SNAPSHOT }
 
 sealed interface GateDecision {
     data object Allow : GateDecision
@@ -96,6 +104,7 @@ data class AdmissionFacts(
     val scope: MessageScope,
     val revision: Long,
     val view: RoomViewSnapshot,
+    /** Legacy field: empty for a room-wide gate. Applicants are in ConnectionAdmissionFacts. */
     val requestedConnections: List<ConnectionView>,
 )
 

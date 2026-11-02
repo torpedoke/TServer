@@ -112,7 +112,15 @@ class SessionCommands private constructor(
         }
         return dispatcher.submit(input.text,
             CommandInvocation(CommandSource.Player(input.player), CommandScope(input.sessionId, input.generation),
-                CommandReply { message -> if (target != null && sender != null) enqueueReply(sender, target, message.text) },
+                CommandReply { message ->
+                    session.completeTextCommand(input, when (message.status) {
+                        CommandStatus.SUCCESS, CommandStatus.ACCEPTED -> tserver.game.RoomRequestResult.Accepted
+                        CommandStatus.FAILED -> tserver.game.RoomRequestResult.Unknown(tserver.game.RoomRequestUnknownReason.EXECUTION_UNCERTAIN)
+                        CommandStatus.STALE -> tserver.game.RoomRequestResult.Rejected(tserver.game.RejectReason.STALE_GENERATION)
+                        else -> tserver.game.RoomRequestResult.Rejected(tserver.game.RejectReason.INVALID_STATE)
+                    })
+                    if (target != null && sender != null) enqueueReply(sender, target, message.text)
+                },
             ))
     }
 

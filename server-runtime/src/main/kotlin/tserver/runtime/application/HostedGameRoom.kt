@@ -53,6 +53,7 @@ class HostedGameRoom(
     private val compositionManagedPlugins: Boolean = false,
     private val roomRef: RoomRef? = null,
     private val policyRuntime: RoomPolicyRuntime? = null,
+    private val connectionAdmission: tserver.runtime.room.ConnectionAdmissionRuntime? = null,
 ) : ApplicationHostedRoom {
     private val cleanup = mutableListOf<AutoCloseable>()
     private lateinit var messages: SessionMessages
@@ -140,7 +141,8 @@ class HostedGameRoom(
                 nativeServices = nativeServices,
                 returnAnnouncementsChanged = setReturnAnnouncementsManaged,
                 compositionManaged = compositionManagedPlugins,
-                policyRuntime = policyRuntime)
+                policyRuntime = policyRuntime,
+                connectionAdmission = connectionAdmission)
                 .also { cleanup += it }
         }
         plugins?.start()
@@ -185,8 +187,14 @@ class HostedGameRoom(
         }
         return if (cleanup.isEmpty()) result else Rejected(tserver.game.RejectReason.RELEASE_FAILED)
     }
-    override fun isClosePending(): Boolean = ioDraining ||
-        session.lifecycleStatus()?.state == tserver.runtime.SessionEndState.PENDING
+    override fun isClosePending(): Boolean = ioDraining || session.lifecycleStatus()?.let { operation ->
+        operation.state == tserver.runtime.SessionEndState.PENDING ||
+            (operation.request.target == tserver.runtime.SessionEndTarget.CLOSE && operation.uncertain &&
+                operation.submissionState == tserver.runtime.SessionEndSubmissionState.ACCEPTED &&
+                operation.failure == tserver.runtime.SessionEndFailure.EXECUTION_FAILED &&
+                operation.transitions.none { it.evidence == tserver.runtime.SessionEndEvidence.CONTEXT_CHANGED ||
+                    it.evidence == tserver.runtime.SessionEndEvidence.SUPERSEDED })
+    } == true
 
     /** 构造时的兜底快照：只读生命周期报告，不采样名册，也不加载引擎。 */
     private fun initialRoomSnapshot(): RoomSnapshot {

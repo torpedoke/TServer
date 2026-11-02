@@ -30,6 +30,12 @@ import tserver.game.PlayerKickRequest
 import tserver.game.validKickReason
 import tserver.game.RejectReason
 import tserver.game.RoomControl
+import tserver.game.RoomRequestId
+import tserver.game.RoomRequestKind
+import tserver.game.RoomRequestOfferResult
+import tserver.game.RoomRequestReceipt
+import tserver.game.RoomRequestReceiptStats
+import tserver.game.RoomRequestResult
 import tserver.game.RoomControllerAssignment
 import tserver.game.ControllerStartRequest
 import tserver.game.SessionId
@@ -97,10 +103,19 @@ class Official115Adapter internal constructor(
     private var engine: Official115Engine? = null
     @Volatile
     private var ready = false
-    private val startRequests = ArrayBlockingQueue<ControllerStartRequest>(32)
-    private val lobbyRequests = ArrayBlockingQueue<LobbyRequest>(32)
-    private val kickRequests = ArrayBlockingQueue<PlayerKickRequest>(32)
-    private val textCommands = ArrayBlockingQueue<tserver.game.PlayerTextCommand>(64)
+    private val requestReceipts = RoomRequestReceiptLedger()
+    private val startRequests = TrackedRoomRequestQueue<ControllerStartRequest>(32, RoomRequestKind.START,
+        requestReceipts, { it.generation }, { RoomActor.Player(it.actor) })
+    private val lobbyRequests = TrackedRoomRequestQueue<LobbyRequest>(32, RoomRequestKind.LOBBY,
+        requestReceipts, { it.generation }, { it.actor })
+    private val kickRequests = TrackedRoomRequestQueue<PlayerKickRequest>(32, RoomRequestKind.KICK,
+        requestReceipts, { it.generation }, { it.actor })
+    private val textCommands = TrackedRoomRequestQueue<tserver.game.PlayerTextCommand>(64, RoomRequestKind.TEXT,
+        requestReceipts, { it.generation }, { RoomActor.Player(it.player) }, perActorCapacity = 8)
+    // Callback rejection notices are bounded and delivered on the orchestration thread, never
+    // by waiting for the game thread while an official network/identity lock is held.
+    private val requestRejectionNotices = ArrayBlockingQueue<MessageConnectionRef>(64)
+    private val droppedRequestRejectionNotices = java.util.concurrent.atomic.AtomicLong()
     private data class PendingConnectionEvent(
         val kind: tserver.game.ConnectionEvent.Kind,
         val connection: Any,
@@ -157,6 +172,23 @@ class Official115Adapter internal constructor(
         check(!ready) { "Admission must be configured before opening the engine" }
         registrationAdmission = policy
     }
+
+    private fun registrationConnectionId(connection: Any): tserver.room.ConnectionId? = synchronized(admissionConnections) {
+        admissionConnections[connection] ?: if (admissionConnections.size >= 512) null else
+            tserver.room.ConnectionId(UUID.randomUUID().toString()).also { admissionConnections[connection] = it }
+    }
+
+    /** Ordinary registration slot ceiling, not total spectator capacity. Null before load/after close.
+     * Caller should construct a fail-closed local ledger only after a successful load. */
+    fun registrationCapacity(): Int? = if (ready && !destroyed)
+        engine?.registrationCapacity()?.takeIf { it > 0 } else null
+
+    /** Actual loaded backend support, not the caller's configuration declaration. False before load. */
+    fun supportsDeferredRegistration(): Boolean = ready && !destroyed &&
+        registrationAdmission is tserver.game.DeferredRegistrationAdmission && engine?.supportsDeferredRegistration() == true
+
+    /** Host-loop bounded nonblocking resume pump; never waits for the game thread. */
+    fun pollDeferredRegistrations(): Int = if (ready && !destroyed) engine?.pollDeferredRegistrations() ?: 0 else 0
 
     private data class PlayerIdentity(
         val id: PlayerId,
@@ -221,7 +253,7 @@ class Official115Adapter internal constructor(
             return OperationResult.Rejected(RejectReason.DESTROYED) }
         // 已准备好时重复调用不创建另一份加载器。
         if (ready) return OperationResult.Accepted
-        synchronized(identities) { kickRequests.clear() }
+        synchronized(identities) { invalidateRoomRequests() }
         val dir = gameDir?.toAbsolutePath()?.normalize()
         // 检查路径：游戏 JAR、资源目录、依赖目录缺一不可。
         if (dir == null || !Files.isDirectory(dir) ||
@@ -232,7 +264,8 @@ class Official115Adapter internal constructor(
             return OperationResult.Rejected(RejectReason.INVALID_CONFIGURATION)
         }
         return try {
-            val loader = Official115ClassLoader.open(dir, serverOnlyActions = serverOnlyActions)
+            val loader = Official115ClassLoader.open(dir, serverOnlyActions = serverOnlyActions,
+                registrationSuspensionEnabled = registrationAdmission is tserver.game.DeferredRegistrationAdmission)
             // 先登记所有权，后续任一步失败都由 releaseResources() 清理。
             gameLoader = loader
             val checked = Official115Bindings.inspect(loader)
@@ -243,7 +276,16 @@ class Official115Adapter internal constructor(
             engine = runtime
             runtime.setReturnAnnouncementsManaged(returnAnnouncementsManaged)
             runtime.setChecksumAdmission(checksumAdmission)
+            if (registrationAdmission is tserver.game.DeferredRegistrationAdmission && !runtime.supportsDeferredRegistration()) {
+                releaseResources()
+                return OperationResult.Rejected(RejectReason.UNSUPPORTED)
+            }
             worker.call { runtime.start() }
+            (registrationAdmission as? tserver.game.DeferredRegistrationAdmission)?.let { admission ->
+                check(runtime.installDeferredRegistration(admission, ::registrationConnectionId, { generation.value })) {
+                    "Deferred registration is unsupported by this backend"
+                }
+            }
             mapEntries = Official115MapCatalog.scanDirectories(dir, customMapsDir, officialMapsEnabled)
             runtime.installCallbacks(object : Official115CallbackSink {
                 override fun controller(connection: Any?): Boolean = connection != null && connection === controllerConnection
@@ -259,12 +301,9 @@ class Official115Adapter internal constructor(
                     if (prefix != null) {
                         // 这里只入队，不能从网络回调等待游戏线程；身份不从昵称或文本推断。
                         val text = second.substring(prefix.length).trim()
-                        if (text.length <= 1024) synchronized(textCommands) {
-                            offerLobby(connection) { identity ->
-                                if (textCommands.count { it.player == identity.id } < 8) {
-                                    textCommands.offer(tserver.game.PlayerTextCommand(identity.id, sessionId, identity.generation, text))
-                                }
-                            }
+                        if (text.length <= 1024) offerLobby(connection) { identity ->
+                            offerRoomRequest(textCommands, identity,
+                                tserver.game.PlayerTextCommand(identity.id, sessionId, identity.generation, text))
                         }
                         return false
                     }
@@ -294,12 +333,12 @@ class Official115Adapter internal constructor(
                                 }
                                 // -qc 的管理命令不能放回原版解析器；绑定 AI 身份，排队后走官方 f(Player)。
                                 if (target.ai && !target.remoteHuman) {
-                                    lobbyRequests.offer(LobbyRequest(RoomActor.Player(actor.id), actor.generation,
+                                    offerRoomRequest(lobbyRequests, actor, LobbyRequest(RoomActor.Player(actor.id), actor.generation,
                                         LobbyAction.RemovePlayer(target.id)))
                                     return false
                                 }
                                 if (!target.remoteHuman || target.ai) return false
-                                kickRequests.offer(PlayerKickRequest(
+                                offerRoomRequest(kickRequests, actor, PlayerKickRequest(
                                     RoomActor.Player(actor.id), sessionId, actor.generation, target.id,
                                 ))
                             }
@@ -311,7 +350,7 @@ class Official115Adapter internal constructor(
                                 return false
                             }
                             offerLobby(connection) { identity ->
-                                startRequests.offer(ControllerStartRequest(identity.id, identity.generation))
+                                offerRoomRequest(startRequests, identity, ControllerStartRequest(identity.id, identity.generation))
                             }
                             // 授权、过期代次与未知连接都消费，避免第二个钩子重复执行同一请求。
                             return false
@@ -333,7 +372,7 @@ class Official115Adapter internal constructor(
                                 val action = parsed.position?.let {
                                     LobbyAction.MovePlayer(target.id, it, parsed.team, parsed.sourceSlot)
                                 } ?: LobbyAction.SetTeam(target.id, requireNotNull(parsed.team), parsed.sourceSlot)
-                                lobbyRequests.offer(LobbyRequest(RoomActor.Player(actor.id), actor.generation, action))
+                                offerRoomRequest(lobbyRequests, actor, LobbyRequest(RoomActor.Player(actor.id), actor.generation, action))
                             }
                             return false
                         }
@@ -343,7 +382,7 @@ class Official115Adapter internal constructor(
                                 return false
                             }
                             offerLobby(connection) { identity ->
-                                lobbyRequests.offer(
+                                offerRoomRequest(lobbyRequests, identity,
                                     LobbyRequest(
                                         actor = RoomActor.Player(identity.id),
                                         generation = identity.generation,
@@ -365,7 +404,7 @@ class Official115Adapter internal constructor(
                                 return false
                             }
                             offerLobby(connection) { identity ->
-                                lobbyRequests.offer(LobbyRequest(
+                                offerRoomRequest(lobbyRequests, identity, LobbyRequest(
                                     RoomActor.Player(identity.id), identity.generation,
                                     LobbyAction.UpdateSettings(tserver.game.LobbySettingsPatch(map = selected.entry.selection())),
                                 ))
@@ -379,7 +418,7 @@ class Official115Adapter internal constructor(
                                 return false
                             }
                             offerLobby(connection) { identity ->
-                                lobbyRequests.offer(
+                                offerRoomRequest(lobbyRequests, identity,
                                     LobbyRequest(
                                         actor = RoomActor.Player(identity.id),
                                         generation = identity.generation,
@@ -395,24 +434,29 @@ class Official115Adapter internal constructor(
                 override fun beforeRegistration(connection: Any?, query: String?): String? {
                     val policy = registrationAdmission ?: return null
                     if (connection == null) return "Admission unavailable"
-                    val id = synchronized(admissionConnections) {
-                        admissionConnections[connection] ?: if (admissionConnections.size >= 512) null else
-                            tserver.room.ConnectionId(UUID.randomUUID().toString()).also { admissionConnections[connection] = it }
-                    } ?: return "Admission busy"
+                    if (!runtime.validateDeferredRegistration(connection)) return "Admission no longer valid"
+                    val id = registrationConnectionId(connection) ?: return "Admission busy"
                     return try { policy.beforeRegister(id, query) } catch (_: Exception) { "Admission unavailable" }
                 }
                 override fun startSucceeded() { pendingStart = true }
                 override fun playerRegistered(connection: Any?, name: String?, previousName: String?) {
+                    if (connection != null && !runtime.validateDeferredRegistration(connection)) {
+                        runtime.rejectRegistration(connection); return
+                    }
                     val policy = registrationAdmission
                     if (policy != null && connection != null) {
                         val id = synchronized(admissionConnections) { admissionConnections[connection] }
                         val accepted = try { id != null && policy.registered(id) } catch (_: Exception) { false }
                         if (!accepted) { runtime.rejectRegistration(connection); return }
                     }
+                    if (connection != null && !runtime.deferredRegistrationSucceeded(connection)) {
+                        runtime.rejectRegistration(connection); return
+                    }
                     offerConnectionEvent(connection, tserver.game.ConnectionEvent.Kind.REGISTERED, previousName)
                 }
                 override fun connectionClosed(connection: Any?, name: String?) {
                     if (connection != null) {
+                        runtime.deferredConnectionClosed(connection)
                         val id = synchronized(admissionConnections) { admissionConnections.remove(connection) }
                         if (id != null) registrationAdmission?.closed(id)
                     }
@@ -509,16 +553,14 @@ class Official115Adapter internal constructor(
     override fun pollLifecycle() {
         if (!returning || destroyed) return
         if (engine?.pollReturnToLobby() != true) return
+        engine?.invalidateDeferredRegistrations()
         discardConnectionEventsForGenerationChange()
         synchronized(matchParticipants) { matchParticipants.clear() }
         synchronized(identities) {
             generation = MatchGeneration(generation.value + 1)
-            kickRequests.clear()
+            invalidateRoomRequests(generation)
             identities.replaceAll { _, identity -> identity.copy(generation = generation) }
         }
-        startRequests.clear()
-        lobbyRequests.clear()
-        textCommands.clear()
         connectionEvents.clear()
         synchronized(identities) {
             identities.keys.toList().forEach { key -> if (key in callbackClosed) identities.remove(key) }
@@ -535,6 +577,7 @@ class Official115Adapter internal constructor(
     @Synchronized
     override fun destroy(): OperationResult {
         destroyed = true
+        synchronized(identities) { closeRoomRequests() }
         synchronized(matchParticipants) { matchParticipants.clear() }
         return try {
             releaseResources()
@@ -550,12 +593,16 @@ class Official115Adapter internal constructor(
 
     private fun releaseResources() {
         ready = false
-        synchronized(identities) { kickRequests.clear() }
-        startRequests.clear()
-        lobbyRequests.clear()
-        textCommands.clear()
+        synchronized(identities) {
+            if (destroyed) closeRoomRequests() else invalidateRoomRequests()
+        }
+        engine?.invalidateDeferredRegistrations()
         engine?.let { runtime -> requireNotNull(initialization).call { runtime.close() } }
         engine = null
+        val staleAdmissionIds = synchronized(admissionConnections) {
+            admissionConnections.values.toList().also { admissionConnections.clear() }
+        }
+        staleAdmissionIds.forEach { id -> runCatching { registrationAdmission?.closed(id) } }
         // 官方线程与初始化线程都退出后，才能关闭类加载器。
         initialization?.close()
         initialization = null
@@ -819,8 +866,26 @@ class Official115Adapter internal constructor(
         return Submission.Rejected(RejectReason.UNSUPPORTED)
     }
 
-    override fun drainTextCommands(): List<tserver.game.PlayerTextCommand> =
-        ArrayList<tserver.game.PlayerTextCommand>().also { textCommands.drainTo(it) }
+    override fun drainTextCommands(): List<tserver.game.PlayerTextCommand> {
+        return textCommands.drain()
+    }
+
+    override fun completeStartRequest(request: ControllerStartRequest, result: RoomRequestResult): RoomRequestReceipt? =
+        startRequests.complete(request, result)
+
+    override fun completeLobbyRequest(request: LobbyRequest, result: RoomRequestResult): RoomRequestReceipt? =
+        lobbyRequests.complete(request, result)
+
+    override fun completeKickRequest(request: PlayerKickRequest, result: RoomRequestResult): RoomRequestReceipt? =
+        kickRequests.complete(request, result)
+
+    override fun completeTextCommand(request: tserver.game.PlayerTextCommand, result: RoomRequestResult): RoomRequestReceipt? =
+        textCommands.complete(request, result)
+
+    override fun roomRequestReceipt(id: RoomRequestId): RoomRequestReceipt? = requestReceipts.query(id)
+    override fun roomRequestReceipts(): List<RoomRequestReceipt> = requestReceipts.history()
+    override fun roomRequestReceiptStats(): RoomRequestReceiptStats = requestReceipts.stats().copy(
+        rejectionNoticeGaps = droppedRequestRejectionNotices.get())
 
     override fun drainConnectionEvents(): List<tserver.game.ConnectionEvent> {
         val pending = ArrayList<PendingConnectionEvent>(connectionEvents.size)
@@ -908,9 +973,7 @@ class Official115Adapter internal constructor(
     }
 
     override fun drainStartRequests(): List<ControllerStartRequest> {
-        val drained = ArrayList<ControllerStartRequest>(startRequests.size)
-        startRequests.drainTo(drained)
-        return drained
+        return startRequests.drain()
     }
 
     @Synchronized
@@ -936,10 +999,11 @@ class Official115Adapter internal constructor(
         matchControllerSlot = controllerSlot
         // 新对局即新代次：旧代次的玩家身份与未完成请求立即失效，不重放到新对局。
         synchronized(matchParticipants) { matchParticipants.clear() }
+        engine?.invalidateDeferredRegistrations()
         discardConnectionEventsForGenerationChange()
         synchronized(identities) {
             generation = MatchGeneration(generation.value + 1)
-            kickRequests.clear()
+            invalidateRoomRequests(generation)
             callbackClosed.clear()
             identities.replaceAll { _, identity -> identity.copy(generation = generation) }
         }
@@ -1000,8 +1064,9 @@ class Official115Adapter internal constructor(
         }
     }
 
-    override fun drainKickRequests(): List<PlayerKickRequest> =
-        ArrayList<PlayerKickRequest>(kickRequests.size).also { kickRequests.drainTo(it) }
+    override fun drainKickRequests(): List<PlayerKickRequest> {
+        return kickRequests.drain()
+    }
 
     override fun assignLobbyTeam(assignment: LobbyAssignment): OperationResult = unavailable()
 
@@ -1112,8 +1177,69 @@ class Official115Adapter internal constructor(
 
     /** 回调只入队：身份、代次与权限校验留给房间编排线程与游戏线程。 */
     private inline fun offerLobby(connection: Any?, enqueue: (PlayerIdentity) -> Unit) {
-        val identity = synchronized(identities) { identities[connection] } ?: return
-        enqueue(identity)
+        synchronized(identities) {
+            val identity = identities[connection] ?: return
+            // Atomic with generation invalidation: an old captured identity cannot enter afterwards.
+            enqueue(identity)
+        }
+    }
+
+    private fun <T : Any> offerRoomRequest(queue: TrackedRoomRequestQueue<T>, identity: PlayerIdentity,
+        request: T): RoomRequestOfferResult {
+        val target = MessageConnectionRef(sessionId, instanceId, identity.id)
+        val offered = queue.offer(request, target)
+        if (!offered.accepted && !requestRejectionNotices.offer(target)) {
+            val dropped = droppedRequestRejectionNotices.updateAndGet { if (it == Long.MAX_VALUE) it else it + 1 }
+            if (dropped == 1L) LOG.warning("Room request rejection notice queue full; receipts/counters remain queryable")
+        }
+        return offered
+    }
+
+    /** Host-loop notification boundary; independent of an active lifecycle operation.
+     * Strictly target the captured connection, not the same slot/name after reconnect.
+     */
+    override fun dispatchRequestNotifications() {
+        repeat(16) {
+            val target = requestRejectionNotices.poll() ?: return
+            try {
+                val sent = sendMessage(target, ChatFrame("Request rejected: room request capacity is unavailable. Please retry later."))
+                if (sent is ChatSendResult.Rejected) {
+                    droppedRequestRejectionNotices.updateAndGet { if (it == Long.MAX_VALUE) it else it + 1 }
+                }
+            } catch (error: Exception) {
+                if (error is InterruptedException) Thread.currentThread().interrupt()
+                droppedRequestRejectionNotices.updateAndGet { if (it == Long.MAX_VALUE) it else it + 1 }
+                LOG.warning("Room request rejection notice failed: ${error.javaClass.name}")
+            }
+        }
+    }
+
+    private fun invalidateRoomRequests(currentGeneration: MatchGeneration? = null) {
+        synchronized(requestReceipts) {
+            startRequests.invalidateScope(currentGeneration)
+            lobbyRequests.invalidateScope(currentGeneration)
+            kickRequests.invalidateScope(currentGeneration)
+            textCommands.invalidateScope(currentGeneration)
+        }
+    }
+
+    private fun closeRoomRequests() {
+        synchronized(requestReceipts) {
+            startRequests.close()
+            lobbyRequests.close()
+            kickRequests.close()
+            textCommands.close()
+        }
+    }
+
+    private fun invalidateRoomConnection(player: PlayerId) {
+        val target = MessageConnectionRef(sessionId, instanceId, player)
+        synchronized(requestReceipts) {
+            startRequests.invalidateConnection(target)
+            lobbyRequests.invalidateConnection(target)
+            kickRequests.invalidateConnection(target)
+            textCommands.invalidateConnection(target)
+        }
     }
 
     /** 官方锁内只做非阻塞入队；身份表、插件、名册采样和跨线程等待一律不进入回调。 */
@@ -1167,7 +1293,7 @@ class Official115Adapter internal constructor(
             controller = null
             controllerConnection = null
         }
-        identities.remove(connection)
+        identities.remove(connection)?.also { invalidateRoomConnection(it.id) }
     }
 
     /** 必须在 identities 锁内调用；Java synchronized 可重入，序号只有这一处分配。 */
@@ -1178,9 +1304,7 @@ class Official115Adapter internal constructor(
     }
 
     override fun drainLobbyRequests(): List<LobbyRequest> {
-        val drained = ArrayList<LobbyRequest>(lobbyRequests.size)
-        lobbyRequests.drainTo(drained)
-        return drained
+        return lobbyRequests.drain()
     }
 
     private fun unavailable(): OperationResult = OperationResult.Rejected(reason())

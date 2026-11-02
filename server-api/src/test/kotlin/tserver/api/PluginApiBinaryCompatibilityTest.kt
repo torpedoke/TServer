@@ -8,13 +8,13 @@ import java.lang.reflect.Constructor
 
 /**
  * API 6 是一次有意的基线断裂：自动结束 facts/operation 新增字段，MATCH_RESULT 显式迁为 MATCH_DISPOSAL。
- * 插件必须按当前契约重新编译；不为旧基线保留兼容构造器或保护类型别名。
+ * API 7 只兼容新增，保留 API 6 构造器与枚举；API 5 仍在支持范围之外。
  * 这里固定住基线事实，避免有人再次把「保留旧签名」当成兼容手段加回来。
  */
 class PluginApiBinaryCompatibilityTest {
     @Test
-    fun `api level has a single version six baseline`() {
-        assertEquals(6, PluginApiLevel.CURRENT)
+    fun `api seven retains the version six baseline`() {
+        assertEquals(7, PluginApiLevel.CURRENT)
         assertEquals(6, PluginApiLevel.MINIMUM)
     }
 

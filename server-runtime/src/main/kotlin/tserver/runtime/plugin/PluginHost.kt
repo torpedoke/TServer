@@ -14,6 +14,7 @@ private fun roomHostCapabilities(
     nativeServicesAvailable: Boolean,
     notificationsAvailable: Boolean,
     policiesAvailable: Boolean,
+    connectionAdmissionAvailable: Boolean = false,
 ): Set<HostCapability> = buildSet {
     add(HostCapability.ROOM_CONTEXT)
     add(HostCapability.ROOM_CAPABILITIES)
@@ -25,7 +26,9 @@ private fun roomHostCapabilities(
     if (policiesAvailable) {
         add(HostCapability.POLICIES)
         add(HostCapability.AUTOMATIC_END_PROTECTION)
+        add(HostCapability.AUTOMATIC_END_INTENTS)
     }
+    if (connectionAdmissionAvailable) add(HostCapability.CONNECTION_ADMISSION)
     if (notificationsAvailable) {
         add(HostCapability.ROOM_VIEW)
         add(HostCapability.MESSAGES)
@@ -57,6 +60,7 @@ class PluginHost(
     private val returnAnnouncementsChanged: (Boolean) -> Unit = {},
     private val compositionManaged: Boolean = false,
     private val policyRuntime: tserver.runtime.policy.RoomPolicyRuntime? = null,
+    private val connectionAdmission: tserver.runtime.room.ConnectionAdmissionRuntime? = null,
 ) : AutoCloseable {
     private val logger = Logger.getLogger(PluginHost::class.java.name)
     private val loaded = mutableListOf<Lease>()
@@ -93,7 +97,7 @@ class PluginHost(
 
     private fun enable(descriptor: PluginDescriptor) {
         val missing = descriptor.requiredHostCapabilities - roomHostCapabilities(nativeServices != null, notifications != null,
-            policyRuntime != null)
+            policyRuntime != null, connectionAdmission?.supported == true)
         if (missing.isNotEmpty()) {
             diagnostics?.record(descriptor, tserver.api.application.PluginState.FAILED, "CAPABILITY_MISSING",
                 "房间宿主缺少必需能力：${missing.joinToString { it.id }}")
@@ -169,16 +173,21 @@ class PluginHost(
                 HostCapability.IO -> ioOwner != null
                 HostCapability.STORAGE -> ioOwner != null && nativeServices?.hasStorage(descriptor) == true
                 HostCapability.SCHEDULER -> ioOwner?.scheduler !== tserver.api.schedule.PluginScheduler.Unsupported
-                HostCapability.POLICIES, HostCapability.AUTOMATIC_END_PROTECTION -> policyRuntime != null
+                HostCapability.POLICIES, HostCapability.AUTOMATIC_END_PROTECTION, HostCapability.AUTOMATIC_END_INTENTS -> policyRuntime != null
                 HostCapability.SERVICES -> serviceRegistry !== tserver.api.service.PluginServiceRegistry.Unsupported
+                HostCapability.CONNECTION_ADMISSION -> this@PluginHost.connectionAdmission?.supported == true
                 else -> false
             }
+            override val connectionAdmission: tserver.api.policy.PluginConnectionAdmission =
+                this@PluginHost.connectionAdmission?.forOwner(descriptor.id) { active } ?: tserver.api.policy.PluginConnectionAdmission.Unsupported
             override val policies: tserver.api.policy.PluginPolicies =
                 policyRuntime?.forOwner(descriptor.id) { active }
                     ?: tserver.api.policy.PluginPolicies.Unsupported
             override val automaticEndProtection: tserver.api.policy.AutomaticEndProtectionRegistry =
                 policyRuntime?.forOwnerProtection(descriptor.id) { active }
                     ?: tserver.api.policy.AutomaticEndProtectionRegistry.Unsupported
+            override val automaticEndIntents: tserver.api.policy.AutomaticEndIntents =
+                policyRuntime?.forOwnerIntents(descriptor.id) { active } ?: tserver.api.policy.AutomaticEndIntents.Unsupported
             override val dataDirectory = directory.resolve(descriptor.id).also { Files.createDirectories(it) }
             override val logger: Logger = Logger.getLogger("tserver.plugin.${descriptor.id}")
             override val roomAutomation: PluginRoomAutomation =
@@ -253,6 +262,7 @@ class PluginHost(
             diagnostics?.closing(descriptor)
             nativeServices?.revokeOwner(descriptor.id)
             policyRuntime?.revokeOwner(descriptor.id)
+            connectionAdmission?.revokeOwner(descriptor.id)
             active = false
             ioOwner?.close()
             (serviceRegistry as? AutoCloseable)?.close()

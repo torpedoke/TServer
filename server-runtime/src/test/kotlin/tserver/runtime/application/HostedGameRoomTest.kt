@@ -56,7 +56,9 @@ class HostedGameRoomTest {
             participantId = tserver.game.MatchParticipantId("winner"),
             matchState = tserver.game.PlayerMatchState(true, false, false, sampledTick = 4),
         ))
-        assertThrows(IllegalStateException::class.java) { room.step() }
+        assertDoesNotThrow { room.step() }
+        assertTrue(room.session.lifecycleStatus()!!.uncertain, "confirmation failure retains the submitted operation as UNKNOWN")
+        assertEquals(tserver.runtime.SessionEndSubmissionState.ACCEPTED, room.session.lifecycleStatus()!!.submissionState)
         assertEquals(1, destroyCalls)
         assertEquals(OperationResult.Accepted, host.close())
         assertEquals(1, destroyCalls)

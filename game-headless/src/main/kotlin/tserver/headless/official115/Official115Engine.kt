@@ -19,6 +19,18 @@ internal interface Official115Engine : AutoCloseable {
     fun start()
     fun openLobby(): Boolean = false
     fun installCallbacks(sink: Official115CallbackSink) {}
+    /** Last game-thread sample of ordinary packet-110 allocation slots (excludes extra spectator slots).
+     * Null means unavailable, not unlimited. This getter never waits for the game thread. */
+    fun registrationCapacity(): Int? = null
+    fun supportsDeferredRegistration(): Boolean = false
+    fun installDeferredRegistration(admission: tserver.game.DeferredRegistrationAdmission,
+        identity: (Any) -> tserver.room.ConnectionId?, scope: () -> Long): Boolean = false
+    fun pollDeferredRegistrations(): Int = 0
+    fun invalidateDeferredRegistrations() {}
+    fun validateDeferredRegistration(connection: Any): Boolean = true
+    fun deferredRegistrationSucceeded(connection: Any): Boolean = true
+    fun deferredConnectionClosed(connection: Any) {}
+
     fun assignController(connection: Any?): Boolean = false
     fun startMatch(): Boolean = false
     fun startMatchAsController(connection: Any?): Boolean = false
@@ -206,6 +218,14 @@ internal class Official115EngineRuntime(
     private val addAiMethod = networkType.getMethod("ap")
     private val playerAtMethod = playerType.getMethod("k", Int::class.javaPrimitiveType)
     private val playerSlotCountField = playerType.getField("c")
+    @Volatile private var registrationCapacitySample: Int? = null
+
+    override fun registrationCapacity(): Int? = registrationCapacitySample
+
+    /** Called only on the game thread; G() allocates [0,c), H() also uses [c,f). */
+    private fun sampleRegistrationCapacity() {
+        registrationCapacitySample = readOrdinaryRegistrationCapacity(playerType)
+    }
     private val systemChatMethod = networkType.getMethod("j", String::class.java)
     // 官方五参方法的最后一个连接参数指定单播目标；绝不传 null。
     private val privateChatMethod = networkType.getMethod("a", connectionType, playerType,
@@ -356,6 +376,7 @@ internal class Official115EngineRuntime(
         network = bindings.engineClass.getField("bX").get(created)
         check(network != null) { "官方网络对象尚未就绪" }
         checksumAdmission?.let { Official115ChecksumAdmission.install(requireNotNull(network), it) }
+        onGameThread { sampleRegistrationCapacity() }
         Unit
     }
 
@@ -371,6 +392,51 @@ internal class Official115EngineRuntime(
         runCatching { onGameThread { handshakeChecksumField.getInt(created) } }.getOrNull()
     }
 
+    private var deferredRegistrations: Official115DeferredRegistrations? = null
+    private val deferredOffers = java.util.concurrent.atomic.AtomicInteger()
+
+    override fun supportsDeferredRegistration(): Boolean = loader.registrationSuspensionEnabled
+
+    override fun installDeferredRegistration(admission: tserver.game.DeferredRegistrationAdmission,
+        identity: (Any) -> tserver.room.ConnectionId?, scope: () -> Long): Boolean {
+        if (!supportsDeferredRegistration()) return false
+        val net = requireNotNull(network)
+        val packetType = loader.loadClass("com.corrodinggames.rts.gameFramework.j.au")
+        val original = networkType.getDeclaredMethod(Official115RegistrationPatch.ORIGINAL_SYSTEM, packetType).apply { check(trySetAccessible()) }
+        val codec = Official115RegistrationCodec(packetType, connectionType)
+        val controller = Official115DeferredRegistrations(net, codec, admission, identity, scope,
+            offer = { task ->
+                if (gameThread?.isAlive != true) false
+                else if (deferredOffers.incrementAndGet() > 256) {
+                    deferredOffers.decrementAndGet(); false
+                } else {
+                    val guarded = Runnable { try { task.run() } finally { deferredOffers.decrementAndGet() } }
+                    val accepted = try { gameQueue().offer(guarded) } catch (_: Exception) { false }
+                    if (!accepted) deferredOffers.decrementAndGet()
+                    accepted
+                }
+            },
+            reject = { connection -> rejectRegistration(connection) },
+            abort = { connection -> (connectionType.getField("d").get(connection) as? java.net.Socket)?.close() },
+            resume = { packet ->
+                try { original.invoke(net, packet) }
+                catch (failure: java.lang.reflect.InvocationTargetException) {
+                    // Reflection must not turn a JVM fatal error into an ordinary denial.
+                    throw failure.cause ?: failure
+                }
+            })
+        check(deferredRegistrations == null)
+        deferredRegistrations = controller
+        Official115RegistrationBridge.install(net, controller)
+        return true
+    }
+
+    override fun pollDeferredRegistrations(): Int = deferredRegistrations?.poll() ?: 0
+    override fun invalidateDeferredRegistrations() { deferredRegistrations?.invalidate() }
+    override fun validateDeferredRegistration(connection: Any): Boolean = deferredRegistrations?.validate(connection) ?: true
+    override fun deferredRegistrationSucceeded(connection: Any): Boolean = deferredRegistrations?.registered(connection) ?: true
+    override fun deferredConnectionClosed(connection: Any) { deferredRegistrations?.left(connection) }
+
     override fun installCallbacks(sink: Official115CallbackSink) = withLoader {
         val net = requireNotNull(network)
         val installedSink = object : Official115CallbackSink {
@@ -380,8 +446,17 @@ internal class Official115EngineRuntime(
             override fun chat(connection: Any?, first: String?, second: String?): Boolean = sink.chat(connection, first, second)
             override fun playerRegistered(connection: Any?, name: String?, previousName: String?) {
                 // 官方注册回调在本引擎装载的类里执行；先记录连接线程，再交给上层 sink。
-                connectionShutdown.track(connection)
-                sink.playerRegistered(connection, name, previousName)
+                val controller = deferredRegistrations
+                if (controller != null && connection != null) {
+                    val committed = controller.commitRegistration(connection) {
+                        connectionShutdown.track(connection)
+                        sink.playerRegistered(connection, name, previousName)
+                    }
+                    if (!committed) rejectRegistration(connection)
+                } else {
+                    connectionShutdown.track(connection)
+                    sink.playerRegistered(connection, name, previousName)
+                }
             }
             override fun connectionClosed(connection: Any?, name: String?) = sink.connectionClosed(connection, name)
             override fun startSucceeded() {
@@ -421,6 +496,7 @@ internal class Official115EngineRuntime(
 
     override fun connections(): List<Official115Connection> = withLoader {
         onGameThread {
+            sampleRegistrationCapacity()
             val net = requireNotNull(network)
             val result = ArrayList<Official115Connection>()
             val raw = connectionsField.get(net)
@@ -1116,7 +1192,9 @@ internal class Official115EngineRuntime(
     }
 
     override fun close() = withLoader {
+        registrationCapacitySample = null
         modExports = null
+        deferredRegistrations?.close()
         // 工厂中途抛错时，官方可能已经发布部分单例，仍尝试通过正式停止入口回收。
         val instance = engine ?: if (factoryAttempted) bindings.singletonGetter.invoke(null) else null
         if (instance != null) {
@@ -1158,6 +1236,8 @@ internal class Official115EngineRuntime(
                 if (thread.isAlive) throw IOException("官方辅助线程尚未退出：${thread.name}")
             }
         }
+        network?.let(Official115RegistrationBridge::clear)
+        deferredRegistrations = null
         engine = null
         simulationLoaded = false
         matchTimeOrigin = null
@@ -1182,3 +1262,14 @@ internal class Official115EngineRuntime(
 internal fun runShutdownDisconnect(alive: Boolean, onThread: () -> Unit, direct: () -> Unit) {
     if (alive) onThread() else direct()
 }
+
+/** c is G()'s ordinary registration bound; f additionally includes H()'s spectator-only range. */
+internal fun readOrdinaryRegistrationCapacity(playerType: Class<*>): Int? = runCatching {
+    val ordinary = playerType.getField("c")
+    val total = playerType.getField("f")
+    if (ordinary.type != Int::class.javaPrimitiveType || total.type != Int::class.javaPrimitiveType ||
+        !Modifier.isStatic(ordinary.modifiers) || !Modifier.isStatic(total.modifiers)) return@runCatching null
+    val capacity = ordinary.getInt(null)
+    val allSlots = total.getInt(null)
+    capacity.takeIf { it > 0 && allSlots >= it }
+}.getOrNull()

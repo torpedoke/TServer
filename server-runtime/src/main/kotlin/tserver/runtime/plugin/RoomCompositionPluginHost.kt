@@ -22,6 +22,7 @@ import java.util.logging.Logger
 private fun roomHostCapabilities(
     servicesAvailable: Boolean,
     policiesAvailable: Boolean,
+    connectionAdmissionAvailable: Boolean = false,
 ): Set<HostCapability> = buildSet {
     add(HostCapability.ROOM_CONTEXT)
     add(HostCapability.ROOM_CAPABILITIES)
@@ -31,10 +32,12 @@ private fun roomHostCapabilities(
     add(HostCapability.IO)
     add(HostCapability.SCHEDULER)
     add(HostCapability.STORAGE)
+    if (connectionAdmissionAvailable) add(HostCapability.CONNECTION_ADMISSION)
     if (servicesAvailable) add(HostCapability.SERVICES)
     if (policiesAvailable) {
         add(HostCapability.POLICIES)
         add(HostCapability.AUTOMATIC_END_PROTECTION)
+        add(HostCapability.AUTOMATIC_END_INTENTS)
     }
 }
 
@@ -78,6 +81,7 @@ class RoomCompositionPluginHost(
     private val pluginFilter: (PluginDescriptor) -> Boolean = { true },
     private val nativeServices: tserver.runtime.io.PluginNativeServices? = null,
     private val policyRuntime: tserver.runtime.policy.RoomPolicyRuntime? = null,
+    private val connectionAdmission: tserver.runtime.room.ConnectionAdmissionRuntime? = null,
     private val commands: tserver.runtime.command.SessionCommands? = null,
     private val notifications: tserver.runtime.notification.SessionNotifications? = null,
     private val componentGrants: Map<String, RoomPluginGrants> = grants,
@@ -144,6 +148,7 @@ class RoomCompositionPluginHost(
                 check(instance.state == ComposedRoomState.READY) { "Component provider was revoked during plugin activation" }
                 // 准入屏障：全部必需插件启用成功后才开门；READY 只表示组件就绪。
                 policyRuntime?.requireValidSelection()
+                connectionAdmission?.validateSelection()
                 check(instance.activateAdmission() == OperationResult.Accepted) { "Admission activation was rejected" }
                 state = State.RUNNING
                 result
@@ -168,13 +173,21 @@ class RoomCompositionPluginHost(
                 .filter { it.state == RoomCapabilityState.READY }.mapTo(mutableSetOf()) { it.id }
             loaded.filter { it.active && !ready.containsAll(it.descriptor.requiredRoomCapabilities) }.forEach { lease ->
                 lease.active = false
+                policyRuntime?.revokeOwner(lease.descriptor.id)
+                connectionAdmission?.revokeOwner(lease.descriptor.id)
+                nativeServices?.revokeOwner(lease.descriptor.id)
                 catalog.diagnostics.record(lease.descriptor, PluginState.FAILED,
                     "ROOM_CAPABILITY_REVOKED", "插件的必需房间能力已经失效，等待显式清理")
             }
             result
         } catch (error: Throwable) {
             state = State.FAILED
-            loaded.forEach { it.active = false }
+            loaded.forEach {
+                it.active = false
+                policyRuntime?.revokeOwner(it.descriptor.id)
+                connectionAdmission?.revokeOwner(it.descriptor.id)
+                nativeServices?.revokeOwner(it.descriptor.id)
+            }
             if (error is InterruptedException) Thread.currentThread().interrupt()
             throw error
         }
@@ -184,7 +197,7 @@ class RoomCompositionPluginHost(
         val descriptors = catalog.forLifecycle(PluginLifecycle.ROOM).filter(pluginFilter)
         require(descriptors.size <= 256) { "Room plugin limit exceeded" }
         for (descriptor in descriptors) {
-            val missingHost = descriptor.requiredHostCapabilities - roomHostCapabilities(nativeServices != null, policyRuntime != null)
+            val missingHost = descriptor.requiredHostCapabilities - roomHostCapabilities(nativeServices != null, policyRuntime != null, connectionAdmission?.supported == true)
             if (missingHost.isNotEmpty()) {
                 catalog.diagnostics.record(descriptor, PluginState.FAILED, "CAPABILITY_MISSING",
                     "房间宿主缺少必需能力：${missingHost.joinToString { it.id }}")
@@ -267,7 +280,8 @@ class RoomCompositionPluginHost(
                     HostCapability.SCHEDULER -> lease.ioOwner?.scheduler !== tserver.api.schedule.PluginScheduler.Unsupported
                     HostCapability.STORAGE -> lease.ioOwner != null && nativeServices?.hasStorage(descriptor) == true
                     HostCapability.POLICIES -> policyRuntime != null
-                    HostCapability.AUTOMATIC_END_PROTECTION -> policyRuntime != null
+                    HostCapability.AUTOMATIC_END_PROTECTION, HostCapability.AUTOMATIC_END_INTENTS -> policyRuntime != null
+                    HostCapability.CONNECTION_ADMISSION -> this@RoomCompositionPluginHost.connectionAdmission?.supported == true
                     HostCapability.COMMANDS -> base.commands !== PluginCommands.Unsupported
                     HostCapability.MESSAGES -> base.messages !== PluginMessages.Unsupported
                     HostCapability.EVENTS -> base.events !== PluginEvents.Unsupported
@@ -281,11 +295,15 @@ class RoomCompositionPluginHost(
                     HostCapability.APPLICATION_CONTEXT, HostCapability.WEB, HostCapability.SERVER -> false
                 }
                 override val services: tserver.api.service.PluginServiceRegistry = serviceRegistry
+                override val connectionAdmission: tserver.api.policy.PluginConnectionAdmission =
+                    this@RoomCompositionPluginHost.connectionAdmission?.forOwner(descriptor.id) { lease.active } ?: tserver.api.policy.PluginConnectionAdmission.Unsupported
                 override val policies: tserver.api.policy.PluginPolicies =
                     policyRuntime?.forOwner(descriptor.id) { lease.active } ?: tserver.api.policy.PluginPolicies.Unsupported
                 override val automaticEndProtection: tserver.api.policy.AutomaticEndProtectionRegistry =
                     policyRuntime?.forOwnerProtection(descriptor.id) { lease.active }
                         ?: tserver.api.policy.AutomaticEndProtectionRegistry.Unsupported
+                override val automaticEndIntents: tserver.api.policy.AutomaticEndIntents =
+                    policyRuntime?.forOwnerIntents(descriptor.id) { lease.active } ?: tserver.api.policy.AutomaticEndIntents.Unsupported
                 override val roomCapabilities: PluginRoomCapabilities = capabilities
                 override val resources: PluginResources = scopedResources
                 override val io: tserver.api.io.PluginIo get() = lease.ioOwner ?: tserver.api.io.PluginIo.Unsupported
@@ -300,6 +318,7 @@ class RoomCompositionPluginHost(
             catalog.diagnostics.enabled(descriptor)
         } catch (error: Throwable) {
             policyRuntime?.revokeOwner(descriptor.id)
+            connectionAdmission?.revokeOwner(descriptor.id)
             nativeServices?.revokeOwner(descriptor.id)
             lease.active = false
             val cause = pluginFailureCause(error)

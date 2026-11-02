@@ -18,6 +18,7 @@ internal class Official115ClassLoader private constructor(
     parent: ClassLoader,
     private val patchRegistrationChecksum: Boolean,
     private val serverOnlyActions: Set<String>,
+    val registrationSuspensionEnabled: Boolean,
 ) : URLClassLoader(urls, parent) {
 
     override fun findClass(name: String): Class<*> {
@@ -35,6 +36,9 @@ internal class Official115ClassLoader private constructor(
         }
         if (patchRegistrationChecksum && name == Official115ChecksumAdmissionPatch.TARGET) {
             patched = Official115ChecksumAdmissionPatch.patch(patched)
+        }
+        if (registrationSuspensionEnabled && name == Official115RegistrationPatch.TARGET) {
+            patched = Official115RegistrationPatch.patch(patched)
         }
         return defineClass(name, patched, 0, patched.size)
     }
@@ -59,6 +63,7 @@ internal class Official115ClassLoader private constructor(
             parent: ClassLoader = Official115ClassLoader::class.java.classLoader,
             patchRegistrationChecksum: Boolean = true,
             serverOnlyActions: Set<String> = emptySet(),
+            registrationSuspensionEnabled: Boolean = false,
         ): Official115ClassLoader {
             val directory = gameDir.toAbsolutePath().normalize()
             val gameJar = directory.resolve("game-lib.jar")
@@ -79,6 +84,7 @@ internal class Official115ClassLoader private constructor(
                 parent,
                 patchRegistrationChecksum,
                 serverOnlyActions.toSet(),
+                registrationSuspensionEnabled,
             ).also {
                 Official115ClientActions.register(it, serverOnlyActions)
             }

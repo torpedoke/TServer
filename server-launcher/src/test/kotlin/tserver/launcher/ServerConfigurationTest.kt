@@ -11,6 +11,27 @@ import org.junit.jupiter.api.io.TempDir
 import tserver.runtime.RoomHostPolicyMode
 
 class ServerConfigurationTest {
+    @Test fun unsupportedBackendSelectionFailsBeforeServiceCreation() {
+        val selected = ServerConfiguration(connectionAdmissionSelection = tserver.api.policy.ConnectionAdmissionSelection(
+            setOf(tserver.api.policy.PolicyId("check", "identity"))))
+        assertThrows(IllegalArgumentException::class.java) { selected.validateConnectionAdmissionBackend("PROTOCOL") }
+        assertThrows(IllegalArgumentException::class.java) { selected.validateConnectionAdmissionBackend("PROTOCOL", true) }
+        assertThrows(IllegalArgumentException::class.java) { selected.validateConnectionAdmissionBackend("OFFICIAL", false) }
+        selected.validateConnectionAdmissionBackend("OFFICIAL", true)
+        ServerConfiguration().validateConnectionAdmissionBackend("PROTOCOL", false)
+    }
+    @Test fun requestAdmissionSelectionIsIndependent(@TempDir root: Path) {
+        assertEquals(tserver.api.policy.ConnectionAdmissionSelection(), ServerConfiguration.load(root).connectionAdmissionSelection)
+        write(root, "room.policies.connection_admission=checks:identity,checks:banlist\nroom.policies.admission_gates=checks:room\n")
+        val config = ServerConfiguration.load(root)
+        assertEquals(2, config.connectionAdmissionSelection.policies.size)
+        assertEquals(setOf(tserver.api.policy.PolicyId("checks", "room")), config.policySelection.admissionGates)
+        for (value in listOf("bad", "p:a,p:a", "p:a,", "Bad:a", ":a")) {
+            write(root, "room.policies.connection_admission=$value\n")
+            assertThrows(IllegalArgumentException::class.java) { ServerConfiguration.load(root) }
+        }
+    }
+
     @Test
     fun `policy selection is explicit and rejects malformed providers`(@TempDir root: Path) {
         assertEquals(tserver.api.policy.PolicySelection(), ServerConfiguration.load(root).policySelection)

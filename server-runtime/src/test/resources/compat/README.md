@@ -10,7 +10,7 @@ do not rebuild it with the current SDK or update it when bumping the API baselin
 - Contents: descriptor + one plugin class + standard JAR manifest; no SDK classes.
 
 The class initializer sets tserver.test.api5.initialized. onEnable references the
-API-5-only MATCH_RESULT enum constant. API 6 must reject its descriptor before
+API-5-only MATCH_RESULT enum constant. API 6 and API 7 hosts must reject its descriptor before
 initializing the class, report API_MISMATCH and the supported range, and never
 attempt to invoke onEnable. This tests rejection, not compatibility with API 5.
 
@@ -35,7 +35,8 @@ then package classes and the API-5 descriptor with the JDK jar tool.
 # API 6 SDK-only deadline fixture
 
 Compiled with javac using only the distributed API-6 SDK on its classpath, then
-packaged without SDK/runtime/engine classes. The integration test loads these bytes
+packaged without SDK/runtime/engine classes. These frozen bytes are also tested
+unchanged on the API-7 host; do not rebuild the fixture with the newer SDK. The integration test loads these bytes
 through PluginCatalog and PluginHost, explicitly selects the provider and drives
 a fake backend with real-start-shaped facts. This is not a real-client or full G1 test.
 
@@ -63,5 +64,40 @@ public final class DeadlinePlugin implements Plugin {
                 Duration.ofSeconds(2), "deadline");
         });
     }
+}
+```
+
+# API 7 SDK-only admission/intent fixture
+
+- SDK SHA-256 at compilation: 2c9c19e19f24dc5a4df2e861a646191fcbda241bcd5512b4b0ef531eb2e0bd06
+- JAR SHA-256: 67efdff61d5aa23ebb6e608a7a2c138c3e79932e9be191b5da28b0ba88f6b0ca
+- `api7-admission-intent-plugin.jar`: compiled with `javac -encoding UTF-8 -classpath <sdk7.jar>` only; no runtime/headless dependency, no SDK bundled.
+- Production PluginCatalog/PluginHost test selects the applicant policy and intent policy, checks distinct applicant results and deferred cancellation of a protected plan. Backend and clock driver are host test fixtures, not real PC/Android clients.
+- Client-declared names in this fixture are test inputs, not authentication.
+
+```java
+package example.external;
+import java.time.Duration;
+import tserver.api.Plugin;
+import tserver.api.PluginContext;
+import tserver.api.policy.*;
+
+/** Compiled ONLY against the distributable SDK jar. Names here are test inputs, not authentication. */
+public final class AdmissionIntentPlugin implements Plugin {
+  @Override public void onEnable(PluginContext context) {
+    context.getConnectionAdmission().register("name-rule", (facts, completion) -> {
+      if (facts.getIdentity().getVerifiedSubject() != null) throw new AssertionError("invented authentication");
+      completion.complete("allowed".equals(facts.getIdentity().getDeclaredName())
+        ? ConnectionAdmissionDecision.Allow.INSTANCE
+        : new ConnectionAdmissionDecision.Deny(ConnectionAdmissionReason.POLICY));
+    });
+    context.getAutomaticEndIntents().subscribe(receipt -> {
+      if (receipt.getState() == AutomaticEndIntentState.PLANNED) {
+        context.getAutomaticEndIntents().cancel(receipt.getIdentity().getScope(), receipt.getIdentity().getOperationKey());
+      }
+    });
+    context.getPolicies().registerAutomaticEnd("cancel-plan", facts -> new AutomaticEndDecision.Propose(
+      AutomaticEndAction.RETURN_TO_LOBBY, Duration.ofSeconds(30), "sdk7-plan"));
+  }
 }
 ```

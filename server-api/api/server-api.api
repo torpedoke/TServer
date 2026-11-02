@@ -97,8 +97,10 @@ public final class tserver/api/CommandResponse {
 public final class tserver/api/HostCapability : java/lang/Enum {
 	public static final field ANNOUNCEMENTS Ltserver/api/HostCapability;
 	public static final field APPLICATION_CONTEXT Ltserver/api/HostCapability;
+	public static final field AUTOMATIC_END_INTENTS Ltserver/api/HostCapability;
 	public static final field AUTOMATIC_END_PROTECTION Ltserver/api/HostCapability;
 	public static final field COMMANDS Ltserver/api/HostCapability;
+	public static final field CONNECTION_ADMISSION Ltserver/api/HostCapability;
 	public static final field EVENTS Ltserver/api/HostCapability;
 	public static final field GAMEPLAY Ltserver/api/HostCapability;
 	public static final field IO Ltserver/api/HostCapability;
@@ -234,8 +236,10 @@ public final class tserver/api/PluginCommands$Unsupported : tserver/api/PluginCo
 
 public abstract interface class tserver/api/PluginContext {
 	public fun getAnnouncements ()Ltserver/api/PluginAnnouncements;
+	public fun getAutomaticEndIntents ()Ltserver/api/policy/AutomaticEndIntents;
 	public fun getAutomaticEndProtection ()Ltserver/api/policy/AutomaticEndProtectionRegistry;
 	public fun getCommands ()Ltserver/api/PluginCommands;
+	public fun getConnectionAdmission ()Ltserver/api/policy/PluginConnectionAdmission;
 	public abstract fun getDataDirectory ()Ljava/nio/file/Path;
 	public fun getEvents ()Ltserver/api/PluginEvents;
 	public fun getGameplay ()Ltserver/api/gameplay/PluginGameplay;
@@ -256,8 +260,10 @@ public abstract interface class tserver/api/PluginContext {
 
 public final class tserver/api/PluginContext$DefaultImpls {
 	public static fun getAnnouncements (Ltserver/api/PluginContext;)Ltserver/api/PluginAnnouncements;
+	public static fun getAutomaticEndIntents (Ltserver/api/PluginContext;)Ltserver/api/policy/AutomaticEndIntents;
 	public static fun getAutomaticEndProtection (Ltserver/api/PluginContext;)Ltserver/api/policy/AutomaticEndProtectionRegistry;
 	public static fun getCommands (Ltserver/api/PluginContext;)Ltserver/api/PluginCommands;
+	public static fun getConnectionAdmission (Ltserver/api/PluginContext;)Ltserver/api/policy/PluginConnectionAdmission;
 	public static fun getEvents (Ltserver/api/PluginContext;)Ltserver/api/PluginEvents;
 	public static fun getGameplay (Ltserver/api/PluginContext;)Ltserver/api/gameplay/PluginGameplay;
 	public static fun getIo (Ltserver/api/PluginContext;)Ltserver/api/io/PluginIo;
@@ -1999,6 +2005,37 @@ public abstract interface class tserver/api/policy/AdmissionGatePolicy {
 	public abstract fun decide (Ltserver/api/policy/AdmissionFacts;)Ltserver/api/policy/GateDecision;
 }
 
+public final class tserver/api/policy/AdmissionIdentity {
+	public fun <init> ()V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ltserver/api/policy/AdmissionIdentityTrust;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ltserver/api/policy/AdmissionIdentityTrust;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()Ljava/lang/String;
+	public final fun component5 ()Ltserver/api/policy/AdmissionIdentityTrust;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ltserver/api/policy/AdmissionIdentityTrust;)Ltserver/api/policy/AdmissionIdentity;
+	public static synthetic fun copy$default (Ltserver/api/policy/AdmissionIdentity;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ltserver/api/policy/AdmissionIdentityTrust;ILjava/lang/Object;)Ltserver/api/policy/AdmissionIdentity;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getDeclaredFingerprint ()Ljava/lang/String;
+	public final fun getDeclaredName ()Ljava/lang/String;
+	public final fun getObservedAddress ()Ljava/lang/String;
+	public final fun getTrust ()Ltserver/api/policy/AdmissionIdentityTrust;
+	public final fun getVerifiedSubject ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/policy/AdmissionIdentityTrust : java/lang/Enum {
+	public static final field AUTHENTICATED Ltserver/api/policy/AdmissionIdentityTrust;
+	public static final field CLIENT_DECLARED Ltserver/api/policy/AdmissionIdentityTrust;
+	public static final field HOST_OBSERVED Ltserver/api/policy/AdmissionIdentityTrust;
+	public static final field UNKNOWN Ltserver/api/policy/AdmissionIdentityTrust;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/policy/AdmissionIdentityTrust;
+	public static fun values ()[Ltserver/api/policy/AdmissionIdentityTrust;
+}
+
 public final class tserver/api/policy/AutomaticEndAction : java/lang/Enum {
 	public static final field CLOSE_ROOM Ltserver/api/policy/AutomaticEndAction;
 	public static final field RESTART_ROOM Ltserver/api/policy/AutomaticEndAction;
@@ -2006,6 +2043,21 @@ public final class tserver/api/policy/AutomaticEndAction : java/lang/Enum {
 	public static fun getEntries ()Lkotlin/enums/EnumEntries;
 	public static fun valueOf (Ljava/lang/String;)Ltserver/api/policy/AutomaticEndAction;
 	public static fun values ()[Ltserver/api/policy/AutomaticEndAction;
+}
+
+public final class tserver/api/policy/AutomaticEndAttemptTransition {
+	public fun <init> (Ltserver/api/policy/AutomaticEndIntentState;Ltserver/api/policy/AutomaticEndIntentFailure;Ljava/time/Instant;)V
+	public final fun component1 ()Ltserver/api/policy/AutomaticEndIntentState;
+	public final fun component2 ()Ltserver/api/policy/AutomaticEndIntentFailure;
+	public final fun component3 ()Ljava/time/Instant;
+	public final fun copy (Ltserver/api/policy/AutomaticEndIntentState;Ltserver/api/policy/AutomaticEndIntentFailure;Ljava/time/Instant;)Ltserver/api/policy/AutomaticEndAttemptTransition;
+	public static synthetic fun copy$default (Ltserver/api/policy/AutomaticEndAttemptTransition;Ltserver/api/policy/AutomaticEndIntentState;Ltserver/api/policy/AutomaticEndIntentFailure;Ljava/time/Instant;ILjava/lang/Object;)Ltserver/api/policy/AutomaticEndAttemptTransition;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getFailure ()Ltserver/api/policy/AutomaticEndIntentFailure;
+	public final fun getObservedAt ()Ljava/time/Instant;
+	public final fun getState ()Ltserver/api/policy/AutomaticEndIntentState;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
 }
 
 public abstract interface class tserver/api/policy/AutomaticEndDecision {
@@ -2081,6 +2133,224 @@ public final class tserver/api/policy/AutomaticEndFacts {
 	public final fun getScope ()Ltserver/api/MessageScope;
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/policy/AutomaticEndIntentAttempt {
+	public fun <init> (ILjava/lang/String;Ljava/time/Instant;JJLtserver/api/policy/AutomaticEndIntentState;Ltserver/api/policy/AutomaticEndIntentFailure;Ljava/lang/String;ZLjava/util/List;)V
+	public final fun component1 ()I
+	public final fun component10 ()Ljava/util/List;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/time/Instant;
+	public final fun component4 ()J
+	public final fun component5 ()J
+	public final fun component6 ()Ltserver/api/policy/AutomaticEndIntentState;
+	public final fun component7 ()Ltserver/api/policy/AutomaticEndIntentFailure;
+	public final fun component8 ()Ljava/lang/String;
+	public final fun component9 ()Z
+	public final fun copy (ILjava/lang/String;Ljava/time/Instant;JJLtserver/api/policy/AutomaticEndIntentState;Ltserver/api/policy/AutomaticEndIntentFailure;Ljava/lang/String;ZLjava/util/List;)Ltserver/api/policy/AutomaticEndIntentAttempt;
+	public static synthetic fun copy$default (Ltserver/api/policy/AutomaticEndIntentAttempt;ILjava/lang/String;Ljava/time/Instant;JJLtserver/api/policy/AutomaticEndIntentState;Ltserver/api/policy/AutomaticEndIntentFailure;Ljava/lang/String;ZLjava/util/List;ILjava/lang/Object;)Ltserver/api/policy/AutomaticEndIntentAttempt;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAttemptedAt ()Ljava/time/Instant;
+	public final fun getConfigurationRevision ()J
+	public final fun getFactsRevision ()J
+	public final fun getFailure ()Ltserver/api/policy/AutomaticEndIntentFailure;
+	public final fun getNumber ()I
+	public final fun getOperationId ()Ljava/lang/String;
+	public final fun getRejectionCode ()Ljava/lang/String;
+	public final fun getRetrySafe ()Z
+	public final fun getState ()Ltserver/api/policy/AutomaticEndIntentState;
+	public final fun getTransitions ()Ljava/util/List;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/policy/AutomaticEndIntentBlocker : java/lang/Enum {
+	public static final field EXISTING_OPERATION Ltserver/api/policy/AutomaticEndIntentBlocker;
+	public static final field FACTS_UNAVAILABLE Ltserver/api/policy/AutomaticEndIntentBlocker;
+	public static final field NONE Ltserver/api/policy/AutomaticEndIntentBlocker;
+	public static final field PROTECTION Ltserver/api/policy/AutomaticEndIntentBlocker;
+	public static final field RETRY_BACKOFF Ltserver/api/policy/AutomaticEndIntentBlocker;
+	public static final field RETRY_EVIDENCE Ltserver/api/policy/AutomaticEndIntentBlocker;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/policy/AutomaticEndIntentBlocker;
+	public static fun values ()[Ltserver/api/policy/AutomaticEndIntentBlocker;
+}
+
+public final class tserver/api/policy/AutomaticEndIntentCancelResult : java/lang/Enum {
+	public static final field ALREADY_TERMINAL Ltserver/api/policy/AutomaticEndIntentCancelResult;
+	public static final field CANCELLED Ltserver/api/policy/AutomaticEndIntentCancelResult;
+	public static final field CANNOT_CANCEL_SUBMITTED Ltserver/api/policy/AutomaticEndIntentCancelResult;
+	public static final field NOT_FOUND Ltserver/api/policy/AutomaticEndIntentCancelResult;
+	public static final field STALE Ltserver/api/policy/AutomaticEndIntentCancelResult;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/policy/AutomaticEndIntentCancelResult;
+	public static fun values ()[Ltserver/api/policy/AutomaticEndIntentCancelResult;
+}
+
+public final class tserver/api/policy/AutomaticEndIntentConflict {
+	public fun <init> (Ljava/lang/String;Ltserver/api/policy/AutomaticEndAction;Ljava/time/Duration;Ljava/time/Instant;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ltserver/api/policy/AutomaticEndAction;
+	public final fun component3 ()Ljava/time/Duration;
+	public final fun component4 ()Ljava/time/Instant;
+	public final fun copy (Ljava/lang/String;Ltserver/api/policy/AutomaticEndAction;Ljava/time/Duration;Ljava/time/Instant;)Ltserver/api/policy/AutomaticEndIntentConflict;
+	public static synthetic fun copy$default (Ltserver/api/policy/AutomaticEndIntentConflict;Ljava/lang/String;Ltserver/api/policy/AutomaticEndAction;Ljava/time/Duration;Ljava/time/Instant;ILjava/lang/Object;)Ltserver/api/policy/AutomaticEndIntentConflict;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getId ()Ljava/lang/String;
+	public final fun getObservedAt ()Ljava/time/Instant;
+	public final fun getRequestedAction ()Ltserver/api/policy/AutomaticEndAction;
+	public final fun getRequestedDelay ()Ljava/time/Duration;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/policy/AutomaticEndIntentFailure : java/lang/Enum {
+	public static final field BACKEND_REJECTED Ltserver/api/policy/AutomaticEndIntentFailure;
+	public static final field CANCELLED Ltserver/api/policy/AutomaticEndIntentFailure;
+	public static final field CAPACITY Ltserver/api/policy/AutomaticEndIntentFailure;
+	public static final field CONFIGURATION_CHANGED Ltserver/api/policy/AutomaticEndIntentFailure;
+	public static final field EXECUTION_FAILED Ltserver/api/policy/AutomaticEndIntentFailure;
+	public static final field FACTS_CHANGED Ltserver/api/policy/AutomaticEndIntentFailure;
+	public static final field OWNER_REVOKED Ltserver/api/policy/AutomaticEndIntentFailure;
+	public static final field PARAMETER_CONFLICT Ltserver/api/policy/AutomaticEndIntentFailure;
+	public static final field RETRY_EXHAUSTED Ltserver/api/policy/AutomaticEndIntentFailure;
+	public static final field STALE_SCOPE Ltserver/api/policy/AutomaticEndIntentFailure;
+	public static final field TIMED_OUT Ltserver/api/policy/AutomaticEndIntentFailure;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/policy/AutomaticEndIntentFailure;
+	public static fun values ()[Ltserver/api/policy/AutomaticEndIntentFailure;
+}
+
+public final class tserver/api/policy/AutomaticEndIntentHistory {
+	public fun <init> (Ljava/util/List;JJ)V
+	public final fun component1 ()Ljava/util/List;
+	public final fun component2 ()J
+	public final fun component3 ()J
+	public final fun copy (Ljava/util/List;JJ)Ltserver/api/policy/AutomaticEndIntentHistory;
+	public static synthetic fun copy$default (Ltserver/api/policy/AutomaticEndIntentHistory;Ljava/util/List;JJILjava/lang/Object;)Ltserver/api/policy/AutomaticEndIntentHistory;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getCapacityRefusalCount ()J
+	public final fun getEvictedTerminalCount ()J
+	public final fun getReceipts ()Ljava/util/List;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/policy/AutomaticEndIntentIdentity {
+	public fun <init> (Ljava/lang/String;Ltserver/api/MessageScope;Ljava/lang/String;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ltserver/api/MessageScope;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;Ltserver/api/MessageScope;Ljava/lang/String;)Ltserver/api/policy/AutomaticEndIntentIdentity;
+	public static synthetic fun copy$default (Ltserver/api/policy/AutomaticEndIntentIdentity;Ljava/lang/String;Ltserver/api/MessageScope;Ljava/lang/String;ILjava/lang/Object;)Ltserver/api/policy/AutomaticEndIntentIdentity;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getOperationKey ()Ljava/lang/String;
+	public final fun getOwner ()Ljava/lang/String;
+	public final fun getScope ()Ltserver/api/MessageScope;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/api/policy/AutomaticEndIntentListener {
+	public abstract fun changed (Ltserver/api/policy/AutomaticEndIntentReceipt;)V
+}
+
+public final class tserver/api/policy/AutomaticEndIntentReceipt {
+	public fun <init> (Ljava/lang/String;Ltserver/room/RoomRef;Ltserver/api/policy/AutomaticEndIntentIdentity;Ltserver/api/policy/PolicyId;Ltserver/api/policy/AutomaticEndIntentSource;Ltserver/api/policy/AutomaticEndAction;Ljava/time/Duration;Ljava/time/Instant;Ljava/time/Duration;JJLtserver/api/policy/AutomaticEndIntentState;Ltserver/api/policy/AutomaticEndIntentBlocker;Ltserver/api/policy/AutomaticEndIntentFailure;Ljava/util/List;Ljava/util/List;JJ)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component10 ()J
+	public final fun component11 ()J
+	public final fun component12 ()Ltserver/api/policy/AutomaticEndIntentState;
+	public final fun component13 ()Ltserver/api/policy/AutomaticEndIntentBlocker;
+	public final fun component14 ()Ltserver/api/policy/AutomaticEndIntentFailure;
+	public final fun component15 ()Ljava/util/List;
+	public final fun component16 ()Ljava/util/List;
+	public final fun component17 ()J
+	public final fun component18 ()J
+	public final fun component2 ()Ltserver/room/RoomRef;
+	public final fun component3 ()Ltserver/api/policy/AutomaticEndIntentIdentity;
+	public final fun component4 ()Ltserver/api/policy/PolicyId;
+	public final fun component5 ()Ltserver/api/policy/AutomaticEndIntentSource;
+	public final fun component6 ()Ltserver/api/policy/AutomaticEndAction;
+	public final fun component7 ()Ljava/time/Duration;
+	public final fun component8 ()Ljava/time/Instant;
+	public final fun component9 ()Ljava/time/Duration;
+	public final fun copy (Ljava/lang/String;Ltserver/room/RoomRef;Ltserver/api/policy/AutomaticEndIntentIdentity;Ltserver/api/policy/PolicyId;Ltserver/api/policy/AutomaticEndIntentSource;Ltserver/api/policy/AutomaticEndAction;Ljava/time/Duration;Ljava/time/Instant;Ljava/time/Duration;JJLtserver/api/policy/AutomaticEndIntentState;Ltserver/api/policy/AutomaticEndIntentBlocker;Ltserver/api/policy/AutomaticEndIntentFailure;Ljava/util/List;Ljava/util/List;JJ)Ltserver/api/policy/AutomaticEndIntentReceipt;
+	public static synthetic fun copy$default (Ltserver/api/policy/AutomaticEndIntentReceipt;Ljava/lang/String;Ltserver/room/RoomRef;Ltserver/api/policy/AutomaticEndIntentIdentity;Ltserver/api/policy/PolicyId;Ltserver/api/policy/AutomaticEndIntentSource;Ltserver/api/policy/AutomaticEndAction;Ljava/time/Duration;Ljava/time/Instant;Ljava/time/Duration;JJLtserver/api/policy/AutomaticEndIntentState;Ltserver/api/policy/AutomaticEndIntentBlocker;Ltserver/api/policy/AutomaticEndIntentFailure;Ljava/util/List;Ljava/util/List;JJILjava/lang/Object;)Ltserver/api/policy/AutomaticEndIntentReceipt;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAcceptedAt ()Ljava/time/Instant;
+	public final fun getAction ()Ltserver/api/policy/AutomaticEndAction;
+	public final fun getAttempts ()Ljava/util/List;
+	public final fun getBlocker ()Ltserver/api/policy/AutomaticEndIntentBlocker;
+	public final fun getConfigurationRevision ()J
+	public final fun getConflicts ()Ljava/util/List;
+	public final fun getDelay ()Ljava/time/Duration;
+	public final fun getFactsRevision ()J
+	public final fun getFailure ()Ltserver/api/policy/AutomaticEndIntentFailure;
+	public final fun getId ()Ljava/lang/String;
+	public final fun getIdentity ()Ltserver/api/policy/AutomaticEndIntentIdentity;
+	public final fun getOmittedConflictCount ()J
+	public final fun getProvider ()Ltserver/api/policy/PolicyId;
+	public final fun getRemainingDelay ()Ljava/time/Duration;
+	public final fun getRevision ()J
+	public final fun getRoom ()Ltserver/room/RoomRef;
+	public final fun getSource ()Ltserver/api/policy/AutomaticEndIntentSource;
+	public final fun getState ()Ltserver/api/policy/AutomaticEndIntentState;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/policy/AutomaticEndIntentRetryResult : java/lang/Enum {
+	public static final field BUDGET_EXHAUSTED Ltserver/api/policy/AutomaticEndIntentRetryResult;
+	public static final field NOT_FOUND Ltserver/api/policy/AutomaticEndIntentRetryResult;
+	public static final field NOT_RETRYABLE Ltserver/api/policy/AutomaticEndIntentRetryResult;
+	public static final field REQUESTED Ltserver/api/policy/AutomaticEndIntentRetryResult;
+	public static final field STALE Ltserver/api/policy/AutomaticEndIntentRetryResult;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/policy/AutomaticEndIntentRetryResult;
+	public static fun values ()[Ltserver/api/policy/AutomaticEndIntentRetryResult;
+}
+
+public final class tserver/api/policy/AutomaticEndIntentSource : java/lang/Enum {
+	public static final field DEFAULT_POLICY Ltserver/api/policy/AutomaticEndIntentSource;
+	public static final field LEGACY_AUTOMATION Ltserver/api/policy/AutomaticEndIntentSource;
+	public static final field SELECTED_POLICY Ltserver/api/policy/AutomaticEndIntentSource;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/policy/AutomaticEndIntentSource;
+	public static fun values ()[Ltserver/api/policy/AutomaticEndIntentSource;
+}
+
+public final class tserver/api/policy/AutomaticEndIntentState : java/lang/Enum {
+	public static final field CANCELLED Ltserver/api/policy/AutomaticEndIntentState;
+	public static final field COMPLETED Ltserver/api/policy/AutomaticEndIntentState;
+	public static final field FAILED Ltserver/api/policy/AutomaticEndIntentState;
+	public static final field PENDING Ltserver/api/policy/AutomaticEndIntentState;
+	public static final field PLANNED Ltserver/api/policy/AutomaticEndIntentState;
+	public static final field REJECTED Ltserver/api/policy/AutomaticEndIntentState;
+	public static final field STALE Ltserver/api/policy/AutomaticEndIntentState;
+	public static final field UNKNOWN Ltserver/api/policy/AutomaticEndIntentState;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/policy/AutomaticEndIntentState;
+	public static fun values ()[Ltserver/api/policy/AutomaticEndIntentState;
+}
+
+public abstract interface class tserver/api/policy/AutomaticEndIntents {
+	public abstract fun cancel (Ltserver/api/MessageScope;Ljava/lang/String;)Ltserver/api/policy/AutomaticEndIntentCancelResult;
+	public abstract fun find (Ltserver/api/MessageScope;Ljava/lang/String;)Ltserver/api/policy/AutomaticEndIntentReceipt;
+	public abstract fun get (Ljava/lang/String;)Ltserver/api/policy/AutomaticEndIntentReceipt;
+	public abstract fun history ()Ltserver/api/policy/AutomaticEndIntentHistory;
+	public abstract fun requestReevaluation (Ltserver/api/MessageScope;Ljava/lang/String;)Ltserver/api/policy/AutomaticEndIntentRetryResult;
+	public abstract fun subscribe (Ltserver/api/policy/AutomaticEndIntentListener;)Ltserver/api/Registration;
+}
+
+public final class tserver/api/policy/AutomaticEndIntents$Unsupported : tserver/api/policy/AutomaticEndIntents {
+	public static final field INSTANCE Ltserver/api/policy/AutomaticEndIntents$Unsupported;
+	public fun cancel (Ltserver/api/MessageScope;Ljava/lang/String;)Ltserver/api/policy/AutomaticEndIntentCancelResult;
+	public fun find (Ltserver/api/MessageScope;Ljava/lang/String;)Ltserver/api/policy/AutomaticEndIntentReceipt;
+	public fun get (Ljava/lang/String;)Ltserver/api/policy/AutomaticEndIntentReceipt;
+	public fun history ()Ltserver/api/policy/AutomaticEndIntentHistory;
+	public fun requestReevaluation (Ltserver/api/MessageScope;Ljava/lang/String;)Ltserver/api/policy/AutomaticEndIntentRetryResult;
+	public fun subscribe (Ltserver/api/policy/AutomaticEndIntentListener;)Ltserver/api/Registration;
 }
 
 public final class tserver/api/policy/AutomaticEndOperation {
@@ -2175,6 +2445,117 @@ public final class tserver/api/policy/AutomaticEndProtectionRequest {
 	public fun toString ()Ljava/lang/String;
 }
 
+public abstract interface class tserver/api/policy/ConnectionAdmissionCompletion {
+	public abstract fun complete (Ltserver/api/policy/ConnectionAdmissionDecision;)Z
+	public abstract fun getCancellation ()Ltserver/api/io/CancellationSignal;
+}
+
+public abstract interface class tserver/api/policy/ConnectionAdmissionDecision {
+}
+
+public final class tserver/api/policy/ConnectionAdmissionDecision$Allow : tserver/api/policy/ConnectionAdmissionDecision {
+	public static final field INSTANCE Ltserver/api/policy/ConnectionAdmissionDecision$Allow;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/policy/ConnectionAdmissionDecision$Deny : tserver/api/policy/ConnectionAdmissionDecision {
+	public fun <init> (Ltserver/api/policy/ConnectionAdmissionReason;)V
+	public final fun component1 ()Ltserver/api/policy/ConnectionAdmissionReason;
+	public final fun copy (Ltserver/api/policy/ConnectionAdmissionReason;)Ltserver/api/policy/ConnectionAdmissionDecision$Deny;
+	public static synthetic fun copy$default (Ltserver/api/policy/ConnectionAdmissionDecision$Deny;Ltserver/api/policy/ConnectionAdmissionReason;ILjava/lang/Object;)Ltserver/api/policy/ConnectionAdmissionDecision$Deny;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getReason ()Ltserver/api/policy/ConnectionAdmissionReason;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/policy/ConnectionAdmissionFacts {
+	public fun <init> (Ljava/lang/String;Ltserver/room/RoomRef;Ltserver/room/ConnectionRef;Ltserver/room/ConnectionRef;Ltserver/api/policy/ConnectionAdmissionStage;ILtserver/api/policy/AdmissionIdentity;Ltserver/api/MessageScope;Ltserver/room/GamePhase;Ltserver/room/RoomSampleQuality;JJLjava/time/Instant;Ljava/time/Duration;Ljava/time/Duration;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component10 ()Ltserver/room/RoomSampleQuality;
+	public final fun component11 ()J
+	public final fun component12 ()J
+	public final fun component13 ()Ljava/time/Instant;
+	public final fun component14 ()Ljava/time/Duration;
+	public final fun component15 ()Ljava/time/Duration;
+	public final fun component2 ()Ltserver/room/RoomRef;
+	public final fun component3 ()Ltserver/room/ConnectionRef;
+	public final fun component4 ()Ltserver/room/ConnectionRef;
+	public final fun component5 ()Ltserver/api/policy/ConnectionAdmissionStage;
+	public final fun component6 ()I
+	public final fun component7 ()Ltserver/api/policy/AdmissionIdentity;
+	public final fun component8 ()Ltserver/api/MessageScope;
+	public final fun component9 ()Ltserver/room/GamePhase;
+	public final fun copy (Ljava/lang/String;Ltserver/room/RoomRef;Ltserver/room/ConnectionRef;Ltserver/room/ConnectionRef;Ltserver/api/policy/ConnectionAdmissionStage;ILtserver/api/policy/AdmissionIdentity;Ltserver/api/MessageScope;Ltserver/room/GamePhase;Ltserver/room/RoomSampleQuality;JJLjava/time/Instant;Ljava/time/Duration;Ljava/time/Duration;)Ltserver/api/policy/ConnectionAdmissionFacts;
+	public static synthetic fun copy$default (Ltserver/api/policy/ConnectionAdmissionFacts;Ljava/lang/String;Ltserver/room/RoomRef;Ltserver/room/ConnectionRef;Ltserver/room/ConnectionRef;Ltserver/api/policy/ConnectionAdmissionStage;ILtserver/api/policy/AdmissionIdentity;Ltserver/api/MessageScope;Ltserver/room/GamePhase;Ltserver/room/RoomSampleQuality;JJLjava/time/Instant;Ljava/time/Duration;Ljava/time/Duration;ILjava/lang/Object;)Ltserver/api/policy/ConnectionAdmissionFacts;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getConfigurationRevision ()J
+	public final fun getConnection ()Ltserver/room/ConnectionRef;
+	public final fun getDeadline ()Ljava/time/Instant;
+	public final fun getFactsRevision ()J
+	public final fun getIdentity ()Ltserver/api/policy/AdmissionIdentity;
+	public final fun getPhase ()Ltserver/room/GamePhase;
+	public final fun getRemaining ()Ljava/time/Duration;
+	public final fun getRequestId ()Ljava/lang/String;
+	public final fun getRequestedSeats ()I
+	public final fun getSampleQuality ()Ltserver/room/RoomSampleQuality;
+	public final fun getSampleRemaining ()Ljava/time/Duration;
+	public final fun getScope ()Ltserver/api/MessageScope;
+	public final fun getSource ()Ltserver/room/ConnectionRef;
+	public final fun getStage ()Ltserver/api/policy/ConnectionAdmissionStage;
+	public final fun getTarget ()Ltserver/room/RoomRef;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/api/policy/ConnectionAdmissionPolicy {
+	public abstract fun evaluate (Ltserver/api/policy/ConnectionAdmissionFacts;Ltserver/api/policy/ConnectionAdmissionCompletion;)V
+}
+
+public final class tserver/api/policy/ConnectionAdmissionReason : java/lang/Enum {
+	public static final field CANCELLED Ltserver/api/policy/ConnectionAdmissionReason;
+	public static final field CAPACITY Ltserver/api/policy/ConnectionAdmissionReason;
+	public static final field CONFLICT Ltserver/api/policy/ConnectionAdmissionReason;
+	public static final field EXPIRED Ltserver/api/policy/ConnectionAdmissionReason;
+	public static final field FACTS_UNAVAILABLE Ltserver/api/policy/ConnectionAdmissionReason;
+	public static final field HANDLER_FAILED Ltserver/api/policy/ConnectionAdmissionReason;
+	public static final field IDENTITY_UNAVAILABLE Ltserver/api/policy/ConnectionAdmissionReason;
+	public static final field NOT_READY Ltserver/api/policy/ConnectionAdmissionReason;
+	public static final field POLICY Ltserver/api/policy/ConnectionAdmissionReason;
+	public static final field PROVIDER_UNAVAILABLE Ltserver/api/policy/ConnectionAdmissionReason;
+	public static final field QUEUE_FULL Ltserver/api/policy/ConnectionAdmissionReason;
+	public static final field STALE Ltserver/api/policy/ConnectionAdmissionReason;
+	public static final field UNSUPPORTED Ltserver/api/policy/ConnectionAdmissionReason;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/policy/ConnectionAdmissionReason;
+	public static fun values ()[Ltserver/api/policy/ConnectionAdmissionReason;
+}
+
+public final class tserver/api/policy/ConnectionAdmissionSelection {
+	public fun <init> ()V
+	public fun <init> (Ljava/util/Set;)V
+	public synthetic fun <init> (Ljava/util/Set;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/util/Set;
+	public final fun copy (Ljava/util/Set;)Ltserver/api/policy/ConnectionAdmissionSelection;
+	public static synthetic fun copy$default (Ltserver/api/policy/ConnectionAdmissionSelection;Ljava/util/Set;ILjava/lang/Object;)Ltserver/api/policy/ConnectionAdmissionSelection;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getPolicies ()Ljava/util/Set;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/policy/ConnectionAdmissionStage : java/lang/Enum {
+	public static final field CLAIM Ltserver/api/policy/ConnectionAdmissionStage;
+	public static final field DIRECT Ltserver/api/policy/ConnectionAdmissionStage;
+	public static final field FINAL_REGISTER Ltserver/api/policy/ConnectionAdmissionStage;
+	public static final field RESERVE Ltserver/api/policy/ConnectionAdmissionStage;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/policy/ConnectionAdmissionStage;
+	public static fun values ()[Ltserver/api/policy/ConnectionAdmissionStage;
+}
+
 public abstract interface class tserver/api/policy/ControllerDecision {
 }
 
@@ -2259,6 +2640,21 @@ public final class tserver/api/policy/GateReason : java/lang/Enum {
 	public static fun values ()[Ltserver/api/policy/GateReason;
 }
 
+public abstract interface class tserver/api/policy/PluginConnectionAdmission {
+	public fun getSupported ()Z
+	public abstract fun register (Ljava/lang/String;Ltserver/api/policy/ConnectionAdmissionPolicy;)Ltserver/api/Registration;
+}
+
+public final class tserver/api/policy/PluginConnectionAdmission$DefaultImpls {
+	public static fun getSupported (Ltserver/api/policy/PluginConnectionAdmission;)Z
+}
+
+public final class tserver/api/policy/PluginConnectionAdmission$Unsupported : tserver/api/policy/PluginConnectionAdmission {
+	public static final field INSTANCE Ltserver/api/policy/PluginConnectionAdmission$Unsupported;
+	public fun getSupported ()Z
+	public fun register (Ljava/lang/String;Ltserver/api/policy/ConnectionAdmissionPolicy;)Ltserver/api/Registration;
+}
+
 public abstract interface class tserver/api/policy/PluginPolicies {
 	public abstract fun registerAdmissionGate (Ljava/lang/String;Ltserver/api/policy/AdmissionGatePolicy;)Ltserver/api/Registration;
 	public abstract fun registerAutomaticEnd (Ljava/lang/String;Ltserver/api/policy/AutomaticEndPolicy;)Ltserver/api/Registration;
@@ -2282,6 +2678,13 @@ public final class tserver/api/policy/PolicyDomain : java/lang/Enum {
 	public static fun getEntries ()Lkotlin/enums/EnumEntries;
 	public static fun valueOf (Ljava/lang/String;)Ltserver/api/policy/PolicyDomain;
 	public static fun values ()[Ltserver/api/policy/PolicyDomain;
+}
+
+public final class tserver/api/policy/PolicyFactSource : java/lang/Enum {
+	public static final field BACKEND_SNAPSHOT Ltserver/api/policy/PolicyFactSource;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/policy/PolicyFactSource;
+	public static fun values ()[Ltserver/api/policy/PolicyFactSource;
 }
 
 public final class tserver/api/policy/PolicyId {
@@ -2346,10 +2749,14 @@ public final class tserver/api/policy/StartFacts {
 	public final fun copy (Ltserver/room/RoomRef;Ltserver/api/MessageScope;JLtserver/room/GamePhase;Ltserver/api/room/RoomViewSnapshot;)Ltserver/api/policy/StartFacts;
 	public static synthetic fun copy$default (Ltserver/api/policy/StartFacts;Ltserver/room/RoomRef;Ltserver/api/MessageScope;JLtserver/room/GamePhase;Ltserver/api/room/RoomViewSnapshot;ILjava/lang/Object;)Ltserver/api/policy/StartFacts;
 	public fun equals (Ljava/lang/Object;)Z
+	public final fun getConfigurationRevision ()J
+	public final fun getFactsRevision ()J
 	public final fun getPhase ()Ltserver/room/GamePhase;
 	public final fun getRevision ()J
 	public final fun getRoom ()Ltserver/room/RoomRef;
+	public final fun getSampleQuality ()Ltserver/room/RoomSampleQuality;
 	public final fun getScope ()Ltserver/api/MessageScope;
+	public final fun getSource ()Ltserver/api/policy/PolicyFactSource;
 	public final fun getView ()Ltserver/api/room/RoomViewSnapshot;
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;

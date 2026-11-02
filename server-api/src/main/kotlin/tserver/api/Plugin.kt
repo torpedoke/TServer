@@ -29,6 +29,10 @@ interface PluginContext {
     val policies: PluginPolicies get() = PluginPolicies.Unsupported
     val automaticEndProtection: tserver.api.policy.AutomaticEndProtectionRegistry
         get() = tserver.api.policy.AutomaticEndProtectionRegistry.Unsupported
+    val automaticEndIntents: tserver.api.policy.AutomaticEndIntents
+        get() = tserver.api.policy.AutomaticEndIntents.Unsupported
+    val connectionAdmission: tserver.api.policy.PluginConnectionAdmission
+        get() = tserver.api.policy.PluginConnectionAdmission.Unsupported
     val dataDirectory: Path
     val logger: Logger
     val commands: PluginCommands get() = PluginCommands.Unsupported

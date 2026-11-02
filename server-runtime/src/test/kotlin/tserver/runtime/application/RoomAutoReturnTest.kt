@@ -34,7 +34,7 @@ class RoomAutoReturnTest {
         val runtime: RoomPolicyRuntime? = if (withPolicies) RoomPolicyRuntime(
             ROOM, clock = Clock.fixed(Instant.EPOCH, ZoneOffset.UTC), nanoTime = { now },
         ) else null
-        val session = GameSession(game.ports(), outcomePolicy = outcomePolicy, policyRuntime = runtime)
+        val session = GameSession(game.ports(), outcomePolicy = outcomePolicy, policyRuntime = runtime, lifecycleNanoTime = { now })
         val auto = RoomAutoReturn(policy, { now }, runtime)
         val scope = MessageScope("fake", game.messageInstanceId, game.generation.value, RoomPhase.IN_MATCH)
 
@@ -409,6 +409,77 @@ class RoomAutoReturnTest {
         lobby.game.phase = EnginePhase.IN_MATCH
         lobby.observe()
         assertEquals(0, lobby.game.returnCalls)
+    }
+
+    @Test
+    fun `protected plan fixes countdown and publishes conflicts without repeating a backend call`() {
+        val f = Fixture(RoomAutoReturnPolicy(resultPolicy = ResultReturnPolicy.DISABLED, emptyGrace = Duration.ZERO), withPolicies = true)
+        val runtime = f.runtime!!
+        var delay = Duration.ofSeconds(30)
+        var wait = false
+        runtime.select(PolicySelection(automaticEnd = PolicyId(PLUGIN_OWNER, "deadline")))
+        runtime.forOwner(PLUGIN_OWNER) { true }.registerAutomaticEnd("deadline") {
+            if (wait) AutomaticEndDecision.Wait else AutomaticEndDecision.Propose(
+                tserver.api.policy.AutomaticEndAction.RETURN_TO_LOBBY, delay, "deadline")
+        }
+        f.auto.observeScope(f.session)
+        val lease = f.protect()
+        f.game.players = listOf(f.player())
+        f.observe()
+        val api = runtime.forOwnerIntents(PLUGIN_OWNER) { true }
+        val first = api.find(f.scope, "deadline")!!
+        assertEquals(tserver.api.policy.AutomaticEndIntentState.PLANNED, first.state)
+        assertEquals(tserver.api.policy.AutomaticEndIntentBlocker.PROTECTION, first.blocker)
+        f.now = Duration.ofSeconds(20).toNanos()
+        delay = Duration.ofSeconds(60)
+        f.observe()
+        assertEquals(Duration.ofSeconds(60), api.find(f.scope, "deadline")!!.conflicts.single().requestedDelay)
+        wait = true // Wait creates no new intent; it cannot silently erase an accepted plan.
+        lease.close()
+        f.observe()
+        assertEquals(1, f.game.returnCalls)
+        assertEquals(10, f.game.lastReturnDelay)
+        assertEquals(first.id, api.find(f.scope, "deadline")!!.id)
+        repeat(3) { f.observe() }
+        assertEquals(1, f.game.returnCalls)
+    }
+
+    @Test
+    fun `legacy automation is protected but real manual command keeps administrative authority`() {
+        val f = Fixture(withPolicies = true)
+        f.game.players = listOf(f.player())
+        f.auto.observeScope(f.session)
+        val lease = f.protect()
+        val adapter = tserver.runtime.room.PluginRoomAutomationAdapter(PLUGIN_OWNER, f.session) { true }
+        var result: tserver.api.RoomReturnResult? = null
+        adapter.subscribe { result = adapter.requestReturnToLobby(it, 20) }
+        adapter.observe(f.game.snapshot())
+        assertEquals(tserver.api.RoomReturnResult.ACCEPTED, result)
+        assertEquals(0, f.game.returnCalls, "accepted plan is not permission to ignore settlement protection")
+        val receipt = f.runtime!!.forOwnerIntents(PLUGIN_OWNER) { true }.find(f.scope, "legacy-return-to-lobby")!!
+        assertEquals(tserver.api.policy.AutomaticEndIntentSource.LEGACY_AUTOMATION, receipt.source)
+        assertEquals(tserver.api.policy.AutomaticEndIntentState.PLANNED, receipt.state)
+        assertEquals(OperationResult.Accepted, f.session.requestReturnToLobby(RoomActor.Server, f.game.generation, 9))
+        assertEquals(1, f.game.returnCalls)
+        assertEquals(9, f.game.lastReturnDelay)
+        assertEquals(SessionEndReason.ADMINISTRATIVE, f.session.lifecycleStatus()!!.request.reason)
+        lease.close()
+        f.observe()
+        assertEquals(1, f.game.returnCalls)
+    }
+
+    @Test
+    fun `owner cancellation terminates a protected plan without submitting`() {
+        val f = Fixture(withPolicies = true)
+        f.auto.observeScope(f.session)
+        val lease = f.protect()
+        assertEquals(OperationResult.Accepted, f.session.requestAutomaticReturn(PLUGIN_OWNER, f.scope, 4) { true })
+        val api = f.runtime!!.forOwnerIntents(PLUGIN_OWNER) { true }
+        assertEquals(tserver.api.policy.AutomaticEndIntentCancelResult.CANCELLED, api.cancel(f.scope, "legacy-return-to-lobby"))
+        lease.close()
+        f.observe()
+        assertEquals(0, f.game.returnCalls)
+        assertEquals(tserver.api.policy.AutomaticEndIntentState.CANCELLED, api.find(f.scope, "legacy-return-to-lobby")!!.state)
     }
 
     private companion object {

@@ -16,6 +16,7 @@ data class ComposedRoomPlugins(
     val required: Set<String>,
     val nativeServices: tserver.runtime.io.PluginNativeServices? = null,
     val policySelection: tserver.api.policy.PolicySelection = tserver.api.policy.PolicySelection(),
+    val connectionAdmissionSelection: tserver.api.policy.ConnectionAdmissionSelection = tserver.api.policy.ConnectionAdmissionSelection(),
 )
 
 class ComposedGameRoom(
@@ -24,12 +25,15 @@ class ComposedGameRoom(
     private val mode: OfficialRoomMode,
     private val factory: OfficialRoomFactory,
     private val plugins: ComposedRoomPlugins?,
+    private val deferredRegistrationSupported: Boolean = false,
 ) : ApplicationHostedRoom {
     private val thread = RoomThread()
     private var builder: RoomCompositionBuilder? = null
     private var component: OfficialGameComponent? = null
     private var policyRuntime: tserver.runtime.policy.RoomPolicyRuntime? = null
     private var roomRef: RoomRef? = null
+    private var requestAdmission: ConnectionAdmissionRuntime? = null
+    private var admissionFactsRevision = 0L
     private var pluginHost: RoomCompositionPluginHost? = null
     private var host: ComposedRoomHost? = null
     private var cached: RoomSnapshot? = null
@@ -37,6 +41,7 @@ class ComposedGameRoom(
     @Volatile private var accepting = false
     val acceptsRegistration: Boolean get() = accepting
     val roomPolicyRuntime: tserver.runtime.policy.RoomPolicyRuntime? get() { thread.check(); return policyRuntime }
+    val connectionAdmissionRuntime: ConnectionAdmissionRuntime? get() { thread.check(); return requestAdmission }
     val roomInstanceRef: RoomRef? get() { thread.check(); return roomRef }
     val hosted: HostedGameRoom? get() { thread.check(); return component?.hosted }
     val composition: ComposedRoom? get() { thread.check(); return pluginHost?.room ?: host?.room }
@@ -51,6 +56,8 @@ class ComposedGameRoom(
         val ref = newRef()
         roomRef = ref
         policyRuntime = tserver.runtime.policy.RoomPolicyRuntime(ref, plugins?.policySelection ?: tserver.api.policy.PolicySelection())
+        requestAdmission = ConnectionAdmissionRuntime(ref, plugins?.connectionAdmissionSelection
+            ?: tserver.api.policy.ConnectionAdmissionSelection(), supported = deferredRegistrationSupported)
         val type = if (mode == OfficialRoomMode.GAME) StandardRoomTypes.GAME else StandardRoomTypes.ROOM
         val components = setOf(OfficialGameComponent.definition(mode).id)
         val result = if (plugins != null) {
@@ -60,6 +67,8 @@ class ComposedGameRoom(
                 requiredPlugins = plugins.required, roomRef = ref,
                 nativeServices = plugins.nativeServices,
                 policyRuntime = policyRuntime,
+                connectionAdmission = requestAdmission,
+                selectedPolicyProviders = plugins.connectionAdmissionSelection.policies.mapTo(linkedSetOf()) { it.owner },
                 pluginFilter = { it.requiresCompositionHost() },
             ).also { pluginHost = it }.open()
         } else {
@@ -67,7 +76,9 @@ class ComposedGameRoom(
                 if (it is RoomResult.Value) check(host!!.room!!.activateAdmission() == OperationResult.Accepted)
             }
         }
+        if (result is RoomResult.Value) requestAdmission?.validateSelection()
         cached = hosted?.roomSnapshot()
+        publishAdmissionFacts()
         accepting = result is RoomResult.Value && admissionOpen()
         return if (result is RoomResult.Value) OperationResult.Accepted else OperationResult.Rejected(RejectReason.OPEN_FAILED)
     }
@@ -77,8 +88,35 @@ class ComposedGameRoom(
         val result = pluginHost?.step() ?: host?.step()
         accepting = result is RoomResult.Value && admissionOpen()
         cached = hosted?.roomSnapshot() ?: cached
+        publishAdmissionFacts()
         check(result is RoomResult.Value && composition?.state == ComposedRoomState.READY) { "Room component failed" }
     }
+
+    /** Fresh scope publication is independent of the previous room-view roster and applicant queue. */
+    private fun publishAdmissionFacts() {
+        val runtime = requestAdmission ?: return
+        val session = hosted?.session ?: run { runtime.invalidateFacts(); return }
+        val report = try { session.report() } catch (_: Exception) { runtime.invalidateFacts(); return }
+        val message = try { session.messageSnapshot() } catch (_: Exception) { null } ?: run { runtime.invalidateFacts(); return }
+        val snapshot = try { session.snapshot() } catch (_: Exception) { null } ?: run { runtime.invalidateFacts(); return }
+        if (message.sessionId != report.sessionId || message.generation != report.generation || message.phase != report.phase ||
+            snapshot.sessionId != report.sessionId || snapshot.generation != report.generation) { runtime.invalidateFacts(); return }
+        val after = try { session.report() } catch (_: Exception) { runtime.invalidateFacts(); return }
+        if (after.sessionId != report.sessionId || after.generation != report.generation || after.phase != report.phase) {
+            runtime.invalidateFacts(); return
+        }
+        val phase = when (report.phase) {
+            tserver.game.EnginePhase.LOBBY -> tserver.api.RoomPhase.LOBBY
+            tserver.game.EnginePhase.IN_MATCH -> tserver.api.RoomPhase.IN_MATCH
+            else -> { runtime.invalidateFacts(); return }
+        }
+        runtime.attach(tserver.api.MessageScope(report.sessionId.value, message.instanceId, report.generation.value, phase),
+            if (phase == tserver.api.RoomPhase.LOBBY) GamePhase.LOBBY else GamePhase.IN_MATCH,
+            RoomSampleQuality.FRESH, ++admissionFactsRevision)
+    }
+
+    /** Called once after the current room step and IO completions, never from a network callback. */
+    fun stepConnectionAdmission() { thread.check(); requestAdmission?.step() }
 
     fun consumeRoomTransition(): PendingRoomTransition? = hosted?.consumeRoomTransition()
     fun admissionOpen(): Boolean = !closed && composition?.admissionDecision() == AdmissionDecision.OPEN
@@ -90,6 +128,7 @@ class ComposedGameRoom(
         thread.check()
         if (closed) return OperationResult.Accepted
         accepting = false
+        requestAdmission?.close()
         cached = hosted?.roomSnapshot() ?: cached
         try {
             val plugins = pluginHost
@@ -98,6 +137,7 @@ class ComposedGameRoom(
             builder?.close()
             policyRuntime?.close()
             policyRuntime = null
+            requestAdmission = null
             roomRef = null
             closed = true
             return OperationResult.Accepted

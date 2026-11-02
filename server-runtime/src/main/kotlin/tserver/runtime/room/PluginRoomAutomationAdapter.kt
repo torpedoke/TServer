@@ -96,13 +96,8 @@ internal class PluginRoomAutomationAdapter(
             return RoomReturnResult.STALE
         }
         if (snapshot.scope.phase != RoomPhase.IN_MATCH) return RoomReturnResult.WRONG_PHASE
-        // 同一请求的重复提交由 SessionLifecycle 幂等吸收；这里不再另存一份去重状态，
-        // 否则失败后同一代次将永久无法重试。
-        return when (val result = session.requestReturnToLobby(
-            tserver.game.RoomActor.Server,
-            tserver.game.MatchGeneration(snapshot.scope.generation),
-            delaySeconds,
-        )) {
+        // Legacy automation cannot claim Server authority. It shares the automatic plan/protection ledger.
+        return when (val result = session.requestAutomaticReturn(owner, snapshot.scope, delaySeconds) { active() && !closed }) {
             OperationResult.Accepted -> RoomReturnResult.ACCEPTED
             is OperationResult.Rejected -> when (result.reason) {
                 // 与 RoomActions 的映射保持一致：INVALID_STATE 也可能表示已有结束操作在忙。

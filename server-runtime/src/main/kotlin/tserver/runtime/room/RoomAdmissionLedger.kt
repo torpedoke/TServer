@@ -12,7 +12,7 @@ class RoomAdmissionLedger(
     val room: RoomRef,
     private val compatibility: CompatibilityKey,
     private val endpoint: RedirectEndpoint,
-    private val capacity: Int,
+    private var capacity: Int,
     existingOccupancy: Int = 0,
     accepting: Boolean = false,
     private val mode: AdmissionMode = AdmissionMode.HANDOFF_ONLY,
@@ -23,6 +23,7 @@ class RoomAdmissionLedger(
         val request: ReservationRequest,
         val grant: ReservationGrant,
         val created: Long,
+        val lifetimeNanos: Long,
         var state: ReservationState = ReservationState.RESERVED,
         var connection: ConnectionRef? = null,
     ) {
@@ -41,6 +42,13 @@ class RoomAdmissionLedger(
 
     init { require(capacity >= 0 && existingOccupancy >= 0 && maxRecords > 0 && endpoint.query == null) }
 
+    /** Backend-confirmed limit. Shrinking capacity never evicts an admitted connection. */
+    @Synchronized
+    fun updateCapacity(capacity: Int) {
+        require(capacity >= 0)
+        this.capacity = capacity
+    }
+
     /** 由房间编排线程采样后发布；锁内不读取引擎或执行插件回调。 */
     @Synchronized
     fun publish(accepting: Boolean, existingOccupancy: Int, validFor: java.time.Duration? = null) {
@@ -50,6 +58,14 @@ class RoomAdmissionLedger(
         this.existingOccupancy = existingOccupancy
         publishedAt = validFor?.let { nanoTime() }
         validForNanos = validFor?.toNanos() ?: 0
+    }
+
+    /** Fact sampling failed now. Retain occupancy but invalidate even the in-flight start exception. */
+    @Synchronized
+    fun invalidatePublication() {
+        accepting = false
+        publishedAt = nanoTime()
+        validForNanos = 0
     }
 
     private fun gateFresh(): Boolean = publishedAt?.let { nanoTime() - it < validForNanos } ?: true
@@ -76,7 +92,12 @@ class RoomAdmissionLedger(
         starting = false
     }
 
-    @Synchronized override fun reserve(request: ReservationRequest): RoomCall<ReservationGrant> {
+    @Synchronized override fun reserve(request: ReservationRequest): RoomCall<ReservationGrant> =
+        reserveWithRemaining(request, request.budget.duration)
+
+    /** Preserve the original request fingerprint, but consume queue/policy waiting from its TTL. */
+    @Synchronized fun reserveWithRemaining(request: ReservationRequest, remaining: java.time.Duration): RoomCall<ReservationGrant> {
+        require(!remaining.isNegative && remaining <= request.budget.duration)
         expire()
         if (closed || request.target != room) return rejected(RoomFailure.STALE_ROOM)
         records[request.transfer]?.let { old ->
@@ -87,6 +108,7 @@ class RoomAdmissionLedger(
                 else -> rejected(RoomFailure.INVALID_STATE)
             }
         }
+        if (remaining.isZero) return rejected(RoomFailure.EXPIRED)
         if (!accepting || !gateFresh() || mode == AdmissionMode.CLOSED) return rejected(RoomFailure.NOT_READY)
         if (request.compatibility != compatibility) return rejected(RoomFailure.INCOMPATIBLE)
         if (records.size >= maxRecords) return rejected(RoomFailure.LIMIT_REACHED)
@@ -95,7 +117,7 @@ class RoomAdmissionLedger(
             ReservationId(UUID.randomUUID().toString()), request.transfer, room, endpoint,
             HandoffToken(UUID.randomUUID().toString().replace("-", "") + UUID.randomUUID().toString().replace("-", "")),
         )
-        val record = Record(request, grant, nanoTime())
+        val record = Record(request, grant, nanoTime(), remaining.toNanos())
         records[request.transfer] = record
         tokens[grant.token] = record
         return value(grant)
@@ -230,7 +252,7 @@ class RoomAdmissionLedger(
     private fun expire() {
         val now = nanoTime()
         records.values.filter { (it.state == ReservationState.RESERVED || it.state == ReservationState.CLAIMED) &&
-            now - it.created >= it.request.budget.duration.toNanos() }.forEach {
+            now - it.created >= it.lifetimeNanos }.forEach {
             it.state = ReservationState.EXPIRED
             tokens.remove(it.grant.token)
         }

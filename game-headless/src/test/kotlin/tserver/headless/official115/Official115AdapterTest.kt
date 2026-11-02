@@ -3,6 +3,7 @@ package tserver.headless.official115
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertSame
+import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -40,6 +41,121 @@ import java.util.jar.JarOutputStream
 import java.util.jar.JarEntry
 
 class Official115AdapterTest {
+    @Test
+    fun `registration capacity is unavailable before load and after close and preserves backend ceiling`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        var capacity: Int? = 24
+        val adapter = Official115Adapter(dir) { _, _ -> object : Official115Engine {
+            override fun registrationCapacity() = capacity
+            override fun start() {}
+            override fun close() {}
+        } }
+        assertNull(adapter.registrationCapacity())
+        try {
+            assertEquals(OperationResult.Accepted, adapter.load())
+            assertEquals(24, adapter.registrationCapacity())
+            capacity = 0
+            assertNull(adapter.registrationCapacity())
+            capacity = -1
+            assertNull(adapter.registrationCapacity())
+            capacity = null
+            assertNull(adapter.registrationCapacity())
+        } finally { adapter.destroy() }
+        capacity = 24
+        assertNull(adapter.registrationCapacity())
+    }
+
+    @Test
+    fun `unknown engine registration capacity is not an unlimited fallback`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        val adapter = Official115Adapter(dir) { _, _ -> object : Official115Engine {
+            override fun start() {}
+            override fun close() {}
+        } }
+        try {
+            assertEquals(OperationResult.Accepted, adapter.load())
+            assertNull(adapter.registrationCapacity())
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `deferred registration refuses unsupported backend before engine start`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        var started = false
+        val adapter = Official115Adapter(dir) { _, _ -> object : Official115Engine {
+            override fun start() { started = true }
+            override fun close() {}
+        } }
+        adapter.setRegistrationAdmission(object : tserver.game.DeferredRegistrationAdmission {
+            override fun enqueue(attempt: tserver.game.RegistrationAttempt): tserver.game.DeferredRegistrationTicket = error("must not enqueue")
+            override fun beforeRegister(connection: tserver.room.ConnectionId, query: String?): String? = null
+            override fun registered(connection: tserver.room.ConnectionId) = true
+            override fun closed(connection: tserver.room.ConnectionId) {}
+        })
+        assertEquals(OperationResult.Rejected(RejectReason.UNSUPPORTED), adapter.load())
+        assertFalse(started)
+        assertFalse(adapter.supportsDeferredRegistration())
+        assertEquals(0, adapter.pollDeferredRegistrations())
+        adapter.destroy()
+    }
+
+    @Test
+    fun `adapter deferred final guard blocks ledger admission and host pump delegates`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        lateinit var callbacks: Official115CallbackSink
+        lateinit var identity: (Any) -> tserver.room.ConnectionId?
+        var valid = true
+        var polls = 0
+        var admitted = 0
+        var rejected = 0
+        var invalidated = 0
+        var closedIds = 0
+        val engine = object : Official115Engine {
+            override fun start() {}
+            override fun supportsDeferredRegistration() = true
+            override fun installDeferredRegistration(admission: tserver.game.DeferredRegistrationAdmission,
+                identity: (Any) -> tserver.room.ConnectionId?, scope: () -> Long): Boolean {
+                thisIdentity(identity)
+                return true
+            }
+            private fun thisIdentity(value: (Any) -> tserver.room.ConnectionId?) { identity = value }
+            override fun installCallbacks(sink: Official115CallbackSink) { callbacks = sink }
+            override fun pollDeferredRegistrations(): Int { polls++; return 1 }
+            override fun validateDeferredRegistration(connection: Any) = valid
+            override fun deferredRegistrationSucceeded(connection: Any) = valid
+            override fun rejectRegistration(connection: Any) { rejected++ }
+            override fun invalidateDeferredRegistrations() { invalidated++ }
+            override fun close() {}
+        }
+        val adapter = Official115Adapter(dir) { _, _ -> engine }
+        adapter.setRegistrationAdmission(object : tserver.game.DeferredRegistrationAdmission {
+            override fun enqueue(attempt: tserver.game.RegistrationAttempt): tserver.game.DeferredRegistrationTicket = error("fixture does not intercept packets")
+            override fun beforeRegister(connection: tserver.room.ConnectionId, query: String?): String? = null
+            override fun registered(connection: tserver.room.ConnectionId): Boolean { admitted++; return true }
+            override fun closed(connection: tserver.room.ConnectionId) { closedIds++ }
+        })
+        try {
+            assertEquals(OperationResult.Accepted, adapter.load())
+            assertTrue(adapter.supportsDeferredRegistration())
+            val connection = Any()
+            assertNotNull(identity(connection))
+            assertEquals(1, adapter.pollDeferredRegistrations())
+            assertEquals(1, polls)
+            valid = false
+            assertNotNull(callbacks.beforeRegistration(connection, null))
+            callbacks.playerRegistered(connection, "Alice", null)
+            assertEquals(0, admitted)
+            assertEquals(1, rejected)
+            valid = true
+            callbacks.playerRegistered(connection, "Alice", null)
+            assertEquals(1, admitted)
+            assertNotNull(identity(Any()))
+        } finally { adapter.destroy() }
+        assertTrue(invalidated > 0)
+        assertEquals(2, closedIds)
+        assertEquals(0, adapter.pollDeferredRegistrations())
+    }
+
     @Test
     fun `unknown engine never invents a match time origin`(@TempDir dir: Path) {
         var hosting = false

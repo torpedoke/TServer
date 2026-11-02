@@ -51,6 +51,8 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
         fun start() {
             controlStore.put("room-history",ref.instance.value,RoomWire.obj("spec" to specId).apply { add("ref",RoomWire.ref(ref)) })
             if (template.backend == "PROTOCOL") {
+                val configurationRoot = data.takeIf { Files.exists(it.resolve("config/server.properties")) } ?: root
+                ServerConfiguration.load(configurationRoot).validateConnectionAdmissionBackend("PROTOCOL")
                 val builder = RoomCompositionBuilder().also { entryBuilder = it }
                 builder.registerHostComponent(ProtocolEntryBackend.DEFINITION) {
                     ProtocolEntryBackend(port, template.capacity).also { protocol = it }
