@@ -7,13 +7,14 @@ import tserver.game.OperationResult
 import tserver.game.RejectReason
 import tserver.game.SessionId
 import java.time.Duration
+import java.time.Instant
 import java.util.logging.Level
 import java.util.logging.Logger
 
 enum class SessionEndTarget { RETURN_TO_LOBBY, CLOSE }
 
 /** 调用方的结束动机；不是由适配器确认的胜负结论。 */
-enum class SessionEndReason { ADMINISTRATIVE, OFFICIAL_RESULT, INFERRED_RESULT, EMPTY_ROOM, TIME_LIMIT }
+enum class SessionEndReason { ADMINISTRATIVE, OFFICIAL_RESULT, INFERRED_RESULT, EMPTY_ROOM, TIME_LIMIT, POLICY }
 
 data class SessionEndRequest(
     val sessionId: SessionId,
@@ -34,6 +35,8 @@ data class SessionEndOperation(
     val rejection: RejectReason? = null,
     /** 请求是否可能已经执行；为真时禁止继续提交游戏状态操作。 */
     val uncertain: Boolean = false,
+    /** Fixed at host acceptance; polling and wall-clock changes never rewrite it. */
+    val submittedAt: Instant = Instant.EPOCH,
 )
 
 /**
@@ -44,6 +47,7 @@ data class SessionEndOperation(
 class SessionLifecycle(
     private val host: HostLifecycle,
     timeout: Duration = Duration.ofSeconds(30),
+    private val wallTime: () -> Instant = Instant::now,
     private val nanoTime: () -> Long = System::nanoTime,
 ) {
     private val timeoutNanos = timeout.toNanos().also { require(it > 0) }
@@ -96,7 +100,7 @@ class SessionLifecycle(
         ) return OperationResult.Accepted
 
         // CLOSE 可替代正在进行或状态不确定的返厅；失败后的 CLOSE 会重新尝试资源释放。
-        operation = SessionEndOperation(++nextId, request, SessionEndState.PENDING)
+        operation = SessionEndOperation(++nextId, request, SessionEndState.PENDING, submittedAt = wallTime())
         startedAt = nanoTime()
         submitted = false
         // 关房延迟只由本会话循环等待；到点后只提交一次 host.destroy。

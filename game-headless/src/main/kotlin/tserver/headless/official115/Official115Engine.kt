@@ -4,12 +4,15 @@ import java.io.IOException
 import java.lang.reflect.Modifier
 import java.nio.file.Files
 import java.nio.file.Path
+import java.time.Instant
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.FutureTask
 import java.util.concurrent.ExecutionException
 import java.net.ServerSocket
 import tserver.game.PlayerMatchState
+import tserver.game.MatchTimeOrigin
 
 /** 一个适配器私有的一颗引擎。不是全局服务，也不向上层返回官方对象。 */
 internal interface Official115Engine : AutoCloseable {
@@ -65,6 +68,8 @@ internal interface Official115Engine : AutoCloseable {
     fun connections(): List<Official115Connection> = emptyList()
     val lobbyOpen: Boolean get() = false
     val inMatch: Boolean get() = false
+    /** 当前真实模拟实例的开始原点；未知时保持 null，与适配器代次无关。 */
+    val matchTimeOrigin: MatchTimeOrigin? get() = null
     val tick: Long? get() = null
     /** 本机官方网络存档重载次数；只在游戏线程读取。 */
     fun observeResyncCount(await: Boolean, observer: (Int) -> Unit) { observer(0) }
@@ -246,6 +251,8 @@ internal class Official115EngineRuntime(
     private val slotField = playerType.getField("k")
     private var callbackObject: Any? = null
     @Volatile private var simulationLoaded = false
+    @Volatile override var matchTimeOrigin: MatchTimeOrigin? = null
+        private set
     @Volatile private var assignedController: Any? = null
     private var startPending = false
     private var returnRequested = false
@@ -313,6 +320,7 @@ internal class Official115EngineRuntime(
             resetFinishedGame.invoke(requireNotNull(engine), false)
             stoppedField.setBoolean(engine, true)
             simulationLoaded = false
+            matchTimeOrigin = null
             startPending = false
             matchRosterCache = emptyList()
             matchRulesCache = null
@@ -383,6 +391,7 @@ internal class Official115EngineRuntime(
                         sink.startSucceeded()
                     } catch (error: Throwable) {
                         simulationLoaded = false
+                        matchTimeOrigin = null
                         System.err.println("官方地图与模拟加载失败：${error.message}")
                         error.printStackTrace()
                         startFailedMethod.invoke(requireNotNull(network))
@@ -1081,6 +1090,8 @@ internal class Official115EngineRuntime(
     /** Official ac.b() success callback: perform the dedicated map/simulation load on the
      * official game thread, then publish the same readiness fields as the stock path. */
     private fun loadSimulationOnGameThread(): Boolean = onGameThread {
+        // 同一模拟的重复成功回调既不重载地图，也不刷新开始原点。
+        if (simulationLoaded) return@onGameThread true
         val instance = requireNotNull(engine)
         val net = requireNotNull(network)
         customMapField.set(instance, null)
@@ -1096,6 +1107,10 @@ internal class Official115EngineRuntime(
         reloadMapField.setBoolean(instance, false)
         stoppedField.setBoolean(instance, false)
         networkReadyField.setBoolean(net, true)
+        // 完成真实地图与模拟加载后、发布就绪前记录；不依赖 beginMatch 的代次推进顺序。
+        if (matchTimeOrigin == null) {
+            matchTimeOrigin = MatchTimeOrigin(UUID.randomUUID().toString(), Instant.now(), System.nanoTime())
+        }
         simulationLoaded = true
         true
     }
@@ -1145,6 +1160,7 @@ internal class Official115EngineRuntime(
         }
         engine = null
         simulationLoaded = false
+        matchTimeOrigin = null
         gameThread = null
         network = null
     }

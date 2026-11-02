@@ -6,4 +6,10 @@ package tserver.api
  */
 fun interface PluginAnnouncements {
     fun claimReturnAnnouncements(): Registration
+
+    companion object {
+        val Unsupported: PluginAnnouncements = PluginAnnouncements {
+            throw UnsupportedCapabilityException(HostCapability.ANNOUNCEMENTS)
+        }
+    }
 }

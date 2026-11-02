@@ -2,26 +2,51 @@ package tserver.runtime.application
 
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
+import tserver.api.MessageScope
+import tserver.api.RoomPhase
+import tserver.api.policy.AutomaticEndDecision
+import tserver.api.policy.AutomaticEndProtectionKind
+import tserver.api.policy.AutomaticEndProtectionRequest
+import tserver.api.policy.AutomaticEndPolicy
+import tserver.api.policy.PolicyId
+import tserver.api.policy.PolicySelection
 import tserver.game.*
+import tserver.room.ClusterId
+import tserver.room.RoomInstanceId
+import tserver.room.RoomRef
+import tserver.room.ServerId
+import tserver.room.ServerRef
 import tserver.runtime.*
+import tserver.runtime.policy.RoomPolicyRuntime
+import java.time.Clock
 import java.time.Duration
+import java.time.Instant
+import java.time.ZoneOffset
 
 class RoomAutoReturnTest {
-    private class Fixture(policy: RoomAutoReturnPolicy = RoomAutoReturnPolicy(emptyGrace = Duration.ofSeconds(30))) {
+    private class Fixture(
+        policy: RoomAutoReturnPolicy = RoomAutoReturnPolicy(emptyGrace = Duration.ofSeconds(30)),
+        outcomePolicy: MatchOutcomePolicy = MatchOutcomePolicy.STANDARD_ELIMINATION,
+        withPolicies: Boolean = false,
+    ) {
         val game = FakeGame().apply { phase = EnginePhase.IN_MATCH; deferReturn = true }
-        val session = GameSession(game.ports(), outcomePolicy = MatchOutcomePolicy.STANDARD_ELIMINATION)
         var now = 0L
-        val lifecycleModes = RoomLifecycleModeRegistry()
-        val auto = RoomAutoReturn(policy, lifecycleModes) { now }
+        val runtime: RoomPolicyRuntime? = if (withPolicies) RoomPolicyRuntime(
+            ROOM, clock = Clock.fixed(Instant.EPOCH, ZoneOffset.UTC), nanoTime = { now },
+        ) else null
+        val session = GameSession(game.ports(), outcomePolicy = outcomePolicy, policyRuntime = runtime)
+        val auto = RoomAutoReturn(policy, { now }, runtime)
+        val scope = MessageScope("fake", game.messageInstanceId, game.generation.value, RoomPhase.IN_MATCH)
+
         fun player(slot: Int = 0, connected: Boolean = true, human: Boolean = true, spectator: Boolean = false) = PlayerView(
             PlayerId("player-$slot"), game.generation, slot, connected, human, slot.toLong(),
             ai = !human, spectator = spectator, team = LobbyTeam.Fixed(slot),
             participantId = MatchParticipantId("participant-$slot"),
             matchState = PlayerMatchState(false, false, false, sampledTick = 4),
         )
-        fun observe(deferred: Boolean = false, snapshot: MatchSnapshot = game.snapshot().copy(matchRules = MatchRules(false))) {
+        fun observe(snapshot: MatchSnapshot = game.snapshot().copy(matchRules = MatchRules(false))) {
             session.pollMatchEvents(snapshot)
-            auto.observe(session, snapshot, deferred)
+            auto.observe(session, snapshot)
         }
         fun infer(draw: Boolean = false) {
             game.players = listOf(player(0), player(1))
@@ -30,6 +55,10 @@ class RoomAutoReturnTest {
                 player.copy(matchState = player.matchState!!.copy(wipedOut = index == 0 || draw, sampledTick = 5))
             }
         }
+        fun protect(kind: AutomaticEndProtectionKind = AutomaticEndProtectionKind.MATCH_DISPOSAL) =
+            requireNotNull(runtime).forOwnerProtection(PLUGIN_OWNER) { true }.acquire(
+                AutomaticEndProtectionRequest(scope, kind, "settlement", "request-1", Duration.ofMinutes(2)),
+            )
     }
 
     @Test
@@ -70,7 +99,7 @@ class RoomAutoReturnTest {
         val f = Fixture(RoomAutoReturnPolicy(
             ResultReturnPolicy.STANDARD_ELIMINATION,
             delaySeconds = 10,
-            endMode = RoomLifecycleModeRegistry.RESTART_ROOM,
+            endMode = BuiltInEndModes.RESTART_ROOM,
         ))
         f.game.deferDestroy = true
         f.infer()
@@ -86,32 +115,72 @@ class RoomAutoReturnTest {
     }
 
     @Test
-    fun `plugin lifecycle mode can select a built in close action from match facts`() {
+    fun `unknown end mode is rejected at construction instead of rewriting configuration`() {
+        assertThrows(IllegalArgumentException::class.java) {
+            RoomAutoReturnPolicy(endMode = "example:close-after-result")
+        }
+        assertThrows(IllegalStateException::class.java) { BuiltInEndModes.action("example:close-after-result") }
+    }
+
+    @Test
+    fun `selected automatic end policy decides the action and delay`() {
         val f = Fixture(RoomAutoReturnPolicy(
             ResultReturnPolicy.STANDARD_ELIMINATION,
             delaySeconds = 7,
-            endMode = "example:close-after-result",
-        ))
-        var observedTrigger: tserver.api.RoomLifecycleTrigger? = null
+        ), withPolicies = true)
         var observedPlayers = 0
-        f.lifecycleModes.register("example", { true }, tserver.api.RoomLifecycleModeDefinition(
-            name = "close-after-result",
-            description = "测试自定义模式",
-            handler = tserver.api.RoomLifecycleModeHandler { context ->
-                observedTrigger = context.trigger
-                observedPlayers = context.players.size
-                tserver.api.RoomLifecycleAction.CLOSE_ROOM
-            },
-        ))
+        var observedRecorded = 0
+        f.runtime!!.select(PolicySelection(automaticEnd = PolicyId("example", "close-after-result")))
+        f.runtime.forOwner(PLUGIN_OWNER) { true }.registerAutomaticEnd("close-after-result", AutomaticEndPolicy { facts ->
+            observedPlayers = facts.players.size
+            observedRecorded = facts.recordedResult?.winners?.size ?: 0
+            if (facts.recordedResult == null) return@AutomaticEndPolicy AutomaticEndDecision.Wait
+            AutomaticEndDecision.Propose(
+                tserver.api.policy.AutomaticEndAction.CLOSE_ROOM,
+                Duration.ofSeconds(3),
+                "example-close",
+            )
+        })
         f.game.deferDestroy = true
         f.infer()
         f.observe()
 
-        assertEquals(tserver.api.RoomLifecycleTrigger.MATCH_RESULT, observedTrigger)
         assertEquals(2, observedPlayers)
+        assertEquals(1, observedRecorded)
         assertEquals(PendingRoomTransition.CLOSE, f.auto.consumeRoomTransition())
         assertEquals(SessionEndTarget.CLOSE, f.session.lifecycleStatus()?.request?.target)
-        assertEquals(SessionEndReason.INFERRED_RESULT, f.session.lifecycleStatus()?.request?.reason)
+        assertEquals(3, f.session.lifecycleStatus()?.request?.returnDelaySeconds)
+        assertEquals(SessionEndReason.POLICY, f.session.lifecycleStatus()?.request?.reason)
+    }
+
+    @Test
+    fun `policy wait and provider failure both keep the room in the match`() {
+        for (decide in listOf<AutomaticEndPolicy>(
+            AutomaticEndPolicy { AutomaticEndDecision.Wait },
+            AutomaticEndPolicy { error("provider exploded") },
+        )) {
+            val f = Fixture(withPolicies = true)
+            f.runtime!!.select(PolicySelection(automaticEnd = PolicyId("example", "hold")))
+            f.runtime.forOwner(PLUGIN_OWNER) { true }.registerAutomaticEnd("hold", decide)
+            f.infer()
+            f.observe()
+            assertEquals(0, f.game.returnCalls)
+            assertNull(f.session.lifecycleStatus())
+        }
+    }
+
+    @Test
+    fun `selected policy may keep the host default action`() {
+        // OFFICIAL_ONLY 不认推断结果，这里用标准淘汰策略让推断结果驱动宿主默认动作。
+        val f = Fixture(RoomAutoReturnPolicy(ResultReturnPolicy.STANDARD_ELIMINATION), withPolicies = true)
+        f.runtime!!.select(PolicySelection(automaticEnd = PolicyId("example", "default")))
+        f.runtime.forOwner(PLUGIN_OWNER) { true }.registerAutomaticEnd("default", AutomaticEndPolicy {
+            AutomaticEndDecision.UseDefault
+        })
+        f.infer()
+        f.observe()
+        assertEquals(1, f.game.returnCalls)
+        assertEquals(SessionEndTarget.RETURN_TO_LOBBY, f.session.lifecycleStatus()?.request?.target)
     }
 
     @Test
@@ -215,18 +284,63 @@ class RoomAutoReturnTest {
     }
 
     @Test
-    fun `plugin deferral preserves result and empty timeout until settlement is ready`() {
-        val f = Fixture(RoomAutoReturnPolicy(ResultReturnPolicy.STANDARD_ELIMINATION))
+    fun `protection lease postpones the result return until it is released`() {
+        val f = Fixture(RoomAutoReturnPolicy(ResultReturnPolicy.STANDARD_ELIMINATION), withPolicies = true)
+        f.observe()
+        val lease = f.protect()
         f.infer()
-        f.observe(deferred = true)
-        f.game.players = emptyList()
-        f.observe(deferred = true)
-        f.now = Duration.ofMinutes(1).toNanos()
-        f.observe(deferred = true)
+        f.observe()
+        assertEquals(0, f.game.returnCalls, "结算保护期间不得自动返厅")
+        f.now = Duration.ofSeconds(60).toNanos()
+        f.observe()
         assertEquals(0, f.game.returnCalls)
+
+        lease.close()
         f.observe()
         assertEquals(1, f.game.returnCalls)
         assertEquals(SessionEndReason.INFERRED_RESULT, f.session.lifecycleStatus()?.request?.reason)
+    }
+
+    @Test
+    fun `protection stops accumulating empty time and expiry releases the room`() {
+        val f = Fixture(RoomAutoReturnPolicy(emptyGrace = Duration.ofSeconds(30)), withPolicies = true)
+        f.game.players = listOf(f.player(0))
+        f.observe()
+        val lease = f.protect(AutomaticEndProtectionKind.EMPTY_ROOM)
+        f.game.players = emptyList()
+        f.observe()
+        f.now = Duration.ofSeconds(119).toNanos()
+        f.observe()
+        assertEquals(0, f.game.returnCalls, "保护期间不累计无人时长")
+
+        // 释放保护后重新计时：被保护的那段无人时长不计入宽限。
+        lease.close()
+        f.observe()
+        assertEquals(0, f.game.returnCalls)
+        f.now = Duration.ofSeconds(148).toNanos()
+        f.observe()
+        assertEquals(0, f.game.returnCalls)
+        f.now = Duration.ofSeconds(149).toNanos()
+        f.observe()
+        assertEquals(1, f.game.returnCalls)
+        assertEquals(SessionEndReason.EMPTY_ROOM, f.session.lifecycleStatus()?.request?.reason)
+        assertEquals(0, f.game.lastReturnDelay)
+    }
+
+    @Test
+    fun `expired protection stops holding the room without a close`() {
+        val f = Fixture(RoomAutoReturnPolicy(ResultReturnPolicy.STANDARD_ELIMINATION), withPolicies = true)
+        // 保护只能签发给当前对局作用域，先经过一轮观测发布 scope。
+        f.observe()
+        val lease = f.protect()
+        f.infer()
+        f.observe()
+        assertEquals(0, f.game.returnCalls, "保护期内不得自动返厅")
+        // 每个 owner+scope+kind 的硬期限固定，到期后无人调用 close 也会自动失效。
+        f.now = Duration.ofMinutes(2).toNanos() + 1
+        f.observe()
+        assertEquals(1, f.game.returnCalls)
+        lease.close()
     }
 
     @Test
@@ -295,5 +409,13 @@ class RoomAutoReturnTest {
         lobby.game.phase = EnginePhase.IN_MATCH
         lobby.observe()
         assertEquals(0, lobby.game.returnCalls)
+    }
+
+    private companion object {
+        const val PLUGIN_OWNER = "example"
+        val ROOM = RoomRef(
+            ServerRef(ClusterId("cluster"), ServerId("server")),
+            RoomInstanceId("room"),
+        )
     }
 }

@@ -169,6 +169,7 @@ private fun runServer(): Int {
                 })
                 HostedGameRoom(
                     session = GameSession(adapter.ports(), hostPolicy = configuration.hostPolicy.createPolicy(),
+                        policyRuntime = composed.roomPolicyRuntime,
                         outcomePolicy = tserver.runtime.MatchOutcomePolicy.STANDARD_ELIMINATION,
                         allowControllerReturn = configuration.allowControllerReturn,
                         startGuard = { start ->
@@ -188,9 +189,15 @@ private fun runServer(): Int {
                     nativeServices = nativeServices,
                     autoReturnPolicy = configuration.autoReturnPolicy,
                     compositionManagedPlugins = true,
+                    roomRef = composed.roomInstanceRef,
+                    policyRuntime = composed.roomPolicyRuntime,
                 )
             },
-            if (catalog != null) tserver.runtime.room.ComposedRoomPlugins(sharedDir.resolve("plugins"), catalog, compositionRequired) else null,
+            if (catalog != null) tserver.runtime.room.ComposedRoomPlugins(
+                sharedDir.resolve("plugins"), catalog, compositionRequired,
+                nativeServices = nativeServices,
+                policySelection = configuration.policySelection,
+            ) else null,
         )
         composed
     }

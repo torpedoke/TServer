@@ -6,7 +6,6 @@ import tserver.game.MatchSnapshot
 import tserver.game.OperationResult
 import tserver.game.RejectReason
 import tserver.runtime.GameSession
-import tserver.runtime.application.RoomLifecycleModeRegistry
 import tserver.runtime.plugin.rethrowFatalPluginError
 import java.util.Collections
 import java.util.logging.Level
@@ -16,22 +15,19 @@ import java.util.logging.Logger
 internal class PluginRoomAutomationAdapter(
     private val owner: String,
     private val session: GameSession,
-    private val lifecycleModes: RoomLifecycleModeRegistry,
     private val active: () -> Boolean,
 ) : PluginRoomAutomation, AutoCloseable {
     constructor(session: GameSession, active: () -> Boolean) :
-        this("test-plugin", session, RoomLifecycleModeRegistry(), active)
+        this("test-plugin", session, active)
 
     private val ownerThread = Thread.currentThread()
     private var listener: RoomAutomationListener? = null
     private var current: AutomationSnapshot? = null
     private var submitted: MessageScope? = null
-    private var deferredReturnScope: MessageScope? = null
     private var closed = false
     // 仅保存已经在当前对局确认过的实例标识；不缓存名册或消息收件人。
     private var confirmedMatchScope: MessageScope? = null
     private var messageFailureReported = false
-    private val lifecycleModeRegistrations = mutableListOf<Registration>()
     private val logger = Logger.getLogger(javaClass.name)
 
     override fun subscribe(listener: RoomAutomationListener): Registration {
@@ -44,7 +40,6 @@ internal class PluginRoomAutomationAdapter(
             if (!registrationClosed && this.listener === listener) {
                 this.listener = null
                 current = null
-                deferredReturnScope = null
             }
             registrationClosed = true
         }
@@ -63,14 +58,11 @@ internal class PluginRoomAutomationAdapter(
         } ?: return
         if (submitted != fact.scope) submitted = null
         current = fact
-        val previousDeferral = deferredReturnScope?.takeIf { it == fact.scope }
-        deferredReturnScope = null
         try {
             callback.observe(fact)
         } catch (error: Throwable) {
             rethrowFatalPluginError(error)
-            if (deferredReturnScope == null) deferredReturnScope = previousDeferral
-            Logger.getLogger(javaClass.name).log(Level.WARNING, "房间自动化观察失败", error)
+            logger.log(Level.WARNING, "房间自动化观察失败", error)
         } finally {
             current = null
         }
@@ -99,35 +91,6 @@ internal class PluginRoomAutomationAdapter(
         }
     }
 
-    override fun registerLifecycleMode(mode: RoomLifecycleModeDefinition): Registration {
-        check(Thread.currentThread() === ownerThread && active() && !closed) { "房间自动化租约无效" }
-        val registration = lifecycleModes.register(owner, active, mode)
-        lateinit var tracked: Registration
-        tracked = Registration {
-            synchronized(lifecycleModeRegistrations) {
-                registration.close()
-                lifecycleModeRegistrations.remove(tracked)
-            }
-        }
-        synchronized(lifecycleModeRegistrations) { lifecycleModeRegistrations += tracked }
-        return tracked
-    }
-
-    override fun deferAutomaticReturn(snapshot: AutomationSnapshot): Boolean {
-        if (Thread.currentThread() !== ownerThread || closed || !active() || current !== snapshot ||
-            snapshot.scope.phase != RoomPhase.IN_MATCH) return false
-        val report = session.report()
-        if (report.phase != EnginePhase.IN_MATCH || report.sessionId.value != snapshot.scope.sessionId ||
-            report.generation.value != snapshot.scope.generation) return false
-        deferredReturnScope = snapshot.scope
-        return true
-    }
-
-    internal fun isAutomaticReturnDeferred(snapshot: MatchSnapshot): Boolean =
-        !closed && active() && listener != null && deferredReturnScope?.let {
-            it.sessionId == snapshot.sessionId.value && it.generation == snapshot.generation.value
-        } == true
-
     override fun requestReturnToLobby(snapshot: AutomationSnapshot, delaySeconds: Int): RoomReturnResult {
         if (Thread.currentThread() !== ownerThread || closed || !active() || current !== snapshot) {
             return RoomReturnResult.STALE
@@ -149,24 +112,6 @@ internal class PluginRoomAutomationAdapter(
                 RejectReason.INVALID_ARGUMENT -> RoomReturnResult.INVALID_ARGUMENT
                 RejectReason.NOT_AUTHORIZED -> RoomReturnResult.NOT_ALLOWED
                 else -> RoomReturnResult.FAILED
-            }
-        }
-    }
-
-    override fun requestControllerTransfer(snapshot: AutomationSnapshot, playerId: String): RoomHostTransferResult {
-        if (Thread.currentThread() !== ownerThread || closed || !active() || current !== snapshot) {
-            return RoomHostTransferResult.STALE
-        }
-        if (snapshot.scope.phase != RoomPhase.LOBBY) return RoomHostTransferResult.WRONG_PHASE
-        // transferControllerTo 重新采样并校验阶段、代次与目标在线状态，不使用旧快照。
-        return when (val result = session.transferControllerTo(tserver.game.PlayerId(playerId))) {
-            OperationResult.Accepted -> RoomHostTransferResult.ACCEPTED
-            is OperationResult.Rejected -> when (result.reason) {
-                RejectReason.STALE_GENERATION, RejectReason.DESTROYED -> RoomHostTransferResult.STALE
-                RejectReason.INVALID_STATE -> RoomHostTransferResult.WRONG_PHASE
-                RejectReason.NOT_AUTHORIZED -> RoomHostTransferResult.NOT_ALLOWED
-                RejectReason.UNSUPPORTED -> RoomHostTransferResult.UNSUPPORTED
-                else -> RoomHostTransferResult.FAILED
             }
         }
     }
@@ -223,19 +168,8 @@ internal class PluginRoomAutomationAdapter(
 
     override fun close() {
         closed = true
-        val registrations = synchronized(lifecycleModeRegistrations) { lifecycleModeRegistrations.toList().asReversed() }
-        registrations.forEach {
-            try {
-                it.close()
-            } catch (error: Throwable) {
-                rethrowFatalPluginError(error)
-                logger.log(Level.WARNING, "生命周期模式注册清理失败", error)
-            }
-        }
-        synchronized(lifecycleModeRegistrations) { lifecycleModeRegistrations.clear() }
         listener = null
         current = null
-        deferredReturnScope = null
         confirmedMatchScope = null
     }
 }

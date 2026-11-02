@@ -505,7 +505,8 @@ class SqliteStorageBackendTest {
             val bytes = schema.toByteArray(Charsets.UTF_8)
             val checksum = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
             JarOutputStream(Files.newOutputStream(file)).use { jar ->
-                mapOf("tserver-plugin.properties" to ("id=wallet-plugin\nname=Wallet\nversion=1\nauthor=Tests\napi-version=2\n" +
+                mapOf("tserver-plugin.properties" to ("id=wallet-plugin\nname=Wallet\nversion=1\nauthor=Tests\n" +
+                    "api-version=${tserver.api.PluginApiLevel.CURRENT}\n" +
                     "main=${main?.name ?: "example.WalletPlugin"}\n" +
                     (if (main != null) "lifecycle=application\n" else "") +
                     "storage.namespace=wallet-plugin\nstorage.migrations=storage/migrations.properties\n"),

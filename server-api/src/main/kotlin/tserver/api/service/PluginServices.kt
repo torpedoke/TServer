@@ -9,7 +9,7 @@ import tserver.api.io.IoSubmission
 import tserver.api.io.IoValue
 
 /**
- * 官方宿主中介服务的稳定标识。
+ * 宿主中介服务的稳定标识；发布方命名空间由宿主按租约强制。
  *
  * [apiVersion] 参与发现匹配；不兼容契约必须提升版本，不能复用旧版本的 DTO 解释。
  */
@@ -90,25 +90,17 @@ interface PluginService {
     ): IoSubmission
 }
 
-/** 所有插件生命周期都可使用的只读发现入口。 */
-interface PluginServiceLookup {
-    fun find(id: PluginServiceId): PluginService?
-
-    object Unsupported : PluginServiceLookup {
-        override fun find(id: PluginServiceId): PluginService? = null
-    }
-}
-
 /**
- * 应用级插件租约内的服务注册入口。关闭注册只撤销对应的发布；
- * 租约关闭时宿主必须撤销该租约创建的全部发布。
+ * 插件租约内的统一服务入口，负责发现和发布。
+ * 发现得到的代理绑定本次发现时的 provider publication；provider 撤销后不会自动重连。
  */
-interface PluginServiceRegistry : PluginServiceLookup {
+interface PluginServiceRegistry {
+    fun find(id: PluginServiceId): PluginService?
     fun publish(id: PluginServiceId, handler: PluginServiceHandler): Registration
 
     object Unsupported : PluginServiceRegistry {
         override fun find(id: PluginServiceId): PluginService? = null
         override fun publish(id: PluginServiceId, handler: PluginServiceHandler): Registration =
-            throw IllegalStateException("宿主未提供插件服务注册能力")
+            throw tserver.api.UnsupportedCapabilityException(tserver.api.HostCapability.SERVICES)
     }
 }

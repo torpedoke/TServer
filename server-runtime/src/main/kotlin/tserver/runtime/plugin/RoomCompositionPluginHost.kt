@@ -19,7 +19,25 @@ import java.util.Collections
 import java.util.logging.Level
 import java.util.logging.Logger
 
-/** 宿主授予，不从插件描述或网络请求直接反序列化为权限。 */
+private fun roomHostCapabilities(
+    servicesAvailable: Boolean,
+    policiesAvailable: Boolean,
+): Set<HostCapability> = buildSet {
+    add(HostCapability.ROOM_CONTEXT)
+    add(HostCapability.ROOM_CAPABILITIES)
+    add(HostCapability.ROOM_VIEW)
+    add(HostCapability.ROOM_AUTOMATION)
+    add(HostCapability.RESOURCES)
+    add(HostCapability.IO)
+    add(HostCapability.SCHEDULER)
+    add(HostCapability.STORAGE)
+    if (servicesAvailable) add(HostCapability.SERVICES)
+    if (policiesAvailable) {
+        add(HostCapability.POLICIES)
+        add(HostCapability.AUTOMATIC_END_PROTECTION)
+    }
+}
+
 class RoomPluginGrants(
     consume: Set<RoomCapabilityId> = emptySet(),
     provide: Set<RoomCapabilityId> = emptySet(),
@@ -58,6 +76,12 @@ class RoomCompositionPluginHost(
     /** 外层已分配的实例身份；本宿主只开一次房，因此最多使用一次。 */
     private val roomRef: RoomRef? = null,
     private val pluginFilter: (PluginDescriptor) -> Boolean = { true },
+    private val nativeServices: tserver.runtime.io.PluginNativeServices? = null,
+    private val policyRuntime: tserver.runtime.policy.RoomPolicyRuntime? = null,
+    private val commands: tserver.runtime.command.SessionCommands? = null,
+    private val notifications: tserver.runtime.notification.SessionNotifications? = null,
+    private val componentGrants: Map<String, RoomPluginGrants> = grants,
+    private val selectedPolicyProviders: Set<String> = emptySet(),
 ) : AutoCloseable {
     private enum class State { NEW, ASSEMBLING, RUNNING, FAILED, CLOSING, CLOSED }
     private val ownerThread = Thread.currentThread()
@@ -119,6 +143,7 @@ class RoomCompositionPluginHost(
                 catalog.diagnostics.requireEnabled(required, enabledPluginIds())
                 check(instance.state == ComposedRoomState.READY) { "Component provider was revoked during plugin activation" }
                 // 准入屏障：全部必需插件启用成功后才开门；READY 只表示组件就绪。
+                policyRuntime?.requireValidSelection()
                 check(instance.activateAdmission() == OperationResult.Accepted) { "Admission activation was rejected" }
                 state = State.RUNNING
                 result
@@ -159,6 +184,13 @@ class RoomCompositionPluginHost(
         val descriptors = catalog.forLifecycle(PluginLifecycle.ROOM).filter(pluginFilter)
         require(descriptors.size <= 256) { "Room plugin limit exceeded" }
         for (descriptor in descriptors) {
+            val missingHost = descriptor.requiredHostCapabilities - roomHostCapabilities(nativeServices != null, policyRuntime != null)
+            if (missingHost.isNotEmpty()) {
+                catalog.diagnostics.record(descriptor, PluginState.FAILED, "CAPABILITY_MISSING",
+                    "房间宿主缺少必需能力：${missingHost.joinToString { it.id }}")
+                check(descriptor.id !in required) { "Required plugin host capability is missing" }
+                continue
+            }
             var loader: URLClassLoader? = null
             var lease: Lease? = null
             try {
@@ -172,6 +204,7 @@ class RoomCompositionPluginHost(
                     entry.getConstructor().newInstance() as Plugin
                 }
                 val owned = Lease(descriptor, plugin, loader, access)
+                owned.ioOwner = nativeServices?.owner(false, { owned.active })
                 lease = owned
                 loaded += owned // 工厂注册之前保留同一加载器与实例。
                 unclaimedLoaders.remove(loader)
@@ -216,16 +249,49 @@ class RoomCompositionPluginHost(
                     return lease.resources.own(resource)
                 }
             }
+            val serviceRegistry = lease.ioOwner?.let { nativeServices?.services(descriptor, it) { lease.active } }
+                ?: tserver.api.service.PluginServiceRegistry.Unsupported
             val base = contextFactory?.let { factory ->
                 invokePlugin { factory.create(descriptor, capabilities, scopedResources) { lease.active } }
             } ?: object : PluginContext {
                 override val dataDirectory: Path = directory.resolve(descriptor.id).also { Files.createDirectories(it) }
                 override val logger: Logger = Logger.getLogger("tserver.plugin.${descriptor.id}")
-                override val commands: PluginCommands get() = throw IllegalStateException("Room has no command adapter")
+                override val commands: PluginCommands = this@RoomCompositionPluginHost.commands?.pluginCommands(descriptor.id) { lease.active }
+                    ?: PluginCommands.Unsupported
+                override val messages: PluginMessages = notifications?.pluginServices(descriptor.id, descriptor.messageAccess) { lease.active }?.messages
+                    ?: PluginMessages.Unsupported
             }
             val context = object : PluginContext by base {
+                override fun supports(capability: HostCapability): Boolean = when (capability) {
+                    HostCapability.IO -> lease.ioOwner != null
+                    HostCapability.SCHEDULER -> lease.ioOwner?.scheduler !== tserver.api.schedule.PluginScheduler.Unsupported
+                    HostCapability.STORAGE -> lease.ioOwner != null && nativeServices?.hasStorage(descriptor) == true
+                    HostCapability.POLICIES -> policyRuntime != null
+                    HostCapability.AUTOMATIC_END_PROTECTION -> policyRuntime != null
+                    HostCapability.COMMANDS -> base.commands !== PluginCommands.Unsupported
+                    HostCapability.MESSAGES -> base.messages !== PluginMessages.Unsupported
+                    HostCapability.EVENTS -> base.events !== PluginEvents.Unsupported
+                    HostCapability.ANNOUNCEMENTS -> base.announcements !== PluginAnnouncements.Unsupported
+                    HostCapability.GAMEPLAY -> base.gameplay !== tserver.api.gameplay.PluginGameplay.Unsupported
+                    HostCapability.UNIT_OPERATIONS -> base.unitOperations !== tserver.api.gameplay.PluginUnitOperations.Unsupported
+                    HostCapability.SERVICES -> serviceRegistry !== tserver.api.service.PluginServiceRegistry.Unsupported
+                    HostCapability.RESOURCES -> true
+                    HostCapability.ROOM_CONTEXT, HostCapability.ROOM_CAPABILITIES, HostCapability.ROOM_VIEW -> true
+                    HostCapability.ROOM_AUTOMATION -> base.roomAutomation !== PluginRoomAutomation.Unsupported
+                    HostCapability.APPLICATION_CONTEXT, HostCapability.WEB, HostCapability.SERVER -> false
+                }
+                override val services: tserver.api.service.PluginServiceRegistry = serviceRegistry
+                override val policies: tserver.api.policy.PluginPolicies =
+                    policyRuntime?.forOwner(descriptor.id) { lease.active } ?: tserver.api.policy.PluginPolicies.Unsupported
+                override val automaticEndProtection: tserver.api.policy.AutomaticEndProtectionRegistry =
+                    policyRuntime?.forOwnerProtection(descriptor.id) { lease.active }
+                        ?: tserver.api.policy.AutomaticEndProtectionRegistry.Unsupported
                 override val roomCapabilities: PluginRoomCapabilities = capabilities
                 override val resources: PluginResources = scopedResources
+                override val io: tserver.api.io.PluginIo get() = lease.ioOwner ?: tserver.api.io.PluginIo.Unsupported
+                override val scheduler: tserver.api.schedule.PluginScheduler get() = lease.ioOwner?.scheduler ?: tserver.api.schedule.PluginScheduler.Unsupported
+                override val storage: tserver.api.storage.PluginStorage get() =
+                    lease.ioOwner?.let { nativeServices?.storage(descriptor, it) } ?: tserver.api.storage.PluginStorage.Unsupported
             }
             lease.enableAttempted = true
             invokePlugin { timing.measure("plugin ${descriptor.id} onEnable") { lease.plugin.onEnable(context) } }
@@ -233,6 +299,8 @@ class RoomCompositionPluginHost(
             lease.enabled = true
             catalog.diagnostics.enabled(descriptor)
         } catch (error: Throwable) {
+            policyRuntime?.revokeOwner(descriptor.id)
+            nativeServices?.revokeOwner(descriptor.id)
             lease.active = false
             val cause = pluginFailureCause(error)
             catalog.diagnostics.failed(descriptor, error)
@@ -268,6 +336,7 @@ class RoomCompositionPluginHost(
                 try { invokePlugin { timing.measure("plugin ${lease.descriptor.id} onDisable") { lease.plugin.onDisable() } } }
                 catch (error: Throwable) { remember(error) }
             }
+            try { lease.ioOwner?.close() } catch (error: Throwable) { remember(error) }
             try { lease.resources.close() } catch (error: Throwable) { remember(error) }
         }
         // 资源仍有待重试项时不能物理释放它依赖的组件或 ClassLoader。
@@ -329,5 +398,6 @@ class RoomCompositionPluginHost(
         var disableCalled = false
         val resources = PluginResourceScope()
         var contribution: AutoCloseable? = null
+        var ioOwner: tserver.runtime.io.PluginIoRuntime.Owner? = null
     }
 }

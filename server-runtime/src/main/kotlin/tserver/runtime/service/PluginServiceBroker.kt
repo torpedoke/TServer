@@ -17,7 +17,6 @@ import tserver.api.service.PluginServiceCall
 import tserver.api.service.PluginServiceCallContext
 import tserver.api.service.PluginServiceHandler
 import tserver.api.service.PluginServiceId
-import tserver.api.service.PluginServiceLookup
 import tserver.api.service.PluginServiceRegistry
 import tserver.runtime.io.PluginIoRuntime
 import tserver.runtime.io.ServiceSinkKind
@@ -48,6 +47,7 @@ class PluginServiceBroker(
     private val drainBudgetNanos: Long = 2_000_000L,
     private val hostThread: Thread = Thread.currentThread(),
     private val nanoTime: () -> Long = System::nanoTime,
+    private val maxPublicationsPerOwner: Int = MAX_PUBLICATIONS_PER_OWNER,
 ) {
     @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
     private val lock = Object()
@@ -58,6 +58,7 @@ class PluginServiceBroker(
     private val pending = LinkedHashMap<Long, Pending>()
     private val consumerBudgets = IdentityHashMap<PluginIoRuntime.Owner, ConsumerBudget>()
     private val consumerCloseHooks = IdentityHashMap<PluginIoRuntime.Owner, tserver.api.Registration>()
+    private val publishersByOwner = IdentityHashMap<PluginIoRuntime.Owner, MutableSet<Publisher>>()
     private val monitoredConsumers = IdentityHashMap<PluginIoRuntime.Owner, Unit>()
     private var nextRequestId = 0L
     private var reservedBytes = 0L
@@ -69,30 +70,28 @@ class PluginServiceBroker(
         require(maxPendingRequests > 0 && maxPendingPerConsumer in 1..maxPendingRequests)
         require(maxPendingBytes > 0 && maxPendingBytesPerConsumer in 1..maxPendingBytes)
         require(maxHandlersPerDrain > 0 && maxCompletionsPerDrain > 0 && drainBudgetNanos > 0)
+        require(maxPublicationsPerOwner in 1..MAX_PUBLICATIONS_PER_OWNER)
     }
 
-    /** 为一个应用插件租约创建独立注册入口；关闭只撤销该租约发布的服务。 */
-    fun publisher(ownerId: String, owner: PluginIoRuntime.Owner, active: () -> Boolean): Publisher {
-        require(ownerId.isNotBlank())
+    /** 为一个插件租约创建统一 registry；owner 关闭时撤销发现句柄和全部发布。 */
+    fun registry(ownerId: String, owner: PluginIoRuntime.Owner, active: () -> Boolean): Publisher {
+        require(ownerId.isNotBlank() && ownerId.length <= 128)
         monitorConsumer(owner)
         return synchronized(lock) {
             check(!closed) { "插件服务 broker 已关闭" }
-            Publisher(ownerId, owner, active)
+            Publisher(ownerId, owner, active).also {
+                publishersByOwner.getOrPut(owner) { Collections.newSetFromMap(IdentityHashMap()) }.add(it)
+            }
+        }.also { it.attachOwnerClose() }
+    }
+
+    fun revokeOwner(ownerId: String) {
+        synchronized(lock) {
+            publications.values.filter { it.ownerId == ownerId }.forEach { revokeLocked(it) }
         }
     }
 
-    /** 为一次插件启用租约创建只读发现入口，完成后只向该租约的宿主回调投递。 */
-    fun lookup(
-        owner: PluginIoRuntime.Owner,
-        callerId: String = "unknown",
-        active: () -> Boolean,
-    ): PluginServiceLookup {
-        require(callerId.isNotBlank() && callerId.length <= 128)
-        monitorConsumer(owner)
-        return Lookup(owner, callerId, active)
-    }
 
-    /** 当前发布的只读 ID 快照，仅用于宿主诊断。 */
     fun publishedServiceIds(): Set<PluginServiceId> = synchronized(lock) {
         Collections.unmodifiableSet(LinkedHashSet(publications.keys))
     }
@@ -133,11 +132,14 @@ class PluginServiceBroker(
             pending.values.toList().forEach { finalizeLocked(it, TaskDelivery.DROPPED) }
             val currentHooks = consumerCloseHooks.values.toList()
             consumerCloseHooks.clear()
+            publishersByOwner.values.flatten().forEach { publisher ->
+                publisher.revokedForBrokerClose()
+            }
+            publishersByOwner.clear()
             monitoredConsumers.clear()
             consumerBudgets.clear()
             publications.clear()
             handlers.clear()
-            ready.clear()
             pending.clear()
             reservedBytes = 0
             currentHooks
@@ -158,6 +160,17 @@ class PluginServiceBroker(
     ) : PluginServiceRegistry, AutoCloseable {
         private val owned = LinkedHashSet<Publication>()
         private var revoked = false
+        private var ownerCloseHook: tserver.api.Registration? = null
+
+        internal fun attachOwnerClose() {
+            ownerCloseHook = owner.onServiceClose { close() }
+        }
+
+        internal fun revokedForBrokerClose() {
+            revoked = true
+            owned.clear()
+            ownerCloseHook = null
+        }
 
         override fun publish(id: PluginServiceId, handler: PluginServiceHandler): Registration {
             check(Thread.currentThread() === hostThread) { "插件服务注册必须在宿主线程执行" }
@@ -165,13 +178,22 @@ class PluginServiceBroker(
             val publication = synchronized(lock) {
                 check(!closed) { "插件服务 broker 已关闭" }
                 check(!revoked) { "插件服务租约已撤销" }
+                check(id.value == ownerId || id.value.startsWith("$ownerId.")) {
+                    "插件服务 ID 必须位于 owner 命名空间：${id.value}"
+                }
+                check(publishersByOwner[owner].orEmpty().sumOf { it.ownedCount() } < maxPublicationsPerOwner) { "插件服务 owner 发布数量超限" }
                 check(publications[id] == null) { "插件服务 ID 已注册：${id.value}" }
                 Publication(id, ownerId, handler, this).also {
                     publications[id] = it
                     owned += it
                 }
             }
-            return Registration { publication.revoke() }
+            return Registration {
+                synchronized(lock) {
+                    if (publication.revoked || revoked) return@Registration
+                    revokeLocked(publication)
+                }
+            }
         }
 
         override fun find(id: PluginServiceId): PluginService? {
@@ -186,35 +208,24 @@ class PluginServiceBroker(
         }
 
         override fun close() {
-            synchronized(lock) {
+            val hook = synchronized(lock) {
                 if (revoked) return
                 revoked = true
                 owned.toList().forEach(::revokeLocked)
                 owned.clear()
+                publishersByOwner[owner]?.remove(this)
+                if (publishersByOwner[owner].isNullOrEmpty()) publishersByOwner.remove(owner)
+                ownerCloseHook.also { ownerCloseHook = null }
             }
+            hook?.close()
         }
 
         internal fun activeSafely(): Boolean = activeSafely(active)
 
+        internal fun ownedCount(): Int = owned.size
+
         internal fun removeOwned(publication: Publication) {
             owned.remove(publication)
-        }
-    }
-
-    private inner class Lookup(
-        private val owner: PluginIoRuntime.Owner,
-        private val callerId: String,
-        private val active: () -> Boolean,
-    ) : PluginServiceLookup {
-        override fun find(id: PluginServiceId): PluginService? {
-            if (!activeSafely(active)) return null
-            val publication = synchronized(lock) {
-                if (closed) return null
-                publications[id]
-            } ?: return null
-            return publication.takeIf(Publication::isActive)?.let {
-                LookupHandle(it, owner, callerId, active)
-            }
         }
     }
 
@@ -674,6 +685,7 @@ class PluginServiceBroker(
         const val MAX_PENDING_PER_CONSUMER = 32
         const val MAX_PENDING_BYTES = 32L * 1024 * 1024
         const val MAX_PENDING_BYTES_PER_CONSUMER = 8L * 1024 * 1024
+        const val MAX_PUBLICATIONS_PER_OWNER = 32
     }
 }
 

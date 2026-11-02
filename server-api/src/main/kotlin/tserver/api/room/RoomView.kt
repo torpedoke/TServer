@@ -73,6 +73,6 @@ interface PluginRoomView {
     object Unsupported : PluginRoomView {
         override fun snapshot() = RoomViewResult.Rejected(RoomViewFailure.UNSUPPORTED)
         override fun subscribe(listener: RoomViewListener): Registration =
-            throw UnsupportedOperationException("宿主未提供玩家目录")
+            throw tserver.api.UnsupportedCapabilityException(tserver.api.HostCapability.ROOM_VIEW)
     }
 }

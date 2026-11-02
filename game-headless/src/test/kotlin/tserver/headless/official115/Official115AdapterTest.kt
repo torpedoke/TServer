@@ -28,16 +28,168 @@ import tserver.game.LockstepCommand
 import tserver.game.PlayerId
 import tserver.game.PlayerKickRequest
 import tserver.game.MatchGeneration
+import tserver.game.MatchTimeOrigin
 import tserver.game.MessageAppearance
 import tserver.game.OperationResult
 import tserver.game.RejectReason
 import tserver.game.Submission
 import java.nio.file.Files
 import java.nio.file.Path
+import java.time.Instant
 import java.util.jar.JarOutputStream
 import java.util.jar.JarEntry
 
 class Official115AdapterTest {
+    @Test
+    fun `unknown engine never invents a match time origin`(@TempDir dir: Path) {
+        var hosting = false
+        var matching = false
+        // 不覆写默认原点：已进入比赛但未知开始时间的引擎也必须保持 null。
+        val engine = object : Official115Engine {
+            override val lobbyOpen get() = hosting
+            override val inMatch get() = matching
+            override fun start() {}
+            override fun openLobby(): Boolean { hosting = true; return true }
+            override fun startMatch(): Boolean { matching = true; return true }
+            override fun close() { hosting = false; matching = false }
+        }
+        prepareDirectory(dir)
+        val adapter = Official115Adapter(dir) { _, _ -> engine }
+        try {
+            assertNull(engine.matchTimeOrigin)
+            assertNull(adapter.report().matchTimeOrigin)
+            assertEquals(OperationResult.Accepted, adapter.load())
+            assertNull(adapter.report().matchTimeOrigin)
+            assertEquals(OperationResult.Accepted, adapter.openLobby())
+            assertNull(adapter.report().matchTimeOrigin)
+            assertEquals(OperationResult.Accepted, adapter.startMatch())
+            repeat(3) {
+                assertEquals(EnginePhase.IN_MATCH, adapter.report().phase)
+                assertNull(adapter.report().matchTimeOrigin)
+            }
+        } finally { adapter.destroy() }
+        assertNull(adapter.report().matchTimeOrigin)
+    }
+
+    @Test
+    fun `simulation origin survives reports resync pending return and changes next match`(@TempDir dir: Path) {
+        val engine = KickEngine().apply { completeMatchOnStart = false }
+        val adapter = kickAdapter(dir, engine)
+        val first = MatchTimeOrigin("first-simulation", Instant.parse("2026-11-02T12:00:00Z"), 123L)
+        val second = MatchTimeOrigin("second-simulation", first.startedAt.plusSeconds(60), 456L)
+        try {
+            val generation = adapter.report().generation
+            assertEquals(OperationResult.Accepted, adapter.startMatch())
+            assertEquals(MatchGeneration(generation.value + 1), adapter.report().generation)
+            repeat(3) {
+                assertEquals(EnginePhase.LOBBY, adapter.report().phase)
+                assertNull(adapter.report().matchTimeOrigin)
+            }
+            // 显式模拟真实加载成功，不把 Accepted 或首次 report 当成开始。
+            engine.completeSimulation(first)
+            val started = adapter.report()
+            assertEquals(EnginePhase.IN_MATCH, started.phase)
+            assertSame(first, started.matchTimeOrigin)
+            repeat(3) { assertSame(first, adapter.report().matchTimeOrigin) }
+            engine.completeSimulation(second) // 同一模拟的重复成功通知。
+            assertSame(first, adapter.report().matchTimeOrigin)
+            engine.resyncs++ // quick resync / epoch 推进，不是新比赛。
+            val resynced = adapter.report()
+            assertEquals(started.epoch.value + 1, resynced.epoch.value)
+            assertEquals(started.generation, resynced.generation)
+            assertSame(first, resynced.matchTimeOrigin)
+            assertEquals(OperationResult.Accepted, adapter.returnToLobby(5))
+            adapter.pollLifecycle()
+            assertSame(first, adapter.report().matchTimeOrigin)
+            // 原版网络离开比赛、适配器尚待确认返厅时仍保留本局原点。
+            engine.stopSimulationForPendingReturn()
+            assertFalse(engine.inMatch)
+            assertEquals(EnginePhase.IN_MATCH, adapter.report().phase)
+            assertSame(first, adapter.report().matchTimeOrigin)
+            engine.returnComplete = true
+            adapter.pollLifecycle()
+            assertNull(engine.matchTimeOrigin)
+            assertEquals(EnginePhase.LOBBY, adapter.report().phase)
+            assertNull(adapter.report().matchTimeOrigin)
+            engine.returnComplete = false
+            assertEquals(OperationResult.Accepted, adapter.startMatch())
+            assertNull(adapter.report().matchTimeOrigin)
+            engine.completeSimulation(second)
+            assertSame(second, adapter.report().matchTimeOrigin)
+            assertFalse(first.matchId == requireNotNull(adapter.report().matchTimeOrigin).matchId)
+        } finally { adapter.destroy() }
+        assertNull(engine.matchTimeOrigin)
+        assertNull(adapter.report().matchTimeOrigin)
+    }
+
+    @Test
+    fun `success callback before generation advance preserves engine origin`(@TempDir dir: Path) {
+        val engine = KickEngine().apply { completeMatchOnStart = false }
+        val adapter = kickAdapter(dir, engine)
+        val origin = MatchTimeOrigin("synchronous-simulation", Instant.parse("2026-11-02T12:00:00Z"), 789L)
+        var duringStart: tserver.game.EngineReport? = null
+        try {
+            val lobby = adapter.snapshot()
+            engine.onStart = {
+                engine.completeSimulation(origin)
+                duringStart = adapter.report() // 成功回调已到，beginMatch 尚未推进代次。
+            }
+            assertEquals(OperationResult.Accepted, adapter.startMatchAsController(
+                ControllerStartRequest(requireNotNull(lobby.controller), lobby.generation)))
+            assertEquals(lobby.generation, requireNotNull(duringStart).generation)
+            assertSame(origin, requireNotNull(duringStart).matchTimeOrigin)
+            val started = adapter.report()
+            assertEquals(MatchGeneration(lobby.generation.value + 1), started.generation)
+            assertSame(origin, started.matchTimeOrigin)
+            engine.completeSimulation(origin.copy(matchId = "duplicate-callback"))
+            assertSame(origin, adapter.report().matchTimeOrigin)
+            assertEquals(started.generation, adapter.report().generation)
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `rejected request and failed simulation never start a clock`(@TempDir dir: Path) {
+        val engine = KickEngine().apply { completeMatchOnStart = false; startResult = false }
+        val adapter = kickAdapter(dir, engine)
+        try {
+            val generation = adapter.report().generation
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), adapter.startMatch())
+            assertEquals(generation, adapter.report().generation)
+            assertNull(engine.matchTimeOrigin)
+            assertNull(adapter.report().matchTimeOrigin)
+            engine.startResult = true
+            assertEquals(OperationResult.Accepted, adapter.startMatch())
+            engine.failSimulation()
+            repeat(3) {
+                assertEquals(EnginePhase.LOBBY, adapter.report().phase)
+                assertNull(engine.matchTimeOrigin)
+                assertNull(adapter.report().matchTimeOrigin)
+            }
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `report filters engine origin outside match phase`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val origin = MatchTimeOrigin("engine-only", Instant.parse("2026-11-02T12:00:00Z"), 42L)
+        engine.matchTimeOrigin = origin // 替身保留阶段外值，验证报告过滤。
+        prepareDirectory(dir)
+        val adapter = Official115Adapter(dir) { _, _ -> engine }
+        try {
+            assertNull(adapter.report().matchTimeOrigin)
+            assertEquals(OperationResult.Accepted, adapter.load())
+            assertEquals(EnginePhase.READY, adapter.report().phase)
+            assertNull(adapter.report().matchTimeOrigin)
+            assertEquals(OperationResult.Accepted, adapter.openLobby())
+            assertEquals(EnginePhase.LOBBY, adapter.report().phase)
+            assertNull(adapter.report().matchTimeOrigin)
+            assertSame(origin, engine.matchTimeOrigin)
+        } finally { adapter.destroy() }
+        engine.matchTimeOrigin = origin
+        assertEquals(EnginePhase.DESTROYED, adapter.report().phase)
+        assertNull(adapter.report().matchTimeOrigin)
+    }
+
     @Test
     fun `entry adapter permanently rejects starting before engine opens`(@TempDir dir: Path) {
         prepareDirectory(dir)
@@ -760,6 +912,9 @@ class Official115AdapterTest {
         var assignControllerResult = true
         var assignControllerError: Exception? = null
         var startResult = true
+        var completeMatchOnStart = true
+        var onStart: (() -> Unit)? = null
+        override var matchTimeOrigin: MatchTimeOrigin? = null
         var controllerStartResult = true
         var trustedStartCalls = 0
         val controllerStartConnections = mutableListOf<Any?>()
@@ -789,7 +944,10 @@ class Official115AdapterTest {
         }
         override fun startMatch(): Boolean {
             trustedStartCalls++
-            if (startResult) matching = true
+            if (startResult) {
+                if (completeMatchOnStart) matching = true
+                onStart?.invoke()
+            }
             return startResult
         }
         override fun startMatchAsController(connection: Any?): Boolean {
@@ -798,8 +956,18 @@ class Official115AdapterTest {
                 it.connection === connection && it.connected && it.remoteHuman
             } && controllerStartResult && startMatch()
         }
+        fun completeSimulation(origin: MatchTimeOrigin) {
+            if (matchTimeOrigin == null) matchTimeOrigin = origin
+            matching = true
+            callbacks.startSucceeded()
+        }
+        fun failSimulation() { matching = false; matchTimeOrigin = null }
+        fun stopSimulationForPendingReturn() { matching = false }
         override fun returnToLobby(delaySeconds: Int) = true
-        override fun pollReturnToLobby(): Boolean { if (returnComplete) matching = false; return returnComplete }
+        override fun pollReturnToLobby(): Boolean {
+            if (returnComplete) { matching = false; matchTimeOrigin = null }
+            return returnComplete
+        }
         override fun kickPlayer(target: Any, actor: Any?, reason: String): OperationResult {
             kickError?.let { throw it }
             onKick?.invoke()
@@ -812,7 +980,7 @@ class Official115AdapterTest {
             if (removalResult == OperationResult.Accepted) records = records.filterNot { it.connection === target.connection }
             return removalResult
         }
-        override fun close() { hosting = false; matching = false }
+        override fun close() { hosting = false; matching = false; matchTimeOrigin = null }
     }
 
     @Test

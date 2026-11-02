@@ -10,6 +10,36 @@ import java.nio.file.Path
 import java.util.logging.Level
 import java.util.logging.Logger
 
+private fun roomHostCapabilities(
+    nativeServicesAvailable: Boolean,
+    notificationsAvailable: Boolean,
+    policiesAvailable: Boolean,
+): Set<HostCapability> = buildSet {
+    add(HostCapability.ROOM_CONTEXT)
+    add(HostCapability.ROOM_CAPABILITIES)
+    add(HostCapability.ROOM_AUTOMATION)
+    add(HostCapability.RESOURCES)
+    add(HostCapability.COMMANDS)
+    add(HostCapability.GAMEPLAY)
+    add(HostCapability.UNIT_OPERATIONS)
+    if (policiesAvailable) {
+        add(HostCapability.POLICIES)
+        add(HostCapability.AUTOMATIC_END_PROTECTION)
+    }
+    if (notificationsAvailable) {
+        add(HostCapability.ROOM_VIEW)
+        add(HostCapability.MESSAGES)
+        add(HostCapability.EVENTS)
+        add(HostCapability.ANNOUNCEMENTS)
+    }
+    if (nativeServicesAvailable) {
+        add(HostCapability.IO)
+        add(HostCapability.STORAGE)
+        add(HostCapability.SCHEDULER)
+        add(HostCapability.SERVICES)
+    }
+}
+
 /** 启停由会话线程串行调用。普通同 JVM 插件是可信代码，不是安全沙箱。 */
 class PluginHost(
     private val directory: Path,
@@ -26,6 +56,7 @@ class PluginHost(
     private val nativeServices: tserver.runtime.io.PluginNativeServices? = null,
     private val returnAnnouncementsChanged: (Boolean) -> Unit = {},
     private val compositionManaged: Boolean = false,
+    private val policyRuntime: tserver.runtime.policy.RoomPolicyRuntime? = null,
 ) : AutoCloseable {
     private val logger = Logger.getLogger(PluginHost::class.java.name)
     private val loaded = mutableListOf<Lease>()
@@ -61,6 +92,13 @@ class PluginHost(
     }
 
     private fun enable(descriptor: PluginDescriptor) {
+        val missing = descriptor.requiredHostCapabilities - roomHostCapabilities(nativeServices != null, notifications != null,
+            policyRuntime != null)
+        if (missing.isNotEmpty()) {
+            diagnostics?.record(descriptor, tserver.api.application.PluginState.FAILED, "CAPABILITY_MISSING",
+                "房间宿主缺少必需能力：${missing.joinToString { it.id }}")
+            return
+        }
         val loader = URLClassLoader(arrayOf(descriptor.file.toUri().toURL()), PluginApiParent(Plugin::class.java.classLoader))
         var lease: Lease? = null
         try {
@@ -110,6 +148,9 @@ class PluginHost(
         private val ioOwner = nativeServices?.owner(false, { active }, commands::pluginIoScope)
         private val registrations = PluginResourceScope()
         private val announcementRegistrations = PluginResourceScope()
+        private val serviceRegistry: tserver.api.service.PluginServiceRegistry =
+            ioOwner?.let { nativeServices?.services(descriptor, it) { active } }
+                ?: tserver.api.service.PluginServiceRegistry.Unsupported
         private var disableCalled = false
 
         @Volatile private var fullyClosed = false
@@ -119,9 +160,25 @@ class PluginHost(
             override val io get() = ioOwner ?: tserver.api.io.PluginIo.Unsupported
             override val scheduler get() = ioOwner?.scheduler ?: tserver.api.schedule.PluginScheduler.Unsupported
             override val storage get() = ioOwner?.let { nativeServices!!.storage(descriptor, it) } ?: tserver.api.storage.PluginStorage.Unsupported
-            override val services: tserver.api.service.PluginServiceLookup get() =
-                ioOwner?.let { nativeServices!!.officialLookup(descriptor, it) { active } }
-                    ?: tserver.api.service.PluginServiceLookup.Unsupported
+            override val services: tserver.api.service.PluginServiceRegistry get() = serviceRegistry
+            override fun supports(capability: HostCapability): Boolean = when (capability) {
+                HostCapability.ROOM_CONTEXT, HostCapability.ROOM_CAPABILITIES, HostCapability.ROOM_AUTOMATION,
+                HostCapability.RESOURCES, HostCapability.COMMANDS, HostCapability.GAMEPLAY, HostCapability.UNIT_OPERATIONS -> true
+                HostCapability.ROOM_VIEW, HostCapability.MESSAGES, HostCapability.EVENTS -> pluginServices != null
+                HostCapability.ANNOUNCEMENTS -> notifications != null && descriptor.messageAccess.broadcast
+                HostCapability.IO -> ioOwner != null
+                HostCapability.STORAGE -> ioOwner != null && nativeServices?.hasStorage(descriptor) == true
+                HostCapability.SCHEDULER -> ioOwner?.scheduler !== tserver.api.schedule.PluginScheduler.Unsupported
+                HostCapability.POLICIES, HostCapability.AUTOMATIC_END_PROTECTION -> policyRuntime != null
+                HostCapability.SERVICES -> serviceRegistry !== tserver.api.service.PluginServiceRegistry.Unsupported
+                else -> false
+            }
+            override val policies: tserver.api.policy.PluginPolicies =
+                policyRuntime?.forOwner(descriptor.id) { active }
+                    ?: tserver.api.policy.PluginPolicies.Unsupported
+            override val automaticEndProtection: tserver.api.policy.AutomaticEndProtectionRegistry =
+                policyRuntime?.forOwnerProtection(descriptor.id) { active }
+                    ?: tserver.api.policy.AutomaticEndProtectionRegistry.Unsupported
             override val dataDirectory = directory.resolve(descriptor.id).also { Files.createDirectories(it) }
             override val logger: Logger = Logger.getLogger("tserver.plugin.${descriptor.id}")
             override val roomAutomation: PluginRoomAutomation =
@@ -194,8 +251,11 @@ class PluginHost(
         override fun close() {
             if (fullyClosed) return
             diagnostics?.closing(descriptor)
+            nativeServices?.revokeOwner(descriptor.id)
+            policyRuntime?.revokeOwner(descriptor.id)
             active = false
             ioOwner?.close()
+            (serviceRegistry as? AutoCloseable)?.close()
             var fatal: Throwable? = null
             var failure: Throwable? = null
             // 先恢复官方提示，再执行可信插件的 onDisable；失败引用保留到 close 重试。

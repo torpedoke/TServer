@@ -16,6 +16,13 @@ import tserver.runtime.GameSession
 import java.time.Duration
 
 class HostedGameRoomTest {
+    private fun policyRuntime() = tserver.runtime.policy.RoomPolicyRuntime(
+        tserver.room.RoomRef(
+            tserver.room.ServerRef(tserver.room.ClusterId("cluster"), tserver.room.ServerId("server")),
+            tserver.room.RoomInstanceId("room"),
+        ),
+    )
+
     @Test
     fun `automatic close confirmation exception is adopted without resubmitting`() {
         val game = FakeGame()
@@ -38,7 +45,7 @@ class HostedGameRoomTest {
             HostedGameRoom(GameSession(game.ports().copy(lifecycle = lifecycle),
                 outcomePolicy = tserver.runtime.MatchOutcomePolicy.STANDARD_ELIMINATION), null, null,
                 autoReturnPolicy = RoomAutoReturnPolicy(ResultReturnPolicy.STANDARD_ELIMINATION, 0,
-                    endMode = RoomLifecycleModeRegistry.CLOSE_ROOM))
+                    endMode = BuiltInEndModes.CLOSE_ROOM))
         }
         assertEquals(OperationResult.Accepted, host.open())
         val room = requireNotNull(host.room)
@@ -102,7 +109,7 @@ class HostedGameRoomTest {
                         outcomePolicy = tserver.runtime.MatchOutcomePolicy.STANDARD_ELIMINATION,
                         lifecycleNanoTime = { now }), null, null,
                     autoReturnPolicy = RoomAutoReturnPolicy(ResultReturnPolicy.STANDARD_ELIMINATION, delay,
-                        endMode = RoomLifecycleModeRegistry.CLOSE_ROOM),
+                        endMode = BuiltInEndModes.CLOSE_ROOM),
                 )
             }
             assertEquals(OperationResult.Accepted, host.open())
@@ -144,7 +151,7 @@ class HostedGameRoomTest {
                 GameSession(game.ports(), outcomePolicy = tserver.runtime.MatchOutcomePolicy.STANDARD_ELIMINATION,
                     lifecycleNanoTime = { now }), null, null,
                 autoReturnPolicy = RoomAutoReturnPolicy(ResultReturnPolicy.STANDARD_ELIMINATION, 10,
-                    endMode = RoomLifecycleModeRegistry.RESTART_ROOM),
+                    endMode = BuiltInEndModes.RESTART_ROOM),
             )
         }
         assertEquals(OperationResult.Accepted, host.open())
@@ -182,7 +189,7 @@ class HostedGameRoomTest {
             GameSession(game.ports(), outcomePolicy = tserver.runtime.MatchOutcomePolicy.STANDARD_ELIMINATION,
                 lifecycleNanoTime = { now }), null, null,
             autoReturnPolicy = RoomAutoReturnPolicy(ResultReturnPolicy.STANDARD_ELIMINATION, 10,
-                endMode = RoomLifecycleModeRegistry.RESTART_ROOM),
+                endMode = BuiltInEndModes.RESTART_ROOM),
         )
         room.open()
         game.phase = EnginePhase.IN_MATCH
@@ -207,19 +214,30 @@ class HostedGameRoomTest {
     @Test
     fun `result return runs after plugin settlement and publishes new generation over three rounds`() {
         val game = FakeGame()
+        val runtime = policyRuntime()
         val session = GameSession(game.ports().copy(observation = object : tserver.game.MatchObservation {
             override fun snapshot() = game.snapshot().let { snapshot ->
                 snapshot.copy(players = snapshot.players.map { it.copy(generation = game.generation) })
             }
-        }))
-        val room = HostedGameRoom(session, null, null)
+        }), policyRuntime = runtime)
+        val room = HostedGameRoom(session, null, null, policyRuntime = runtime)
         room.open()
-        val automation = room.commands.pluginRoomAutomation("fixture") { true }
+        val protections = runtime.forOwnerProtection("fixture") { true }
         var settling = true
+        var lease: tserver.api.policy.ProtectionLease? = null
+        var scope: tserver.api.MessageScope? = null
+        val automation = room.commands.pluginRoomAutomation("fixture") { true }
         automation.subscribe { snapshot ->
             if (snapshot.scope.phase == tserver.api.RoomPhase.IN_MATCH) {
                 assertNotNull(session.matchResult(), "结果应先发布再进入插件回调")
-                if (settling) assertTrue(automation.deferAutomaticReturn(snapshot))
+                scope = snapshot.scope
+                if (settling) {
+                    // 结算保护是唯一可以推迟自动结束的手段：有硬期限、可撤销。
+                    lease = protections.acquire(tserver.api.policy.AutomaticEndProtectionRequest(
+                        snapshot.scope, tserver.api.policy.AutomaticEndProtectionKind.MATCH_DISPOSAL,
+                        "settlement", "request-$settling", Duration.ofSeconds(30),
+                    ))
+                }
             }
         }
         try {
@@ -233,8 +251,10 @@ class HostedGameRoomTest {
                 ))
                 settling = true
                 room.step()
-                assertEquals(round, game.returnCalls)
+                assertEquals(round, game.returnCalls, "保护期间不得自动返厅")
                 settling = false
+                lease?.close()
+                lease = null
                 room.step()
                 assertEquals(round + 1, game.returnCalls)
                 assertEquals(RoomState.LOBBY, room.roomSnapshot()?.state)
@@ -242,6 +262,7 @@ class HostedGameRoomTest {
                 room.step()
             }
         } finally {
+            lease?.close()
             room.close()
         }
     }
@@ -275,7 +296,7 @@ class HostedGameRoomTest {
         val policy = RoomAutoReturnPolicy(
             resultPolicy = ResultReturnPolicy.STANDARD_ELIMINATION,
             delaySeconds = 0,
-            endMode = RoomLifecycleModeRegistry.RESTART_ROOM,
+            endMode = BuiltInEndModes.RESTART_ROOM,
         )
         val host = RoomHost {
             val game = FakeGame().also { games += it }

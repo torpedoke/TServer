@@ -16,11 +16,12 @@ internal object PluginTestJars {
         webPath: String? = null,
         serverAccess: String? = null,
         messageAccess: String? = null,
-        api: String = "1",
+        api: String = tserver.api.PluginApiLevel.CURRENT.toString(),
         namespace: String? = null,
         migrations: String? = null,
         storageImport: String? = null,
         requiresMods: String? = null,
+        hostCapabilities: String? = null,
         resources: Map<String, ByteArray> = emptyMap(),
         extraEntries: Map<String, ByteArray> = emptyMap(),
     ) {
@@ -37,6 +38,7 @@ internal object PluginTestJars {
                 if (migrations != null) append("storage.migrations=$migrations\n")
                 if (storageImport != null) append("storage.import=$storageImport\n")
                 if (requiresMods != null) append("requires-mods=$requiresMods\n")
+                if (hostCapabilities != null) append("host-capabilities.required=$hostCapabilities\n")
             }
             jar.write(properties.toByteArray(Charsets.UTF_8))
             jar.closeEntry()

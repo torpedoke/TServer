@@ -25,6 +25,15 @@ interface PluginWeb {
 
     /** 仅挂载本插件 jar 的资源，位于宿主编排的独立短路径下，不提供任意文件系统目录映射。 */
     fun assets(path: String, resourceRoot: String, access: WebAccess): Registration
+
+    /** 宿主未提供 HTTP 接入时的安全占位：读不抛，注册一律按稳定能力 ID 拒绝。 */
+    object Unsupported : PluginWeb {
+        override fun register(route: WebRoute, handler: WebHandler): Registration =
+            throw tserver.api.UnsupportedCapabilityException(tserver.api.HostCapability.WEB)
+
+        override fun assets(path: String, resourceRoot: String, access: WebAccess): Registration =
+            throw tserver.api.UnsupportedCapabilityException(tserver.api.HostCapability.WEB)
+    }
 }
 
 fun PluginWeb.get(path: String, access: WebAccess, handler: (WebCall) -> WebResponse): Registration =

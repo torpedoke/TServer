@@ -50,6 +50,7 @@ interface PluginUnitOperations {
                       listener: UnitAvailabilityListener): AvailabilitySubmission =
         AvailabilitySubmission.Rejected(AvailabilityFailure.UNSUPPORTED)
     object Unsupported : PluginUnitOperations {
-        override fun count(query: UnitCountQuery) = UnitCountResult.Rejected(UnitGameplayFailure.UNSUPPORTED)
+        override fun count(query: UnitCountQuery) =
+            throw tserver.api.UnsupportedCapabilityException(tserver.api.HostCapability.UNIT_OPERATIONS)
     }
 }

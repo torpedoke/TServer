@@ -10,7 +10,6 @@ import tserver.runtime.message.SessionMessageTransport
 import tserver.runtime.message.SessionMessages
 import java.util.logging.Logger
 import tserver.runtime.GameSession
-import tserver.runtime.application.RoomLifecycleModeRegistry
 import tserver.runtime.gameplay.PluginGameplayAdapter
 
 /** 每会话一个实例。submit/drain 由会话编排器调用，不从网络回调查询引擎。 */
@@ -19,19 +18,11 @@ class SessionCommands private constructor(
     private val messages: SessionMessages,
     private val ownsMessages: Boolean,
     private val debugPolicy: DebugCommandPolicy,
-    private val lifecycleModes: RoomLifecycleModeRegistry,
 ) : AutoCloseable {
     constructor(session: GameSession, debugPolicy: DebugCommandPolicy = DebugCommandPolicy()) :
-        this(session, SessionMessages(SessionMessageTransport(session)), true, debugPolicy,
-            RoomLifecycleModeRegistry())
+        this(session, SessionMessages(SessionMessageTransport(session)), true, debugPolicy)
     constructor(session: GameSession, messages: SessionMessages, debugPolicy: DebugCommandPolicy = DebugCommandPolicy()) :
-        this(session, messages, false, debugPolicy, RoomLifecycleModeRegistry())
-    constructor(
-        session: GameSession,
-        messages: SessionMessages,
-        debugPolicy: DebugCommandPolicy,
-        lifecycleModes: RoomLifecycleModeRegistry,
-    ) : this(session, messages, false, debugPolicy, lifecycleModes)
+        this(session, messages, false, debugPolicy)
 
     private val callbackTiming = tserver.runtime.CallbackTiming(Logger.getLogger(SessionCommands::class.java.name))
     private val replies: MessageSender = messages.sender("core-commands", MessageGrants(direct = true), MessageLane.CORE)
@@ -51,11 +42,8 @@ class SessionCommands private constructor(
         automation.toList().forEach { it.observe(snapshot, confirmedScope) }
     }
 
-    internal fun isAutomaticReturnDeferred(snapshot: tserver.game.MatchSnapshot): Boolean =
-        automation.any { it.isAutomaticReturnDeferred(snapshot) }
-
     internal fun pluginRoomAutomation(owner: String, active: () -> Boolean): tserver.api.PluginRoomAutomation =
-        tserver.runtime.room.PluginRoomAutomationAdapter(owner, session, lifecycleModes, active)
+        tserver.runtime.room.PluginRoomAutomationAdapter(owner, session, active)
             .also { automation += it }
     private val pluginPermissions = mutableMapOf<String, tserver.api.CommandAccess>()
     private val permissions = CommandPermissionPolicy { invocation, permission ->
@@ -307,25 +295,6 @@ class SessionCommands private constructor(
                                     }
                                 }
 
-                                override fun requestControllerTransfer(): tserver.api.RoomHostTransferResult {
-                                    if (!callActive || !active() || Thread.currentThread() !== executionThread) {
-                                        return tserver.api.RoomHostTransferResult.STALE
-                                    }
-                                    // 只允许玩家把自己设为房主；控制台没有可转让的玩家来源。
-                                    val player = (context.invocation.source as? CommandSource.Player)?.id
-                                        ?: return tserver.api.RoomHostTransferResult.NOT_ALLOWED
-                                    return when (val result = session.transferControllerTo(player)) {
-                                        tserver.game.OperationResult.Accepted -> tserver.api.RoomHostTransferResult.ACCEPTED
-                                        is tserver.game.OperationResult.Rejected -> when (result.reason) {
-                                            tserver.game.RejectReason.STALE_GENERATION, tserver.game.RejectReason.DESTROYED ->
-                                                tserver.api.RoomHostTransferResult.STALE
-                                            tserver.game.RejectReason.INVALID_STATE -> tserver.api.RoomHostTransferResult.WRONG_PHASE
-                                            tserver.game.RejectReason.NOT_AUTHORIZED -> tserver.api.RoomHostTransferResult.NOT_ALLOWED
-                                            tserver.game.RejectReason.UNSUPPORTED -> tserver.api.RoomHostTransferResult.UNSUPPORTED
-                                            else -> tserver.api.RoomHostTransferResult.FAILED
-                                        }
-                                    }
-                                }
                             }
                         }
                         val response = try { callbackTiming.measure("plugin $owner command") { handler.execute(call) } } finally { callActive = false }

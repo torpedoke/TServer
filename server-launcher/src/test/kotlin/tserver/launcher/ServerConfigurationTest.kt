@@ -12,6 +12,20 @@ import tserver.runtime.RoomHostPolicyMode
 
 class ServerConfigurationTest {
     @Test
+    fun `policy selection is explicit and rejects malformed providers`(@TempDir root: Path) {
+        assertEquals(tserver.api.policy.PolicySelection(), ServerConfiguration.load(root).policySelection)
+        write(root, "room.policies.controller=tserver-room-info:afk\nroom.policies.start_gates=checks:ready,checks:rules\n")
+        val selected = ServerConfiguration.load(root).policySelection
+        assertEquals(tserver.api.policy.PolicyId("tserver-room-info", "afk"), selected.controller)
+        assertEquals(2, selected.startGates.size)
+        for (text in listOf("room.policies.controller=unknown", "room.policies.start_gates=p:a,p:a",
+            "room.policies.admission_gates=p:a,")) {
+            write(root, text)
+            assertThrows(IllegalArgumentException::class.java) { ServerConfiguration.load(root) }
+        }
+    }
+
+    @Test
     fun `automatic return defaults distinguish vanilla and mod matches`(@TempDir root: Path) {
         val vanilla = ServerConfiguration.load(root).autoReturnPolicy
         assertEquals(tserver.runtime.application.ResultReturnPolicy.STANDARD_ELIMINATION, vanilla.resultPolicy)
@@ -38,7 +52,7 @@ class ServerConfigurationTest {
         write(root, "room.end.mode=restart_room\n")
         assertEquals("restart_room", ServerConfiguration.load(root).autoReturnPolicy.endMode)
         write(root, "room.end.mode=example-plugin:by-round\n")
-        assertEquals("example-plugin:by-round", ServerConfiguration.load(root).autoReturnPolicy.endMode)
+        assertThrows(IllegalArgumentException::class.java) { ServerConfiguration.load(root) }
     }
 
     @Test

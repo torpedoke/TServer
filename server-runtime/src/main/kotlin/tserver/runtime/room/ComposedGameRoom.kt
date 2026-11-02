@@ -10,7 +10,13 @@ import tserver.runtime.application.PendingRoomTransition
 import tserver.runtime.plugin.*
 import java.nio.file.Path
 
-data class ComposedRoomPlugins(val directory: Path, val catalog: PluginCatalog, val required: Set<String>)
+data class ComposedRoomPlugins(
+    val directory: Path,
+    val catalog: PluginCatalog,
+    val required: Set<String>,
+    val nativeServices: tserver.runtime.io.PluginNativeServices? = null,
+    val policySelection: tserver.api.policy.PolicySelection = tserver.api.policy.PolicySelection(),
+)
 
 class ComposedGameRoom(
     private val server: ServerRef,
@@ -22,12 +28,16 @@ class ComposedGameRoom(
     private val thread = RoomThread()
     private var builder: RoomCompositionBuilder? = null
     private var component: OfficialGameComponent? = null
+    private var policyRuntime: tserver.runtime.policy.RoomPolicyRuntime? = null
+    private var roomRef: RoomRef? = null
     private var pluginHost: RoomCompositionPluginHost? = null
     private var host: ComposedRoomHost? = null
     private var cached: RoomSnapshot? = null
     private var closed = false
     @Volatile private var accepting = false
     val acceptsRegistration: Boolean get() = accepting
+    val roomPolicyRuntime: tserver.runtime.policy.RoomPolicyRuntime? get() { thread.check(); return policyRuntime }
+    val roomInstanceRef: RoomRef? get() { thread.check(); return roomRef }
     val hosted: HostedGameRoom? get() { thread.check(); return component?.hosted }
     val composition: ComposedRoom? get() { thread.check(); return pluginHost?.room ?: host?.room }
 
@@ -39,6 +49,8 @@ class ComposedGameRoom(
             OfficialGameComponent(mode, factory).also { component = it }
         }
         val ref = newRef()
+        roomRef = ref
+        policyRuntime = tserver.runtime.policy.RoomPolicyRuntime(ref, plugins?.policySelection ?: tserver.api.policy.PolicySelection())
         val type = if (mode == OfficialRoomMode.GAME) StandardRoomTypes.GAME else StandardRoomTypes.ROOM
         val components = setOf(OfficialGameComponent.definition(mode).id)
         val result = if (plugins != null) {
@@ -46,6 +58,8 @@ class ComposedGameRoom(
                 components = components,
                 grants = plugins.catalog.descriptors.associate { it.id to defaultRoomPluginGrants(it) },
                 requiredPlugins = plugins.required, roomRef = ref,
+                nativeServices = plugins.nativeServices,
+                policyRuntime = policyRuntime,
                 pluginFilter = { it.requiresCompositionHost() },
             ).also { pluginHost = it }.open()
         } else {
@@ -82,6 +96,9 @@ class ComposedGameRoom(
             if (plugins != null) plugins.close()
             else if (host?.shutdown()?.let { it !is RoomResult.Value } == true) return OperationResult.Rejected(RejectReason.RELEASE_FAILED)
             builder?.close()
+            policyRuntime?.close()
+            policyRuntime = null
+            roomRef = null
             closed = true
             return OperationResult.Accepted
         } catch (error: Exception) {

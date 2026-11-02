@@ -144,7 +144,7 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
         require(gameSnapshot.sessionId == report.sessionId && gameSnapshot.generation == report.generation) { "Stale game snapshot" }
         val remaining = freshness.toNanos() - (System.nanoTime() - sampleStarted)
         // joinInMatch：对局中也开放准入，由引擎决定是否为原玩家重连；默认仍只在大厅接纳。
-        val admitting = (lobby || joinInMatch && !entry) && !draining && admissionOpen
+        val admitting = (lobby || joinInMatch && !entry) && !draining && admissionOpen && session.admissionPolicyAllows()
         if (remaining > 0) ledger.publish(admitting, gameSnapshot.players.count { it.ai == true }, Duration.ofNanos(remaining))
         else ledger.publish(false, gameSnapshot.players.count { it.ai == true })
         repeat(8) {

@@ -1,6 +1,7 @@
 package tserver.runtime
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
 import tserver.game.EnginePhase
@@ -10,6 +11,11 @@ import tserver.game.PlayerId
 import tserver.game.PlayerView
 import tserver.game.RejectReason
 import tserver.game.ControllerStartRequest
+import tserver.room.ClusterId
+import tserver.room.RoomInstanceId
+import tserver.room.RoomRef
+import tserver.room.ServerId
+import tserver.room.ServerRef
 
 class RoomHostPolicyTest {
     private fun player(id: String, order: Long, slot: Int = 0, human: Boolean = true, connected: Boolean = true) =
@@ -94,42 +100,90 @@ class RoomHostPolicyTest {
     }
 
     @Test
-    fun `manual transfer keeps its target while online and falls back after leaving`() {
+    fun `selected controller policy keeps its target until the registration is released`() {
         val fake = FakeGame().apply {
             phase = EnginePhase.LOBBY
             players = listOf(player("first", 1), player("second", 2))
         }
-        val session = GameSession(fake.ports())
-        session.refreshRoomController()
-        assertEquals(PlayerId("first"), fake.controller)
-
-        assertEquals(OperationResult.Accepted, session.transferControllerTo(PlayerId("second")))
+        val runtime = policyRuntime()
+        val session = GameSession(fake.ports(), policyRuntime = runtime)
+        runtime.select(tserver.api.policy.PolicySelection(
+            controller = tserver.api.policy.PolicyId("example", "afk"),
+        ))
+        var target: String? = "second"
+        val registration = runtime.forOwner("example") { true }.registerController(
+            "afk", tserver.api.policy.ControllerPolicy { facts ->
+                target?.takeIf { candidate -> facts.connections.any { it.playerId == candidate } }
+                    ?.let { tserver.api.policy.ControllerDecision.Assign(it) }
+                    ?: tserver.api.policy.ControllerDecision.UseDefault
+            },
+        )
+        assertEquals(OperationResult.Accepted, session.refreshRoomController())
         assertEquals(PlayerId("second"), fake.controller)
-        // 自动选主每轮都会运行；手动房主不能被刷回最早进房的玩家。
+        // 每轮都会评估；策略持续 Assign 时不能被官方默认选主刷回最早进房的玩家。
         repeat(3) { assertEquals(OperationResult.Accepted, session.refreshRoomController()) }
         assertEquals(PlayerId("second"), fake.controller)
 
-        fake.players = fake.players.filter { it.id != PlayerId("second") }
-        session.refreshRoomController()
+        // 释放注册恢复内置默认，不留宿主隐藏覆盖字段。
+        registration.close()
+        assertEquals(OperationResult.Accepted, session.refreshRoomController())
         assertEquals(PlayerId("first"), fake.controller)
+
+        target = null
+        runtime.forOwner("example") { true }.registerController(
+            "afk", tserver.api.policy.ControllerPolicy { tserver.api.policy.ControllerDecision.NoController },
+        )
+        assertEquals(OperationResult.Accepted, session.refreshRoomController())
+        assertEquals(null, fake.controller)
     }
 
     @Test
-    fun `transfer requires lobby and an online human`() {
+    fun `controller policy cannot grant control to an ineligible connection`() {
         val fake = FakeGame().apply {
             phase = EnginePhase.LOBBY
-            players = listOf(player("first", 1), player("offline", 2, connected = false), player("ai", 3, human = false))
+            players = listOf(player("first", 1), player("offline", 2, connected = false),
+                player("ai", 3, human = false))
         }
-        val session = GameSession(fake.ports())
-        session.refreshRoomController()
-        assertEquals(OperationResult.Rejected(RejectReason.NOT_AUTHORIZED),
-            session.transferControllerTo(PlayerId("missing")))
-        assertEquals(OperationResult.Rejected(RejectReason.NOT_AUTHORIZED),
-            session.transferControllerTo(PlayerId("offline")))
-        assertEquals(OperationResult.Rejected(RejectReason.NOT_AUTHORIZED),
-            session.transferControllerTo(PlayerId("ai")))
-        fake.phase = EnginePhase.IN_MATCH
-        assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE),
-            session.transferControllerTo(PlayerId("first")))
+        val runtime = policyRuntime()
+        val session = GameSession(fake.ports(), policyRuntime = runtime)
+        runtime.select(tserver.api.policy.PolicySelection(
+            controller = tserver.api.policy.PolicyId("example", "afk"),
+        ))
+        assertEquals(OperationResult.Accepted, session.refreshRoomController())
+        assertEquals(PlayerId("first"), fake.controller)
+        for (candidate in listOf("missing", "offline", "ai")) {
+            runtime.forOwner("example") { true }.registerController(
+                "afk", tserver.api.policy.ControllerPolicy {
+                    tserver.api.policy.ControllerDecision.Assign(candidate)
+                },
+            )
+            assertEquals(OperationResult.Rejected(RejectReason.NOT_AUTHORIZED), session.refreshRoomController())
+            assertEquals(PlayerId("first"), fake.controller)
+            runtime.revokeOwner("example")
+        }
     }
+
+    @Test
+    fun `controller policy is only evaluated in the lobby`() {
+        val fake = FakeGame().apply {
+            phase = EnginePhase.IN_MATCH
+            players = listOf(player("first", 1), player("second", 2))
+        }
+        val runtime = policyRuntime()
+        var evaluations = 0
+        runtime.select(tserver.api.policy.PolicySelection(
+            controller = tserver.api.policy.PolicyId("example", "afk"),
+        ))
+        runtime.forOwner("example") { true }.registerController(
+            "afk", tserver.api.policy.ControllerPolicy { evaluations++; tserver.api.policy.ControllerDecision.Assign("second") },
+        )
+        val session = GameSession(fake.ports(), policyRuntime = runtime)
+        assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), session.refreshRoomController())
+        assertEquals(0, evaluations)
+        assertNull(fake.controller)
+    }
+
+    private fun policyRuntime() = tserver.runtime.policy.RoomPolicyRuntime(
+        RoomRef(ServerRef(ClusterId("cluster"), ServerId("server")), RoomInstanceId("room")),
+    )
 }

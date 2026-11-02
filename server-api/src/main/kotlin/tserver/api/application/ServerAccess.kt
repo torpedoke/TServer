@@ -65,15 +65,18 @@ data class ApplicationSnapshot(
     /** 部署宿主的本地身份；用于只读集群目录区分本机与远端房间。 */
     val localServer: tserver.room.ServerRef? = null,
     val roomStates: List<tserver.room.RoomRuntimeState> = emptyList(),
-) {
-    constructor(context: HostContext, state: ApplicationState, room: RoomSnapshot?, problem: ApplicationProblem?) :
-        this(context, state, room, problem, emptyList())
-}
+)
 
 /** 返回宿主已发布的不可变快照，调用不得同步采样引擎或等待会话线程。 */
 interface ServerView {
     /** 请求范围实现必须校验 server.read；无权限时抛 ServerAccessDeniedException。 */
     fun snapshot(): ApplicationSnapshot
+
+    /** 宿主未借出服务器视图时的安全占位：查询按稳定能力 ID 拒绝，不伪造空快照。 */
+    object Unsupported : ServerView {
+        override fun snapshot(): ApplicationSnapshot =
+            throw tserver.api.UnsupportedCapabilityException(tserver.api.HostCapability.SERVER)
+    }
 }
 
 class ServerAccessDeniedException : IllegalStateException("server.read required")

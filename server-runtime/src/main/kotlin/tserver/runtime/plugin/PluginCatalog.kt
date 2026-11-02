@@ -24,8 +24,7 @@ data class StorageImportGrant(
  * 一次插件目录扫描的不可变结果，由房间宿主与应用宿主共享，避免同一目录被扫描出两套结论。
  *
  * - 每个 jar 的 `lifecycle` 缺省为 `room`，新增 `application`；其他值拒绝整个插件；
- * - `api-version` 接受旧版 `1`、原生 IO/Storage 的 `2`、目录/调度能力的 `3`
- *   和事务存储能力的 `4`；
+ * - `api-version` 必须落在公共 PluginApiLevel 的支持区间，旧等级在加载入口前拒绝；
  * - 全目录按 ID 去重：同一 ID 出现在多个 jar（包括 room/application 交叉）时全部拒绝，
  *   不允许同一插件分别进入两个宿主；
  * - `web-path` 可选，缺省为插件 ID；显式值必须是单个安全路径段且全目录唯一；
@@ -74,7 +73,9 @@ class PluginCatalog private constructor(descriptors: List<PluginDescriptor>, val
                 } catch (error: Exception) {
                     logger.log(Level.WARNING, "插件描述无效：${file.fileName}", error)
                     diagnostics.record(file, null, null, tserver.api.application.PluginState.FAILED,
-                        "INVALID_DESCRIPTOR", "描述文件、API 版本或打包内容无效；详见服务端日志")
+                        if (error is PluginApiMismatch) "API_MISMATCH" else "INVALID_DESCRIPTOR",
+                        if (error is PluginApiMismatch) error.message.orEmpty()
+                        else "描述文件、API 版本或打包内容无效；详见服务端日志")
                     null
                 }
             }
@@ -152,6 +153,7 @@ internal object PluginDescriptorReader {
     /** 插件不能打包宿主 API、实现或官方游戏类，避免绕过父加载器隔离。 */
     private val FORBIDDEN_PACKAGES = listOf(
         "tserver/api/",
+        "tserver/room/",
         "tserver/runtime/",
         "tserver/web/",
         "tserver/game/",
@@ -173,7 +175,10 @@ internal object PluginDescriptorReader {
         fun value(key: String) = requireNotNull(properties.getProperty(key)?.trim()?.takeIf { it.isNotEmpty() }) {
             "缺少 $key"
         }
-        require(value("api-version") in setOf("1", "2", "3", "4")) { "不支持的插件 API 版本" }
+        val api = value("api-version").toIntOrNull()
+        if (api == null || api !in tserver.api.PluginApiLevel.MINIMUM..tserver.api.PluginApiLevel.CURRENT) {
+            throw PluginApiMismatch(api)
+        }
         val id = value("id")
         require(id.matches(ID_PATTERN)) { "插件 ID 无效" }
         val configuredWebPath = properties.getProperty("web-path")
@@ -195,6 +200,24 @@ internal object PluginDescriptorReader {
             "application" -> PluginLifecycle.APPLICATION
             else -> throw IllegalArgumentException("未知的 lifecycle：$raw")
         }
+        val requiredHost = parseHostCapabilities(properties.getProperty("host-capabilities.required"))
+        val roomOnly = setOf(
+            tserver.api.HostCapability.ROOM_CONTEXT,
+            tserver.api.HostCapability.ROOM_CAPABILITIES,
+            tserver.api.HostCapability.AUTOMATIC_END_PROTECTION,
+            tserver.api.HostCapability.GAMEPLAY,
+            tserver.api.HostCapability.UNIT_OPERATIONS,
+            tserver.api.HostCapability.ANNOUNCEMENTS,
+            tserver.api.HostCapability.EVENTS,
+            tserver.api.HostCapability.MESSAGES,
+            tserver.api.HostCapability.COMMANDS,
+            tserver.api.HostCapability.ROOM_VIEW,
+            tserver.api.HostCapability.ROOM_AUTOMATION,
+            tserver.api.HostCapability.POLICIES,
+        )
+        require(lifecycle != PluginLifecycle.APPLICATION || requiredHost.intersect(roomOnly).isEmpty()) {
+            "应用级插件不能声明房间专属宿主能力"
+        }
         val serverAccess = parseServerAccess(properties.getProperty("server-access"))
         val namespace = properties.getProperty("storage.namespace")?.trim()
         val migrations = properties.getProperty("storage.migrations")?.trim()
@@ -204,13 +227,11 @@ internal object PluginDescriptorReader {
         }
         require((namespace == null) == (migrations == null)) { "存储命名空间与迁移清单必须同时声明" }
         if (namespace != null) {
-            require(value("api-version") in setOf("2", "3", "4")) { "存储插件需要 api-version=2、3 或 4" }
             require(namespace == id) { "首版仅允许本插件 ID 作为存储命名空间" }
             require(migrations!!.matches(Regex("[A-Za-z0-9_/-]+\\.properties")) &&
                 migrations.split('/').none { it == ".." || it.isEmpty() }) { "迁移清单路径无效" }
         }
         if (storageImport != null) {
-            require(value("api-version") == "4") { "共享存储需要 api-version=4" }
             val grant = storageImports[id]
                 ?: throw IllegalArgumentException("宿主未授予共享存储 import：$id")
             require(storageImport == grant.owner && lifecycle == grant.lifecycle) {
@@ -254,7 +275,20 @@ internal object PluginDescriptorReader {
             requiredRoomCapabilities = requiredCapabilities,
             optionalRoomCapabilities = optionalCapabilities,
             contributesRoomComponents = contributesComponents,
+            requiredHostCapabilities = requiredHost,
         )
+    }
+
+    private fun parseHostCapabilities(value: String?): Set<tserver.api.HostCapability> {
+        if (value.isNullOrBlank()) return emptySet()
+        val tokens = value.split(',').map(String::trim)
+        require(tokens.size <= tserver.api.HostCapability.entries.size && tokens.none(String::isEmpty)) {
+            "宿主能力声明无效"
+        }
+        val known = tserver.api.HostCapability.entries.associateBy { it.id }
+        val capabilities = tokens.map { id -> known[id] ?: error("未知宿主能力：$id") }
+        require(capabilities.distinct().size == capabilities.size) { "宿主能力声明重复" }
+        return Collections.unmodifiableSet(LinkedHashSet(capabilities))
     }
 
     private fun parseCapabilities(value: String?): Set<tserver.room.RoomCapabilityId> {
@@ -339,3 +373,8 @@ internal fun pluginFailureCause(error: Throwable): Throwable {
 @Suppress("DEPRECATION")
 internal fun isFatalPluginError(error: Throwable): Boolean =
     error is VirtualMachineError || error is ThreadDeath
+
+/** A bounded compatibility diagnostic, safe to expose without echoing arbitrary descriptor text. */
+internal class PluginApiMismatch(version: Int?) : IllegalArgumentException(
+    "插件 API ${version ?: "invalid"} 不受支持；宿主支持 ${tserver.api.PluginApiLevel.MINIMUM}..${tserver.api.PluginApiLevel.CURRENT}，请按迁移说明使用匹配 SDK 重新编译",
+)

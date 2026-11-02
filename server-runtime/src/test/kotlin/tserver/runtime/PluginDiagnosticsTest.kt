@@ -12,6 +12,18 @@ import java.nio.file.Files
 import java.nio.file.Path
 
 class PluginDiagnosticsTest {
+    @Test fun `linkage and unsupported capability failures have stable diagnostics`(@TempDir root: Path) {
+        PluginTestJars.write(root, id = "fixture", main = FixturePlugin::class.java)
+        val descriptor = PluginCatalog.scan(root).descriptors.single()
+        val diagnostics = PluginDiagnostics()
+        diagnostics.failed(descriptor, NoSuchMethodError("secret implementation signature"))
+        assertEquals("API_MISMATCH", diagnostics.snapshot().single().code)
+        assertFalse(diagnostics.snapshot().single().detail.contains("secret"))
+        diagnostics.failed(descriptor, tserver.api.UnsupportedCapabilityException(tserver.api.HostCapability.SERVICES))
+        assertEquals("CAPABILITY_UNSUPPORTED", diagnostics.snapshot().single().code)
+        assertTrue(diagnostics.snapshot().single().detail.contains("core.services"))
+    }
+
     @Test fun `scan retains rejected and disabled jars without exposing exception text`(@TempDir root: Path) {
         PluginTestJars.write(root, "one.jar", id = "duplicate", main = FixturePlugin::class.java)
         PluginTestJars.write(root, "two.jar", id = "duplicate", main = FixturePlugin::class.java)

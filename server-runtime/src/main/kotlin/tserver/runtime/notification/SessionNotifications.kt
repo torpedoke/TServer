@@ -196,6 +196,7 @@ class SessionNotifications(
         val pending = ArrayList<RoomEvent>()
         // 只有可信消息快照才能更新在线连接与遗漏计数；否则“读不到”会被误当成“都离开”。
         if (trustedRoom != null) observeConnections(snapshot, recipients, scope, pending)
+        session.observePolicyScope(scope)
         roomView.observe(snapshot, scope, recipients)
         if (trustedRoom != null && scope.phase == RoomPhase.IN_MATCH && startedGeneration != snapshot.generation) {
             startedGeneration = snapshot.generation
@@ -446,8 +447,12 @@ class SessionNotifications(
         }
     }
 
+    internal fun policyViewSnapshot(): tserver.api.room.RoomViewSnapshot? {
+        check(Thread.currentThread() === ownerThread) { "room view access must run on the room thread" }
+        return roomView.snapshotForHost()
+    }
+
     /**
-     * 供 [tserver.runtime.plugin.PluginHost] 按 owner 借出消息与事件能力；关闭时撤销该插件
      * 的全部订阅并关闭 sender，排队中及尚未完成的分段随之失效。
      */
     internal fun pluginServices(owner: String, grants: MessageGrants, active: () -> Boolean): PluginServices {

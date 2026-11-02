@@ -30,6 +30,12 @@ import tserver.game.UnitQuery
 import tserver.game.UnitQueryResult
 import tserver.game.UnitRef
 import tserver.game.validKickReason
+import tserver.api.MessageScope
+import tserver.api.RoomPhase
+import tserver.api.policy.ControllerDecision
+import tserver.api.policy.GateDecision
+import tserver.api.room.ConnectionView
+import tserver.runtime.policy.RoomPolicyRuntime
 
 data class RoomRequestOutcome(val request: ControllerStartRequest, val result: OperationResult)
 
@@ -56,9 +62,12 @@ class GameSession(
     /** 同一个门控覆盖房主、控制台和自动开局；不修改锁步/校验语义。 */
     private val startGuard: ((() -> OperationResult) -> OperationResult) = { start -> start() },
     lifecycleNanoTime: () -> Long = System::nanoTime,
+    private val policyRuntime: RoomPolicyRuntime? = null,
+    private var publishedRoomView: (() -> tserver.api.room.RoomViewSnapshot?)? = null,
 ) {
     private val unitQueryLimiter = tserver.runtime.gameplay.UnitQueryRateLimiter(unitQueriesPerSecond, queryClock)
-    private val lifecycle = SessionLifecycle(ports.lifecycle, nanoTime = lifecycleNanoTime)
+    private val lifecycle = SessionLifecycle(ports.lifecycle, nanoTime = lifecycleNanoTime,
+        wallTime = { policyRuntime?.now() ?: java.time.Instant.now() })
     private val outcomes = SessionMatchOutcomes(outcomePolicy)
 
     /** 在会话循环中消费同一份快照；只发布新事件，不触发返厅或关房。 */
@@ -82,9 +91,54 @@ class GameSession(
 
     fun requestEnd(request: SessionEndRequest): OperationResult = lifecycle.request(request)
 
+    fun report(): EngineReport = ports.lifecycle.report()
+
+    fun observePolicyScope(scope: MessageScope) {
+        val report = report()
+        val matchId = report.matchTimeOrigin?.matchId?.takeIf {
+            scope.phase == RoomPhase.IN_MATCH && report.phase == EnginePhase.IN_MATCH &&
+                scope.sessionId == report.sessionId.value && scope.generation == report.generation.value
+        }
+        policyRuntime?.observeScope(scope, matchId)
+    }
+
+    fun installPublishedRoomView(provider: () -> tserver.api.room.RoomViewSnapshot?) {
+        publishedRoomView = provider
+        policyRuntime?.installPublishedRoomView(provider)
+    }
+
     fun phase(): EnginePhase = report().phase
 
-    fun report(): EngineReport = ports.lifecycle.report()
+    fun admissionPolicyAllows(): Boolean {
+        if (policyRuntime == null || policyRuntime.selection().admissionGates.isEmpty()) return true
+        val runtime = requireNotNull(policyRuntime)
+        val report = report()
+        val room = ports.room.messageSnapshot() ?: return false
+        if (room.sessionId != report.sessionId || room.generation != report.generation) return false
+        val scope = MessageScope(report.sessionId.value, room.instanceId, report.generation.value, RoomPhase.LOBBY)
+        val snapshot = snapshot()
+        val view = publishedRoomView?.invoke()
+            ?: return runtime.selection().admissionGates.isEmpty()
+        val requested = snapshot.players.map { p ->
+            ConnectionView(p.id.value, null, p.name, p.slot, (p.team as? LobbyTeam.Fixed)?.index,
+                p.id == snapshot.controller, p.remoteHuman, p.ai, p.spectator, p.participantId?.value)
+        }
+        return runtime.evaluateAdmission(scope, view, requested).decision == GateDecision.Allow
+    }
+
+    private fun evaluateStartGate(): OperationResult {
+        val runtime = policyRuntime ?: return OperationResult.Accepted
+        val room = ports.room.messageSnapshot() ?: return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        val report = report()
+        if (room.sessionId != report.sessionId || room.generation != report.generation) return OperationResult.Rejected(RejectReason.STALE_GENERATION)
+        val view = publishedRoomView?.invoke() ?: return if (runtime.selection().startGates.isEmpty()) OperationResult.Accepted
+            else OperationResult.Rejected(RejectReason.INVALID_STATE)
+        val scope = MessageScope(report.sessionId.value, room.instanceId, report.generation.value, RoomPhase.LOBBY)
+        return when (runtime.evaluateStart(scope, tserver.room.GamePhase.LOBBY, view).decision) {
+            GateDecision.Allow -> OperationResult.Accepted
+            is GateDecision.Deny -> OperationResult.Rejected(RejectReason.INVALID_STATE)
+        }
+    }
 
     fun snapshot(): MatchSnapshot = ports.observation.snapshot()
 
@@ -348,49 +402,32 @@ class GameSession(
         return ports.room.kickPlayer(request)
     }
 
-    /**
-     * 插件显式转让的房主；只在会话线程读写。非空且该玩家仍在线时不参与自动选主，
-     * 否则每轮刷新都会把房主改回策略结果。玩家离开后自动失效。
-     */
-    private var manualController: PlayerId? = null
-
-    /** 由会话编排器在战役室名册变化后串行调用；不缓存另一套授权事实。 */
+    /** 由会话编排器在战役室名册变化后串行调用；策略存在时由 CONTROLLER 统一评估。 */
     fun refreshRoomController(): OperationResult {
         if (lifecycle.blocksMutations()) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         if (phase() != EnginePhase.LOBBY) return rejectedForPhase()
         val snapshot = snapshot()
-        val manual = manualController
-        if (manual != null) {
-            if (!eligibleController(snapshot, manual)) {
-                // 让位者已离开：恢复自动选主，不保留失效的手动房主。
-                manualController = null
-            } else if (snapshot.controller == manual) {
-                return OperationResult.Accepted
-            } else {
-                return ports.room.assignController(RoomControllerAssignment(manual, snapshot.generation))
-            }
+        val decision = policyRuntime?.let { runtime ->
+            val report = report()
+            val room = ports.room.messageSnapshot() ?: return OperationResult.Rejected(RejectReason.INVALID_STATE)
+            if (room.sessionId != report.sessionId || room.generation != report.generation) return OperationResult.Rejected(RejectReason.STALE_GENERATION)
+            val scope = MessageScope(report.sessionId.value, room.instanceId, report.generation.value, RoomPhase.LOBBY)
+            val connections = snapshot.players.map { p -> ConnectionView(
+                p.id.value, null, p.name, p.slot, (p.team as? LobbyTeam.Fixed)?.index,
+                p.id == snapshot.controller, p.remoteHuman, p.ai, p.spectator, p.participantId?.value,
+            ) }
+            runtime.evaluateController(scope, connections, snapshot.controller?.value) {
+                hostPolicy.select(snapshot)?.let { ControllerDecision.Assign(it.value) } ?: ControllerDecision.NoController
+            }.decision
+        } ?: (hostPolicy.select(snapshot)?.let { ControllerDecision.Assign(it.value) } ?: ControllerDecision.NoController)
+        val selected = when (decision) {
+            is ControllerDecision.Assign -> PlayerId(decision.playerId)
+            ControllerDecision.NoController -> null
+            ControllerDecision.UseDefault -> hostPolicy.select(snapshot)
         }
-        val selected = hostPolicy.select(snapshot)
+        if (selected != null && !eligibleController(snapshot, selected)) return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
         if (selected == snapshot.controller) return OperationResult.Accepted
         return ports.room.assignController(RoomControllerAssignment(selected, snapshot.generation))
-    }
-
-    /**
-     * 只允许在战役室把房主让给当前在线真人（`.afk` 夺权等插件流程）。
-     * 成功后手动房主保持到该玩家离开，期间自动选主不再改写。
-     */
-    fun transferControllerTo(player: PlayerId): OperationResult {
-        if (lifecycle.blocksMutations()) return OperationResult.Rejected(RejectReason.INVALID_STATE)
-        if (phase() != EnginePhase.LOBBY) return rejectedForPhase()
-        val snapshot = snapshot()
-        if (!eligibleController(snapshot, player)) return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
-        if (snapshot.controller == player) {
-            manualController = player
-            return OperationResult.Accepted
-        }
-        val result = ports.room.assignController(RoomControllerAssignment(player, snapshot.generation))
-        if (result == OperationResult.Accepted) manualController = player
-        return result
     }
 
     private fun eligibleController(snapshot: MatchSnapshot, player: PlayerId): Boolean = snapshot.players.any {
@@ -411,7 +448,10 @@ class GameSession(
             }) {
             return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
         }
-        return startGuard { ports.room.startMatchAsController(ControllerStartRequest(actor, generation)) }
+        return startGuard {
+            val gate = evaluateStartGate()
+            if (gate is OperationResult.Rejected) gate else ports.room.startMatchAsController(ControllerStartRequest(actor, generation))
+        }
     }
 
 
@@ -432,7 +472,10 @@ class GameSession(
             return rejectedForPhase()
         }
         // 在战役室那就启动
-        return startGuard { ports.lifecycle.startMatch() }
+        return startGuard {
+            val gate = evaluateStartGate()
+            if (gate is OperationResult.Rejected) gate else ports.lifecycle.startMatch()
+        }
     }
 
     // 返回大厅

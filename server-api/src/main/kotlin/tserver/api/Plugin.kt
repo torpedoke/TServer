@@ -1,7 +1,8 @@
 package tserver.api
 
 import tserver.api.gameplay.PluginGameplay
-import tserver.api.service.PluginServiceLookup
+import tserver.api.policy.PluginPolicies
+import tserver.api.service.PluginServiceRegistry
 import java.nio.file.Path
 import java.util.logging.Logger
 
@@ -12,24 +13,29 @@ interface Plugin {
 }
 
 interface PluginContext {
+    /** Optional host capabilities are queried without throwing from getters. */
+    fun supports(capability: HostCapability): Boolean = false
     /** 组合式房间宿主尚未接入时明确返回 Unsupported。 */
     val roomCapabilities: tserver.api.room.PluginRoomCapabilities get() = tserver.api.room.PluginRoomCapabilities.Unsupported
     /** 可选的资源归属入口；组合式房间宿主在插件停用时逆序释放。 */
-    val resources: tserver.api.application.PluginResources get() = error("宿主未提供插件资源归属能力")
+    val resources: tserver.api.application.PluginResources get() = tserver.api.application.PluginResources.Unsupported
     val roomView: tserver.api.room.PluginRoomView get() = tserver.api.room.PluginRoomView.Unsupported
     val scheduler: tserver.api.schedule.PluginScheduler get() = tserver.api.schedule.PluginScheduler.Unsupported
     val unitOperations: tserver.api.gameplay.PluginUnitOperations get() = tserver.api.gameplay.PluginUnitOperations.Unsupported
     val io: tserver.api.io.PluginIo get() = tserver.api.io.PluginIo.Unsupported
     val storage: tserver.api.storage.PluginStorage get() = tserver.api.storage.PluginStorage.Unsupported
-    /** 宿主中介的官方服务发现；未接线时返回空目录。 */
-    val services: PluginServiceLookup get() = PluginServiceLookup.Unsupported
+    /** Host-injected registry; its owner is the active plugin lease, not plugin input. */
+    val services: PluginServiceRegistry get() = PluginServiceRegistry.Unsupported
+    val policies: PluginPolicies get() = PluginPolicies.Unsupported
+    val automaticEndProtection: tserver.api.policy.AutomaticEndProtectionRegistry
+        get() = tserver.api.policy.AutomaticEndProtectionRegistry.Unsupported
     val dataDirectory: Path
     val logger: Logger
-    val commands: PluginCommands
-    val messages: PluginMessages get() = error("宿主未提供插件消息服务")
-    val events: PluginEvents get() = error("宿主未提供房间事件服务")
-    val announcements: PluginAnnouncements get() = error("宿主未提供返厅提示接管服务")
-    val roomAutomation: PluginRoomAutomation get() = error("宿主未提供房间自动化服务")
+    val commands: PluginCommands get() = PluginCommands.Unsupported
+    val messages: PluginMessages get() = PluginMessages.Unsupported
+    val events: PluginEvents get() = PluginEvents.Unsupported
+    val announcements: PluginAnnouncements get() = PluginAnnouncements.Unsupported
+    val roomAutomation: PluginRoomAutomation get() = PluginRoomAutomation.Unsupported
 
     /**
      * 对局单位读写。宿主未装配该能力时，默认实现只返回 UNSUPPORTED。
@@ -103,6 +109,11 @@ fun interface PluginCommandHandler { fun execute(call: CommandCall): CommandResp
 
 interface PluginCommands {
     fun register(command: PluginCommand, handler: PluginCommandHandler): Registration
+
+    object Unsupported : PluginCommands {
+        override fun register(command: PluginCommand, handler: PluginCommandHandler): Registration =
+            throw UnsupportedCapabilityException(HostCapability.COMMANDS)
+    }
 }
 
 /** 宿主建立的本次调用上下文；room 绑定真实来源、代次、插件有效期和执行线程。 */
@@ -116,17 +127,9 @@ interface CommandCall {
 
 enum class RoomReturnResult { ACCEPTED, WRONG_PHASE, NOT_ALLOWED, STALE, INVALID_ARGUMENT, UNAVAILABLE, FAILED }
 
-enum class RoomHostTransferResult { ACCEPTED, WRONG_PHASE, NOT_ALLOWED, STALE, UNSUPPORTED, FAILED }
 
 interface RoomActions {
     /** delaySeconds 为 0–3600 的整数秒；0 立即处理。ACCEPTED 不代表已完成。 */
     fun requestReturnToLobby(delaySeconds: Int = 0): RoomReturnResult
 
-    /**
-     * 把房主让给本次命令的玩家来源（如 `.afk` 夺权）。只允许玩家来源，控制台返回 NOT_ALLOWED。
-     * 只在战役室生效；宿主校验目标仍在线的真人与当前代次后执行。
-     * 成功后的手动房主优先于自动选主，直到该玩家离开战役室，避免被轮询改回。
-     * ACCEPTED 只代表已提交，以之后的房间控制者事实为准。
-     */
-    fun requestControllerTransfer(): RoomHostTransferResult = RoomHostTransferResult.UNSUPPORTED
 }

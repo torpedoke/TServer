@@ -190,19 +190,23 @@ class Official115Adapter internal constructor(
     override fun report(): EngineReport {
         // 只排队刷新；普通状态查询不等待游戏线程。snapshot/submit 在边界同步采样。
         observeSimulationEpoch(await = false)
-        return EngineReport(
-        phase = when {
+        val runtime = engine
+        val phase = when {
             destroyed -> EnginePhase.DESTROYED
             returning -> EnginePhase.IN_MATCH
-            engine?.inMatch == true -> EnginePhase.IN_MATCH
-            engine?.lobbyOpen == true -> EnginePhase.LOBBY
+            runtime?.inMatch == true -> EnginePhase.IN_MATCH
+            runtime?.lobbyOpen == true -> EnginePhase.LOBBY
             ready -> EnginePhase.READY
             else -> EnginePhase.ABSENT
-        },
-        sessionId = sessionId,
-        generation = generation,
-        tick = engine?.tick,
-        epoch = epoch,
+        }
+        return EngineReport(
+            phase = phase,
+            sessionId = sessionId,
+            generation = generation,
+            tick = runtime?.tick,
+            epoch = epoch,
+            // 原点由真实模拟实例持有，不按 generation/epoch 缓存；受理开局不能开时钟。
+            matchTimeOrigin = if (phase == EnginePhase.IN_MATCH) runtime?.matchTimeOrigin else null,
         )
     }
 

@@ -4,6 +4,7 @@ import example.plugin.AsyncFixturePlugin
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import tserver.api.PluginApiLevel
 import tserver.game.EnginePhase
 import tserver.runtime.*
 import tserver.runtime.command.SessionCommands
@@ -19,7 +20,7 @@ class PluginIoHostIntegrationTest {
         System.getProperties()["tserver.test.async.release"] = release
         val native = PluginNativeServices()
         try {
-            PluginTestJars.write(root, id = "async-fixture", main = AsyncFixturePlugin::class.java, api = "2",
+            PluginTestJars.write(root, id = "async-fixture", main = AsyncFixturePlugin::class.java, api = PluginApiLevel.CURRENT.toString(),
                 resources = mapOf("probe.txt" to "alive".toByteArray()))
             val catalog = PluginCatalog.scan(root)
             native.prepare(catalog)

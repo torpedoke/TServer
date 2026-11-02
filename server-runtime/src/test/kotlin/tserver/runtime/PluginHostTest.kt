@@ -3,6 +3,7 @@ package tserver.runtime
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import tserver.api.PluginApiLevel
 import tserver.api.*
 import tserver.game.*
 import tserver.runtime.command.*
@@ -10,6 +11,7 @@ import tserver.runtime.message.SessionMessageTransport
 import tserver.runtime.message.SessionMessages
 import tserver.runtime.notification.SessionNotifications
 import tserver.runtime.application.PluginResourceScope
+import tserver.runtime.plugin.PluginCatalog
 import tserver.runtime.plugin.PluginHost
 import example.plugin.FixturePlugin
 import example.plugin.MessageFixturePlugin
@@ -20,9 +22,9 @@ import java.util.jar.JarOutputStream
 
 class PluginHostTest {
     @Test
-    fun `version three jar receives room view and scheduler through a real lease`() {
+    fun `current API jar receives room view and scheduler through a real lease`() {
         val directory = root.resolve("native-view")
-        fixtureJar(directory, api = "3", main = example.plugin.NativeViewFixturePlugin::class.java)
+        fixtureJar(directory, api = PluginApiLevel.CURRENT.toString(), main = example.plugin.NativeViewFixturePlugin::class.java)
         val game = game()
         val session = GameSession(game.ports())
         val native = tserver.runtime.io.PluginNativeServices()
@@ -50,7 +52,24 @@ class PluginHostTest {
     }
 
     @Test
-    fun `announcement claims use leases rather than builtin plugin IDs and rollback failed enable`() {
+    fun `required host capability blocks plugin before construction`() {
+        val directory = root.resolve("missing-host-capability")
+        fixtureJar(directory, hostCapabilities = "core.application.context")
+        val game = game()
+        val catalog = PluginCatalog.scan(directory)
+        SessionCommands(GameSession(game.ports())).use { commands ->
+            PluginHost(directory, commands, catalog = catalog).use { host ->
+                host.start()
+                assertTrue(host.enabledPluginIds().isEmpty())
+                val diagnostic = catalog.diagnostics.snapshot().single { it.id == "fixture" }
+                assertEquals("CAPABILITY_MISSING", diagnostic.code)
+            }
+        }
+    }
+
+
+    @Test
+    fun `announcement lease restores default on disable and enable failure`() {
         for (fails in listOf(false, true)) {
             val directory = root.resolve("announcement-$fails")
             fixtureJar(directory, id = "custom-announcer", main = example.plugin.AnnouncementFixturePlugin::class.java,
@@ -113,9 +132,10 @@ class PluginHostTest {
         directory: Path,
         file: String = "plugin.jar",
         id: String = "fixture",
-        api: String = "1",
+        api: String = PluginApiLevel.CURRENT.toString(),
         main: Class<*> = FixturePlugin::class.java,
         access: String? = null,
+        hostCapabilities: String? = null,
     ) {
         Files.createDirectories(directory)
         JarOutputStream(Files.newOutputStream(directory.resolve(file))).use { jar ->
@@ -123,6 +143,7 @@ class PluginHostTest {
             val properties = buildString {
                 append("id=$id\nname=Fixture\nversion=1\nauthor=Someone\napi-version=$api\nmain=${main.name}\n")
                 if (access != null) append("message-access=$access\n")
+                if (hostCapabilities != null) append("host-capabilities.required=$hostCapabilities\n")
             }
             jar.write(properties.toByteArray(Charsets.UTF_8))
             jar.closeEntry()
@@ -241,7 +262,7 @@ class PluginHostTest {
     fun `disabled duplicate incompatible and partially failed plugins leave no commands`() {
         for (case in listOf("disabled", "duplicate", "incompatible", "partial")) {
             val directory = root.resolve(case)
-            fixtureJar(directory, api = if (case == "incompatible") "99" else "1")
+            fixtureJar(directory, api = if (case == "incompatible") "99" else PluginApiLevel.CURRENT.toString())
             if (case == "duplicate") fixtureJar(directory, file = "copy.jar")
             if (case == "partial") System.setProperty("tserver.test.failPlugin", "true")
             val game = game()

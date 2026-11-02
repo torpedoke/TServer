@@ -30,6 +30,8 @@ import tserver.runtime.message.SessionMessages
 import tserver.runtime.plugin.PluginCatalog
 import java.time.Clock
 import java.time.Duration
+import tserver.runtime.policy.RoomPolicyRuntime
+import tserver.room.RoomRef
 
 /** 每个房间都重新组装所有会话服务，旧插件、消息目标和命令队列不迁入新房。 */
 class HostedGameRoom(
@@ -46,9 +48,11 @@ class HostedGameRoom(
     unitSampleInterval: Duration = Duration.ofSeconds(5),
     private val unitSampleClock: Clock = Clock.systemUTC(),
     unitSampleNanoTime: () -> Long = System::nanoTime,
-    autoReturnPolicy: RoomAutoReturnPolicy = RoomAutoReturnPolicy(),
+    private val autoReturnPolicy: RoomAutoReturnPolicy = RoomAutoReturnPolicy(),
     autoReturnNanoTime: () -> Long = System::nanoTime,
     private val compositionManagedPlugins: Boolean = false,
+    private val roomRef: RoomRef? = null,
+    private val policyRuntime: RoomPolicyRuntime? = null,
 ) : ApplicationHostedRoom {
     private val cleanup = mutableListOf<AutoCloseable>()
     private lateinit var messages: SessionMessages
@@ -63,9 +67,7 @@ class HostedGameRoom(
     private val roster = RoomRosterWatch()
     private val outcomes = MatchOutcomeWatch()
     private val units = RoomUnitWatch(unitSampleInterval, unitSampleClock, unitSampleNanoTime)
-    private val lifecycleModes = RoomLifecycleModeRegistry()
-    private val roomEndMode = autoReturnPolicy.endMode
-    private val autoReturn = RoomAutoReturn(autoReturnPolicy, lifecycleModes, autoReturnNanoTime)
+    private val autoReturn = RoomAutoReturn(autoReturnPolicy, autoReturnNanoTime, policyRuntime)
     private val lifecycleCountdown = LifecycleCountdown()
     private var lastEndOperation: Pair<Long, tserver.runtime.SessionEndState>? = null
     private var ioDraining = false
@@ -122,28 +124,30 @@ class HostedGameRoom(
         println("战役室：${opened.toChinese()}；当前阶段：${session.phase().toChinese()}")
         if (opened is Rejected) return opened
         messages = SessionMessages(SessionMessageTransport(session)).also { cleanup += it }
+        notifications = tserver.runtime.notification.SessionNotifications(session, messages).also { cleanup += it }
         replies = messages.sender("core-replies", MessageGrants(direct = true), MessageLane.CORE).also { cleanup += it }
         lifecycleMessages = messages.sender("core-lifecycle", MessageGrants(broadcast = true), MessageLane.CORE).also { cleanup += it }
         commands = tserver.runtime.command.SessionCommands(
-            session, messages, debugPolicy, lifecycleModes,
+            session, messages, debugPolicy,
         ).also { cleanup += it }
         // 先注册宿主命令，再启用插件；插件冲突只使该插件启用失败。
         configureCommands(commands)
-        notifications = tserver.runtime.notification.SessionNotifications(session, messages).also { cleanup += it }
+        session.installPublishedRoomView { notifications.policyViewSnapshot() }
         val plugins = serverDir?.let {
             tserver.runtime.plugin.PluginHost(it.resolve("plugins"), commands, disabledPlugins,
                 notifications = notifications, catalog = applicationCatalog,
                 requiredPlugins = requiredPlugins,
                 nativeServices = nativeServices,
                 returnAnnouncementsChanged = setReturnAnnouncementsManaged,
-                compositionManaged = compositionManagedPlugins)
+                compositionManaged = compositionManagedPlugins,
+                policyRuntime = policyRuntime)
                 .also { cleanup += it }
         }
         plugins?.start()
         refreshRoomSnapshot()
         onOpened()
         println("[房间] 新房已开放；会话=${session.report().sessionId.value}")
-        println("胜负观察：结果依据由会话策略决定；结束模式=$roomEndMode。")
+        println("胜负观察：结果依据由会话策略决定；结束模式=${autoReturnPolicy.endMode}。")
         return Accepted
     }
 
@@ -240,10 +244,15 @@ class HostedGameRoom(
         val failure = processed.controllerUpdate?.takeIf { it is Rejected }
         if (failure != null && failure != lastControllerFailure) println("房间控制权更新：${failure.toChinese()}")
         lastControllerFailure = failure
-        val snapshot = session.snapshot()
+        val snapshot = try { session.snapshot() } catch (error: Exception) {
+            autoReturn.observationUnavailable()
+            throw error
+        }
         val matchEvents = session.pollMatchEvents(snapshot)
         matchEvents.forEach(::printMatchEvent)
         notifications.observe(snapshot, matchEvents)
+        // 插件回调前先发布本轮对局作用域，插件才能签发与自动结束同 scope 的保护。
+        autoReturn.observeScope(session)
         commands.observePlugins(snapshot, notifications.observedMessageScope())
         outcomes.observe(snapshot)
         roster.observe(snapshot)
@@ -267,7 +276,7 @@ class HostedGameRoom(
         }
         // 先交付终局消息，再执行默认结束策略；插件有机会完成结算、暂缓或自行请求返厅。
         messages.drain()
-        autoReturn.observe(session, snapshot, commands.isAutomaticReturnDeferred(snapshot))
+        autoReturn.observe(session, snapshot)
         autoReturn.consumeRoomTransition()?.let { transition ->
             roomTransitionRequested = transition
             roomTransitionOperationId = session.lifecycleStatus()?.id

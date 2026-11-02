@@ -9,8 +9,8 @@ import tserver.runtime.application.HostState
 
 class RoomCompositionTest {
     @Test fun `game room transitions are driven by the multi room host`() {
-        listOf(tserver.runtime.application.RoomLifecycleModeRegistry.CLOSE_ROOM,
-            tserver.runtime.application.RoomLifecycleModeRegistry.RESTART_ROOM).forEach { mode ->
+        listOf(tserver.runtime.application.BuiltInEndModes.CLOSE_ROOM,
+            tserver.runtime.application.BuiltInEndModes.RESTART_ROOM).forEach { mode ->
             val server = ServerRooms(testServer)
             val spec = GameRoomSpec(RoomSpecId("game"), testCompatibility)
             val games = mutableListOf<tserver.runtime.FakeGame>()
@@ -41,7 +41,7 @@ class RoomCompositionTest {
             assertEquals(1, games.size)
             game.completeDeferredDestroy()
             server.poll()
-            if (mode == tserver.runtime.application.RoomLifecycleModeRegistry.RESTART_ROOM) {
+            if (mode == tserver.runtime.application.BuiltInEndModes.RESTART_ROOM) {
                 assertEquals(HostState.OPEN, server.hostState(spec.id))
                 assertEquals(2, games.size)
                 assertNotEquals(first, server.snapshots().single().ref)

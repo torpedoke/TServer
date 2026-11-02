@@ -207,27 +207,23 @@ class PluginNativeServices(private val backend: StorageBackend? = null, val runt
             state == StorageOwnerState.ENABLED
         }
     }
-    internal fun officialPublisher(
+    internal fun services(
         descriptor: PluginDescriptor,
         owner: PluginIoRuntime.Owner,
         active: () -> Boolean,
-    ) = if (descriptor.id == "tserver-search-withdraw-core" &&
-        descriptor.lifecycle == PluginLifecycle.APPLICATION &&
-        descriptor.storageNamespace == descriptor.id
-    ) {
-        serviceBroker.publisher(descriptor.id, owner, active)
-    } else null
+    ): tserver.runtime.service.PluginServiceBroker.Publisher =
+        serviceBroker.registry(descriptor.id, owner, active)
+    fun hasStorage(descriptor: PluginDescriptor): Boolean = synchronized(storageLock) {
+        databases.containsKey(descriptor.id) && descriptor.storageNamespace != null
+    }
 
-    internal fun officialLookup(
-        descriptor: PluginDescriptor,
-        owner: PluginIoRuntime.Owner,
-        active: () -> Boolean,
-    ) =
-        if (OFFICIAL_SERVICE_CALLERS[descriptor.id] == descriptor.lifecycle) {
-            serviceBroker.lookup(owner, descriptor.id, active)
-        }
-        else tserver.api.service.PluginServiceLookup.Unsupported
+    fun revokeOwner(owner: String) {
+        serviceBroker.revokeOwner(owner)
+    }
+
+    /** 宿主线程每次循环调用；限制本轮服务请求与 IO 回调数量，不阻塞房间推进。 */
     fun drain() { serviceBroker.drain(); runtime.drain() }
+
     /**
      * 只发起非阻塞关闭。该方法不满足 AutoCloseable 的完整释放语义；
      * 必须继续调用 [finishClose] 等待 worker 排空并关闭存储后端。
@@ -262,10 +258,5 @@ class PluginNativeServices(private val backend: StorageBackend? = null, val runt
     }
 
     private companion object {
-        val OFFICIAL_SERVICE_CALLERS = mapOf(
-            "tserver-search-withdraw" to PluginLifecycle.ROOM,
-            "tserver-search-withdraw-web" to PluginLifecycle.APPLICATION,
-            "tserver-search-withdraw-admin" to PluginLifecycle.APPLICATION,
-        )
     }
 }

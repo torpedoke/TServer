@@ -34,6 +34,7 @@ internal data class ServerConfiguration(
     val autoReturnPolicy: RoomAutoReturnPolicy = RoomAutoReturnPolicy(
         resultPolicy = if (enabledMods.isEmpty()) ResultReturnPolicy.STANDARD_ELIMINATION else ResultReturnPolicy.OFFICIAL_ONLY,
     ),
+    val policySelection: tserver.api.policy.PolicySelection = tserver.api.policy.PolicySelection(),
 ) {
     companion object {
         /** 官方 PC 1.15 的默认端口；旧配置缺少 server.port 时沿用它。 */
@@ -52,8 +53,11 @@ internal data class ServerConfiguration(
                     "# 自动返厅：auto=无 Mod 时标准淘汰，有 Mod 时仅官方结果；也可 official/standard_elimination/disabled\n" +
                     "room.return.result_policy=auto\nroom.return.delay_seconds=30\n" +
                     "# 连续无在线真人（含观战者）的宽限，0 关闭空房返厅\nroom.return.empty_grace_seconds=120\n" +
-                    "# 自动结束模式：内置 return_to_lobby/close_room/restart_room；插件模式写作 plugin-id:mode\n" +
+                    "# 自动结束模式：内置 return_to_lobby/close_room/restart_room；插件策略通过 room.policies.automatic_end 显式选择\n" +
                     "room.end.mode=return_to_lobby\n" +
+                    "# 房间策略：controller/automatic_end 只接受一个指定提供者，gates 为逗号分隔集合，空值表示不启用\n" +
+                    "room.policies.controller=\nroom.policies.automatic_end=\n" +
+                    "room.policies.start_gates=\nroom.policies.admission_gates=\n" +
                     "# TXJS relaymod 兼容服务；HTTP 默认游戏端口+2（+1 保留给管理面）\n" +
                     "mods.sync.enabled=true\nmods.sync.bind=0.0.0.0\n" +
                     "# mods.sync.advertise_host=192.168.1.2\n" +
@@ -123,9 +127,8 @@ internal data class ServerConfiguration(
                 else -> throw IllegalArgumentException("room.return.result_policy 无效：$value")
             }
             val endMode = properties.getProperty("room.end.mode", "return_to_lobby").trim()
-            require(endMode == "return_to_lobby" || endMode == "close_room" || endMode == "restart_room" ||
-                endMode.matches(Regex("[a-z][a-z0-9_-]{0,63}:[a-z][a-z0-9_-]{0,63}"))) {
-                "room.end.mode 必须是 return_to_lobby、close_room、restart_room 或 plugin-id:mode，实际为：$endMode"
+            require(endMode == "return_to_lobby" || endMode == "close_room" || endMode == "restart_room") {
+                "room.end.mode 必须是 return_to_lobby、close_room、restart_room，实际为：$endMode"
             }
             fun seconds(key: String, default: Int, maximum: Int): Int {
                 val value = properties.getProperty(key, default.toString()).trim().toIntOrNull()
@@ -138,7 +141,29 @@ internal data class ServerConfiguration(
                 endMode)
             return ServerConfiguration(allow, disabled, gamePort, autoOpen, officialMaps, mods, hostPolicy, actions, debug,
                 modSync = sync, requiredPlugins = required, serverOnlyUnitActions = serverOnly, allowedSpawnTypes = spawnTypes,
-                autoReturnPolicy = autoReturn)
+                autoReturnPolicy = autoReturn, policySelection = policySelection(properties))
+        }
+
+        private fun policySelection(properties: Properties): tserver.api.policy.PolicySelection {
+            fun id(value: String, key: String): tserver.api.policy.PolicyId {
+                val parts = value.split(':')
+                require(parts.size == 2) { "$key 必须为 plugin-id:name" }
+                return tserver.api.policy.PolicyId(parts[0], parts[1])
+            }
+            fun single(key: String) = properties.getProperty(key)?.trim()?.takeIf(String::isNotEmpty)?.let { id(it, key) }
+            fun multiple(key: String): Set<tserver.api.policy.PolicyId> {
+                val text = properties.getProperty(key)?.trim().orEmpty()
+                if (text.isEmpty()) return emptySet()
+                val values = text.split(',').map { id(it.trim(), key) }
+                require(values.distinct().size == values.size) { "$key 包含重复策略" }
+                return values.toSet()
+            }
+            return tserver.api.policy.PolicySelection(
+                controller = single("room.policies.controller"),
+                automaticEnd = single("room.policies.automatic_end"),
+                startGates = multiple("room.policies.start_gates"),
+                admissionGates = multiple("room.policies.admission_gates"),
+            )
         }
 
         /** 缺值沿用 5123；显式值必须是 1..65535 的十进制整数。 */
