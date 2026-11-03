@@ -49,7 +49,19 @@ internal class ModSyncService(
         /** 打包完成前也要让客户端看到“有 Mod”，避免它把空清单当成原版房直接进。 */
         val pendingNames: List<String> = emptyList(),
         val mods: List<SyncArtifact> = emptyList(),
+        val packError: PackError? = null,
     )
+
+    /** 只公开本服务定义的稳定分类；源校验/IO 异常可能包含本机路径。 */
+    private enum class PackError(val code: String, val diagnostic: String) {
+        MOD_COUNT_EXCEEDED("mod_count_exceeded", "启用 Mod 数量超限（最多 64 个）"),
+        INVALID_MOD_NAME("invalid_mod_name", "无效 Mod 显示名"),
+        DUPLICATE_MOD_NAME("duplicate_mod_name", "启用 Mod 显示名重复，无法生成同步清单"),
+        TOTAL_SIZE_EXCEEDED("total_size_exceeded", "模组传输总大小超限"),
+        PACK_FAILED("pack_failed", "Mod 同步工件准备失败"),
+    }
+
+    private class PackRejected(val failure: PackError) : RuntimeException(failure.diagnostic)
 
     private data class Peer(
         val id: String,
@@ -215,11 +227,11 @@ internal class ModSyncService(
                 )
             }
             val effective = requireNotNull(room)
-            if (sources.isEmpty()) {
-                room = effective.copy(status = "ready", pendingNames = emptyList())
+            if (effective.status == "error") {
+                // 内容在一个房间代次内固定；空列表也不能清除失败，下一次开房才重试。
                 null
-            } else if (effective.status == "error") {
-                // 内容在一个房间代次内固定；失败后保留错误，下一次开房才重试。
+            } else if (sources.isEmpty()) {
+                room = effective.copy(status = "ready", pendingNames = emptyList())
                 null
             } else if (effective.hostUnitsChecksum == null) {
                 room = effective.copy(status = "preparing")
@@ -240,11 +252,13 @@ internal class ModSyncService(
             packer.execute {
                 val artifacts = mutableListOf<SyncArtifact>()
                 try {
-                    require(sources.all {
-                        it.name.isNotBlank() && it.name.length <= 512 && it.name.none(Char::isISOControl)
-                    }) { "无效 Mod 名称" }
-                    require(sources.size <= 64 && sources.map { it.name }.distinct().size == sources.size) {
-                        "启用 Mod 数量超限"
+                    if (sources.size > 64) throw PackRejected(PackError.MOD_COUNT_EXCEEDED)
+                    if (sources.any {
+                        it.name.isBlank() || it.name.length > 512 || it.name.any(Char::isISOControl)
+                    }) throw PackRejected(PackError.INVALID_MOD_NAME)
+                    if (sources.map { it.name }.distinct().size != sources.size) {
+                        // TXJS 使用原始 name 匹配 Mod；拒绝歧义，不自动重命名。
+                        throw PackRejected(PackError.DUPLICATE_MOD_NAME)
                     }
                     var total = 0L
                     sources.sortedBy { it.name }.forEach { source ->
@@ -252,21 +266,26 @@ internal class ModSyncService(
                         ownedFiles.add(artifact.file)
                         artifacts += artifact
                         total += artifact.size
-                        require(total <= configuration.maxTotalBytes) { "模组传输总大小超限" }
+                        if (total > configuration.maxTotalBytes) {
+                            throw PackRejected(PackError.TOTAL_SIZE_EXCEEDED)
+                        }
                     }
                     synchronized(mutex) {
                         if (!closed.get() && room?.scope == scope) {
-                            room = room!!.copy(status = "ready", pendingNames = emptyList(), mods = artifacts.toList())
+                            room = room!!.copy(
+                                status = "ready", pendingNames = emptyList(), mods = artifacts.toList(), packError = null,
+                            )
                         }
                     }
                     System.out.println(
                         "[ModSync] 清单已就绪：room=$roomKey，${artifacts.size} 个 Mod，$total 字节"
                     )
                 } catch (error: Exception) {
+                    val failure = (error as? PackRejected)?.failure ?: PackError.PACK_FAILED
                     synchronized(mutex) {
-                        if (room?.scope == scope) room = room!!.copy(status = "error")
+                        if (room?.scope == scope) room = room!!.copy(status = "error", packError = failure)
                     }
-                    if (!closed.get()) System.err.println("[ModSync] 准备失败：${error.message}")
+                    if (!closed.get()) System.err.println("[ModSync] 准备失败：${failure.code}（${failure.diagnostic}）")
                 } finally {
                     val retained = synchronized(mutex) {
                         if (room?.scope == scope) room?.mods?.map { it.file }?.toSet().orEmpty() else emptySet()
@@ -280,7 +299,7 @@ internal class ModSyncService(
         } catch (error: RejectedExecutionException) {
             synchronized(mutex) {
                 packing = false
-                if (room?.scope == scope) room = room!!.copy(status = "error")
+                if (room?.scope == scope) room = room!!.copy(status = "error", packError = PackError.PACK_FAILED)
             }
             if (!closed.get()) throw error
         }
@@ -453,7 +472,7 @@ internal class ModSyncService(
     fun status(): Map<String, Any?> = synchronized(mutex) {
         prunePeers()
         val current = room
-        mapOf(
+        linkedMapOf<String, Any?>(
             "enabled" to configuration.enabled,
             "server_id" to serverId,
             "room_key" to roomKey,
@@ -481,7 +500,9 @@ internal class ModSyncService(
                 "modSyncApiUrls" to endpoint(),
                 "join" to "从该列表进入房间；原版 TXJS 会用 sid 查询房间清单",
             ),
-        )
+        ).apply {
+            current?.packError?.let { put("error_code", it.code) }
+        }
     }
 
     private fun prunePeers() {
@@ -543,7 +564,10 @@ internal class ModSyncService(
             return false
         }
         if (current.status == "error") {
-            json(e, 503, mapOf("error" to "manifest_unavailable"))
+            json(e, 503, mapOf(
+                "error" to "manifest_unavailable",
+                "error_code" to (current.packError ?: PackError.PACK_FAILED).code,
+            ))
             return false
         }
         val descriptors = if (current.mods.isNotEmpty()) current.mods.map { it.descriptor() } else {

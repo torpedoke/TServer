@@ -35,8 +35,12 @@ class AutoStartHostIntegrationTest {
         try {
             assertEquals(tserver.game.OperationResult.Accepted, room.open())
             assertEquals(0, game.startCalls)
+            assertNull(game.controller, "native controller election happens during the first production boundary")
+            assertNull(game.snapshot().lobbySettings, "legacy start must not require new lobby write facts")
+            assertTrue(game.players.all { it.team == null })
             room.step()
             assertEquals(1, game.startCalls)
+            assertEquals(PlayerId("host"), game.controller)
             assertEquals(EnginePhase.IN_MATCH, game.phase)
         } finally {
             room.close()

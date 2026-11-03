@@ -1,6 +1,7 @@
 package tserver.runtime.command
 
 import tserver.game.EnginePhase
+import tserver.game.LobbyOperationKind
 import tserver.game.MessageAppearance
 import tserver.game.MessageConnectionRef
 import tserver.runtime.message.MessageGrants
@@ -60,8 +61,32 @@ class SessionCommands private constructor(
         } finally { if (ownsBoundary && !coordinator.idle) coordinator.abort() }
     }
 
-    internal fun configureLobbyWriters(selection: tserver.runtime.room.RoomWriteSelection) =
+    /** Creation-time check against the opened backend, never an inferred class/DTO capability. */
+    internal fun configureLobbyWriters(selection: tserver.runtime.room.RoomWriteSelection) {
+        if (selection.owners.isNotEmpty()) {
+            val supported = session.lobbyOperationSupport()
+            val domains: List<Triple<String, String?, Set<LobbyOperationKind>>> = listOf(
+                // Retain the original teams/settings contract; new optional actions stay per-operation capabilities.
+                Triple("teams", selection.teams, setOf(LobbyOperationKind.SET_TEAM, LobbyOperationKind.MOVE_PLAYER,
+                    LobbyOperationKind.SET_TEAMS_LOCKED)),
+                Triple("settings", selection.settings, setOf(LobbyOperationKind.UPDATE_SETTINGS)),
+                Triple("members", selection.members, setOf(LobbyOperationKind.ADD_AI, LobbyOperationKind.REMOVE_AI)),
+                Triple("moderation", selection.moderation, setOf(LobbyOperationKind.KICK_PLAYER)),
+            )
+            domains.filter { it.second != null }.forEach { (domain, _, required) ->
+                val missing = required - supported
+                check(missing.isEmpty()) {
+                    "Lobby writer domain $domain is unsupported by this backend; missing=" + missing.map { it.name }.sorted().joinToString(",")
+                }
+            }
+        }
         session.automationCoordinator.configure(selection)
+    }
+
+    internal fun supportsNativeLobbyGate(): Boolean = session.supportsNativeLobbyGate()
+
+    /** Owner-thread immutable metadata only; no engine sampling, plugin calls or receipt drains. */
+    internal fun lobbyAutomationDiagnosticSnapshot() = session.automationCoordinator.diagnosticSnapshot()
 
     internal fun pluginRoomAutomation(owner: String, active: () -> Boolean): tserver.api.PluginRoomAutomation =
         tserver.runtime.room.PluginRoomAutomationAdapter(owner, session, active)

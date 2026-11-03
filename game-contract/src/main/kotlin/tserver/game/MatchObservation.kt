@@ -47,6 +47,17 @@ data class PlayerMatchState(
     val sampledTick: Long? = null,
 )
 
+/**
+ * 已确认的真实开局边界。origin 与 EngineReport.matchTimeOrigin 是同一个逻辑比赛；
+ * generation 是该开局所属的技术代次，重连/quick resync 不得重新生成 origin 或名册。
+ * sampledTick 取自开局冻结的游戏线程，不是宿主首次观察时刻。此事实本身不证明名单完整。
+ */
+data class MatchStartFacts(
+    val origin: MatchTimeOrigin,
+    val generation: MatchGeneration,
+    val sampledTick: Long?,
+)
+
 data class MatchSnapshot(
     val sessionId: SessionId,
     val generation: MatchGeneration,
@@ -67,6 +78,10 @@ data class MatchSnapshot(
     val startParticipants: List<PlayerView>? = null,
     /** 官方房间队伍锁；null 表示尚未支持或未成功采样。 */
     val teamsLocked: Boolean? = null,
+    /** 与本次采样匹配的真实开局；不支持或无法确认关联的后端保持 null。 */
+    val startFacts: MatchStartFacts? = null,
+    /** 与成员同一游戏线程边界的大厅限制；未知不等于 false/无限容量。 */
+    val lobbyRules: LobbyRulesObservation? = null,
 )
 
 interface MatchObservation {

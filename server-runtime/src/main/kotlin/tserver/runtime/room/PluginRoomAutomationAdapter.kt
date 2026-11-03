@@ -17,11 +17,13 @@ internal class PluginRoomAutomationAdapter(
     private val owner: String,
     private val session: GameSession,
     private val active: () -> Boolean,
+    private val coordinator: RoomAutomationCoordinator,
 ) : PluginRoomAutomation, AutoCloseable {
+    constructor(owner: String, session: GameSession, active: () -> Boolean) :
+        this(owner, session, active, session.automationCoordinator)
     constructor(session: GameSession, active: () -> Boolean) :
         this("test-plugin", session, active)
 
-    private val coordinator = session.automationCoordinator
     private val lease = coordinator.lease(owner, active)
     private var callbackRaw: MatchSnapshot? = null
     private val ownerThread = Thread.currentThread()
@@ -125,6 +127,12 @@ internal class PluginRoomAutomationAdapter(
         return { capturedRevision == subscriptionRevision && executionCurrent(snapshot) }
     }
 
+    /** A retained plan does not borrow the next callback. Same subscription/lease, fresh coordinator-owned scope/facts. */
+    private fun continuationGuard(): () -> Boolean {
+        val capturedRevision = subscriptionRevision
+        return { capturedRevision == subscriptionRevision && !closed && lease.live() && listener != null }
+    }
+
     private fun executionCurrent(snapshot: AutomationSnapshot): Boolean {
         if (closed || !active() || listener == null) return false
         val report = session.report()
@@ -136,6 +144,34 @@ internal class PluginRoomAutomationAdapter(
     override val lobbyAutomation: PluginLobbyAutomation get() = lobby
 
     private inner class LobbyAutomation : PluginLobbyAutomation {
+        override fun snapshot(snapshot: AutomationSnapshot): LobbyStateResult {
+            callbackFailure(snapshot)?.let { return LobbyStateResult.Rejected(it) }
+            return coordinator.snapshot(lease, snapshot.scope)
+        }
+
+        override fun submit(snapshot: AutomationSnapshot, operationKey: String, plan: LobbyPlan): LobbyPlanSubmission {
+            callbackFailure(snapshot)?.let { return LobbyPlanSubmission.Rejected(it) }
+            return coordinator.submitPlan(lease, snapshot.scope, operationKey, plan, continuationGuard())
+        }
+
+        override fun operation(id: LobbyOperationId): LobbyPlanLookup {
+            if (Thread.currentThread() !== ownerThread) return LobbyPlanLookup.Rejected(LobbyPlanCode.STALE)
+            if (closed || !lease.live()) return LobbyPlanLookup.Rejected(LobbyPlanCode.OWNER_CLOSED)
+            return coordinator.operation(lease, id)
+        }
+
+        override fun cancel(id: LobbyOperationId): LobbyCancelResult {
+            if (Thread.currentThread() !== ownerThread) return LobbyCancelResult.Rejected(LobbyPlanCode.STALE)
+            if (closed || !lease.live()) return LobbyCancelResult.Rejected(LobbyPlanCode.OWNER_CLOSED)
+            return coordinator.cancel(lease, id)
+        }
+
+        private fun callbackFailure(snapshot: AutomationSnapshot): LobbyPlanCode? = when {
+            Thread.currentThread() !== ownerThread || closed || !lease.live() || current !== snapshot -> LobbyPlanCode.STALE
+            snapshot.scope.phase != RoomPhase.LOBBY -> LobbyPlanCode.WRONG_PHASE
+            else -> null
+        }
+
         override fun players(snapshot: AutomationSnapshot): LobbyPlayersResult {
             val context = validate(snapshot, null, null)
             if (context is LobbyValidation.Rejected) return LobbyPlayersResult.Rejected(context.result)

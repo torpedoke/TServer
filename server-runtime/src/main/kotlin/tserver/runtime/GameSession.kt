@@ -38,8 +38,12 @@ import java.util.logging.Level
 import java.util.logging.Logger
 import tserver.api.MessageScope
 import tserver.api.RoomPhase
-import tserver.api.policy.ControllerDecision
-import tserver.api.policy.GateDecision
+import tserver.api.policy.*
+import tserver.game.LobbyWritePrecondition
+import tserver.game.LobbyMemberPrecondition
+import tserver.game.LobbyMemberReference
+import tserver.game.LobbyOperationKind
+import tserver.runtime.room.LobbyFactsProjector
 import tserver.api.room.ConnectionView
 import tserver.runtime.policy.RoomPolicyRuntime
 import tserver.runtime.policy.automaticEndEvidence
@@ -111,14 +115,21 @@ class GameSession(
     fun lifecycleLastRequestOutcome(): SessionEndRequestOutcome? = lifecycle.lastRequestOutcome()
 
     /** Trusted host recovery, never a plugin-supplied administrative source. */
-    fun recoverClose(operationId: Long, request: SessionEndRequest): OperationResult = lifecycle.recoverClose(operationId, request)
+    fun recoverClose(operationId: Long, request: SessionEndRequest): OperationResult =
+        if (lobbyPolicyReadOnly()) lobbyReadOnlyRejection() else lifecycle.recoverClose(operationId, request)
 
     fun lifecycleRemainingDelaySeconds(): Int? = lifecycle.remainingDelaySeconds()
 
     /** 由宿主会话循环调用；不会自行推断胜负或触发结束策略。 */
-    fun pollLifecycle(): SessionEndOperation? = lifecycle.poll()
+    fun pollLifecycle(): SessionEndOperation? {
+        if (lobbyPolicyReadOnly()) return lifecycle.status()
+        val status = lifecycle.poll()
+        warmLobbyCatalog()
+        return status
+    }
 
-    fun requestEnd(request: SessionEndRequest): OperationResult = lifecycle.request(request)
+    fun requestEnd(request: SessionEndRequest): OperationResult =
+        if (lobbyPolicyReadOnly()) lobbyReadOnlyRejection() else lifecycle.request(request)
 
     fun report(): EngineReport = ports.lifecycle.report()
 
@@ -140,9 +151,22 @@ class GameSession(
     fun phase(): EnginePhase = report().phase
 
     private var gateFactsRevision = 0L
+    @Volatile private var lobbyWriteInProgress = false
+    private var catalogCache: LobbyCatalog? = null
+    private var catalogAttempt: Pair<tserver.game.SessionId, MatchGeneration>? = null
+
+    private fun lobbyPolicyReadOnly(): Boolean = lobbyWriteInProgress || policyRuntime?.lobbyActionCallbackActive() == true
+
+    private fun lobbyRejected(code: OperationFailureCode, reason: String,
+                              legacy: RejectReason = RejectReason.INVALID_STATE): OperationResult.Rejected =
+        OperationResult.Rejected(legacy, OperationRejectionDetail(code, "lobby-policy",
+            mapOf("reason" to reason, tserver.game.EXECUTION_NOT_STARTED to "true")))
+
+    private fun lobbyReadOnlyRejection() = lobbyRejected(OperationFailureCode.POLICY_DENIED, "POLICY_READ_ONLY")
 
     /** Total room gate. Applicant-specific facts exist only in ConnectionAdmissionRuntime. */
     fun admissionPolicyAllows(): Boolean {
+        if (lobbyPolicyReadOnly()) return false
         val runtime = policyRuntime ?: return true
         if (runtime.selection().admissionGates.isEmpty()) return true
         val sample = sampleGateFacts() ?: return false
@@ -271,6 +295,7 @@ class GameSession(
      * operationId 的去重由持有插件租约的宿主层负责；这里校验当前上下文并让引擎二次校验引用。
      */
     fun submitUnitAction(operationId: String, request: UnitActionRequest): UnitActionSubmission {
+        if (lobbyPolicyReadOnly()) return UnitActionSubmission.Rejected(UnitGameplayFailure.NOT_READY)
         val report = report()
         val context = gameplayContext(report)
         if (report.phase != EnginePhase.IN_MATCH || lifecycle.blocksMutations()) {
@@ -301,6 +326,7 @@ class GameSession(
      * 插件单位生成入口：只在对局阶段、结束流程空闲时；玩家存活与类型白名单由引擎侧再校验。
      */
     fun spawnUnit(request: tserver.game.UnitSpawnRequest): tserver.game.UnitSpawnSubmission {
+        if (lobbyPolicyReadOnly()) return tserver.game.UnitSpawnSubmission.Rejected(UnitGameplayFailure.NOT_READY)
         val report = report()
         if (report.phase != EnginePhase.IN_MATCH || lifecycle.blocksMutations()) {
             return tserver.game.UnitSpawnSubmission.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
@@ -319,10 +345,99 @@ class GameSession(
         }
     }
 
+    /** True only for a backend with the final context/participant guard; errors are unsupported. */
+    fun supportsTrackedSpawns(): Boolean = try { ports.gameplay.supportsTrackedSpawns() } catch (_: Exception) { false }
+
+    /** New tracked path never falls back to the old slot-only spawn API. */
+    fun spawnGuardedUnit(request: tserver.game.GuardedUnitSpawnRequest,
+        authorized: () -> Boolean = { true }): tserver.game.UnitSpawnSubmission {
+        fun rejected(reason: UnitGameplayFailure) = tserver.game.UnitSpawnSubmission.Rejected(reason)
+        if (lobbyPolicyReadOnly()) return rejected(UnitGameplayFailure.NOT_READY)
+        if (!request.valid()) return rejected(UnitGameplayFailure.INVALID_ARGUMENT)
+        if (!supportsTrackedSpawns()) return rejected(UnitGameplayFailure.UNSUPPORTED)
+        val before = try { report() } catch (_: Exception) { return rejected(UnitGameplayFailure.NOT_READY) }
+        if (before.phase != EnginePhase.IN_MATCH || lifecycle.blocksMutations()) return rejected(UnitGameplayFailure.NOT_READY)
+        if (gameplayContext(before) != request.expectedContext) return rejected(UnitGameplayFailure.STALE_CONTEXT)
+        val sampled = try { snapshot() } catch (_: Exception) { return rejected(UnitGameplayFailure.NOT_READY) }
+        val after = try { report() } catch (_: Exception) { return rejected(UnitGameplayFailure.NOT_READY) }
+        if (after.phase != EnginePhase.IN_MATCH || lifecycle.blocksMutations()) return rejected(UnitGameplayFailure.NOT_READY)
+        if (gameplayContext(after) != request.expectedContext || sampled.sessionId != after.sessionId ||
+            sampled.generation != after.generation) return rejected(UnitGameplayFailure.STALE_CONTEXT)
+        val start = sampled.startFacts ?: return rejected(UnitGameplayFailure.NOT_READY)
+        val participants = sampled.startParticipants ?: return rejected(UnitGameplayFailure.NOT_READY)
+        val origin = after.matchTimeOrigin ?: return rejected(UnitGameplayFailure.NOT_READY)
+        if (origin.matchId.isBlank()) return rejected(UnitGameplayFailure.NOT_READY)
+        if (before.matchTimeOrigin != origin || start.origin != origin || start.generation != after.generation)
+            return rejected(UnitGameplayFailure.STALE_CONTEXT)
+        if (participants.any { it.generation != after.generation || it.participantId == null } ||
+            participants.map { it.participantId }.distinct().size != participants.size ||
+            participants.map { it.slot }.distinct().size != participants.size)
+            return rejected(UnitGameplayFailure.NOT_READY)
+        val original = participants.singleOrNull { it.participantId == request.expectedParticipantId }
+            ?: return rejected(UnitGameplayFailure.NOT_FOUND)
+        if (original.slot != request.ownerSlot) return rejected(UnitGameplayFailure.STALE_CONTEXT)
+        val currentCandidates = sampled.participants.filter { it.participantId == request.expectedParticipantId }
+        if (currentCandidates.isEmpty()) return rejected(UnitGameplayFailure.NOT_FOUND)
+        val current = currentCandidates.singleOrNull() ?: return rejected(UnitGameplayFailure.NOT_READY)
+        if (current.generation != after.generation || current.slot != request.ownerSlot ||
+            sampled.participants.any { it.slot == request.ownerSlot && it.participantId != request.expectedParticipantId })
+            return rejected(UnitGameplayFailure.STALE_CONTEXT)
+        if (original.spectator == null || current.spectator == null || current.ai == null)
+            return rejected(UnitGameplayFailure.NOT_READY)
+        if (original.spectator == true || current.spectator == true || (!current.remoteHuman && current.ai != true))
+            return rejected(UnitGameplayFailure.NOT_AUTHORIZED)
+        // Capability/report/observation callbacks may revoke the plugin lease while retaining valid facts.
+        // Check once more after all those callbacks, outside locks, immediately before entering the backend.
+        val permitted = try { authorized() } catch (error: Throwable) {
+            if (error is InterruptedException) Thread.currentThread().interrupt()
+            tserver.runtime.plugin.rethrowFatalPluginError(error)
+            false
+        }
+        if (!permitted) return rejected(UnitGameplayFailure.OWNER_CLOSED)
+        // Full context, frozen start identity and current official Player identity are compared again
+        // by the backend on the game thread. After crossing that call, failures can only be Unknown.
+        return try { ports.gameplay.spawnGuardedUnit(request) } catch (_: Exception) {
+            tserver.game.UnitSpawnSubmission.Unknown(request.expectedContext)
+        }
+    }
+
     private fun gameplayContext(report: EngineReport): GameplayContext =
         GameplayContext(report.sessionId, report.generation, report.epoch)
 
-    fun lobbyCatalog(): LobbyCatalog? = ports.observation.lobbyCatalog()
+    /** Explicit directory reads may update a detached cache; observation/gates never scan catalogs. */
+    fun lobbyCatalog(): LobbyCatalog? {
+        if (lobbyPolicyReadOnly()) return cachedLobbyCatalog()
+        val sampled = ports.observation.lobbyCatalog()
+        catalogAttempt = report().let { it.sessionId to it.generation }
+        catalogCache = sampled?.copy(
+            maps = java.util.Collections.unmodifiableList(ArrayList(sampled.maps)),
+            startingUnits = java.util.Collections.unmodifiableList(ArrayList(sampled.startingUnits)),
+            disabledMapTypes = java.util.Collections.unmodifiableSet(LinkedHashSet(sampled.disabledMapTypes)))
+        return catalogCache
+    }
+
+    fun cachedLobbyCatalog(): LobbyCatalog? = catalogCache?.takeIf { it.generation == report().generation }
+
+    /** Host lifecycle/input boundary only. Never called by snapshot(), gate callbacks or plan reads. */
+    private fun warmLobbyCatalog() {
+        if (lobbyPolicyReadOnly()) return
+        // Optional cache maintenance must not rethrow a report failure already owned by lifecycle.poll().
+        val current = try { report() } catch (_: Exception) { return }
+        if (current.phase != EnginePhase.LOBBY) return
+        val context = current.sessionId to current.generation
+        if (catalogAttempt == context) return
+        catalogAttempt = context // A null/failing backend is attempted once, not polled every tick.
+        catalogCache = try {
+            val catalog = ports.observation.lobbyCatalog()?.takeIf { it.generation == current.generation }
+            catalog?.copy(maps = java.util.Collections.unmodifiableList(ArrayList(catalog.maps)),
+                startingUnits = java.util.Collections.unmodifiableList(ArrayList(catalog.startingUnits)),
+                disabledMapTypes = java.util.Collections.unmodifiableSet(LinkedHashSet(catalog.disabledMapTypes)))
+        } catch (_: Exception) { null }
+    }
+
+    fun supportsNativeLobbyGate(): Boolean = ports.room.supportsNativeLobbyGate()
+
+    fun lobbyOperationSupport(): Set<LobbyOperationKind> = ports.room.lobbyOperationSupport()
 
     fun messageSnapshot(): tserver.game.MessageRoomSnapshot? = ports.room.messageSnapshot()
 
@@ -330,15 +445,18 @@ class GameSession(
 
     /** 调用者已通过宿主转移策略；实际连接复查及协议发送由适配器执行。 */
     fun redirectConnection(request: tserver.game.ConnectionRedirectRequest): tserver.room.RedirectSubmission =
-        ports.room.redirectConnection(request)
+        if (lobbyPolicyReadOnly()) tserver.room.RedirectSubmission.Rejected(tserver.room.RoomFailure.NOT_READY)
+        else ports.room.redirectConnection(request)
 
     fun sendMessage(target: tserver.game.MessageConnectionRef, frame: tserver.game.ChatFrame): tserver.game.ChatSendResult =
-        ports.room.sendMessage(target, frame)
+        if (lobbyPolicyReadOnly()) tserver.game.ChatSendResult.Rejected(tserver.game.ChatSendFailure.NOT_READY)
+        else ports.room.sendMessage(target, frame)
 
-    fun drainTextCommands(): List<tserver.game.PlayerTextCommand> = ports.room.drainTextCommands()
+    fun drainTextCommands(): List<tserver.game.PlayerTextCommand> =
+        if (lobbyPolicyReadOnly()) emptyList() else ports.room.drainTextCommands()
 
     fun completeTextCommand(input: tserver.game.PlayerTextCommand, result: tserver.game.RoomRequestResult) =
-        ports.room.completeTextCommand(input, result)
+        if (lobbyPolicyReadOnly()) null else ports.room.completeTextCommand(input, result)
 
     fun roomRequestReceipt(id: tserver.game.RoomRequestId) = ports.room.roomRequestReceipt(id)
     fun roomRequestReceipts() = ports.room.roomRequestReceipts()
@@ -404,55 +522,121 @@ class GameSession(
         }
     }
 
-    fun drainConnectionEvents(): List<tserver.game.ConnectionEvent> = ports.room.drainConnectionEvents()
+    fun drainConnectionEvents(): List<tserver.game.ConnectionEvent> =
+        if (lobbyPolicyReadOnly()) emptyList() else ports.room.drainConnectionEvents()
 
     fun sendPrivateChat(player: PlayerId, generation: MatchGeneration, text: String): OperationResult {
+        if (lobbyPolicyReadOnly()) return lobbyReadOnlyRejection()
         if (report().generation != generation) return OperationResult.Rejected(RejectReason.STALE_GENERATION)
         return ports.room.sendPrivateChat(player, generation, text)
     }
 
-    fun load(): OperationResult = if (lifecycle.blocksMutations()) {
+    fun load(): OperationResult = if (lobbyPolicyReadOnly()) lobbyReadOnlyRejection() else if (lifecycle.blocksMutations()) {
         OperationResult.Rejected(RejectReason.INVALID_STATE)
     } else ports.lifecycle.load()
 
-    /** 服务端 API 入口，不替代原版默认命令链。来源身份由入口认证层建立。 */
-    fun applyLobbyAction(request: LobbyRequest): OperationResult = applyLobbyAction(request, RoomRequestSubmission())
+    /**
+     * Compatibility entry with no authenticated provenance. Never infer TRUSTED_HOST from Server.
+     * Host commands and lease-bound plugin adapters must use the dedicated entries below.
+     */
+    fun applyLobbyAction(request: LobbyRequest): OperationResult =
+        applyLobbyAction(request, RoomRequestSubmission(), LobbyCaller(LobbyActionSource.PLUGIN))
 
-    private fun applyLobbyAction(request: LobbyRequest, submission: RoomRequestSubmission): OperationResult {
+    /** Only the host's authenticated command/console dispatcher calls this; not a plugin capability. */
+    internal fun applyTrustedLobbyAction(request: LobbyRequest): OperationResult =
+        applyLobbyAction(request, RoomRequestSubmission(), trustedLobbyCaller(request.actor))
+
+    internal fun applyPluginLobbyAction(owner: String, request: LobbyRequest, expected: LobbyWritePrecondition,
+                                        authorized: () -> Boolean = { true }): OperationResult {
+        if (request.actor != RoomActor.Server) return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+        return applyLobbyAction(request, RoomRequestSubmission(), LobbyCaller(LobbyActionSource.PLUGIN, owner), expected, authorized)
+    }
+
+    private data class LobbyCaller(val source: LobbyActionSource, val owner: String? = null)
+
+    private fun trustedLobbyCaller(actor: RoomActor) = LobbyCaller(
+        if (actor is RoomActor.Player) LobbyActionSource.PLAYER else LobbyActionSource.TRUSTED_HOST)
+
+    private data class LobbyWriteSample(val report: EngineReport, val scope: MessageScope,
+                                       val snapshot: MatchSnapshot, val expected: LobbyWritePrecondition)
+
+    /** One direct sample, detached before calling plugins; no cached room view or catalog. */
+    private fun sampleLobbyWrite(): LobbyWriteSample? = try {
+        val before = report()
+        if (before.phase != EnginePhase.LOBBY || lifecycle.blocksMutations()) null else {
+            val message = ports.room.messageSnapshot()
+            val raw = snapshot()
+            val after = report()
+            if (message == null || message.phase != EnginePhase.LOBBY || after.phase != before.phase ||
+                before.sessionId != after.sessionId || before.generation != after.generation ||
+                message.sessionId != before.sessionId || message.generation != before.generation ||
+                raw.sessionId != before.sessionId || raw.generation != before.generation ||
+                raw.players.size > 1024 || raw.players.any { it.generation != raw.generation } ||
+                raw.players.map { it.id }.distinct().size != raw.players.size ||
+                raw.players.filter { it.connected }.map { it.slot }.distinct().size != raw.players.count { it.connected }) null
+            else {
+                val scope = MessageScope(before.sessionId.value, message.instanceId, before.generation.value, RoomPhase.LOBBY)
+                LobbyWriteSample(before, scope, raw, LobbyFactsProjector.precondition(scope, raw))
+            }
+        }
+    } catch (_: Exception) { null }
+
+    private fun applyLobbyAction(request: LobbyRequest, submission: RoomRequestSubmission, caller: LobbyCaller,
+                                 expected: LobbyWritePrecondition? = null, authorized: () -> Boolean = { true }): OperationResult {
+        if (lobbyPolicyReadOnly()) return lobbyReadOnlyRejection()
         if (automationCoordinator.collecting) return startRejected(OperationFailureCode.POLICY_DENIED,
             mapOf("coordination" to "OBSERVATION_READ_ONLY"))
-        if (lifecycle.blocksMutations()) return OperationResult.Rejected(RejectReason.INVALID_STATE)
-        val report = report()
-        if (report.phase != EnginePhase.LOBBY) return OperationResult.Rejected(phaseReason(report.phase))
-        if (request.generation != report.generation) return OperationResult.Rejected(RejectReason.STALE_GENERATION)
-        val snapshot = snapshot()
-        if (snapshot.sessionId != report.sessionId || snapshot.generation != request.generation) {
-            return OperationResult.Rejected(RejectReason.STALE_GENERATION)
+        lobbyWriteInProgress = true
+        try {
+            if (lifecycle.blocksMutations()) return OperationResult.Rejected(RejectReason.INVALID_STATE)
+            if (caller.source == LobbyActionSource.PLAYER && request.actor !is RoomActor.Player)
+                return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+            val guarded = expected != null || policyRuntime?.lobbyActionSelection()?.isNotEmpty() == true
+            val sample = if (guarded) sampleLobbyWrite() ?: return lobbyRejected(
+                OperationFailureCode.FACTS_UNAVAILABLE, "FACTS_UNAVAILABLE") else null
+            val report = sample?.report ?: report()
+            if (report.phase != EnginePhase.LOBBY) return OperationResult.Rejected(phaseReason(report.phase))
+            if (request.generation != report.generation) return OperationResult.Rejected(RejectReason.STALE_GENERATION)
+            val snapshot = sample?.snapshot ?: snapshot()
+            if (snapshot.sessionId != report.sessionId || snapshot.generation != request.generation) {
+                return OperationResult.Rejected(RejectReason.STALE_GENERATION)
+            }
+            if (expected != null && sample?.expected != expected) return lobbyRejected(OperationFailureCode.STALE_FACTS, "STALE_FACTS")
+            validateLobbyRequest(request, snapshot)?.let { return it }
+            val intent = if (sample != null) lobbyIntent(request.action, sample.expected) else null
+            return gateLobbyWrite(sample, caller, request.actor, intent, authorized) {
+                submission.invoke {
+                    if (sample == null) ports.room.applyLobbyAction(request)
+                    else ports.room.applyGuardedLobbyAction(request, sample.expected)
+                }
+            }
+        } finally {
+            lobbyWriteInProgress = false
         }
+    }
+
+    /** Permissions and engine hard rules are prerequisites, never overridden by an Allow. */
+    private fun validateLobbyRequest(request: LobbyRequest, snapshot: MatchSnapshot): OperationResult.Rejected? {
         val actor = request.actor
         if (actor is RoomActor.Player) {
-            if (snapshot.players.none {
-                    it.id == actor.id && it.generation == request.generation && it.connected && it.remoteHuman
-                }) return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
-            val changesOwnAssignment = when (val action = request.action) {
+            if (snapshot.players.none { it.id == actor.id && it.generation == request.generation &&
+                    it.connected && it.remoteHuman && it.ai != true }) return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+            val own = when (val action = request.action) {
                 is LobbyAction.MovePlayer -> action.player == actor.id
                 is LobbyAction.SetTeam -> action.player == actor.id
                 else -> false
             }
-            if (snapshot.controller != actor.id && !changesOwnAssignment) {
-                return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
-            }
+            if (snapshot.controller != actor.id && !own) return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
         }
         if (!validLobbyArguments(request.action)) return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
         val target = when (val action = request.action) {
             is LobbyAction.RemovePlayer -> action.player
             is LobbyAction.MovePlayer -> action.player
             is LobbyAction.SetTeam -> action.player
+            is LobbyAction.RemoveAi -> action.target.player
             else -> null
         }
-        if (target != null && snapshot.players.none {
-                it.id == target && it.generation == request.generation && it.connected
-            }) {
+        if (target != null && snapshot.players.none { it.id == target && it.generation == request.generation && it.connected }) {
             return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
         }
         val expectedSlot = when (val action = request.action) {
@@ -460,11 +644,147 @@ class GameSession(
             is LobbyAction.SetTeam -> action.expectedSlot
             else -> null
         }
-        if (expectedSlot != null && snapshot.players.none { it.id == target && it.slot == expectedSlot }) {
+        val expectedJoin = when (val action = request.action) {
+            is LobbyAction.MovePlayer -> action.expectedJoinSequence
+            is LobbyAction.SetTeam -> action.expectedJoinSequence
+            else -> null
+        }
+        if (expectedSlot != null && snapshot.players.none { it.id == target && it.slot == expectedSlot } ||
+            expectedJoin != null && snapshot.players.none { it.id == target && it.joinSequence == expectedJoin }) {
             return OperationResult.Rejected(RejectReason.INVALID_STATE)
         }
-        // 锁定规则、目录成员资格、槽位容量和官方参数映射在适配器执行时再次检查。
-        return submission.invoke { ports.room.applyLobbyAction(request) }
+        fun exact(ref: LobbyMemberReference) = snapshot.players.singleOrNull { it.id == ref.player &&
+            it.joinSequence == ref.joinSequence && it.slot == ref.slot && it.connected && it.generation == request.generation }
+        when (val action = request.action) {
+            is LobbyAction.RemoveAi -> if (exact(action.target)?.let { it.ai == true && !it.remoteHuman } != true)
+                return lobbyRejected(OperationFailureCode.STALE_FACTS, "STALE_AI_REFERENCE")
+            is LobbyAction.SwapPlayers -> if (exact(action.first) == null || exact(action.second) == null)
+                return lobbyRejected(OperationFailureCode.STALE_FACTS, "STALE_MEMBER_REFERENCE")
+            else -> Unit
+        }
+        val selfService = when (val action = request.action) {
+            is LobbyAction.MovePlayer -> action.selfService
+            is LobbyAction.SetTeam -> action.selfService
+            else -> false
+        }
+        if (selfService && (actor !is RoomActor.Player || target != actor.id))
+            return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+        val assignment = request.action is LobbyAction.MovePlayer || request.action is LobbyAction.SetTeam ||
+            request.action is LobbyAction.SwapPlayers
+        if (assignment && snapshot.teamsLocked == true && actor is RoomActor.Player &&
+            (selfService || snapshot.controller != actor.id)) return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+        if (request.action is LobbyAction.SetTeam && snapshot.lobbyRules?.fixedTeams == true)
+            return lobbyRejected(OperationFailureCode.POLICY_DENIED, "FIXED_TEAMS")
+        if ((request.action as? LobbyAction.MovePlayer)?.position == LobbyPosition.Spectator &&
+            snapshot.lobbyRules?.allowSpectators == false) return lobbyRejected(OperationFailureCode.POLICY_DENIED, "SPECTATORS_DISABLED")
+        // Directory, capacity, final authority, fixed-team move mapping and occupancy are checked by
+        // the adapter again in the SAME final critical section as the complete expected fact guard.
+        return null
+    }
+
+    private fun gateLobbyWrite(sample: LobbyWriteSample?, caller: LobbyCaller, actor: RoomActor,
+                               intent: LobbyActionIntent?, authorized: () -> Boolean, submit: () -> OperationResult): OperationResult {
+        val runtime = policyRuntime
+        val selected = runtime?.lobbyActionSelection()?.isNotEmpty() == true
+        var gateProof: tserver.runtime.policy.LobbyActionEvaluation? = null
+        if (selected) {
+            if (!supportsNativeLobbyGate()) return lobbyRejected(OperationFailureCode.FACTS_UNAVAILABLE,
+                "NATIVE_LOBBY_GATE_UNSUPPORTED", RejectReason.UNSUPPORTED)
+            val facts = (if (intent == null) null else sample?.let { lobbyActionFacts(it, caller, actor, intent) })
+                ?: return lobbyRejected(OperationFailureCode.FACTS_UNAVAILABLE, "FACTS_UNAVAILABLE")
+            val evaluation = requireNotNull(runtime).evaluateLobbyAction(facts)
+            gateProof = evaluation
+            if (evaluation.decision != GateDecision.Allow) return lobbyRejected(
+                if (evaluation.failure == tserver.runtime.policy.LobbyActionPolicyFailure.STALE_FACTS) OperationFailureCode.STALE_FACTS
+                else OperationFailureCode.POLICY_DENIED,
+                evaluation.failure?.name ?: (evaluation.decision as? GateDecision.Deny)?.reason?.name ?: "POLICY")
+            if (!runtime.isCurrent(evaluation)) return lobbyRejected(OperationFailureCode.STALE_FACTS, "STALE_POLICY")
+            // Real fresh resample, not a second plugin invocation and not a replay of the old view.
+            val current = sampleLobbyWrite() ?: return lobbyRejected(OperationFailureCode.FACTS_UNAVAILABLE, "FACTS_UNAVAILABLE")
+            if (current.expected != sample?.expected || !runtime.isCurrent(evaluation))
+                return lobbyRejected(OperationFailureCode.STALE_FACTS, "STALE_FACTS")
+        }
+        if (!safeLobbyAuthorization(authorized) || lifecycle.blocksMutations() ||
+            gateProof?.let { runtime?.isCurrent(it) != true } == true)
+            return lobbyRejected(OperationFailureCode.STALE_FACTS, "CALLER_REVOKED")
+        // The adapter must compare ALL expected members/rules atomically with the write. No fallback
+        // to unguarded execution is allowed for an expected request, even when no gates are selected.
+        return submit()
+    }
+
+    private fun safeLobbyAuthorization(authorized: () -> Boolean): Boolean = try { authorized() } catch (_: Exception) { false }
+
+    private fun lobbyActionFacts(sample: LobbyWriteSample, caller: LobbyCaller, actor: RoomActor,
+                                 intent: LobbyActionIntent): LobbyActionFacts? {
+        val expected = sample.expected
+        val settings = expected.settings ?: return null
+        if (settings.map.id.value.isBlank() || settings.startingUnits.value.isBlank() ||
+            !settings.incomeMultiplier.isFinite() || settings.incomeMultiplier <= 0 ||
+            (settings.startingCredits as? StartingCredits.Preset)?.index?.let { it !in 0..8 } == true) return null
+        val rules = expected.rules ?: return null
+        val teamsLocked = expected.teamsLocked ?: return null
+        val fixedTeams = rules.fixedTeams ?: return null
+        val allowSpectators = rules.allowSpectators ?: return null
+        val capacity = rules.capacity?.takeIf { it > 0 } ?: return null
+        val members = expected.members.map { p -> LobbyActionMember(p.publicRef(), p.generation.value, p.connected,
+            p.remoteHuman, p.ai, p.spectator, p.team?.publicTeam()) }
+        val boundActor = when (caller.source) {
+            LobbyActionSource.PLAYER -> {
+                val id = (actor as? RoomActor.Player)?.id ?: return null
+                val p = expected.members.singleOrNull { it.player == id && it.connected && it.remoteHuman && it.ai != true }
+                    ?: return null
+                LobbyActionActor.Player(p.publicRef())
+            }
+            LobbyActionSource.TRUSTED_HOST -> LobbyActionActor.TrustedHost
+            LobbyActionSource.PLUGIN -> LobbyActionActor.Plugin(caller.owner)
+        }
+        val controller = expected.controller?.let { id -> expected.members.singleOrNull { it.player == id }?.publicRef() ?: return null }
+        val runtime = policyRuntime ?: return null
+        return LobbyActionFacts(runtime.roomRef(), sample.scope, ++gateFactsRevision,
+            runtime.revision(), caller.source, boundActor, intent, members, controller,
+            LobbyActionSettings(settings.map.publicMap(), tserver.api.LobbyAiDifficulty.valueOf(settings.aiDifficulty.name),
+                settings.startingUnits.value, tserver.api.LobbyFogMode.valueOf(settings.fog.name),
+                settings.startingCredits.publicCredits(), settings.incomeMultiplier, settings.noNukes, settings.sharedControl),
+            LobbyActionRules(teamsLocked, fixedTeams, allowSpectators, capacity))
+    }
+
+    private fun LobbyMemberPrecondition.publicRef() = LobbyActionMemberRef(player.value, joinSequence, slot)
+    private fun LobbyMemberReference.publicRef() = LobbyActionMemberRef(player.value, joinSequence, slot)
+    private fun LobbyTeam.publicTeam(): LobbyActionTeam = when (this) {
+        LobbyTeam.Auto -> LobbyActionTeam.Auto
+        is LobbyTeam.Fixed -> LobbyActionTeam.Fixed(index)
+    }
+    private fun tserver.game.LobbyMapSelection.publicMap() = tserver.api.LobbyMapSelection(tserver.api.LobbyMapType.valueOf(type.name), id.value)
+    private fun StartingCredits.publicCredits(): tserver.api.LobbyStartingCredits = when (this) {
+        StartingCredits.Default -> tserver.api.LobbyStartingCredits.Default
+        is StartingCredits.Preset -> tserver.api.LobbyStartingCredits.Preset(index)
+    }
+
+    private fun lobbyIntent(action: LobbyAction, expected: LobbyWritePrecondition): LobbyActionIntent {
+        fun ref(player: PlayerId) = expected.members.single { it.player == player && it.connected }.publicRef()
+        return when (action) {
+            LobbyAction.AddAi -> LobbyActionIntent.AddAi
+            is LobbyAction.RemovePlayer -> LobbyActionIntent.RemovePlayer(ref(action.player))
+            is LobbyAction.RemoveAi -> LobbyActionIntent.RemoveAi(action.target.publicRef())
+            is LobbyAction.SwapPlayers -> LobbyActionIntent.SwapPlayers(action.first.publicRef(), action.second.publicRef())
+            is LobbyAction.SetTeam -> LobbyActionIntent.SetTeam(ref(action.player), action.team.publicTeam(),
+                action.expectedSlot, action.expectedJoinSequence, action.selfService)
+            is LobbyAction.MovePlayer -> {
+                val position = when (val p = action.position) {
+                    LobbyPosition.Spectator -> LobbyActionPosition.Spectator
+                    is LobbyPosition.Slot -> LobbyActionPosition.Slot(p.index)
+                }
+                val occupant = (action.position as? LobbyPosition.Slot)?.let { destination ->
+                    expected.members.singleOrNull { it.connected && it.slot == destination.index && it.player != action.player }?.publicRef()
+                }
+                LobbyActionIntent.MovePlayer(ref(action.player), position, action.team?.publicTeam(), action.allowSwap,
+                    occupant, action.expectedSlot, action.expectedJoinSequence, action.selfService)
+            }
+            is LobbyAction.UpdateSettings -> with(action.patch) { LobbyActionIntent.UpdateSettings(LobbyActionSettingsPatch(
+                map?.publicMap(), aiDifficulty?.let { tserver.api.LobbyAiDifficulty.valueOf(it.name) }, startingUnits?.value,
+                fog?.let { tserver.api.LobbyFogMode.valueOf(it.name) }, startingCredits?.publicCredits(), incomeMultiplier,
+                noNukes, sharedControl, teamsLocked, fixedTeams, allowSpectators)) }
+        }
     }
 
     internal fun validLobbyArguments(action: LobbyAction): Boolean = when (action) {
@@ -480,13 +800,21 @@ class GameSession(
                 (income == null || income.isFinite() && income > 0f)
         }
         is LobbyAction.MovePlayer -> (action.expectedSlot?.let { it >= 0 } ?: true) &&
+            (action.expectedJoinSequence?.let { it >= 0 } ?: true) &&
             (action.team?.let(::validLobbyTeam) ?: true) && when (val position = action.position) {
             is LobbyPosition.Slot -> position.index >= 0
             LobbyPosition.Spectator -> true
         }
-        is LobbyAction.SetTeam -> (action.expectedSlot?.let { it >= 0 } ?: true) && validLobbyTeam(action.team)
+        is LobbyAction.SetTeam -> (action.expectedSlot?.let { it >= 0 } ?: true) &&
+            (action.expectedJoinSequence?.let { it >= 0 } ?: true) && validLobbyTeam(action.team)
+        is LobbyAction.RemoveAi -> validMemberReference(action.target)
+        is LobbyAction.SwapPlayers -> action.first.player != action.second.player &&
+            action.first.slot != action.second.slot && validMemberReference(action.first) && validMemberReference(action.second)
         LobbyAction.AddAi, is LobbyAction.RemovePlayer -> true
     }
+
+    private fun validMemberReference(ref: LobbyMemberReference): Boolean =
+        ref.player.value.isNotBlank() && ref.joinSequence >= 0 && ref.slot >= 0
 
     private fun validLobbyTeam(team: LobbyTeam): Boolean = when (team) {
         is LobbyTeam.Fixed -> team.index in 0..99
@@ -498,60 +826,95 @@ class GameSession(
         processCapturedRoomRequests(captureRoomInput(pollEndLifecycle, captureText = false))
 
     internal fun captureRoomInput(pollEndLifecycle: Boolean = true, captureText: Boolean = true): RoomInputBatch {
+        if (lobbyPolicyReadOnly()) return RoomInputBatch(emptyList(), emptyList(), emptyList(), emptyList())
         ports.room.dispatchRequestNotifications()
-        if (pollEndLifecycle) pollLifecycle()
+        if (pollEndLifecycle) pollLifecycle() else warmLobbyCatalog()
         return RoomInputBatch(ports.room.drainStartRequests().toList(), ports.room.drainLobbyRequests().toList(),
             ports.room.drainKickRequests().toList(), if (captureText) ports.room.drainTextCommands().toList() else emptyList())
     }
 
     internal fun processCapturedRoomRequests(input: RoomInputBatch): RoomProcessingResult {
+        if (lobbyPolicyReadOnly()) return RoomProcessingResult(lobbyReadOnlyRejection(), emptyList())
         val update = if (phase() == EnginePhase.LOBBY) refreshRoomController() else null
         val outcomes = processQueuedBatch(input.starts,
             { request, result -> ports.room.completeStartRequest(request, result) },
             { request, submission -> requestStartMatch(request.actor, request.generation, submission) }, ::RoomRequestOutcome)
         val lobbyOutcomes = processQueuedBatch(input.lobby,
             { request, result -> ports.room.completeLobbyRequest(request, result) },
-            { request, submission -> applyLobbyAction(request, submission) }, ::LobbyRequestOutcome)
+            { request, submission -> applyLobbyAction(request, submission, LobbyCaller(LobbyActionSource.PLAYER)) }, ::LobbyRequestOutcome)
         val kicks = processQueuedBatch(input.kicks,
             { request, result -> ports.room.completeKickRequest(request, result) },
-            { request, submission -> kickPlayer(request, submission) }, ::PlayerKickOutcome)
+            { request, submission -> kickPlayer(request, submission, LobbyCaller(LobbyActionSource.PLAYER)) }, ::PlayerKickOutcome)
         return RoomProcessingResult(update, outcomes, lobbyOutcomes, kicks)
     }
 
-    /** 控制台与已认证房间管理员共用；不把昵称、槽位作为执行时目标。 */
-    fun kickPlayer(request: PlayerKickRequest): OperationResult = kickPlayer(request, RoomRequestSubmission())
+    /** Legacy context-free entry never claims an authenticated player/host origin. */
+    fun kickPlayer(request: PlayerKickRequest): OperationResult =
+        kickPlayer(request, RoomRequestSubmission(), LobbyCaller(LobbyActionSource.PLUGIN))
 
-    private fun kickPlayer(request: PlayerKickRequest, submission: RoomRequestSubmission): OperationResult {
-        if (lifecycle.blocksMutations()) return OperationResult.Rejected(RejectReason.INVALID_STATE)
-        val report = report()
-        if (report.phase != EnginePhase.LOBBY && report.phase != EnginePhase.IN_MATCH) {
-            return OperationResult.Rejected(phaseReason(report.phase))
+    internal fun kickTrustedPlayer(request: PlayerKickRequest): OperationResult =
+        kickPlayer(request, RoomRequestSubmission(), trustedLobbyCaller(request.actor))
+
+    internal fun kickPluginPlayer(owner: String, request: PlayerKickRequest, expected: LobbyWritePrecondition,
+                                  authorized: () -> Boolean = { true }): OperationResult {
+        if (request.actor != RoomActor.Server) return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+        return kickPlayer(request, RoomRequestSubmission(), LobbyCaller(LobbyActionSource.PLUGIN, owner), expected, authorized)
+    }
+
+    private fun kickPlayer(request: PlayerKickRequest, submission: RoomRequestSubmission, caller: LobbyCaller,
+                           expected: LobbyWritePrecondition? = null, authorized: () -> Boolean = { true }): OperationResult {
+        if (lobbyPolicyReadOnly()) return lobbyReadOnlyRejection()
+        if (automationCoordinator.collecting) return lobbyReadOnlyRejection()
+        lobbyWriteInProgress = true
+        try {
+            if (lifecycle.blocksMutations()) return OperationResult.Rejected(RejectReason.INVALID_STATE)
+            if (caller.source == LobbyActionSource.PLAYER && request.actor !is RoomActor.Player)
+                return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+            val report = report()
+            if (report.phase != EnginePhase.LOBBY && report.phase != EnginePhase.IN_MATCH)
+                return OperationResult.Rejected(phaseReason(report.phase))
+            if (request.sessionId != report.sessionId || request.generation != report.generation)
+                return OperationResult.Rejected(RejectReason.STALE_GENERATION)
+            // The new gate never grants match moderation. Match kicks retain ALL old permission checks.
+            val guarded = report.phase == EnginePhase.LOBBY &&
+                (expected != null || policyRuntime?.lobbyActionSelection()?.isNotEmpty() == true)
+            if (expected != null && report.phase != EnginePhase.LOBBY)
+                return lobbyRejected(OperationFailureCode.STALE_FACTS, "WRONG_PHASE")
+            val sample = if (guarded) sampleLobbyWrite() ?: return lobbyRejected(OperationFailureCode.FACTS_UNAVAILABLE,
+                "FACTS_UNAVAILABLE") else null
+            if (expected != null && sample?.expected != expected) return lobbyRejected(OperationFailureCode.STALE_FACTS, "STALE_FACTS")
+            val roster = sample?.snapshot ?: snapshot()
+            if (roster.sessionId != request.sessionId || roster.generation != request.generation)
+                return OperationResult.Rejected(RejectReason.STALE_GENERATION)
+            val actor = request.actor
+            if (actor is RoomActor.Player) {
+                if (roster.controller != actor.id || roster.players.none {
+                        it.id == actor.id && it.connected && it.remoteHuman && it.ai != true && it.generation == request.generation
+                    } || actor.id == request.target) return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+            }
+            if (!validKickReason(request.reason)) return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+            if (roster.players.none { it.id == request.target && it.connected && it.remoteHuman && it.ai != true &&
+                    it.generation == request.generation }) return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+            if (report.phase == EnginePhase.IN_MATCH) {
+                if (!safeLobbyAuthorization(authorized)) return lobbyRejected(OperationFailureCode.STALE_FACTS, "CALLER_REVOKED")
+                return submission.invoke { ports.room.kickPlayer(request) }
+            }
+            val intent = sample?.let { LobbyActionIntent.KickPlayer(
+                it.expected.members.single { p -> p.player == request.target && p.connected }.publicRef(), request.reason) }
+            return gateLobbyWrite(sample, caller, actor, intent, authorized) {
+                submission.invoke {
+                    if (sample == null) ports.room.kickPlayer(request)
+                    else ports.room.kickGuardedPlayer(request, sample.expected)
+                }
+            }
+        } finally {
+            lobbyWriteInProgress = false
         }
-        if (request.sessionId != report.sessionId || request.generation != report.generation) {
-            return OperationResult.Rejected(RejectReason.STALE_GENERATION)
-        }
-        val roster = snapshot()
-        if (roster.sessionId != request.sessionId || roster.generation != request.generation) {
-            return OperationResult.Rejected(RejectReason.STALE_GENERATION)
-        }
-        val actor = request.actor
-        if (actor is RoomActor.Player) {
-            val actorId = actor.id
-            if (roster.controller != actorId || roster.players.none {
-                    it.id == actorId && it.connected && it.remoteHuman && it.ai != true &&
-                        it.generation == request.generation
-                } || actorId == request.target) return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
-        }
-        if (!validKickReason(request.reason)) return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
-        if (roster.players.none {
-                it.id == request.target && it.connected && it.remoteHuman && it.ai != true &&
-                    it.generation == request.generation
-            }) return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
-        return submission.invoke { ports.room.kickPlayer(request) }
     }
 
     /** 由会话编排器在战役室名册变化后串行调用；策略存在时由 CONTROLLER 统一评估。 */
     fun refreshRoomController(): OperationResult {
+        if (lobbyPolicyReadOnly()) return lobbyReadOnlyRejection()
         if (lifecycle.blocksMutations()) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         if (phase() != EnginePhase.LOBBY) return rejectedForPhase()
         val snapshot = snapshot()
@@ -589,6 +952,7 @@ class GameSession(
 
     private fun requestStartMatch(actor: PlayerId, generation: MatchGeneration,
                                   submission: RoomRequestSubmission): OperationResult {
+        if (lobbyPolicyReadOnly()) return lobbyReadOnlyRejection()
         automationCoordinator.startBlock(report())?.let {
             return startRejected(OperationFailureCode.POLICY_DENIED, mapOf("coordination" to it))
         }
@@ -613,11 +977,14 @@ class GameSession(
 
 
     fun openLobby(): OperationResult {
+        if (lobbyPolicyReadOnly()) return lobbyReadOnlyRejection()
         if (lifecycle.blocksMutations()) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         if (report().phase == EnginePhase.DESTROYED) {
             return OperationResult.Rejected(RejectReason.DESTROYED)
         }
-        return ports.lifecycle.openLobby()
+        val result = ports.lifecycle.openLobby()
+        if (result == OperationResult.Accepted) warmLobbyCatalog()
+        return result
     }
 
     // 从战役室开始对局
@@ -625,6 +992,7 @@ class GameSession(
 
     /** Revalidate the initiating plugin after StartGate callbacks, immediately before engine submission. */
     internal fun startMatch(authorized: () -> Boolean): OperationResult {
+        if (lobbyPolicyReadOnly()) return lobbyReadOnlyRejection()
         automationCoordinator.startBlock(report())?.let {
             return startRejected(OperationFailureCode.POLICY_DENIED, mapOf("coordination" to it))
         }
@@ -653,6 +1021,7 @@ class GameSession(
     /** Compatibility automation is always automatic; only CommandCall carries trusted human authority. */
     internal fun requestAutomaticReturn(owner: String, scope: MessageScope, delaySeconds: Int,
                                         active: () -> Boolean): OperationResult {
+        if (lobbyPolicyReadOnly()) return lobbyReadOnlyRejection()
         if (delaySeconds !in 0..3600) return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
         val report = report()
         if (scope.sessionId != report.sessionId.value || scope.generation != report.generation.value)
@@ -701,6 +1070,7 @@ class GameSession(
     }
 
     fun submit(command: LockstepCommand): Submission {
+        if (lobbyPolicyReadOnly()) return Submission.Rejected(RejectReason.NOT_AUTHORIZED)
         if (lifecycle.blocksMutations()) return Submission.Rejected(RejectReason.INVALID_STATE)
         val report = report()
         if (report.phase != EnginePhase.IN_MATCH) {
@@ -715,6 +1085,7 @@ class GameSession(
     }
 
     fun sendChat(text: String): OperationResult {
+        if (lobbyPolicyReadOnly()) return lobbyReadOnlyRejection()
         if (report().phase == EnginePhase.DESTROYED) {
             return OperationResult.Rejected(RejectReason.DESTROYED)
         }
@@ -722,7 +1093,12 @@ class GameSession(
     }
 
     fun disconnect(player: PlayerId): OperationResult {
+        if (lobbyPolicyReadOnly()) return lobbyReadOnlyRejection()
         val report = report()
+        if (report.phase == EnginePhase.LOBBY && policyRuntime?.lobbyActionSelection()?.isNotEmpty() == true) {
+            // Legacy lobby disconnect must not bypass selected moderation gates.
+            return kickPlayer(PlayerKickRequest(RoomActor.Server, report.sessionId, report.generation, player))
+        }
         if (report.phase == EnginePhase.DESTROYED) {
             return OperationResult.Rejected(RejectReason.DESTROYED)
         }
@@ -730,6 +1106,7 @@ class GameSession(
     }
 
     fun assignLobbyTeam(assignment: LobbyAssignment): OperationResult {
+        if (lobbyPolicyReadOnly()) return lobbyReadOnlyRejection()
         if (lifecycle.blocksMutations()) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         val report = report()
         if (report.phase != EnginePhase.LOBBY) {
@@ -738,7 +1115,8 @@ class GameSession(
         if (assignment.generation != report.generation) {
             return OperationResult.Rejected(RejectReason.STALE_GENERATION)
         }
-        return ports.room.assignLobbyTeam(assignment)
+        return applyLobbyAction(LobbyRequest(RoomActor.Server, assignment.generation,
+            LobbyAction.SetTeam(assignment.player, LobbyTeam.Fixed(assignment.team))))
     }
 
     private fun rejectedForPhase(): OperationResult = OperationResult.Rejected(phaseReason(report().phase))

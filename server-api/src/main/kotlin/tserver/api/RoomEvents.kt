@@ -73,6 +73,19 @@ interface PluginEvents {
     /** 不回放旧事件；关闭注册、插件停用或启用失败会撤销订阅。 */
     fun subscribe(listener: RoomEventListener): Registration
 
+    /**
+     * 查询本会话已观测的有限结果事实，不回放事件、不执行后端或监听器。
+     * afterSequence >= 0，limit 为 1..64。非零游标必须携带原页的 expectedSession；
+     * 初次查询用默认值，后续传 page.nextAfterSequence 和 page.session。
+     * 仅宿主线程且当前插件租约有效时可用；不承诺跨会话/崩溃恢复或最终单位帧。
+     */
+    fun matchHistory(
+        afterSequence: Long = 0,
+        limit: Int = 32,
+        expectedSession: tserver.api.match.MatchHistorySession? = null,
+    ): tserver.api.match.MatchHistoryResult =
+        tserver.api.match.MatchHistoryResult.Rejected(tserver.api.match.MatchHistoryFailure.UNSUPPORTED)
+
     object Unsupported : PluginEvents {
         override fun subscribe(listener: RoomEventListener): Registration =
             throw UnsupportedCapabilityException(HostCapability.EVENTS)

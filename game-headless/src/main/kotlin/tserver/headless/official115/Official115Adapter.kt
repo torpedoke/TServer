@@ -121,7 +121,8 @@ class Official115Adapter internal constructor(
         requestReceipts, { it.generation }, { RoomActor.Player(it.player) }, perActorCapacity = 8)
     // Callback rejection notices are bounded and delivered on the orchestration thread, never
     // by waiting for the game thread while an official network/identity lock is held.
-    private val requestRejectionNotices = ArrayBlockingQueue<MessageConnectionRef>(64)
+    private data class RequestRejectionNotice(val target: MessageConnectionRef, val code: String? = null)
+    private val requestRejectionNotices = ArrayBlockingQueue<RequestRejectionNotice>(64)
     private val droppedRequestRejectionNotices = java.util.concurrent.atomic.AtomicLong()
     private data class PendingConnectionEvent(
         val kind: tserver.game.ConnectionEvent.Kind,
@@ -146,6 +147,9 @@ class Official115Adapter internal constructor(
     // 对局内不允许换槽：以官方槽位关联本代参赛身份，跨 quick resync 对象重建。
     // 连接 PlayerId 仍随重连退役，避免旧消息目标被投递给新连接。
     private val matchParticipants = linkedMapOf<Int, tserver.game.PlayerView>()
+    private var participantMatchId: String? = null
+    private var participantGeneration: MatchGeneration? = null
+    private var startTransition = false
     private val instanceId = UUID.randomUUID().toString()
     /** 每个适配器唯一；关房重建后的旧连接引用不会命中新会话。 */
     private val sessionId = SessionId("official-115-$instanceId")
@@ -250,13 +254,27 @@ class Official115Adapter internal constructor(
         )
     }
 
+    @Synchronized
     override fun snapshot(): MatchSnapshot {
-        observeSimulationEpoch()
-        val report = report()
+        // Reentrant observation during acceptance is not a confirmed new-generation boundary.
+        // Other host lifecycle calls serialize on this monitor; the game task never takes it.
+        if (startTransition) return MatchSnapshot(sessionId, generation, null, emptyList())
         val runtime = if (ready && !destroyed) engine else null
-        availablePlayerSlots = runtime?.registrationCapacity()
-        // 未就绪或已销毁时不向引擎要连接：那会走游戏线程队列并超时。
-        val records = runtime?.connections().orEmpty()
+        val observation = runtime?.observe { gameplayContext(it) }
+        availablePlayerSlots = observation?.registrationCapacity
+        val matching = returning || observation?.inMatch == true
+        val report = EngineReport(
+            phase = when {
+                destroyed -> EnginePhase.DESTROYED
+                matching -> EnginePhase.IN_MATCH
+                observation?.lobbyOpen == true -> EnginePhase.LOBBY
+                ready -> EnginePhase.READY
+                else -> EnginePhase.ABSENT
+            },
+            sessionId = sessionId, generation = generation, tick = observation?.tick, epoch = epoch,
+        )
+        val start = observation?.start?.takeIf { matching && it.facts?.generation == generation }
+        val records = observation?.connections.orEmpty()
         reconcileIdentities(records)
         val players = synchronized(identities) {
             records.mapNotNull { record ->
@@ -279,10 +297,20 @@ class Official115Adapter internal constructor(
             }
         }
         val participants = synchronized(matchParticipants) {
+            val logicalId = start?.origin?.matchId
+            if (participantGeneration != generation || (logicalId != null && participantMatchId != logicalId)) {
+                matchParticipants.clear()
+                participantGeneration = generation
+                participantMatchId = logicalId
+            }
             if (report.phase != EnginePhase.IN_MATCH) {
                 matchParticipants.clear()
+                participantMatchId = null
                 players
             } else {
+                // Seed with the actual start facts, including AI/spectators and people with no connection.
+                // Current outcome reads update participant state, never the frozen start collection.
+                start?.participants?.forEach { player -> matchParticipants.putIfAbsent(player.slot, player) }
                 matchParticipants.replaceAll { _, player -> player.copy(connected = false, pingMillis = null) }
                 records.forEach { record ->
                     if (record.player == null || record.slot < 0) return@forEach
@@ -294,7 +322,7 @@ class Official115Adapter internal constructor(
                         ?: PlayerIdentity(PlayerId("offline-${generation.value}-slot-${record.slot}"), 0L,
                             generation, record.slot)
                     val participantId = matchParticipants[record.slot]?.participantId
-                        ?: tserver.game.MatchParticipantId("official-115-${generation.value}-slot-${record.slot}")
+                        ?: tserver.game.MatchParticipantId("official-115-${logicalId ?: generation.value}-slot-${record.slot}")
                     matchParticipants[record.slot] = tserver.game.PlayerView(
                         id = identity.id,
                         generation = generation,
@@ -328,9 +356,12 @@ class Official115Adapter internal constructor(
             controller = if (report.phase == EnginePhase.IN_MATCH) {
                 players.firstOrNull { it.slot == matchControllerSlot && it.connected && it.remoteHuman }?.id
             } else controller?.takeIf { id -> players.any { it.id == id && it.connected && it.remoteHuman } },
-            teamsLocked = engine?.teamsLocked,
-            lobbySettings = engine?.lobbySettings,
-            matchRules = engine?.matchRules,
+            teamsLocked = observation?.teamsLocked,
+            lobbySettings = observation?.lobbySettings,
+            lobbyRules = observation?.lobbyRules,
+            matchRules = observation?.matchRules,
+            startFacts = start?.facts,
+            startParticipants = start?.participants,
         )
     }
 
@@ -357,7 +388,8 @@ class Official115Adapter internal constructor(
         }
         return try {
             val loader = Official115ClassLoader.open(dir, requestedCapacity = requestedRegistrationCapacity, serverOnlyActions = serverOnlyActions,
-                registrationSuspensionEnabled = registrationAdmission is tserver.game.DeferredRegistrationAdmission)
+                registrationSuspensionEnabled = registrationAdmission is tserver.game.DeferredRegistrationAdmission,
+                retirementSerializationEnabled = true)
             // 先登记所有权，后续任一步失败都由 releaseResources() 清理。
             gameLoader = loader
             val checked = Official115Bindings.inspect(loader)
@@ -389,8 +421,14 @@ class Official115Adapter internal constructor(
                     }
                     // 官方 ad 的调用点：ac.a(connection, player.v, message)；第一个字符串是玩家名。
                     if (SAMPLING) println("[采样/聊天] name=[$first] text=[$second]")
+                    val command = Official115CommandText.name(second)
+                    val nativeWrite = command in NATIVE_WRITE_COMMANDS || command in Official115LobbySettings.RULE_COMMANDS
                     val prefix = second?.let { text -> chatPrefixes.firstOrNull { text.startsWith(it) } }
-                    if (prefix != null) {
+                    // Only explicit map list/set syntax under a configured dot prefix overrides the
+                    // native map alias. Quoted titles and underscore/qc aliases keep the native gate.
+                    val mapSubcommand = command == "map" && prefix != null && prefix.startsWith(".") &&
+                        second != null && Official115CommandText.isMapSubcommand(second.substring(prefix.length))
+                    if (prefix != null && (!nativeWrite || mapSubcommand)) {
                         // 这里只入队，不能从网络回调等待游戏线程；身份不从昵称或文本推断。
                         val text = second.substring(prefix.length).trim()
                         if (text.length <= 1024) offerLobby(connection) { identity ->
@@ -399,10 +437,35 @@ class Official115Adapter internal constructor(
                         }
                         return false
                     }
-                    val command = Official115CommandText.name(second)
                     if (command.isEmpty()) return true
                     val argument = Official115CommandText.argument(second)
                     when {
+                        command == "self_move" || command == "self_team" -> {
+                            when (val parsed = Official115SelfMemberCommands.parse(command, argument)) {
+                                is Official115SelfMemberCommands.Result.Parsed.Move -> offerLobby(connection) { actor ->
+                                    if (actor.generation == generation && actor.connected && actor.remoteHuman && !actor.ai &&
+                                        connection !in callbackClosed) offerRoomRequest(lobbyRequests, actor, LobbyRequest(
+                                        RoomActor.Player(actor.id), actor.generation, LobbyAction.MovePlayer(actor.id,
+                                            parsed.position, parsed.team, expectedSlot = actor.slot,
+                                            expectedJoinSequence = actor.joinSequence, selfService = true)))
+                                }
+                                is Official115SelfMemberCommands.Result.Parsed.SetTeam -> offerLobby(connection) { actor ->
+                                    if (actor.generation == generation && actor.connected && actor.remoteHuman && !actor.ai &&
+                                        connection !in callbackClosed) offerRoomRequest(lobbyRequests, actor, LobbyRequest(
+                                        RoomActor.Player(actor.id), actor.generation, LobbyAction.SetTeam(actor.id,
+                                            parsed.team, expectedSlot = actor.slot, expectedJoinSequence = actor.joinSequence,
+                                            selfService = true)))
+                                }
+                                is Official115SelfMemberCommands.Result.Rejected -> offerLobby(connection) { actor ->
+                                    if (actor.generation == generation && actor.connected && actor.remoteHuman &&
+                                        connection !in callbackClosed) queueRequestRejection(
+                                        MessageConnectionRef(sessionId, instanceId, actor.id), parsed.code.name)
+                                }
+                                Official115SelfMemberCommands.Result.NotHandled -> Unit
+                            }
+                            // Never fall through into the native parser after admission/policy rejection.
+                            return false
+                        }
                         command.takeWhile { !it.isWhitespace() } == "kick" -> {
                             // 原版按钮使用 1 基槽位；这里只绑定当下连接身份，不等待游戏线程。
                             val position = argument.takeIf { it.isNotEmpty() && it.all { char -> char in '0'..'9' } }
@@ -696,6 +759,9 @@ class Official115Adapter internal constructor(
         engine?.invalidateDeferredRegistrations()
         engine?.let { runtime -> requireNotNull(initialization).call { runtime.close() } }
         engine = null
+        synchronized(matchParticipants) { matchParticipants.clear() }
+        participantMatchId = null
+        participantGeneration = null
         val staleAdmissionIds = synchronized(admissionConnections) {
             admissionConnections.values.toList().also { admissionConnections.clear() }
         }
@@ -797,6 +863,22 @@ class Official115Adapter internal constructor(
             // 游戏线程超时或异常可能发生在入队之后，不能返回确定拒绝并诱导退款。
             handleUnitFailure(error)
             tserver.game.UnitSpawnSubmission.Unknown(tserver.game.GameplayContext(sessionId, generation, epoch))
+        }
+    }
+
+    override fun supportsTrackedSpawns(): Boolean = ready && !destroyed && engine?.trackedSpawnsSupported == true
+
+    @Synchronized
+    override fun spawnGuardedUnit(request: tserver.game.GuardedUnitSpawnRequest): tserver.game.UnitSpawnSubmission {
+        if (!request.valid()) return tserver.game.UnitSpawnSubmission.Rejected(tserver.game.UnitGameplayFailure.INVALID_ARGUMENT)
+        val runtime = engine
+        if (!ready || destroyed || returning || startTransition || runtime == null)
+            return tserver.game.UnitSpawnSubmission.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
+        if (!runtime.trackedSpawnsSupported) return tserver.game.UnitSpawnSubmission.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
+        return try { runtime.spawnGuardedUnit(request, ::gameplayContext) }
+        catch (error: Exception) {
+            handleUnitFailure(error)
+            tserver.game.UnitSpawnSubmission.Unknown(request.expectedContext)
         }
     }
 
@@ -1025,9 +1107,26 @@ class Official115Adapter internal constructor(
         val connection = if (asController) controllerConnection else null
         val runtime = engine ?: return startRejection(OperationFailureCode.WRONG_PHASE,
             mapOf("reason" to "engine_unavailable"))
-        // 控制台无需玩家房主；玩家入口仍须由官方游戏线程复查当前连接和在线身份。
-        val started = if (asController) runtime.startMatchAsControllerResult(connection) else runtime.startMatchResult()
-        if (started is OperationResult.Rejected) return started
+        // Freeze only host-copied identities before entering the game thread. No capture callback
+        // takes identities while official locks are held. Acceptance still advances generation once.
+        val nextGeneration = MatchGeneration(generation.value + 1)
+        val startIdentities = synchronized(identities) {
+            identities.entries.filter { it.key !in callbackClosed }.map {
+                Official115StartIdentity(it.key, it.value.id, it.value.joinSequence)
+            }
+        }
+        runtime.prepareMatchStart(Official115StartContext(nextGeneration, startIdentities))
+        startTransition = true
+        val started = try {
+            if (asController) runtime.startMatchAsControllerResult(connection) else runtime.startMatchResult()
+        } catch (error: Throwable) {
+            runtime.prepareMatchStart(null)
+            throw error
+        } finally { startTransition = false }
+        if (started is OperationResult.Rejected) {
+            runtime.prepareMatchStart(null)
+            return started
+        }
         matchControllerSlot = controllerSlot
         // 新对局即新代次：旧代次的玩家身份与未完成请求立即失效，不重放到新对局。
         synchronized(matchParticipants) { matchParticipants.clear() }
@@ -1100,6 +1199,163 @@ class Official115Adapter internal constructor(
         return kickRequests.drain()
     }
 
+    override fun lobbyOperationSupport(): Set<tserver.game.LobbyOperationKind> =
+        if (ready && !destroyed && engine?.guardedLobbySupported == true)
+            setOf(tserver.game.LobbyOperationKind.SET_TEAM, tserver.game.LobbyOperationKind.MOVE_PLAYER,
+                tserver.game.LobbyOperationKind.UPDATE_SETTINGS, tserver.game.LobbyOperationKind.SET_TEAMS_LOCKED,
+                tserver.game.LobbyOperationKind.SET_FIXED_TEAMS, tserver.game.LobbyOperationKind.SET_ALLOW_SPECTATORS,
+                tserver.game.LobbyOperationKind.ADD_AI, tserver.game.LobbyOperationKind.REMOVE_AI,
+                tserver.game.LobbyOperationKind.KICK_PLAYER, tserver.game.LobbyOperationKind.SWAP_PLAYERS)
+        else emptySet()
+
+    /** Covers adapter quick-command routes: move/team/self_move/self_team/addai/kick/map and the
+     * supported typed settings subset. Unknown rule commands are consumed/rejected, not supported.
+     * Does not assert control over arbitrary reflective/native entry points outside this adapter. */
+    override fun supportsNativeLobbyGate(): Boolean = ready && !destroyed && engine?.guardedLobbySupported == true
+
+    private fun guardedRejection(code: OperationFailureCode = OperationFailureCode.STALE_FACTS) =
+        OperationResult.Rejected(RejectReason.INVALID_STATE, operationRejectionDetail(code, "lobby-guard",
+            mapOf(EXECUTION_NOT_STARTED to "true")))
+
+    /** Build a detached expected-facts bridge without holding identities while the game thread runs. */
+    private fun lobbyGuard(expected: tserver.game.LobbyWritePrecondition,
+        records: List<Official115Connection>): Official115LobbyGuard? {
+        if (destroyed || !ready || returning || pendingStart || expected.sessionId != sessionId ||
+            expected.instanceId != instanceId || expected.generation != generation) return null
+        val settings = expected.settings ?: return null
+        val teamsLocked = expected.teamsLocked ?: return null
+        val rules = expected.rules ?: return null
+        if (rules.fixedTeams == null || rules.allowSpectators == null || rules.capacity == null) return null
+        return synchronized(identities) {
+            val bindings = ArrayList<Official115GuardMember>()
+            for (member in expected.members) {
+                if (member.generation != generation || member.ai == null || member.spectator == null || member.slot < 0) return null
+                val source = identities.entries.singleOrNull { it.value.id == member.player &&
+                    it.value.joinSequence == member.joinSequence && it.value.generation == member.generation &&
+                    it.value.slot == member.slot && it.key !in callbackClosed } ?: return null
+                val record = records.singleOrNull { it.connection === source.key } ?: return null
+                val player = record.player ?: return null
+                bindings += Official115GuardMember(record.connection, player, member)
+            }
+            val currentController = controller?.let { id -> identities.entries.singleOrNull { it.value.id == id }?.key }
+            if (expected.controller != controller || currentController !== controllerConnection) return null
+            Official115LobbyGuard(java.util.Collections.unmodifiableList(bindings), currentController, settings, teamsLocked, rules)
+        }
+    }
+
+    @Synchronized
+    override fun applyGuardedLobbyAction(request: LobbyRequest, expected: tserver.game.LobbyWritePrecondition): OperationResult {
+        val runtime = engine ?: return guardedRejection()
+        if (!runtime.guardedLobbySupported) return OperationResult.Rejected(RejectReason.UNSUPPORTED)
+        if (request.generation != generation) return guardedRejection()
+        val records = runtime.connections()
+        val guard = lobbyGuard(expected, records) ?: return guardedRejection()
+        val actor = request.actor
+        fun member(id: PlayerId) = guard.members.singleOrNull { it.expected.player == id }
+        val source = if (actor is RoomActor.Player) member(actor.id) else null
+        if (actor is RoomActor.Player && (source == null || !source.expected.connected || !source.expected.remoteHuman ||
+                source.expected.ai != false)) return guardedRejection(OperationFailureCode.POLICY_DENIED)
+        val action = request.action
+        val targetId = when (action) {
+            is LobbyAction.MovePlayer -> action.player
+            is LobbyAction.SetTeam -> action.player
+            else -> null
+        }
+        if (actor is RoomActor.Player && actor.id != expected.controller && actor.id != targetId)
+            return guardedRejection(OperationFailureCode.POLICY_DENIED)
+        fun record(binding: Official115GuardMember): Official115Connection? = records.singleOrNull {
+            it.connection === binding.connection && it.player === binding.player && it.slot == binding.expected.slot
+        }
+        fun exact(ref: tserver.game.LobbyMemberReference): Official115GuardMember? = member(ref.player)?.takeIf {
+            it.expected.joinSequence == ref.joinSequence && it.expected.slot == ref.slot
+        }
+        val op: () -> OperationResult = when (action) {
+            is LobbyAction.MovePlayer, is LobbyAction.SetTeam -> {
+                val binding = member(requireNotNull(targetId)) ?: return guardedRejection()
+                val target = record(binding) ?: return guardedRejection()
+                val slot = if (action is LobbyAction.MovePlayer) action.expectedSlot else (action as LobbyAction.SetTeam).expectedSlot
+                val join = if (action is LobbyAction.MovePlayer) action.expectedJoinSequence else (action as LobbyAction.SetTeam).expectedJoinSequence
+                val self = if (action is LobbyAction.MovePlayer) action.selfService else (action as LobbyAction.SetTeam).selfService
+                if ((slot != null && slot != binding.expected.slot) || (join != null && join != binding.expected.joinSequence))
+                    return guardedRejection()
+                if (self && (source == null || source !== binding)) return guardedRejection(OperationFailureCode.POLICY_DENIED)
+                val position = (action as? LobbyAction.MovePlayer)?.position
+                val team = if (action is LobbyAction.MovePlayer) action.team else (action as LobbyAction.SetTeam).team
+                val swap = (action as? LobbyAction.MovePlayer)?.allowSwap ?: false
+                if (self) ({ runtime.updateSelfMember(target, requireNotNull(source).connection, position, team, swap) })
+                else ({ runtime.updateMember(target, source?.connection, position, team, swap) })
+            }
+            is LobbyAction.RemoveAi, is LobbyAction.RemovePlayer -> {
+                val binding = if (action is LobbyAction.RemoveAi) exact(action.target) else member((action as LobbyAction.RemovePlayer).player)
+                if (binding == null || binding.expected.ai != true || binding.expected.remoteHuman) return guardedRejection()
+                val target = record(binding) ?: return guardedRejection()
+                ({ runtime.removeAi(target, source?.connection) })
+            }
+            is LobbyAction.SwapPlayers -> {
+                val first = exact(action.first) ?: return guardedRejection()
+                val second = exact(action.second) ?: return guardedRejection()
+                val a = record(first) ?: return guardedRejection()
+                val b = record(second) ?: return guardedRejection()
+                if (guard.rules.fixedTeams == true) return OperationResult.Rejected(RejectReason.UNSUPPORTED)
+                ({ runtime.swapMembers(a, b, source?.connection) })
+            }
+            LobbyAction.AddAi -> ({ runtime.addAiResult() })
+            is LobbyAction.UpdateSettings -> {
+                val patch = action.patch
+                val selection = patch.map
+                if (selection != null) {
+                    if (selection.type == tserver.game.LobbyMapType.SAVED_GAME ||
+                        patch.copy(map = null) != tserver.game.LobbySettingsPatch()) return OperationResult.Rejected(RejectReason.UNSUPPORTED)
+                    val entry = mapEntries.singleOrNull { it.selection() == selection } ?: return guardedRejection(OperationFailureCode.MAP_NOT_SELECTED)
+                    ({ runtime.selectMapResult(entry, source?.connection) })
+                } else {
+                    val rules = Official115LobbySettings.rules(patch)
+                    if (rules.isEmpty() || !validLobbyPatch(patch)) return guardedRejection(OperationFailureCode.POLICY_DENIED)
+                    ({ if (runtime.applyRoomRules(rules)) OperationResult.Accepted else
+                        OperationResult.Rejected(RejectReason.INVALID_STATE, operationRejectionDetail(
+                            OperationFailureCode.ENGINE_OPERATION_UNCONFIRMED, "lobby-settings")) })
+                }
+            }
+        }
+        return executeGuarded(runtime, guard, op)
+    }
+
+    private fun validLobbyPatch(patch: tserver.game.LobbySettingsPatch): Boolean {
+        val credits = patch.startingCredits
+        val units = patch.startingUnits
+        val income = patch.incomeMultiplier
+        return (credits !is tserver.game.StartingCredits.Preset || credits.index in 0..8) &&
+            (units == null || units.value.toIntOrNull()?.let { it in 0..255 } == true) &&
+            (income == null || income.isFinite() && income > 0f)
+    }
+
+    private fun executeGuarded(runtime: Official115Engine, guard: Official115LobbyGuard,
+        op: () -> OperationResult): OperationResult = try { runtime.guardedLobbyOperation(guard, op) }
+    catch (error: Exception) {
+        if (error is InterruptedException) Thread.currentThread().interrupt()
+        // Includes a post-write broadcast failure: no definite-not-started marker.
+        OperationResult.Rejected(RejectReason.INVALID_STATE, operationRejectionDetail(
+            OperationFailureCode.ENGINE_OPERATION_UNCONFIRMED, "lobby-guard",
+            mapOf("failure" to error.javaClass.simpleName)))
+    }
+
+    @Synchronized
+    override fun kickGuardedPlayer(request: PlayerKickRequest, expected: tserver.game.LobbyWritePrecondition): OperationResult {
+        val runtime = engine ?: return guardedRejection()
+        if (!runtime.guardedLobbySupported) return OperationResult.Rejected(RejectReason.UNSUPPORTED)
+        if (request.sessionId != sessionId || request.generation != generation || !validKickReason(request.reason)) return guardedRejection()
+        val records = runtime.connections()
+        val guard = lobbyGuard(expected, records) ?: return guardedRejection()
+        val target = guard.members.singleOrNull { it.expected.player == request.target && it.expected.connected &&
+            it.expected.remoteHuman && it.expected.ai == false } ?: return guardedRejection()
+        val actor = request.actor
+        val source = if (actor is RoomActor.Player) guard.members.singleOrNull { it.expected.player == actor.id &&
+            it.expected.player == expected.controller && it.expected.connected && it.expected.remoteHuman && it.expected.ai == false }
+            ?: return guardedRejection(OperationFailureCode.POLICY_DENIED) else null
+        if (source === target) return guardedRejection(OperationFailureCode.POLICY_DENIED)
+        return executeGuarded(runtime, guard) { runtime.kickPlayer(target.connection, source?.connection, request.reason) }
+    }
+
     override fun assignLobbyTeam(assignment: LobbyAssignment): OperationResult = unavailable()
 
     /** 房主房间操作：先查阶段、代次与身份，再交给引擎；引擎失败不得伪装成功。 */
@@ -1122,6 +1378,13 @@ class Official115Adapter internal constructor(
             return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
         }
         return when (action) {
+            is LobbyAction.RemoveAi, is LobbyAction.SwapPlayers -> {
+                val expected = tserver.game.LobbyWritePrecondition(sessionId, instanceId, generation, roster.controller,
+                    roster.players.map { tserver.game.LobbyMemberPrecondition(it.id, it.generation, it.joinSequence,
+                        it.slot, it.connected, it.remoteHuman, it.ai, it.spectator, it.team) },
+                    roster.lobbySettings, roster.teamsLocked, roster.lobbyRules)
+                applyGuardedLobbyAction(request, expected)
+            }
             is LobbyAction.RemovePlayer -> {
                 // 真人有独立的 kickPlayer 连接关闭流程；这里仅移除大厅 AI。
                 val target = roster.players.singleOrNull {
@@ -1162,7 +1425,9 @@ class Official115Adapter internal constructor(
                 }
                 val targetView = roster.players.singleOrNull { it.id == targetId && it.connected }
                     ?: return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
-                if (expectedSlot != null && expectedSlot != targetView.slot) {
+                val expectedJoin = if (action is LobbyAction.MovePlayer) action.expectedJoinSequence else (action as LobbyAction.SetTeam).expectedJoinSequence
+                if ((expectedSlot != null && expectedSlot != targetView.slot) ||
+                    (expectedJoin != null && expectedJoin != targetView.joinSequence)) {
                     return OperationResult.Rejected(RejectReason.INVALID_STATE)
                 }
                 val connections = synchronized(identities) {
@@ -1175,6 +1440,13 @@ class Official115Adapter internal constructor(
                 val record = engine?.connections()?.singleOrNull {
                     it.connection === connections.first && it.connected && it.slot == targetView.slot
                 } ?: return OperationResult.Rejected(RejectReason.INVALID_STATE)
+                val selfService = if (action is LobbyAction.MovePlayer) action.selfService else (action as LobbyAction.SetTeam).selfService
+                if (selfService) {
+                    val source = connections.second ?: return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
+                    return engine!!.updateSelfMember(record, source, (action as? LobbyAction.MovePlayer)?.position,
+                        if (action is LobbyAction.MovePlayer) action.team else (action as LobbyAction.SetTeam).team,
+                        (action as? LobbyAction.MovePlayer)?.allowSwap ?: false)
+                }
                 return if (action is LobbyAction.MovePlayer) {
                     engine!!.updateMember(record, connections.second, action.position, action.team, action.allowSwap)
                 } else {
@@ -1198,7 +1470,7 @@ class Official115Adapter internal constructor(
                         ?: OperationResult.Rejected(RejectReason.INVALID_STATE)
                 }
                 val rules = Official115LobbySettings.rules(action.patch)
-                if (rules.isEmpty()) return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+                if (rules.isEmpty() || !validLobbyPatch(action.patch)) return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
                 if (engine?.applyRoomRules(rules) == true) OperationResult.Accepted
                 else OperationResult.Rejected(RejectReason.INVALID_STATE)
             }
@@ -1219,11 +1491,15 @@ class Official115Adapter internal constructor(
         request: T): RoomRequestOfferResult {
         val target = MessageConnectionRef(sessionId, instanceId, identity.id)
         val offered = queue.offer(request, target)
-        if (!offered.accepted && !requestRejectionNotices.offer(target)) {
+        if (!offered.accepted) queueRequestRejection(target)
+        return offered
+    }
+
+    private fun queueRequestRejection(target: MessageConnectionRef, code: String? = null) {
+        if (!requestRejectionNotices.offer(RequestRejectionNotice(target, code))) {
             val dropped = droppedRequestRejectionNotices.updateAndGet { if (it == Long.MAX_VALUE) it else it + 1 }
             if (dropped == 1L) LOG.warning("Room request rejection notice queue full; receipts/counters remain queryable")
         }
-        return offered
     }
 
     /** Host-loop notification boundary; independent of an active lifecycle operation.
@@ -1231,9 +1507,11 @@ class Official115Adapter internal constructor(
      */
     override fun dispatchRequestNotifications() {
         repeat(16) {
-            val target = requestRejectionNotices.poll() ?: return
+            val notice = requestRejectionNotices.poll() ?: return
             try {
-                val sent = sendMessage(target, ChatFrame("Request rejected: room request capacity is unavailable. Please retry later."))
+                val text = notice.code?.let { "Request rejected: $it" }
+                    ?: "Request rejected: room request capacity is unavailable. Please retry later."
+                val sent = sendMessage(notice.target, ChatFrame(text))
                 if (sent is ChatSendResult.Rejected) {
                     droppedRequestRejectionNotices.updateAndGet { if (it == Long.MAX_VALUE) it else it + 1 }
                 }
@@ -1376,6 +1654,7 @@ class Official115Adapter internal constructor(
     }
 
     private companion object {
+        private val NATIVE_WRITE_COMMANDS = setOf("start", "move", "team", "self_move", "self_team", "addai", "kick", "map")
         private const val MAX_TRACKED_IDENTITIES = 4096
         val LOG: Logger = Logger.getLogger(Official115Adapter::class.java.name)
 

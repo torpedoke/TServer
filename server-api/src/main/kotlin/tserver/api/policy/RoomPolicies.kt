@@ -13,8 +13,8 @@ import tserver.room.RoomSampleQuality
 import java.time.Duration
 import java.time.Instant
 
-/** The four policy domains have deliberately different merge rules. */
-enum class PolicyDomain { CONTROLLER, START_GATE, ADMISSION_GATE, AUTOMATIC_END }
+/** Policy domains have deliberately different merge rules; lobby gates are deny-first conjunctions. */
+enum class PolicyDomain { CONTROLLER, START_GATE, ADMISSION_GATE, AUTOMATIC_END, LOBBY_ACTION_GATE }
 
 /** Host-created id; a plugin supplies only the local name during registration. */
 data class PolicyId(val owner: String, val name: String) {
@@ -47,6 +47,10 @@ interface PluginPolicies {
     fun registerStartGate(name: String, policy: StartGatePolicy): Registration
     fun registerAdmissionGate(name: String, policy: AdmissionGatePolicy): Registration
     fun registerAutomaticEnd(name: String, policy: AutomaticEndPolicy): Registration
+
+    /** Registration alone does not select a gate. Old hosts explicitly report unsupported. */
+    fun registerLobbyActionGate(name: String, policy: LobbyActionGatePolicy): Registration =
+        throw UnsupportedCapabilityException(HostCapability.POLICIES)
 
     object Unsupported : PluginPolicies {
         override fun registerController(name: String, policy: ControllerPolicy): Registration = unsupported()

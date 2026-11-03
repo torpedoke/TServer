@@ -10,20 +10,28 @@ package tserver.headless.official115
 internal object Official115CommandText {
     private const val LOG_PREFIX = "[COMMAND]"
 
-    /** 只接受原版 '-' 或日志兼容标记；自定义前缀由独立文字入口消费。 */
+    /** 官方 ad 同时接受 '-' / '.' / '_'；已知原生写命令不能回落到另一套解析器。 */
     fun normalize(raw: String?): String {
         var value = raw?.trim() ?: return ""
         if (value.regionMatches(0, LOG_PREFIX, 0, LOG_PREFIX.length, ignoreCase = true)) {
             value = value.substring(LOG_PREFIX.length).trim()
-        } else if (!value.startsWith("-")) {
+        } else if (value.isEmpty() || value[0] !in "-._") {
             return ""
         }
-        if (value.equals("-qc", true) || (value.startsWith("-qc", true) && value.getOrNull(3)?.isWhitespace() == true)) {
+        // Stock startsWith("-qc") does not require whitespace (e.g. -qc_self_team).
+        if (value.startsWith("-qc", true)) {
             value = value.substring(3).trim()
         }
         while (value.isNotEmpty() && value[0] in "-._") value = value.substring(1).trim()
         return value
     }
+
+    /** Inspect unquoted command words only; leave all arguments untouched for the host parser.
+     * `map 'list'` / `map 'set'` are native titles, not host subcommands. The caller must
+     * first match a configured prefix; native underscore/qc aliases never use this override. */
+    fun isMapSubcommand(text: String): Boolean = MAP_SUBCOMMAND.containsMatchIn(text.trim())
+
+    private val MAP_SUBCOMMAND = Regex("^map[ \t]+(?:list|set)(?=[ \t]|$)", RegexOption.IGNORE_CASE)
 
     /** 命令名（小写）。普通聊天、空文本返回空串。 */
     fun name(raw: String?): String = normalize(raw).substringBefore(' ').lowercase()

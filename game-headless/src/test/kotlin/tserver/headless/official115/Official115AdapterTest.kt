@@ -43,6 +43,245 @@ import java.util.jar.JarOutputStream
 import java.util.jar.JarEntry
 
 class Official115AdapterTest {
+    @Test
+    fun `configured map subcommands enter text queue with unchanged Chinese arguments`(@TempDir dir: Path) {
+        for ((index, prefix) in listOf(".", "/", "!", "..").withIndex()) {
+            val engine = KickEngine()
+            val adapter = mapRoutingAdapter(Files.createDirectory(dir.resolve("prefix-$index")), engine, listOf(prefix))
+            try {
+                val snapshot = adapter.snapshot()
+                val actor = snapshot.players.single { it.slot == 1 }.id
+                engine.rejectSampling = true
+                for (body in listOf(
+                    "map list", "map list custom", "map list \"custom\" 2", "map set",
+                    "map set custom 中文/峡谷.tmx", "map set custom \"中文/峡谷 空格.tmx\"",
+                    "map set custom '中文/峡谷 空格.tmx'", "MAP SET custom 中文/峡谷.tmx",
+                )) {
+                    val raw = prefix + body
+                    assertFalse(engine.callbacks.chat(engine.guest, "untrusted-name", raw), raw)
+                    val command = adapter.drainTextCommands().single()
+                    assertEquals(body, command.text, raw)
+                    assertEquals(actor, command.player, raw)
+                    assertEquals(snapshot.sessionId, command.sessionId, raw)
+                    assertEquals(snapshot.generation, command.generation, raw)
+                    assertTrue(adapter.drainLobbyRequests().isEmpty(), raw)
+                    assertTrue(adapter.drainTextCommands().isEmpty(), "one enqueue only: $raw")
+                }
+                assertFalse(engine.callbacks.chat(Any(), "unregistered", prefix + "map list custom"))
+                assertTrue(adapter.drainTextCommands().isEmpty(), "unregistered sources must not acquire an actor")
+            } finally { engine.rejectSampling = false; adapter.destroy() }
+        }
+    }
+
+    @Test
+    fun `native map aliases and quoted list or set titles stay on the gated lobby queue`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        // Even an explicitly configured '_' must not divert a native alias into text commands.
+        val adapter = mapRoutingAdapter(dir, engine, listOf(".", "/", "_"))
+        try {
+            val snapshot = adapter.snapshot()
+            val actor = snapshot.players.single { it.slot == 1 }.id
+            engine.rejectSampling = true
+            val prefixes = listOf("-", "_", "-qc -", "-qc .", "-qc _", "-qc_", "-qc.", "-qc", "[COMMAND] -")
+            val forms = prefixes.flatMap { prefix ->
+                listOf("list", "set", "峡谷", "list custom", "set custom 中文图").map { title ->
+                    (prefix + "map " + title) to title
+                }
+            } + prefixes.flatMap { prefix ->
+                listOf("list", "set", "峡谷").map { title -> (prefix + "map '" + title + "'") to title }
+            } + listOf("list", "set", "峡谷", "list custom", "set custom 中文图").flatMap { title ->
+                listOf((".map '" + title + "'") to title, (".map \"" + title + "\"") to title)
+            } + listOf(".map 峡谷" to "峡谷")
+            for ((raw, title) in forms) {
+                assertFalse(engine.callbacks.chat(engine.guest, "untrusted-name", raw), raw)
+                val request = adapter.drainLobbyRequests().single()
+                assertEquals(RoomActor.Player(actor), request.actor, raw)
+                assertEquals(snapshot.generation, request.generation, raw)
+                val selection = (request.action as LobbyAction.UpdateSettings).patch.map!!
+                assertEquals(LobbyMapSelection(LobbyMapType.CUSTOM, LobbyMapId("$title.tmx")), selection, raw)
+                assertTrue(adapter.drainTextCommands().isEmpty(), raw)
+                // Withholding execution models a denied write gate: no direct native mutation/fallthrough.
+                assertTrue(adapter.drainLobbyRequests().isEmpty(), raw)
+            }
+            engine.rejectSampling = false
+            assertEquals(OperationResult.Rejected(RejectReason.NOT_AUTHORIZED), adapter.applyLobbyAction(
+                LobbyRequest(RoomActor.Player(actor), snapshot.generation,
+                    LobbyAction.UpdateSettings(LobbySettingsPatch(map = LobbyMapSelection(LobbyMapType.CUSTOM, LobbyMapId("list.tmx")))))))
+        } finally { engine.rejectSampling = false; adapter.destroy() }
+    }
+
+    @Test
+    fun `dot map subcommands without a configured dot prefix remain native titles`(@TempDir dir: Path) {
+        for ((index, prefixes) in listOf(emptyList<String>(), listOf("/")).withIndex()) {
+            val engine = KickEngine()
+            val adapter = mapRoutingAdapter(Files.createDirectory(dir.resolve("without-dot-$index")), engine, prefixes)
+            try {
+                adapter.snapshot()
+                engine.rejectSampling = true
+                for (title in listOf("list", "set", "list custom", "set custom 中文图")) {
+                    val raw = ".map $title"
+                    assertFalse(engine.callbacks.chat(engine.guest, "ignored", raw), raw)
+                    val request = adapter.drainLobbyRequests().single()
+                    assertEquals(LobbyMapId("$title.tmx"), (request.action as LobbyAction.UpdateSettings).patch.map!!.id, raw)
+                    assertTrue(adapter.drainTextCommands().isEmpty(), raw)
+                }
+                assertFalse(engine.callbacks.chat(engine.guest, "ignored", ".map set custom \"中文/峡谷 空格.tmx\""))
+                assertTrue(adapter.drainTextCommands().isEmpty(), "no configured prefix, no text override")
+                assertTrue(adapter.drainLobbyRequests().isEmpty())
+            } finally { engine.rejectSampling = false; adapter.destroy() }
+        }
+    }
+
+    private fun mapRoutingAdapter(dir: Path, engine: KickEngine, prefixes: List<String>): Official115Adapter {
+        prepareDirectory(dir)
+        val maps = Files.createDirectory(dir.resolve("maps"))
+        for (title in listOf("list", "set", "峡谷", "list custom", "set custom 中文图")) {
+            val file = maps.resolve("$title.tmx")
+            Files.createDirectories(file.parent)
+            Files.writeString(file, "<map/>", Charsets.UTF_8)
+        }
+        val adapter = Official115Adapter(dir, customMapsDir = maps, commandPrefixes = prefixes) { _, _ -> engine }
+        try {
+            assertEquals(OperationResult.Accepted, adapter.load())
+            assertEquals(OperationResult.Accepted, adapter.openLobby())
+            val roster = adapter.snapshot()
+            val host = roster.players.single { it.slot == 0 }.id
+            assertEquals(OperationResult.Accepted, adapter.assignController(RoomControllerAssignment(host, roster.generation)))
+            return adapter
+        } catch (failure: Throwable) {
+            adapter.destroy()
+            throw failure
+        }
+    }
+
+
+    @Test
+    fun `official write prefix aliases route through actual callback once before custom dot commands`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        try {
+            val roster = adapter.snapshot()
+            val actor = roster.players.single { it.slot == 1 }
+            engine.rejectSampling = true
+            for (prefix in listOf("-", ".", "_", "-qc -", "-qc .", "-qc _", "-qc_", "-qc.")) {
+                for ((body, action) in listOf(
+                    "self_move 3 -1" to LobbyAction.MovePlayer(actor.id, tserver.game.LobbyPosition.Slot(2),
+                        LobbyTeam.Auto, actor.slot, expectedJoinSequence = actor.joinSequence, selfService = true),
+                    "self_team 2" to LobbyAction.SetTeam(actor.id, LobbyTeam.Fixed(1), actor.slot, actor.joinSequence, true),
+                    "teamlock false" to LobbyAction.UpdateSettings(LobbySettingsPatch(teamsLocked = false)),
+                )) {
+                    assertFalse(engine.callbacks.chat(engine.guest, "ignored", prefix + body), prefix + body)
+                    val request = adapter.drainLobbyRequests().single()
+                    assertEquals(RoomActor.Player(actor.id), request.actor)
+                    assertEquals(action, request.action)
+                    assertTrue(adapter.drainTextCommands().isEmpty(), "native alias cannot become plugin text")
+                    // Not executing the queued request models a denied host gate: no native fallthrough.
+                    assertTrue(adapter.drainLobbyRequests().isEmpty())
+                }
+                assertFalse(engine.callbacks.chat(engine.guest, "ignored", prefix + "self_move 0"))
+                assertTrue(adapter.drainLobbyRequests().isEmpty())
+                assertTrue(adapter.drainTextCommands().isEmpty())
+            }
+            assertFalse(engine.callbacks.chat(engine.guest, "ignored", ".echo still-plugin"))
+            assertEquals("echo still-plugin", adapter.drainTextCommands().single().text)
+            assertTrue(adapter.drainLobbyRequests().isEmpty())
+            assertTrue(engine.callbacks.chat(engine.guest, "ignored", "ordinary chat"))
+        } finally { engine.rejectSampling = false; adapter.destroy() }
+    }
+
+
+    @Test
+    fun `default backend advertises neither guarded lobby nor native policy support`(@TempDir dir: Path) {
+        val adapter = kickAdapter(dir, KickEngine())
+        try {
+            assertTrue(adapter.lobbyOperationSupport().isEmpty())
+            assertFalse(adapter.supportsNativeLobbyGate())
+            assertFalse(adapter.supportsTrackedSpawns())
+            val snapshot = adapter.snapshot()
+            val expected = tserver.game.LobbyWritePrecondition(snapshot.sessionId, "instance", snapshot.generation,
+                snapshot.controller, emptyList(), null, null, null)
+            assertEquals(OperationResult.Rejected(RejectReason.UNSUPPORTED), adapter.applyGuardedLobbyAction(
+                LobbyRequest(RoomActor.Server, snapshot.generation, LobbyAction.AddAi), expected))
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `native self commands bind actor incarnation and never fall through or sample on callback`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        try {
+            val snapshot = adapter.snapshot()
+            val actor = snapshot.players.single { it.slot == 1 }
+            engine.rejectSampling = true
+            assertFalse(engine.callbacks.chat(engine.guest, "name", "-self_move 3 -1"))
+            val move = adapter.drainLobbyRequests().single()
+            assertEquals(RoomActor.Player(actor.id), move.actor)
+            assertEquals(LobbyAction.MovePlayer(actor.id, tserver.game.LobbyPosition.Slot(2), LobbyTeam.Auto,
+                expectedSlot = actor.slot, expectedJoinSequence = actor.joinSequence, selfService = true), move.action)
+            assertFalse(engine.callbacks.chat(engine.guest, "name", "-self_team 2"))
+            val team = adapter.drainLobbyRequests().single()
+            assertEquals(LobbyAction.SetTeam(actor.id, LobbyTeam.Fixed(1), actor.slot, actor.joinSequence, true), team.action)
+            for (text in listOf("-self_move 0", "-self_team 100", "-self_move 1 2 3")) {
+                assertFalse(engine.callbacks.chat(engine.guest, "name", text))
+                assertTrue(adapter.drainLobbyRequests().isEmpty())
+            }
+        } finally { engine.rejectSampling = false; adapter.destroy() }
+    }
+
+
+    @Test
+    fun `atomic observation sees confirmed start not an earlier lobby report and never rebuilds roster`(@TempDir dir: Path) {
+        val engine = KickEngine().apply { completeMatchOnStart = false }
+        val adapter = kickAdapter(dir, engine)
+        val origin = MatchTimeOrigin("atomic-start", Instant.EPOCH, 1)
+        engine.captureRoster = { context, source -> listOf(
+            tserver.game.PlayerView(PlayerId("ai-at-start"), context.generation, 2, false, false, 0,
+                name = "AI at start", team = LobbyTeam.Fixed(1), ai = true, spectator = false,
+                participantId = tserver.game.MatchParticipantId(source.matchId + "-ai"))) }
+        try {
+            assertEquals(OperationResult.Accepted, adapter.startMatch())
+            assertNull(adapter.snapshot().startParticipants)
+            engine.beforeObserve = { engine.beforeObserve = null; engine.completeSimulation(origin); engine.resyncs++ }
+            val initial = adapter.snapshot()
+            assertEquals(origin, initial.startFacts!!.origin)
+            assertEquals(initial.generation, initial.startFacts!!.generation)
+            assertEquals("AI at start", initial.startParticipants!!.single().name)
+            val frozen = initial.startParticipants
+            engine.records = emptyList()
+            engine.resyncs++
+            val later = adapter.snapshot()
+            assertSame(frozen, later.startParticipants)
+            assertEquals(initial.participants.map { it.participantId }, later.participants.map { it.participantId })
+            assertEquals(origin.matchId, adapter.report().matchTimeOrigin!!.matchId)
+            assertEquals(OperationResult.Accepted, adapter.returnToLobby(0))
+            engine.returnComplete = true; adapter.pollLifecycle()
+            assertNull(adapter.snapshot().startFacts)
+            assertNull(adapter.snapshot().startParticipants)
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `synchronous start freezes next generation once and missing proof is never guessed`(@TempDir dir: Path) {
+        val engine = KickEngine().apply { completeMatchOnStart = false }
+        val adapter = kickAdapter(dir, engine)
+        val origin = MatchTimeOrigin("synchronous-start", Instant.EPOCH, 2)
+        try {
+            val oldGeneration = adapter.report().generation
+            engine.onStart = { engine.completeSimulation(origin); assertNull(adapter.snapshot().startFacts) }
+            assertEquals(OperationResult.Accepted, adapter.startMatch())
+            val first = adapter.snapshot()
+            assertEquals(MatchGeneration(oldGeneration.value + 1), first.startFacts!!.generation)
+            assertNull(first.startParticipants)
+            engine.completeSimulation(origin.copy(matchId = "duplicate"))
+            assertEquals(first.startFacts, adapter.snapshot().startFacts)
+            assertEquals(first.generation, adapter.report().generation)
+            engine.observedMatchStart = engine.observedMatchStart!!.let { Official115MatchStart(it.origin,
+                it.facts!!.copy(generation = oldGeneration), it.participants) }
+            assertNull(adapter.snapshot().startFacts)
+            assertNull(adapter.snapshot().startParticipants)
+        } finally { adapter.destroy() }
+    }
+
     @Test fun lobbyRulesAreReadFromBackendNotFabricatedByAdapter(@TempDir dir: Path) {
         prepareDirectory(dir)
         var settings: tserver.game.LobbySettings? = null
@@ -1065,6 +1304,15 @@ class Official115AdapterTest {
         )
         lateinit var callbacks: Official115CallbackSink
         var samples = 0
+        var preparedStartContext: Official115StartContext? = null
+        var observedMatchStart: Official115MatchStart? = null
+        var captureRoster: ((Official115StartContext, MatchTimeOrigin) -> List<tserver.game.PlayerView>?)? = null
+        var beforeObserve: (() -> Unit)? = null
+        override fun prepareMatchStart(context: Official115StartContext?) { preparedStartContext = context }
+        override fun observe(resyncObserver: (Int) -> Unit): Official115Observation {
+            beforeObserve?.invoke()
+            return super<Official115Engine>.observe(resyncObserver).copy(start = observedMatchStart)
+        }
         var resyncs = 0
         var deferAsyncResync = false
         override fun observeResyncCount(await: Boolean, observer: (Int) -> Unit) {
@@ -1125,13 +1373,18 @@ class Official115AdapterTest {
         fun completeSimulation(origin: MatchTimeOrigin) {
             if (matchTimeOrigin == null) matchTimeOrigin = origin
             matching = true
+            if (observedMatchStart == null) preparedStartContext?.let { context ->
+                observedMatchStart = Official115MatchStart(requireNotNull(matchTimeOrigin),
+                    tserver.game.MatchStartFacts(requireNotNull(matchTimeOrigin), context.generation, 0),
+                    captureRoster?.invoke(context, requireNotNull(matchTimeOrigin)))
+            }
             callbacks.startSucceeded()
         }
-        fun failSimulation() { matching = false; matchTimeOrigin = null }
+        fun failSimulation() { matching = false; matchTimeOrigin = null; observedMatchStart = null }
         fun stopSimulationForPendingReturn() { matching = false }
         override fun returnToLobby(delaySeconds: Int) = true
         override fun pollReturnToLobby(): Boolean {
-            if (returnComplete) { matching = false; matchTimeOrigin = null }
+            if (returnComplete) { matching = false; matchTimeOrigin = null; observedMatchStart = null }
             return returnComplete
         }
         override fun kickPlayer(target: Any, actor: Any?, reason: String): OperationResult {
@@ -1146,7 +1399,7 @@ class Official115AdapterTest {
             if (removalResult == OperationResult.Accepted) records = records.filterNot { it.connection === target.connection }
             return removalResult
         }
-        override fun close() { hosting = false; matching = false; matchTimeOrigin = null }
+        override fun close() { hosting = false; matching = false; matchTimeOrigin = null; observedMatchStart = null }
     }
 
     @Test
@@ -1450,9 +1703,12 @@ class Official115AdapterTest {
             assertTrue(applied.single().connection === guest)
             assertTrue(actors.single() === host)
 
-            // 未实现的 self 路径继续原版处理；管理路径不能借参数改别人。
-            assertTrue(callback.chat(guest, "ignored", "-qc -self_move 3 -1"))
-            assertTrue(adapter.drainLobbyRequests().isEmpty())
+            // Self is now bound to the real actor and queued; never falls through to native writes.
+            assertFalse(callback.chat(guest, "ignored", "-qc -self_move 3 -1"))
+            val self = adapter.drainLobbyRequests().single()
+            val guestView = roster.players.single { it.id == guestId }
+            assertEquals(LobbyAction.MovePlayer(guestId, tserver.game.LobbyPosition.Slot(2), LobbyTeam.Auto,
+                expectedSlot = 1, expectedJoinSequence = guestView.joinSequence, selfService = true), self.action)
             assertEquals(false, callback.chat(guest, "ignored", "-qc -team 1 4"))
             assertEquals(OperationResult.Rejected(RejectReason.NOT_AUTHORIZED),
                 adapter.applyLobbyAction(adapter.drainLobbyRequests().single()))

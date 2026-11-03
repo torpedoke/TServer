@@ -51,6 +51,308 @@ class PluginSchedulerTest {
         } finally { runtime.close(); runtime.awaitTermination(1000) }
     }
 
+    @Test fun `owner close during one shot holds scheduled callback until physical return`() {
+        val runtime = PluginIoRuntime(nanoTime = { 0L })
+        try {
+            val owner = runtime.owner(false, { true }) { IoScope("room") }
+            var calls = 0
+            var drainedBeforeClose = true
+            var drainedInCallback = true
+            var ownersInCallback = -1
+            val ticket = owner.scheduler.after(owner.roomTarget(), 0) {
+                calls++
+                drainedBeforeClose = owner.isDrained()
+                owner.close()
+                drainedInCallback = owner.isDrained()
+                ownersInCallback = runtime.stats().owners
+                owner.close() // Reentrant/idempotent close must not wait for this callback.
+            }.ticket()
+
+            assertEquals(1, runtime.drain())
+            assertEquals(1, calls)
+            assertFalse(drainedBeforeClose)
+            assertFalse(drainedInCallback)
+            assertEquals(1, ownersInCallback)
+            assertTrue(owner.isDrained())
+            assertEquals(0, runtime.stats().owners)
+            assertEquals(ScheduledTaskState.CANCELLED, ticket.snapshot().state)
+            assertEquals(0, runtime.drain())
+        } finally { runtime.close(); assertTrue(runtime.awaitTermination(1_000)) }
+    }
+
+    @Test
+    @org.junit.jupiter.api.Timeout(value = 5, unit = java.util.concurrent.TimeUnit.SECONDS,
+        threadMode = org.junit.jupiter.api.Timeout.ThreadMode.SAME_THREAD)
+    fun `runtime close inside periodic callback cannot await itself or fire queued siblings`() {
+        var now = 0L
+        val runtime = PluginIoRuntime(nanoTime = { now })
+        try {
+            val owner = runtime.owner(false, { true }) { IoScope("room") }
+            val target = owner.roomTarget()
+            var calls = 0
+            var siblingCalls = 0
+            var drainedInside = true
+            var terminationInside = true
+            var ownersInside = -1
+            val periodic = owner.scheduler.every(target, 100) {
+                calls++
+                runtime.close()
+                drainedInside = owner.isDrained()
+                ownersInside = runtime.stats().owners
+                // Long budget is deliberate: a self-wait would hang instead of returning false immediately.
+                terminationInside = runtime.awaitTermination(60_000)
+            }.ticket()
+            val sibling = owner.scheduler.after(target, 100) { siblingCalls++ }.ticket()
+            now = 100_000_000L
+
+            assertEquals(1, runtime.drain())
+            assertFalse(drainedInside)
+            assertFalse(terminationInside)
+            assertEquals(1, ownersInside)
+            assertTrue(owner.isDrained())
+            assertTrue(runtime.awaitTermination(1_000))
+            assertEquals(ScheduledTaskState.CANCELLED, periodic.snapshot().state)
+            assertEquals(ScheduledTaskState.CANCELLED, sibling.snapshot().state)
+            now = 1_000_000_000L
+            assertEquals(0, runtime.drain())
+            assertEquals(1, calls)
+            assertEquals(0, siblingCalls)
+            assertEquals(0, runtime.stats().owners)
+        } finally { runtime.close(); assertTrue(runtime.awaitTermination(1_000)) }
+    }
+
+    @Test fun `self cancelled periodic task remains in flight but never rearms`() {
+        var now = 0L
+        val runtime = PluginIoRuntime(nanoTime = { now })
+        try {
+            val owner = runtime.owner(false, { true }) { IoScope("room") }
+            lateinit var periodic: ScheduledTicket
+            var calls = 0
+            var drainedInside = true
+            periodic = owner.scheduler.every(owner.roomTarget(), 100) {
+                calls++
+                periodic.close()
+                drainedInside = owner.isDrained()
+            }.ticket()
+            now = 100_000_000L
+            assertEquals(1, runtime.drain())
+            assertFalse(drainedInside)
+            assertTrue(owner.isDrained())
+            assertEquals(ScheduledTaskState.CANCELLED, periodic.snapshot().state)
+            now = 3_000_000_000L
+            assertEquals(0, runtime.drain())
+            assertEquals(1, calls)
+            owner.close()
+            assertEquals(0, runtime.stats().owners)
+        } finally { runtime.close(); assertTrue(runtime.awaitTermination(1_000)) }
+    }
+
+    @Test fun `last IO release cannot remove an owner with a scheduled callback still on stack`() {
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val workTimedOut = java.util.concurrent.atomic.AtomicBoolean(false)
+        val runtime = PluginIoRuntime(workers = 1, nanoTime = { 0L })
+        try {
+            val owner = runtime.owner(false, { true }) { IoScope("room") }
+            val target = owner.roomTarget()
+            val io = (owner.submit(sink = target.sink<tserver.api.io.IoResult> { }, work = tserver.api.io.IoWork {
+                entered.countDown()
+                if (!release.await(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                    workTimedOut.set(true)
+                    error("IO gate watchdog expired")
+                }
+                tserver.api.io.IoValue.Null
+            }) as tserver.api.io.IoSubmission.Accepted).ticket
+            assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            var ioFinishedInside = false
+            var drainedInside = true
+            var ownersInside = -1
+            owner.scheduler.after(target, 0) {
+                owner.close()
+                release.countDown()
+                val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+                while (io.snapshot().execution != tserver.api.io.TaskExecution.FINISHED && System.nanoTime() - deadline < 0) {
+                    Thread.yield()
+                }
+                ioFinishedInside = io.snapshot().execution == tserver.api.io.TaskExecution.FINISHED
+                drainedInside = owner.isDrained()
+                ownersInside = runtime.stats().owners
+            }.ticket()
+            assertEquals(1, runtime.drain())
+            assertTrue(ioFinishedInside, "worker completion is the synchronization point, not elapsed time")
+            assertFalse(workTimedOut.get(), "gate expiry cannot establish the tested ordering")
+            assertFalse(drainedInside)
+            assertEquals(1, ownersInside)
+            assertTrue(owner.isDrained())
+            assertEquals(0, runtime.stats().owners)
+            assertEquals(0, runtime.stats().outstanding)
+        } finally { release.countDown(); runtime.close(); assertTrue(runtime.awaitTermination(1_000)) }
+    }
+
+    @Test fun `ordinary callback failure releases scheduler in flight occupation`() {
+        val runtime = PluginIoRuntime(nanoTime = { 0L })
+        try {
+            val owner = runtime.owner(false, { true }) { IoScope("room") }
+            var drainedInside = true
+            val timer = owner.scheduler.after(owner.roomTarget(), 0) {
+                drainedInside = owner.isDrained()
+                error("scheduler failure fixture")
+            }.ticket()
+            assertEquals(1, runtime.drain())
+            assertFalse(drainedInside)
+            assertTrue(owner.isDrained())
+            assertEquals(ScheduledTaskState.FAILED, timer.snapshot().state)
+            owner.close()
+            assertEquals(0, runtime.stats().owners)
+        } finally { runtime.close(); assertTrue(runtime.awaitTermination(1_000)) }
+    }
+
+    @Test fun `close and failure inside callback retains cancellation then releases owner`() {
+        val runtime = PluginIoRuntime(nanoTime = { 0L })
+        try {
+            val owner = runtime.owner(false, { true }) { IoScope("room") }
+            var drainedInside = true
+            val timer = owner.scheduler.after(owner.roomTarget(), 0) {
+                owner.close()
+                drainedInside = owner.isDrained()
+                throw AssertionError("callback failed after revocation")
+            }.ticket()
+            assertEquals(1, runtime.drain())
+            assertFalse(drainedInside)
+            assertTrue(owner.isDrained())
+            assertEquals(ScheduledTaskState.CANCELLED, timer.snapshot().state)
+            assertEquals(0, runtime.stats().owners)
+        } finally { runtime.close(); assertTrue(runtime.awaitTermination(1_000)) }
+    }
+
+    @Test fun `selected timer closed during scope refresh releases selection without entering callback`() {
+        val runtime = PluginIoRuntime(nanoTime = { 0L })
+        try {
+            lateinit var owner: PluginIoRuntime.Owner
+            lateinit var timer: ScheduledTicket
+            var inspectSelection = false
+            var drainedAtClose = true
+            var calls = 0
+            owner = runtime.owner(false, { true }) {
+                if (inspectSelection && timer.snapshot().state == ScheduledTaskState.RUNNING) {
+                    owner.close()
+                    drainedAtClose = owner.isDrained()
+                }
+                IoScope("room")
+            }
+            timer = owner.scheduler.after(owner.roomTarget(), 0) { calls++ }.ticket()
+            inspectSelection = true
+            assertEquals(1, runtime.drain())
+            assertFalse(drainedAtClose, "selection must hold the owner before external scope callbacks")
+            assertEquals(0, calls)
+            assertTrue(owner.isDrained())
+            assertEquals(ScheduledTaskState.CANCELLED, timer.snapshot().state)
+            assertEquals(0, runtime.stats().owners)
+        } finally { runtime.close(); assertTrue(runtime.awaitTermination(1_000)) }
+    }
+
+    @Test fun `post callback liveness close is held through scheduled finalization`() {
+        val runtime = PluginIoRuntime(nanoTime = { 0L })
+        try {
+            lateinit var owner: PluginIoRuntime.Owner
+            var closeDuringFinalSample = false
+            var drainedDuringSample = true
+            owner = runtime.owner(false, {
+                if (closeDuringFinalSample) {
+                    owner.close()
+                    drainedDuringSample = owner.isDrained()
+                }
+                true
+            }) { IoScope("room") }
+            val timer = owner.scheduler.after(owner.roomTarget(), 0) { closeDuringFinalSample = true }.ticket()
+            assertEquals(1, runtime.drain())
+            assertFalse(drainedDuringSample)
+            assertTrue(owner.isDrained())
+            assertEquals(ScheduledTaskState.CANCELLED, timer.snapshot().state)
+            assertEquals(0, runtime.stats().owners)
+        } finally { runtime.close(); assertTrue(runtime.awaitTermination(1_000)) }
+    }
+
+    @Test fun `post callback liveness error cannot leak RUNNING timer or owner occupancy`() {
+        val runtime = PluginIoRuntime(nanoTime = { 0L })
+        try {
+            var failFinalSample = false
+            val owner = runtime.owner(false, {
+                if (failFinalSample) throw AssertionError("post callback liveness failure")
+                true
+            }) { IoScope("room") }
+            val timer = owner.scheduler.after(owner.roomTarget(), 0) { failFinalSample = true }.ticket()
+            assertThrows(AssertionError::class.java) { runtime.drain() }
+            assertTrue(owner.isDrained())
+            assertEquals(ScheduledTaskState.FAILED, timer.snapshot().state)
+            owner.close()
+            assertEquals(0, runtime.stats().owners)
+        } finally { runtime.close(); assertTrue(runtime.awaitTermination(1_000)) }
+    }
+
+    @Test fun `drain start clock failure releases reentry barrier without reusing consumed boundary`() {
+        val host = Thread.currentThread()
+        var failNextHostSample = false
+        val runtime = PluginIoRuntime(nanoTime = {
+            if (Thread.currentThread() === host && failNextHostSample) {
+                failNextHostSample = false
+                throw IllegalStateException("drain start clock failure")
+            }
+            0L
+        })
+        try {
+            val owner = runtime.owner(false, { true }) { IoScope("room") }
+            var calls = 0
+            val ticket = owner.scheduler.after(owner.roomTarget(), 0) { calls++ }.ticket()
+            val boundary = runtime.captureBoundary()
+            failNextHostSample = true
+            assertThrows(IllegalStateException::class.java) { runtime.drain(boundary) }
+            assertFalse(failNextHostSample, "The injected failure must actually execute on the host")
+            assertEquals(0, calls)
+            assertEquals(ScheduledTaskState.SCHEDULED, ticket.snapshot().state)
+            assertThrows(IllegalStateException::class.java) { runtime.drain(boundary) }
+            assertEquals(1, runtime.drain())
+            assertEquals(1, calls)
+            assertEquals(ScheduledTaskState.FINISHED, ticket.snapshot().state)
+            assertEquals(0, runtime.drain())
+            owner.close()
+            assertEquals(0, runtime.stats().owners)
+        } finally { runtime.close(); assertTrue(runtime.awaitTermination(1_000)) }
+    }
+
+    @Test fun `periodic rearm clock failure finalizes in flight and permits later timers`() {
+        val host = Thread.currentThread()
+        var now = 0L
+        var failNextHostSample = false
+        val runtime = PluginIoRuntime(nanoTime = {
+            if (Thread.currentThread() === host && failNextHostSample) {
+                failNextHostSample = false
+                throw IllegalStateException("periodic rearm clock failure")
+            }
+            now
+        })
+        try {
+            val owner = runtime.owner(false, { true }) { IoScope("room") }
+            var calls = 0
+            val ticket = owner.scheduler.every(owner.roomTarget(), 100) {
+                calls++
+                failNextHostSample = true
+            }.ticket()
+            now = 100_000_000
+            assertThrows(IllegalStateException::class.java) { runtime.drain() }
+            assertEquals(1, calls)
+            assertFalse(failNextHostSample)
+            assertEquals(ScheduledTaskState.FAILED, ticket.snapshot().state)
+            assertTrue(owner.isDrained())
+            owner.scheduler.after(owner.roomTarget(), 0) { calls++ }
+            assertEquals(1, runtime.drain())
+            assertEquals(2, calls)
+            assertEquals(0, runtime.drain())
+            owner.close()
+            assertEquals(0, runtime.stats().owners)
+        } finally { runtime.close(); assertTrue(runtime.awaitTermination(1_000)) }
+    }
+
     private fun PluginIoRuntime.Owner.roomTarget() =
         (targets.currentRoom() as CallbackTargetResult.Captured).target
     private fun PluginIoRuntime.Owner.matchTarget() =

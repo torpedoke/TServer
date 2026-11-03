@@ -2,7 +2,7 @@ package tserver.api
 
 /** Single compatibility baseline for the public plugin API. */
 object PluginApiLevel {
-    const val CURRENT: Int = 10
+    const val CURRENT: Int = 11
     const val MINIMUM: Int = 6
 }
 

@@ -66,6 +66,16 @@ class AutomationProductionBindingTest {
                 team = LobbyTeam.Fixed(0), ai = false, spectator = false)) }
             val applied = mutableListOf<LobbyAction>()
             val control = object : RoomControl by game {
+                // This fixture implements the original team writer contract, not every optional backend feature.
+                override fun lobbyOperationSupport(): Set<LobbyOperationKind> = setOf(
+                    LobbyOperationKind.SET_TEAM, LobbyOperationKind.MOVE_PLAYER, LobbyOperationKind.SET_TEAMS_LOCKED)
+                override fun applyGuardedLobbyAction(request: LobbyRequest, expected: LobbyWritePrecondition): OperationResult {
+                    val scope = tserver.api.MessageScope(expected.sessionId.value, expected.instanceId,
+                        expected.generation.value, tserver.api.RoomPhase.LOBBY)
+                    assertEquals(LobbyFactsProjector.precondition(scope, game.snapshot()), expected,
+                        "The production path must supply the full final write precondition")
+                    return applyLobbyAction(request)
+                }
                 override fun applyLobbyAction(request: LobbyRequest): OperationResult {
                     applied += request.action
                     if (request.action is LobbyAction.SetTeam) {

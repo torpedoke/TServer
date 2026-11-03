@@ -78,6 +78,25 @@ interface PluginRoomAutomation {
 
 /** 大厅编排请求只暴露玩家 ID、队伍和槽位，不泄漏引擎 actor 或协议数字。 */
 interface PluginLobbyAutomation {
+    /** API 11: frozen facts of this exact observe callback; never performs directory IO. */
+    fun snapshot(snapshot: AutomationSnapshot): LobbyStateResult = LobbyStateResult.Rejected(LobbyPlanCode.UNSUPPORTED)
+
+    /** API 11: all preconditions checked first, then bounded steps and authoritative readback; no rollback.
+     * Budget-limited PENDING steps resume FIFO in later observation boundaries after full lease/scope/fact checks.
+     * Confirmed steps are never repeated; a pending plan blocks start requests until it completes or is cancelled.
+     * operationKey is lease/scope-local, 1..128 printable ASCII characters. Current-scope keys are never evicted to permit retries.
+     * Identical full requests return the same ID; a full ledger rejects admission rather than silently executing again. Old-scope keys retire only after the host
+     * observes a different valid session/generation; old snapshots are rejected. Results retain at most 1024 operations per session,
+     * evicting only terminal old-scope/closed-lease results. No process-restart durability is promised. */
+    fun submit(snapshot: AutomationSnapshot, operationKey: String, plan: LobbyPlan): LobbyPlanSubmission =
+        LobbyPlanSubmission.Rejected(LobbyPlanCode.UNSUPPORTED)
+
+    /** API 11: host-thread, lease-local, nondestructive query; independent of drainExecutions(). */
+    fun operation(id: LobbyOperationId): LobbyPlanLookup = LobbyPlanLookup.Rejected(LobbyPlanCode.UNSUPPORTED)
+
+    /** API 11: host-thread cancellation of not-yet-executing steps only. UNKNOWN is never cleared. */
+    fun cancel(id: LobbyOperationId): LobbyCancelResult = LobbyCancelResult.Rejected(LobbyPlanCode.UNSUPPORTED)
+
     /** 同一轮真实名册的槽位、队伍和连接状态；不缓存旧回调中的事实。
      * 本回调排队的写入不会反映在返回值中，必须等后续观察/执行回执。 */
     fun players(snapshot: AutomationSnapshot): LobbyPlayersResult

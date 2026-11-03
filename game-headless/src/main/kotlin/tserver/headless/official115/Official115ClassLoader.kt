@@ -8,8 +8,8 @@ import java.util.jar.JarFile
 
 /**
  * 官方 PC 1.15 的类加载器。官方类和 Android 兼容类由本加载器定义，
- * 其余类沿用父加载器优先的规则。加载时仅对已验证的返厅通知和包 110 校验和
- * 分支做内存字节码适配，不初始化引擎、不改磁盘 JAR。
+ * 其余类沿用父加载器优先的规则。加载时对已验证的网络通知、准入、容量、动作及
+ * 可选连接退役入口做内存字节码适配；签名不匹配即拒绝，不初始化引擎、不改磁盘 JAR。
  *
  * 使用方负责 close() 释放 JAR 文件句柄；关闭加载器不等于停止引擎线程或卸载类。
  */
@@ -20,11 +20,13 @@ internal class Official115ClassLoader private constructor(
     private val serverOnlyActions: Set<String>,
     val registrationSuspensionEnabled: Boolean,
     private val requestedCapacity: Int?,
+    val retirementSerializationEnabled: Boolean,
 ) : URLClassLoader(urls, parent) {
 
     override fun findClass(name: String): Class<*> {
         if (name != Official115NetworkEnginePatch.TARGET &&
-            name != Official115ChecksumAdmissionPatch.TARGET
+            name != Official115ChecksumAdmissionPatch.TARGET &&
+            !(retirementSerializationEnabled && name in setOf(Official115ConnectionRetirementPatch.TARGET, Official115ConnectionRetirementPatch.SEND_WORKER))
         ) return super.findClass(name)
         val resource = findResource(name.replace('.', '/') + ".class") ?: throw ClassNotFoundException(name)
         // jar: URL 默认缓存的 JarFile 不归 URLClassLoader.close 管理，Windows 会因此无法替换 JAR。
@@ -41,6 +43,12 @@ internal class Official115ClassLoader private constructor(
         }
         if (registrationSuspensionEnabled && name == Official115RegistrationPatch.TARGET) {
             patched = Official115RegistrationPatch.patch(patched)
+        }
+        if (retirementSerializationEnabled && name == Official115ConnectionRetirementPatch.TARGET) {
+            patched = Official115ConnectionRetirementPatch.patch(patched)
+        }
+        if (retirementSerializationEnabled && name == Official115ConnectionRetirementPatch.SEND_WORKER) {
+            patched = Official115ConnectionRetirementPatch.patchSendWorker(patched)
         }
         return defineClass(name, patched, 0, patched.size)
     }
@@ -67,6 +75,7 @@ internal class Official115ClassLoader private constructor(
             serverOnlyActions: Set<String> = emptySet(),
             registrationSuspensionEnabled: Boolean = false,
             requestedCapacity: Int? = null,
+            retirementSerializationEnabled: Boolean = false,
         ): Official115ClassLoader {
             require(requestedCapacity == null || requestedCapacity in 1..100) { "Official capacity must be in 1..100" }
             val directory = gameDir.toAbsolutePath().normalize()
@@ -90,6 +99,7 @@ internal class Official115ClassLoader private constructor(
                 serverOnlyActions.toSet(),
                 registrationSuspensionEnabled,
                 requestedCapacity,
+                retirementSerializationEnabled,
             ).also {
                 Official115ClientActions.register(it, serverOnlyActions)
             }

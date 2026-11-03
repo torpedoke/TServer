@@ -18,6 +18,20 @@ data class ConnectionRedirectRequest(
 )
 
 interface RoomControl {
+    /** Only actually implemented guarded operations may be advertised. */
+    fun lobbyOperationSupport(): Set<LobbyOperationKind> = emptySet()
+
+    /** True only after every native lobby write, including self moves, passes the host gate. */
+    fun supportsNativeLobbyGate(): Boolean = false
+
+    /** Entire guard is revalidated under the final game-thread roster/rules lock before any write. */
+    fun applyGuardedLobbyAction(request: LobbyRequest, expected: LobbyWritePrecondition): OperationResult =
+        OperationResult.Rejected(RejectReason.UNSUPPORTED)
+
+    /** Connection incarnation and complete visible facts must still match before disconnecting. */
+    fun kickGuardedPlayer(request: PlayerKickRequest, expected: LobbyWritePrecondition): OperationResult =
+        OperationResult.Rejected(RejectReason.UNSUPPORTED)
+
     /** Host request-processing boundary: send a bounded batch of deferred request notifications.
      * Network callbacks and non-blocking drains must not wait for this delivery.
      */

@@ -185,6 +185,22 @@ interface PluginGameplay {
     fun spawnUnit(ownerSlot: Int, typeKey: String, x: Double, y: Double): UnitSpawnSubmission =
         UnitSpawnSubmission.Rejected(UnitGameplayFailure.UNSUPPORTED)
 
+    /** 实际后端已接入最终上下文/参赛身份 guard 才为 true；不代表 typeKey 白名单已放行。 */
+    fun supportsTrackedSpawns(): Boolean = false
+
+    /**
+     * 当前插件租约内有界关联：同 key/完整 request 返回同 ID 与已有证据，不同 request 为 KEY_CONFLICT。
+     * 已登记 key（包括拒绝/UNKNOWN）不会因 scope 变化或查询而删除；满额拒绝新 key，不淘汰旧 key。
+     * 与 submit 的旧 action key 是独立 namespace。不能用此接口推断 exactly-once、创建因果或效果 ACK；
+     * whenAvailable/readUnits 仍只是观察，持久资产、退款及跨重启恢复须由业务对账。
+     */
+    fun spawnTracked(operationKey: String, request: TrackedUnitSpawnRequest): TrackedSpawnSubmission =
+        TrackedSpawnSubmission.Rejected(TrackedSpawnFailure.UNSUPPORTED)
+
+    /** 仅本租约、宿主线程查询已有不可变证据；不调用引擎、不重试提交。 */
+    fun spawnOperation(id: TrackedSpawnId): TrackedSpawnLookup =
+        TrackedSpawnLookup.Rejected(TrackedSpawnFailure.UNSUPPORTED)
+
     /** 默认实现：宿主未装配单位能力的旧宿主。 */
     object Unsupported : PluginGameplay {
         override fun readUnits(query: UnitQuery): UnitQueryResult =

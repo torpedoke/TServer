@@ -536,6 +536,148 @@ class RoomSpecConfigurationTest {
         }
     }
 
+    @Test fun membersAndModerationWritersDefaultToNoneAndRetainSourceAndDigest() {
+        jar("members"); jar("moderator"); jar("observer")
+        val catalog = PluginCatalog.scan(root)
+        val base = resolve("", catalog)
+        for (domain in listOf("teams", "settings", "members", "moderation")) {
+            assertEquals("none", base.effectiveValues["writers.$domain"])
+            assertEquals(RoomSpecSourceKind.BUILTIN, base.fieldSources.getValue("writers.$domain").single().kind)
+        }
+        assertTrue(base.lobbyWriters.owners.isEmpty())
+        val server = props("room.spec.writers.members=members")
+        val selected = RoomSpecConfiguration.resolve(props("room.spec.writers.moderation=moderator"), catalog, serverDefaults = server)
+        assertEquals("members", selected.lobbyWriters.members)
+        assertEquals("moderator", selected.lobbyWriters.moderation)
+        assertNull(selected.lobbyWriters.teams)
+        assertNull(selected.lobbyWriters.settings)
+        assertEquals(setOf("members", "moderator"), selected.requiredPlugins)
+        assertFalse("observer" in selected.requiredPlugins)
+        assertEquals(RoomSpecSourceKind.SERVER, selected.fieldSources.getValue("writers.members").single().kind)
+        assertEquals(RoomSpecSourceKind.SPEC, selected.fieldSources.getValue("writers.moderation").single().kind)
+        assertTrue("lobby-writer-support" in selected.runtimeChecks)
+        assertNotEquals(base.effectiveDigest, selected.effectiveDigest)
+        val inherited = RoomSpecConfiguration.resolve(props("room.spec.writers.members=@inherit"), catalog, serverDefaults = server)
+        assertEquals("members", inherited.lobbyWriters.members)
+        for (reset in listOf("none", "@default")) {
+            val cleared = RoomSpecConfiguration.resolve(props("room.spec.writers.members=$reset"), catalog, serverDefaults = server)
+            assertNull(cleared.lobbyWriters.members)
+            assertTrue(cleared.requiredPlugins.isEmpty())
+            assertEquals("none", cleared.effectiveValues["writers.members"])
+        }
+    }
+
+    @Test fun writerSelectionRejectsUnknownDisabledCrossDomainAndApplicationOwners() {
+        jar("p"); jar("q"); jar("app", "lifecycle=application")
+        val catalog = PluginCatalog.scan(root)
+        assertEquals(setOf("p", "q"), catalog.forLifecycle(tserver.runtime.plugin.PluginLifecycle.ROOM).map { it.id }.toSet())
+        for (domain in listOf("teams", "settings", "members", "moderation")) {
+            for (bad in listOf("", "p,q", "p:members", "other.p", "unknown", "app")) {
+                assertThrows(IllegalArgumentException::class.java) { resolve("room.spec.writers.$domain=$bad", catalog) }
+            }
+            for (restriction in listOf("room.spec.plugins.disabled=p", "room.spec.plugins.enabled=q")) {
+                assertThrows(IllegalArgumentException::class.java) { resolve("room.spec.writers.$domain=p\n$restriction", catalog) }
+            }
+        }
+        assertThrows(IllegalArgumentException::class.java) { resolve("room.spec.writers.players=p", catalog) }
+    }
+
+    @Test fun lobbyGateSelectionIsIndependentExplicitlyGrantedRequiredAndDigested() {
+        jar("p", "room.policy.providers.lobby_action_gates=p:guard")
+        jar("unselected")
+        val catalog = PluginCatalog.scan(root)
+        val base = resolve("", catalog)
+        assertTrue(base.lobbyActionGates.isEmpty())
+        assertEquals("", base.effectiveValues["policies.lobby_action_gates"])
+        assertTrue(base.policyGrants.values.none { PolicyDomain.LOBBY_ACTION_GATE in it })
+        assertThrows(IllegalArgumentException::class.java) { resolve("room.spec.policies.lobby_action_gates=p:guard", catalog) }
+        val selected = resolve("room.spec.policies.lobby_action_gates=p:guard\nroom.spec.grants.p.policy_domains=lobby_action_gates", catalog)
+        assertEquals(setOf(PolicyId("p", "guard")), selected.lobbyActionGates)
+        assertEquals(setOf("p"), selected.requiredPlugins)
+        assertEquals(setOf("p"), selected.selectedPolicyProviders)
+        assertEquals(setOf(PolicyDomain.LOBBY_ACTION_GATE), selected.policyGrants.getValue("p"))
+        assertFalse(PolicyDomain.LOBBY_ACTION_GATE in selected.policyGrants.getValue("unselected"))
+        assertTrue(selected.policySelection.startGates.isEmpty())
+        assertTrue(selected.policySelection.admissionGates.isEmpty())
+        assertNull(selected.policySelection.controller)
+        assertTrue("native-lobby-gate-support" in selected.runtimeChecks)
+        assertEquals(RoomSpecSourceKind.SPEC, selected.fieldSources.getValue("policies.lobby_action_gates").single().kind)
+        assertNotEquals(base.effectiveDigest, selected.effectiveDigest)
+        assertThrows(UnsupportedOperationException::class.java) { (selected.lobbyActionGates as MutableSet<*>).clear() }
+    }
+
+    @Test fun lobbyGateRejectsMissingDisabledUndeclaredAndWrongDomainOwners() {
+        jar("p", "room.policy.providers.lobby_action_gates=p:guard\nroom.policy.providers.start_gates=p:start")
+        jar("app", "lifecycle=application")
+        val catalog = PluginCatalog.scan(root)
+        val grant = "room.spec.grants.p.policy_domains=lobby_action_gates"
+        for (selection in listOf("p:missing", "p:start", "unknown:guard", "app:guard", "p:guard,p:guard")) {
+            assertThrows(IllegalArgumentException::class.java) { resolve("$grant\nroom.spec.policies.lobby_action_gates=$selection", catalog) }
+        }
+        for (restriction in listOf("room.spec.plugins.disabled=p", "room.spec.plugins.enabled=")) {
+            assertThrows(IllegalArgumentException::class.java) { resolve("$grant\nroom.spec.policies.lobby_action_gates=p:guard\n$restriction", catalog) }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            RoomSpecConfiguration.resolve(props("$grant\nroom.spec.policies.lobby_action_gates=p:guard"), catalog,
+                serverDefaults = props("room.spec.grants.p.policy_domains=start_gates"))
+        }
+        val tooMany = (1..65).joinToString(",") { "p:gate$it" }
+        jar("p")
+        assertThrows(IllegalArgumentException::class.java) { resolve("$grant\nroom.spec.policies.lobby_action_gates=$tooMany", PluginCatalog.scan(root)) }
+    }
+
+    @Test fun lobbyGateInheritanceResetAndUnsupportedBackendAreFailClosed() {
+        jar("p", "room.policy.providers.lobby_action_gates=p:guard")
+        val catalog = PluginCatalog.scan(root)
+        val server = props("room.spec.policies.lobby_action_gates=p:guard\nroom.spec.grants.p.policy_domains=lobby_action_gates")
+        val inherited = RoomSpecConfiguration.resolve(props("room.spec.policies.lobby_action_gates=@inherit"), catalog, serverDefaults = server)
+        assertEquals(setOf(PolicyId("p", "guard")), inherited.lobbyActionGates)
+        assertEquals(RoomSpecSourceKind.SERVER, inherited.fieldSources.getValue("policies.lobby_action_gates").single().kind)
+        for (reset in listOf("", "@default")) {
+            val spec = RoomSpecConfiguration.resolve(props("room.spec.policies.lobby_action_gates=$reset"), catalog, serverDefaults = server)
+            assertTrue(spec.lobbyActionGates.isEmpty())
+            assertTrue(spec.requiredPlugins.isEmpty())
+        }
+        val unsupported = RoomSpecDefaults(nativeLobbyGateSupported = false)
+        val failure = assertThrows(IllegalArgumentException::class.java) { RoomSpecConfiguration.resolve(server, catalog, unsupported) }
+        assertTrue(failure.message.orEmpty().contains("PROTOCOL"))
+        assertTrue(RoomSpecConfiguration.resolve(Properties(), catalog, unsupported).lobbyActionGates.isEmpty())
+        val configuration = Files.createDirectories(root.resolve("config")).resolve("server.properties")
+        Files.writeString(configuration, server.entries.joinToString("\n") { "${it.key}=${it.value}" }, Charsets.UTF_8)
+        assertThrows(IllegalArgumentException::class.java) {
+            ServerConfiguration.load(root).resolveRoomSpec(catalog, type = StandardRoomTypes.ENTRY,
+                builtinComponents = setOf(StandardRoomComponents.ENTRY_PROTOCOL), supportedTypes = setOf(StandardRoomTypes.ENTRY))
+        }
+    }
+
+    @Test fun lobbyGateRecommendationsArePinnedAndCannotGrantAuthority() {
+        jar("p", """
+            room.policy.providers.lobby_action_gates=p:guard
+            room.recommendations=baseline
+            room.recommendation.baseline.policies.lobby_action_gates=p:guard
+        """.trimIndent())
+        val catalog = PluginCatalog.scan(root)
+        assertTrue(resolve("", catalog).lobbyActionGates.isEmpty())
+        val imported = "room.spec.recommendations.import=${pin(catalog, "p")}"
+        assertThrows(IllegalArgumentException::class.java) { resolve(imported, catalog) }
+        val selected = resolve("$imported\nroom.spec.grants.p.policy_domains=lobby_action_gates", catalog)
+        assertEquals(setOf(PolicyId("p", "guard")), selected.lobbyActionGates)
+        assertEquals(RoomSpecSourceKind.RECOMMENDATION, selected.fieldSources.getValue("policies.lobby_action_gates").single().kind)
+        assertEquals(setOf("policies.lobby_action_gates"), selected.recommendationImports.single().appliedFields)
+        assertTrue(resolve("$imported\nroom.spec.policies.lobby_action_gates=", catalog).lobbyActionGates.isEmpty())
+        for (field in listOf("grants.p.policy_domains=lobby_action_gates", "writers.members=p", "writers.moderation=p")) {
+            jar("p", "room.policy.providers.lobby_action_gates=p:guard\nroom.recommendations=baseline\nroom.recommendation.baseline.$field")
+            assertTrue(PluginCatalog.scan(root).descriptors.isEmpty(), field)
+        }
+    }
+
+    @Test fun delegatedConfigurationKeysStillRejectMisspelledExtensionFields() {
+        val properties = props("room.spec.writers.members=none\nroom.spec.writers.moderation=none\nroom.spec.policies.lobby_action_gates=")
+        assertTrue(unknownServerConfigurationKeys(properties).isEmpty())
+        assertEquals(3, RoomSpecConfiguration.parse(properties).values.size)
+        assertThrows(IllegalArgumentException::class.java) { RoomSpecConfiguration.parse(props("room.spec.policies.lobby_action_gate=")) }
+    }
+
     private fun resolve(text: String, catalog: PluginCatalog) = RoomSpecConfiguration.resolve(props(text), catalog)
     private fun props(text: String) = Properties().apply { text.reader().use(::load) }
     private fun recommendation(owner: String, name: String) = "room.policy.providers.controller=$owner:$name\nroom.recommendations=baseline\nroom.recommendation.baseline.policies.controller=$owner:$name"

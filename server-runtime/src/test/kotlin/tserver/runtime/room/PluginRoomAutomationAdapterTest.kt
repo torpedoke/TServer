@@ -228,6 +228,14 @@ class PluginRoomAutomationAdapterTest {
             val game = game().apply { phase = EnginePhase.IN_MATCH; deferReturn = true }
             var unavailable = false
             val room = object : tserver.game.RoomControl by game {
+                override fun lobbyOperationSupport() = setOf(tserver.game.LobbyOperationKind.SET_TEAM, tserver.game.LobbyOperationKind.MOVE_PLAYER,
+                    tserver.game.LobbyOperationKind.UPDATE_SETTINGS, tserver.game.LobbyOperationKind.SET_TEAMS_LOCKED)
+                override fun applyGuardedLobbyAction(request: tserver.game.LobbyRequest, expected: tserver.game.LobbyWritePrecondition): tserver.game.OperationResult {
+                    val raw = game.snapshot()
+                    val scope = MessageScope(raw.sessionId.value, game.messageInstanceId, raw.generation.value, RoomPhase.LOBBY)
+                    if (expected != LobbyFactsProjector.precondition(scope, raw)) return tserver.game.OperationResult.Rejected(tserver.game.RejectReason.STALE_GENERATION)
+                    return applyLobbyAction(request)
+                }
                 override fun messageSnapshot(): tserver.game.MessageRoomSnapshot? {
                     if (!unavailable) return game.messageSnapshot()
                     if (throws) error("message sample failed")
@@ -259,6 +267,14 @@ class PluginRoomAutomationAdapterTest {
         val game = game()
         var unavailable = true
         val room = object : tserver.game.RoomControl by game {
+                override fun lobbyOperationSupport() = setOf(tserver.game.LobbyOperationKind.SET_TEAM, tserver.game.LobbyOperationKind.MOVE_PLAYER,
+                    tserver.game.LobbyOperationKind.UPDATE_SETTINGS, tserver.game.LobbyOperationKind.SET_TEAMS_LOCKED)
+                override fun applyGuardedLobbyAction(request: tserver.game.LobbyRequest, expected: tserver.game.LobbyWritePrecondition): tserver.game.OperationResult {
+                    val raw = game.snapshot()
+                    val scope = MessageScope(raw.sessionId.value, game.messageInstanceId, raw.generation.value, RoomPhase.LOBBY)
+                    if (expected != LobbyFactsProjector.precondition(scope, raw)) return tserver.game.OperationResult.Rejected(tserver.game.RejectReason.STALE_GENERATION)
+                    return applyLobbyAction(request)
+                }
             override fun messageSnapshot() = if (unavailable) null else game.messageSnapshot()
         }
         val adapter = PluginRoomAutomationAdapter(selected(GameSession(game.ports().copy(room = room)))) { true }
@@ -296,6 +312,14 @@ class PluginRoomAutomationAdapterTest {
         val game = game().apply { phase = EnginePhase.IN_MATCH }
         var mode = 0
         val room = object : tserver.game.RoomControl by game {
+                override fun lobbyOperationSupport() = setOf(tserver.game.LobbyOperationKind.SET_TEAM, tserver.game.LobbyOperationKind.MOVE_PLAYER,
+                    tserver.game.LobbyOperationKind.UPDATE_SETTINGS, tserver.game.LobbyOperationKind.SET_TEAMS_LOCKED)
+                override fun applyGuardedLobbyAction(request: tserver.game.LobbyRequest, expected: tserver.game.LobbyWritePrecondition): tserver.game.OperationResult {
+                    val raw = game.snapshot()
+                    val scope = MessageScope(raw.sessionId.value, game.messageInstanceId, raw.generation.value, RoomPhase.LOBBY)
+                    if (expected != LobbyFactsProjector.precondition(scope, raw)) return tserver.game.OperationResult.Rejected(tserver.game.RejectReason.STALE_GENERATION)
+                    return applyLobbyAction(request)
+                }
             override fun messageSnapshot() = when (mode) {
                 1 -> game.messageSnapshot()!!.copy(generation = tserver.game.MatchGeneration(99))
                 2 -> null
@@ -323,6 +347,14 @@ class PluginRoomAutomationAdapterTest {
         val game = game()
         var unavailable = false
         val room = object : tserver.game.RoomControl by game {
+                override fun lobbyOperationSupport() = setOf(tserver.game.LobbyOperationKind.SET_TEAM, tserver.game.LobbyOperationKind.MOVE_PLAYER,
+                    tserver.game.LobbyOperationKind.UPDATE_SETTINGS, tserver.game.LobbyOperationKind.SET_TEAMS_LOCKED)
+                override fun applyGuardedLobbyAction(request: tserver.game.LobbyRequest, expected: tserver.game.LobbyWritePrecondition): tserver.game.OperationResult {
+                    val raw = game.snapshot()
+                    val scope = MessageScope(raw.sessionId.value, game.messageInstanceId, raw.generation.value, RoomPhase.LOBBY)
+                    if (expected != LobbyFactsProjector.precondition(scope, raw)) return tserver.game.OperationResult.Rejected(tserver.game.RejectReason.STALE_GENERATION)
+                    return applyLobbyAction(request)
+                }
             override fun messageSnapshot() = if (unavailable) null else game.messageSnapshot()
         }
         val adapter = PluginRoomAutomationAdapter(selected(GameSession(game.ports().copy(room = room)))) { true }
@@ -358,6 +390,14 @@ class PluginRoomAutomationAdapterTest {
         val results = mutableListOf<LobbyAutomationResult>()
         var actions = mutableListOf<tserver.game.LobbyAction>()
         val room = object : tserver.game.RoomControl by game {
+                override fun lobbyOperationSupport() = setOf(tserver.game.LobbyOperationKind.SET_TEAM, tserver.game.LobbyOperationKind.MOVE_PLAYER,
+                    tserver.game.LobbyOperationKind.UPDATE_SETTINGS, tserver.game.LobbyOperationKind.SET_TEAMS_LOCKED)
+                override fun applyGuardedLobbyAction(request: tserver.game.LobbyRequest, expected: tserver.game.LobbyWritePrecondition): tserver.game.OperationResult {
+                    val raw = game.snapshot()
+                    val scope = MessageScope(raw.sessionId.value, game.messageInstanceId, raw.generation.value, RoomPhase.LOBBY)
+                    if (expected != LobbyFactsProjector.precondition(scope, raw)) return tserver.game.OperationResult.Rejected(tserver.game.RejectReason.STALE_GENERATION)
+                    return applyLobbyAction(request)
+                }
             override fun applyLobbyAction(request: tserver.game.LobbyRequest): tserver.game.OperationResult {
                 actions += request.action
                 game.players = when (val action = request.action) {
@@ -384,10 +424,10 @@ class PluginRoomAutomationAdapterTest {
         assertEquals(listOf(LobbyAutomationResult.ACCEPTED, LobbyAutomationResult.ACCEPTED), results)
         assertEquals(
             listOf(
-                tserver.game.LobbyAction.SetTeam(PlayerId("one"), tserver.game.LobbyTeam.Fixed(2), 0),
+                tserver.game.LobbyAction.SetTeam(PlayerId("one"), tserver.game.LobbyTeam.Fixed(2), 0, expectedJoinSequence = 1),
                 tserver.game.LobbyAction.MovePlayer(
                     PlayerId("one"), tserver.game.LobbyPosition.Slot(0),
-                    tserver.game.LobbyTeam.Fixed(3), 0, allowSwap = false,
+                    tserver.game.LobbyTeam.Fixed(3), 0, allowSwap = false, expectedJoinSequence = 1,
                 ),
             ),
             actions,
@@ -404,6 +444,14 @@ class PluginRoomAutomationAdapterTest {
         }
         val actions = mutableListOf<tserver.game.LobbyAction>()
         val room = object : tserver.game.RoomControl by game {
+                override fun lobbyOperationSupport() = setOf(tserver.game.LobbyOperationKind.SET_TEAM, tserver.game.LobbyOperationKind.MOVE_PLAYER,
+                    tserver.game.LobbyOperationKind.UPDATE_SETTINGS, tserver.game.LobbyOperationKind.SET_TEAMS_LOCKED)
+                override fun applyGuardedLobbyAction(request: tserver.game.LobbyRequest, expected: tserver.game.LobbyWritePrecondition): tserver.game.OperationResult {
+                    val raw = game.snapshot()
+                    val scope = MessageScope(raw.sessionId.value, game.messageInstanceId, raw.generation.value, RoomPhase.LOBBY)
+                    if (expected != LobbyFactsProjector.precondition(scope, raw)) return tserver.game.OperationResult.Rejected(tserver.game.RejectReason.STALE_GENERATION)
+                    return applyLobbyAction(request)
+                }
             override fun applyLobbyAction(request: tserver.game.LobbyRequest): tserver.game.OperationResult {
                 actions += request.action
                 game.players = when (val action = request.action) {
@@ -429,10 +477,10 @@ class PluginRoomAutomationAdapterTest {
         assertEquals(
             listOf(
                 tserver.game.LobbyAction.MovePlayer(
-                    PlayerId("one"), tserver.game.LobbyPosition.Slot(0), null, 0, allowSwap = false,
+                    PlayerId("one"), tserver.game.LobbyPosition.Slot(0), null, 0, allowSwap = false, expectedJoinSequence = 1,
                 ),
                 tserver.game.LobbyAction.MovePlayer(
-                    PlayerId("one"), tserver.game.LobbyPosition.Spectator, null, 0, allowSwap = false,
+                    PlayerId("one"), tserver.game.LobbyPosition.Spectator, null, 0, allowSwap = false, expectedJoinSequence = 1,
                 ),
             ),
             actions,
@@ -517,6 +565,14 @@ class PluginRoomAutomationAdapterTest {
         )) {
             val game = game()
             val room = object : tserver.game.RoomControl by game {
+                override fun lobbyOperationSupport() = setOf(tserver.game.LobbyOperationKind.SET_TEAM, tserver.game.LobbyOperationKind.MOVE_PLAYER,
+                    tserver.game.LobbyOperationKind.UPDATE_SETTINGS, tserver.game.LobbyOperationKind.SET_TEAMS_LOCKED)
+                override fun applyGuardedLobbyAction(request: tserver.game.LobbyRequest, expected: tserver.game.LobbyWritePrecondition): tserver.game.OperationResult {
+                    val raw = game.snapshot()
+                    val scope = MessageScope(raw.sessionId.value, game.messageInstanceId, raw.generation.value, RoomPhase.LOBBY)
+                    if (expected != LobbyFactsProjector.precondition(scope, raw)) return tserver.game.OperationResult.Rejected(tserver.game.RejectReason.STALE_GENERATION)
+                    return applyLobbyAction(request)
+                }
                 override fun applyLobbyAction(request: tserver.game.LobbyRequest) =
                     tserver.game.OperationResult.Rejected(reason)
             }
@@ -587,6 +643,14 @@ class PluginRoomAutomationAdapterTest {
         for ((code, expected) in cases) {
             val game = game()
             val room = object : tserver.game.RoomControl by game {
+                override fun lobbyOperationSupport() = setOf(tserver.game.LobbyOperationKind.SET_TEAM, tserver.game.LobbyOperationKind.MOVE_PLAYER,
+                    tserver.game.LobbyOperationKind.UPDATE_SETTINGS, tserver.game.LobbyOperationKind.SET_TEAMS_LOCKED)
+                override fun applyGuardedLobbyAction(request: tserver.game.LobbyRequest, expected: tserver.game.LobbyWritePrecondition): tserver.game.OperationResult {
+                    val raw = game.snapshot()
+                    val scope = MessageScope(raw.sessionId.value, game.messageInstanceId, raw.generation.value, RoomPhase.LOBBY)
+                    if (expected != LobbyFactsProjector.precondition(scope, raw)) return tserver.game.OperationResult.Rejected(tserver.game.RejectReason.STALE_GENERATION)
+                    return applyLobbyAction(request)
+                }
                 override fun applyLobbyAction(request: tserver.game.LobbyRequest) =
                     tserver.game.OperationResult.Rejected(
                         tserver.game.RejectReason.INVALID_STATE,

@@ -70,6 +70,7 @@ class RoomPluginMetadata(
                                 ?: throw IllegalArgumentException("Unsupported recommendation field: $field (recommendations cannot grant authority)")
                             val ids = if (raw == "@default" && domain in SINGLE) emptyList() else tokens(raw).map { policy(owner, it) }
                             require(domain !in SINGLE || raw == "@default" || ids.size == 1) { "Single policy recommendation requires owner:name or @default" }
+                            require(domain != RoomSpecPolicyDomain.LOBBY_ACTION_GATE || ids.size <= 64) { "Too many lobby action gate recommendations" }
                             require(ids.all { it in providers[domain].orEmpty() }) { "Recommendation policy must be declared by $owner" }
                             fields[field] = if (domain in SINGLE && ids.isEmpty()) "default" else ids.map { it.toString() }.sorted().joinToString(",")
                         }

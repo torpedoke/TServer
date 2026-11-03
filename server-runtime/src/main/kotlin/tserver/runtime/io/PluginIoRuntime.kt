@@ -25,10 +25,12 @@ class PluginIoRuntime(
     private val lock = Object()
     private val logger = Logger.getLogger(javaClass.name)
     private val owners = linkedSetOf<Owner>()
+    // lock 内受理时的插入顺序也是同一 DB lane 的执行顺序。
     private val tasks = linkedMapOf<Long, Task>()
     private val history = linkedMapOf<Long, TaskSnapshot>()
     private val scheduled = linkedMapOf<Long, ScheduledTask>()
     private val scheduleHistory = linkedMapOf<Long, ScheduledTaskSnapshot>()
+    // 只在 worker 物理结束后释放；超时、撤销或丢弃回调都不能释放 RUNNING lane。
     private val busyLanes = hashSetOf<String>()
     private var nextId = 0L
     private var nextScheduleId = 0L
@@ -76,6 +78,8 @@ class PluginIoRuntime(
         private var scopeSource: (() -> IoScope)?,
     ) : PluginIo, AutoCloseable {
         @Volatile internal var revoked = false
+        // lock 内维护；从选中 timer 到 deliverScheduled 的 finally 完全退出，取消也不能提前释放。
+        internal var scheduledCallbacksInFlight = 0
         @Volatile private var current = IoScope()
         private val targetsByIdentity = IdentityHashMap<CallbackTarget, Target>()
         private val closeListeners = mutableListOf<() -> Unit>()
@@ -199,7 +203,9 @@ class PluginIoRuntime(
                     it.result = null
                     release(it)
                 }
-                if (tasks.values.none { it.owner === this }) owners.remove(this)
+                if (isOwnerDrained(this)) owners.remove(this)
+                // 先公布队首撤销，再在锁外调用可能阻塞或重入的关闭回调。
+                lock.notifyAll()
                 closeListeners.toList().also { closeListeners.clear() }
             }
             callbacks.forEach { callback ->
@@ -210,9 +216,8 @@ class PluginIoRuntime(
                     logger.log(Level.WARNING, "插件 IO 租约关闭回调失败", error)
                 }
             }
-            synchronized(lock) { lock.notifyAll() }
         }
-        fun isDrained(): Boolean = synchronized(lock) { tasks.values.none { it.owner === this } }
+        fun isDrained(): Boolean = synchronized(lock) { isOwnerDrained(this) }
 
         /** Worker 线程可据此拒绝 room/match target；不刷新宿主 scope。 */
         internal fun serviceSinkInfo(sink: CompletionSink<IoResult>): ServiceSinkInfo? {
@@ -332,22 +337,35 @@ class PluginIoRuntime(
             if (error is VirtualMachineError || error is ThreadDeath) throw error
             logger.log(Level.WARNING, "插件调度回调失败；ticket=${task.id}", error)
         } finally {
-            val shouldCheckActive = synchronized(lock) { scheduled[task.id] === task }
-            val active = shouldCheckActive && task.owner.activeSafely()
-            synchronized(lock) {
-                if (scheduled[task.id] === task) {
-                    when {
-                        failed -> finishScheduled(task, ScheduledTaskState.FAILED)
-                        !active || !task.target.isCurrent() ->
-                            finishScheduled(task, ScheduledTaskState.TARGET_EXPIRED)
-                        task.interval == null -> finishScheduled(task, ScheduledTaskState.FINISHED)
-                        else -> {
-                            val now = nanoTime()
-                            val missed = ((now - task.due).coerceAtLeast(0) / task.interval) + 1
-                            task.due += missed * task.interval
-                            task.state = ScheduledTaskState.SCHEDULED
+            try {
+                val shouldCheckActive = synchronized(lock) { scheduled[task.id] === task }
+                val active = shouldCheckActive && task.owner.activeSafely()
+                synchronized(lock) {
+                    if (scheduled[task.id] === task) {
+                        when {
+                            failed -> finishScheduled(task, ScheduledTaskState.FAILED)
+                            !active || !task.target.isCurrent() ->
+                                finishScheduled(task, ScheduledTaskState.TARGET_EXPIRED)
+                            task.interval == null -> finishScheduled(task, ScheduledTaskState.FINISHED)
+                            else -> {
+                                val now = nanoTime()
+                                val missed = ((now - task.due).coerceAtLeast(0) / task.interval) + 1
+                                task.due += missed * task.interval
+                                task.state = ScheduledTaskState.SCHEDULED
+                            }
                         }
                     }
+                }
+            } finally {
+                // active 的收尾取样也可能关闭 owner 或抛致命错误；在最外层 finally 释放调用栈占用。
+                synchronized(lock) {
+                    // 若收尾的 active/clock 抛错，不留下永远 RUNNING 的 timer。
+                    if (scheduled[task.id] === task && task.state == ScheduledTaskState.RUNNING) {
+                        finishScheduled(task, ScheduledTaskState.FAILED)
+                    }
+                    task.owner.scheduledCallbacksInFlight--
+                    if (task.owner.revoked && isOwnerDrained(task.owner)) owners.remove(task.owner)
+                    lock.notifyAll()
                 }
             }
         }
@@ -388,6 +406,7 @@ class PluginIoRuntime(
     }
     private fun expire() {
         val now = nanoTime()
+        var queueChanged = false
         tasks.values.toList().forEach { task ->
             if (!task.delivered && now - task.created >= task.options.timeoutMillis * 1_000_000) {
                 task.cancelled.set(true)
@@ -395,10 +414,12 @@ class PluginIoRuntime(
                 if (task.result != null) return@forEach
                 if (task.execution == TaskExecution.QUEUED) {
                     task.execution = TaskExecution.FINISHED; task.work = null
+                    queueChanged = true
                     ready(task, IoResult.CancelledBeforeStart)
                 } else if (task.execution == TaskExecution.RUNNING) ready(task, IoResult.OutcomeUnknown(task.id))
             }
         }
+        if (queueChanged) lock.notifyAll()
     }
 
     private fun takeWorkerTask(database: Boolean): Task? {
@@ -417,35 +438,46 @@ class PluginIoRuntime(
             val activeOwners = queuedOwners.filter { it.activeSafely() }.toHashSet()
             val selected = synchronized(lock) {
                 expire()
-                tasks.values.filter {
+                val stale = tasks.values.filter {
                     it.execution == TaskExecution.QUEUED && (it.lane != null) == database &&
                         (!it.target.isCurrent() ||
                             (it.owner in sampledOwners && it.owner !in activeOwners))
-                }.toList().forEach {
+                }
+                stale.forEach {
+                    // runtime.close 先广播 closed 再逐个撤销 owner；worker 可能先于 owner.close 清理。
+                    // 关闭请求的取消标志必须随最终快照入历史，不能由这两个路径谁先拿锁决定。
+                    if (closed || it.owner.revoked) it.cancelled.set(true)
                     it.execution = TaskExecution.FINISHED; it.work = null; it.sink = null
                     it.delivery = TaskDelivery.DROPPED; release(it)
                 }
+                if (stale.isNotEmpty()) lock.notifyAll()
+                val laneHeads = hashSetOf<String>()
+                // 先按受理顺序保留各 lane 队首，再参与既有 owner 公平选择。
+                // 未取样 owner 的队首也必须挡住后继，不能先按 activeOwners 过滤。
                 val eligible = tasks.values.filter { it.execution == TaskExecution.QUEUED &&
                     (it.lane != null) == database &&
-                    it.owner in activeOwners &&
-                    (it.lane == null || it.lane !in busyLanes) }
-                (eligible.firstOrNull { it.owner.id > lastOwner } ?: eligible.firstOrNull())?.also {
+                    (it.lane == null || (laneHeads.add(it.lane) && it.lane !in busyLanes)) &&
+                    it.owner in activeOwners }
+                val task = (eligible.firstOrNull { it.owner.id > lastOwner } ?: eligible.firstOrNull())?.also {
                     lastOwner = it.owner.id
                     it.execution = TaskExecution.RUNNING
                     it.lane?.let { lane -> busyLanes += lane }
                 }
+                if (task == null) {
+                    if (closed && tasks.values.none {
+                            it.execution == TaskExecution.QUEUED && (it.lane != null) == database
+                        }) return null
+                    val hasUnsampled = tasks.values.any {
+                        it.execution == TaskExecution.QUEUED && (it.lane != null) == database &&
+                            it.owner !in sampledOwners
+                    }
+                    // 检查与等待不能分开持锁，否则会漏掉完成/撤销队首后的唤醒。
+                    // 活性和时钟可在锁外改变，保留有界轮询；新 owner 则立即重取样。
+                    if (!hasUnsampled) lock.wait(50)
+                }
+                task
             }
             if (selected != null) return selected
-            synchronized(lock) {
-                if (closed && tasks.values.none {
-                        it.execution == TaskExecution.QUEUED && (it.lane != null) == database
-                    }) return null
-                val hasUnsampled = tasks.values.any {
-                    it.execution == TaskExecution.QUEUED && (it.lane != null) == database &&
-                        it.owner !in sampledOwners
-                }
-                if (!hasUnsampled) lock.wait(50)
-            }
         }
     }
 
@@ -508,13 +540,14 @@ class PluginIoRuntime(
         require(maxCallbacks > 0 && maxNanos >= 0)
         boundary.consumed = true
         fatalFailure?.let { throw it }
-        draining = true
-        val started = nanoTime()
-        val deliveredByOwner = hashMapOf<Long, Int>()
-        val remainingIo = boundary.io.toMutableSet()
-        val remainingTimers = boundary.timers.toMutableSet()
         var count = 0
+        draining = true
         try {
+            // Even a failing clock/allocation after consuming the boundary must release the reentry barrier.
+            val started = nanoTime()
+            val deliveredByOwner = hashMapOf<Long, Int>()
+            val remainingIo = boundary.io.toMutableSet()
+            val remainingTimers = boundary.timers.toMutableSet()
             // 宿主回调必须先离开 IO 锁；锁内只消费这里取得的缓存快照。
             val ownersNow = synchronized(lock) { owners.toList() }
             ownersNow.forEach { it.refreshScope() }
@@ -548,6 +581,7 @@ class PluginIoRuntime(
                         preferScheduled = false
                         remainingTimers.remove(timer.id)
                         timer.state = ScheduledTaskState.RUNNING
+                        timer.owner.scheduledCallbacksInFlight++
                         null to timer
                     } else if (io != null) {
                         preferScheduled = true
@@ -602,9 +636,13 @@ class PluginIoRuntime(
             reservedBytes -= task.options.maxResultBytes + task.inputBytes
             history[task.id] = task.snapshot()
             while (history.size > 1024) history.remove(history.keys.first())
-            if (task.owner.revoked && tasks.values.none { it.owner === task.owner }) owners.remove(task.owner)
+            if (task.owner.revoked && isOwnerDrained(task.owner)) owners.remove(task.owner)
         }
     }
+    /** 仅在 lock 内调用；已取消 timer 的回调栈可能仍在运行。 */
+    private fun isOwnerDrained(owner: Owner): Boolean =
+        owner.scheduledCallbacksInFlight == 0 && tasks.values.none { it.owner === owner }
+
     fun stats(): IoRuntimeStats = synchronized(lock) {
         IoRuntimeStats(tasks.size, tasks.values.count { it.execution == TaskExecution.RUNNING }, reservedBytes, owners.size)
     }
@@ -622,13 +660,24 @@ class PluginIoRuntime(
         }
         snapshot.forEach { it.close() }
     }
-    /** 仅供应用锁外最终收尾；共享一个总期限。 */
+    /** 仅供应用锁外最终收尾；共享一个总期限，不能在 scheduler 回调内等待自己的调用栈。 */
     fun awaitTermination(timeoutMillis: Long): Boolean {
+        if (Thread.currentThread() === hostThread && synchronized(lock) {
+                owners.any { it.scheduledCallbacksInFlight != 0 }
+            }) return false
         val deadline = System.nanoTime() + timeoutMillis.coerceAtLeast(0) * 1_000_000
         threads.forEach {
             val remaining = deadline - System.nanoTime()
             if (remaining > 0) it.join((remaining / 1_000_000).coerceAtLeast(1))
         }
-        return threads.none { it.isAlive }
+        if (threads.any { it.isAlive }) return false
+        return synchronized(lock) {
+            while (owners.any { it.scheduledCallbacksInFlight != 0 }) {
+                val remaining = deadline - System.nanoTime()
+                if (remaining <= 0) return@synchronized false
+                lock.wait(remaining / 1_000_000, (remaining % 1_000_000).toInt())
+            }
+            true
+        }
     }
 }

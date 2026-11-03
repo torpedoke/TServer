@@ -14,6 +14,8 @@ internal class Official115LobbyObservation(roomType: Class<*>) {
     private val income = field(roomType, "h", Float::class.javaPrimitiveType!!)
     private val noNukes = field(roomType, "i", Boolean::class.javaPrimitiveType!!)
     private val shared = field(roomType, "l", Boolean::class.javaPrimitiveType!!)
+    private val fixedTeams = runCatching { field(roomType, "n", Boolean::class.javaPrimitiveType!!) }.getOrNull()
+    private val allowSpectators = runCatching { field(roomType, "o", Boolean::class.javaPrimitiveType!!) }.getOrNull()
     private val skirmish = kind.type.getField("a").get(null)
     private val custom = kind.type.getField("b").get(null)
     private val saved = kind.type.getField("c").get(null)
@@ -36,6 +38,12 @@ internal class Official115LobbyObservation(roomType: Class<*>) {
         return LobbySettings(LobbyMapSelection(selectedType, LobbyMapId(path)), aiDifficulty, StartingUnitsId(unitId.toString()),
             fogMode, StartingCredits.Preset(creditIndex), multiplier, noNukes.getBoolean(room), shared.getBoolean(room))
     }
+
+    fun rules(room: Any, capacity: Int?): LobbyRulesObservation = LobbyRulesObservation(
+        fixedTeams = fixedTeams?.let { runCatching { it.getBoolean(room) }.getOrNull() },
+        allowSpectators = allowSpectators?.let { runCatching { it.getBoolean(room) }.getOrNull() },
+        capacity = capacity?.takeIf { it > 0 },
+    )
 
     private fun field(type: Class<*>, name: String, expected: Class<*>) = type.getField(name).also {
         require(it.type == expected && !Modifier.isStatic(it.modifiers)) { "Unexpected official lobby field: $name" }

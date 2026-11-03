@@ -9,6 +9,14 @@ import tserver.game.StartingCredits
 import tserver.game.StartingUnitsId
 
 class Official115LobbySettingsTest {
+    @org.junit.jupiter.api.Test
+    fun fixedTeamsAndSpectatorsMapToDistinctNativeRuleFields() {
+        org.junit.jupiter.api.Assertions.assertEquals(mapOf("fixed_ally_teams" to "true", "allow_spectators" to "false"),
+            Official115LobbySettings.rules(tserver.game.LobbySettingsPatch(fixedTeams = true, allowSpectators = false)))
+        org.junit.jupiter.api.Assertions.assertEquals(tserver.game.LobbySettingsPatch(allowSpectators = true),
+            Official115LobbySettings.patch("spectators", "true"))
+    }
+
     @Test
     fun `credits arrive as a dollar amount and become the vanilla preset ladder`() {
         assertEquals(8, Official115LobbySettings.creditsPreset("200000"))

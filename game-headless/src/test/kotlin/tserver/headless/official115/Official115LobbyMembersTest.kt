@@ -12,6 +12,84 @@ class Official115LobbyMembersTest {
     private val members = Official115LobbyMembers(MemberTestNetwork::class.java,
         MemberTestPlayer::class.java, MemberTestConnection::class.java)
 
+    @Test
+    fun `explicit swap uses one native move preserves both teams and broadcasts outside lock`() {
+        host.z.r = 3; guest.z.r = 7
+        assertEquals(OperationResult.Accepted, members.swap(net, record(host), record(guest), host, host))
+        assertEquals(1, host.z.k); assertEquals(0, guest.z.k)
+        assertEquals(3, host.z.r); assertEquals(7, guest.z.r)
+        assertEquals(1, net.moves); assertEquals(1, net.broadcasts)
+        assertSame(host.z, MemberTestPlayer.k(1)); assertSame(guest.z, MemberTestPlayer.k(0))
+    }
+
+    @Test
+    fun `explicit swap stale second fixed teams and spectators reject before moving`() {
+        val stale = record(guest)
+        guest.z = MemberTestPlayer(1, 1)
+        assertTrue(members.swap(net, record(host), stale, host, host) is OperationResult.Rejected)
+        net.ay.n = true
+        val fixed = members.swap(net, record(host), record(guest), host, host) as OperationResult.Rejected
+        assertEquals(RejectReason.UNSUPPORTED, fixed.reason)
+        assertEquals(OperationFailureCode.POLICY_DENIED, fixed.detail?.code)
+        assertEquals("true", fixed.detail?.context?.get(EXECUTION_NOT_STARTED))
+        net.ay.n = false; guest.z.r = -3
+        assertTrue(members.swap(net, record(host), record(guest), host, host) is OperationResult.Rejected)
+        assertEquals(0, net.moves); assertEquals(0, net.broadcasts)
+    }
+
+    @Test
+    fun `self service controller cannot bypass team lock and cannot act for another member`() {
+        net.ay.m = true
+        assertTrue(members.apply(net, record(host), host, host, null, LobbyTeam.Fixed(2),
+            selfService = true) is OperationResult.Rejected)
+        net.ay.m = false
+        assertTrue(members.apply(net, record(guest), host, host, null, LobbyTeam.Fixed(2),
+            selfService = true) is OperationResult.Rejected)
+        assertEquals(OperationResult.Accepted, members.apply(net, record(host), host, host,
+            null, LobbyTeam.Fixed(2), selfService = true))
+        assertEquals(2, host.z.r)
+    }
+
+    @Test
+    fun `failed native swap is unconfirmed and never reports definite non execution`() {
+        net.ignoreMoves = true
+        val result = members.swap(net, record(host), record(guest), host, host) as OperationResult.Rejected
+        assertEquals(OperationFailureCode.ENGINE_OPERATION_UNCONFIRMED, result.detail?.code)
+        assertFalse(result.detail?.context?.get(EXECUTION_NOT_STARTED) == "true")
+        assertEquals(1, net.moves); assertEquals(0, net.broadcasts)
+    }
+
+    @Test
+    fun `native spectator move without team is rejected before any mutation but explicit auto remains valid`() {
+        guest.z.r = -3
+        val denied = members.apply(net, record(), guest, host, LobbyPosition.Slot(2), null,
+            selfService = true) as OperationResult.Rejected
+        assertEquals(OperationFailureCode.POLICY_DENIED, denied.detail?.code)
+        assertEquals("true", denied.detail?.context?.get(EXECUTION_NOT_STARTED))
+        assertEquals("spectator_self_move_requires_team", denied.detail?.context?.get("reason"))
+        assertEquals(1, guest.z.k); assertEquals(-3, guest.z.r)
+        assertEquals(0, net.moves); assertEquals(0, net.updates); assertEquals(0, net.broadcasts)
+        assertEquals(OperationResult.Accepted, members.apply(net, record(), guest, host,
+            LobbyPosition.Slot(2), LobbyTeam.Auto, selfService = true))
+        assertEquals(2, guest.z.k); assertEquals(0, guest.z.r)
+    }
+
+    @Test
+    fun `explicit fixed group fixed teams and nonself typed spectator exits keep prior behavior`() {
+        guest.z.r = -3
+        assertEquals(OperationResult.Accepted, members.apply(net, record(), guest, host,
+            LobbyPosition.Slot(2), LobbyTeam.Fixed(3), selfService = true))
+        assertEquals(3, guest.z.r)
+        guest.z.r = -3; net.ay.n = true
+        assertEquals(OperationResult.Accepted, members.apply(net, record(), guest, host,
+            LobbyPosition.Slot(3), null, selfService = true))
+        assertEquals(1, guest.z.r)
+        guest.z.r = -3; net.ay.n = false
+        assertEquals(OperationResult.Accepted, members.apply(net, record(), host, host,
+            LobbyPosition.Slot(2), null))
+        assertEquals(0, guest.z.r)
+    }
+
     @BeforeEach
     fun setup() {
         MemberTestPlayer.slots.fill(null)
@@ -116,7 +194,9 @@ class Official115LobbyMembersTest {
     @Test
     fun `official move with no state change is rejected rather than reported successful`() {
         net.ignoreMoves = true
-        assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), apply(position = LobbyPosition.Slot(3)))
+        val result = apply(position = LobbyPosition.Slot(3)) as OperationResult.Rejected
+        assertEquals(OperationFailureCode.ENGINE_OPERATION_UNCONFIRMED, result.detail?.code)
+        assertFalse(result.detail?.context?.get(EXECUTION_NOT_STARTED) == "true")
         assertEquals(1, guest.z.k)
         assertEquals(1, guest.z.r)
         assertEquals(0, net.broadcasts)
@@ -147,6 +227,7 @@ class MemberTestNetwork {
     var moves = 0
     var ignoreMoves = false
     var broadcasts = 0
+    var updates = 0
     var lastBroadcast = emptyList<Pair<Int, Int>>()
     fun o() = starting
     fun a(player: MemberTestPlayer, destination: Int) {
@@ -163,7 +244,7 @@ class MemberTestNetwork {
         player.k = target
         if (destination == -3) player.r = -3
     }
-    fun M() { check(Thread.holdsLock(bC)) }
+    fun M() { check(Thread.holdsLock(bC)); updates++ }
     fun Q() {
         check(!Thread.holdsLock(bC))
         broadcasts++

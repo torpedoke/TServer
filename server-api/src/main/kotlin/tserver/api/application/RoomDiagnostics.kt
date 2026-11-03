@@ -39,6 +39,65 @@ class RoomDiagnosticsSnapshot(
     val operations: List<IntentDiagnostic> = frozen(operations)
     val admission: List<AdmissionDiagnostic> = frozen(admission)
     val presentations: List<PresentationDiagnostic> = frozen(presentations)
+
+    // Keep the original constructor, including its Kotlin default-argument ABI, unchanged.
+    // These references are assigned only by the additive constructor before publication.
+    private var writerSnapshot: RoomWriterDiagnostic? = null
+    private var automationSnapshot: RoomAutomationDiagnostic? = null
+    val writers: RoomWriterDiagnostic? get() = writerSnapshot
+    val automation: RoomAutomationDiagnostic? get() = automationSnapshot
+
+    constructor(
+        room: RoomRef,
+        state: String,
+        sampledAt: Instant,
+        sequence: Long,
+        configuration: RoomConfigurationDiagnostic?,
+        plugins: List<PluginRuntimeDiagnostic>,
+        providers: List<PolicyProviderDiagnostic>,
+        decisions: List<PolicyDecisionDiagnostic>,
+        protections: List<ProtectionDiagnostic>,
+        operations: List<IntentDiagnostic>,
+        admission: List<AdmissionDiagnostic>,
+        presentations: List<PresentationDiagnostic>,
+        writers: RoomWriterDiagnostic?,
+        automation: RoomAutomationDiagnostic?,
+    ) : this(room, state, sampledAt, sequence, configuration, plugins, providers, decisions,
+        protections, operations, admission, presentations) {
+        writerSnapshot = writers
+        automationSnapshot = automation
+    }
+}
+
+/** Explicit single owners. Null in a domain means none; a null snapshot means not published. */
+data class RoomWriterDiagnostic(
+    val teams: String?, val settings: String?, val members: String?, val moderation: String?,
+) {
+    init {
+        require(listOfNotNull(teams, settings, members, moderation).all {
+            it.matches(Regex("[a-z][a-z0-9_-]{0,63}"))
+        }) { "Invalid diagnostic writer ID" }
+    }
+}
+
+/** Constant-size owner-thread projection. No scope identities, player IDs, payloads or exceptions. */
+data class RoomAutomationDiagnostic(
+    val boundary: Long,
+    val pending: Int,
+    val unknownScope: Boolean,
+    val rejectedAdmissions: Long,
+    val rejectedExecutions: Long,
+    val droppedReceipts: Long,
+    val lastCode: String?,
+) {
+    init {
+        require(boundary >= 0 && pending >= 0 && rejectedAdmissions >= 0 && rejectedExecutions >= 0 && droppedReceipts >= 0) {
+            "Diagnostic counters must be nonnegative"
+        }
+        require(lastCode == null || lastCode.matches(Regex("[A-Z][A-Z0-9_]{0,63}"))) {
+            "Diagnostic code must be a bounded host code"
+        }
+    }
 }
 
 data class RoomConfigurationDiagnostic(

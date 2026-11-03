@@ -11,7 +11,8 @@ import java.util.Collections
 /** Configuration domains include request admission, which is not a room-wide gate. */
 enum class RoomSpecPolicyDomain(val key: String) {
     CONTROLLER("controller"), AUTOMATIC_END("automatic_end"), START_GATE("start_gates"),
-    ADMISSION_GATE("admission_gates"), CONNECTION_ADMISSION("connection_admission");
+    ADMISSION_GATE("admission_gates"), CONNECTION_ADMISSION("connection_admission"),
+    LOBBY_ACTION_GATE("lobby_action_gates");
 }
 
 enum class RoomSpecSourceKind { BUILTIN, RECOMMENDATION, SERVER, TEMPLATE, SPEC, HOST_LIMIT, CATALOG }
@@ -48,7 +49,8 @@ data class RoomPluginBudget(val maxComponents: Int = 32, val maxResources: Int =
 class RoomPluginAuthorization(
     consume: Set<RoomCapabilityId> = emptySet(),
     provide: Set<RoomCapabilityId> = emptySet(),
-    policyDomains: Set<RoomSpecPolicyDomain> = RoomSpecPolicyDomain.entries.toSet(),
+    // New native gates require an explicit grant; preserve only legacy default policy authority.
+    policyDomains: Set<RoomSpecPolicyDomain> = RoomSpecPolicyDomain.entries.filter { it != RoomSpecPolicyDomain.LOBBY_ACTION_GATE }.toSet(),
     val budget: RoomPluginBudget = RoomPluginBudget(),
     presentationSlots: Set<PresentationSlot> = emptySet(),
 ) {
@@ -91,7 +93,11 @@ class RoomSpecDefaults(
     val hardBudgetLimits: RoomSpecBudgets = RoomSpecBudgets(),
     val presentationSelection: PresentationSelection = PresentationSelection(),
     val lobbyWriters: RoomWriteSelection = RoomWriteSelection(),
+    lobbyActionGates: Set<PolicyId> = emptySet(),
+    /** Preflight ceiling only; the opened session must still prove native support before admission. */
+    val nativeLobbyGateSupported: Boolean = true,
 ) {
+    val lobbyActionGates = roomSpecSet(lobbyActionGates)
     val components = roomSpecSet(components)
     val excludedDefaults = roomSpecSet(excludedDefaults)
     val enabledPlugins = enabledPlugins?.let(::roomSpecSet)
@@ -148,7 +154,9 @@ class ResolvedRoomSpec(
     runtimeChecks: Set<String> = setOf("component-graph", "capability-contracts", "policy-registrations", "service-readiness", "presentation-registrations"),
     val presentationSelection: PresentationSelection = PresentationSelection(),
     val lobbyWriters: RoomWriteSelection = RoomWriteSelection(),
+    lobbyActionGates: Set<PolicyId> = emptySet(),
 ) {
+    val lobbyActionGates = roomSpecSet(lobbyActionGates)
     val components = roomSpecSet(components)
     val excludedDefaults = roomSpecSet(excludedDefaults)
     val enabledPlugins = roomSpecSet(enabledPlugins)
@@ -172,7 +180,9 @@ class ResolvedRoomSpec(
     val recommendationImports: List<RoomRecommendationReport> = Collections.unmodifiableList(ArrayList(recommendationImports))
     val fieldSources = roomSpecMap(fieldSources.mapValues { Collections.unmodifiableList(ArrayList(it.value)) })
     val effectiveValues = roomSpecMap(effectiveValues)
-    val runtimeChecks = roomSpecSet(runtimeChecks)
+    val runtimeChecks = roomSpecSet(runtimeChecks +
+        (if (this.lobbyActionGates.isNotEmpty()) setOf("native-lobby-gate-support") else emptySet()) +
+        (if (lobbyWriters.owners.isNotEmpty()) setOf("lobby-writer-support") else emptySet()))
     val appliedRevision: Long? = null
     val applyMode: String = "ROOM_RECREATE"
     val pendingReason: String = "AWAITING_HOST_VALIDATION"

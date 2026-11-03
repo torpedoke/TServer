@@ -41,6 +41,7 @@ internal object Official115LobbySettings {
             "nukes" -> booleanValue(value)?.let { allowed -> LobbySettingsPatch(noNukes = !allowed) }
             "sharedcontrol" -> booleanValue(value)?.let { LobbySettingsPatch(sharedControl = it) }
             "teamlock" -> booleanValue(value)?.let { LobbySettingsPatch(teamsLocked = it) }
+            "spectators" -> booleanValue(value)?.let { LobbySettingsPatch(allowSpectators = it) }
             else -> null
         }
     }
@@ -106,6 +107,8 @@ internal object Official115LobbySettings {
         patch.noNukes?.let { rules["no_nukes"] = it.toString() }
         patch.sharedControl?.let { rules["shared_control"] = it.toString() }
         patch.teamsLocked?.let { rules["team_lock"] = it.toString() }
+        patch.fixedTeams?.let { rules["fixed_ally_teams"] = it.toString() }
+        patch.allowSpectators?.let { rules["allow_spectators"] = it.toString() }
         return rules
     }
 

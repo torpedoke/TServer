@@ -23,4 +23,13 @@ data class LobbyCatalog(
     val startingUnits: List<StartingUnitsOption>,
     /** 关闭的来源既不出现在列表中，也不能通过原版回调或命令绕过目录选图。 */
     val disabledMapTypes: Set<LobbyMapType> = emptySet(),
+    /** True only when startingUnits was sampled from a real complete directory. */
+    val startingUnitsAvailable: Boolean = false,
+)
+
+/** Independently sampled lobby rules; every missing field remains unknown. */
+data class LobbyRulesObservation(
+    val fixedTeams: Boolean? = null,
+    val allowSpectators: Boolean? = null,
+    val capacity: Int? = null,
 )

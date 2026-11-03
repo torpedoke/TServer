@@ -24,6 +24,13 @@ class RoomAutomationCoordinatorTest {
                 override fun snapshot() = game.snapshot().copy(lobbySettings = settings, teamsLocked = lock)
             },
             room = object : RoomControl by game {
+                override fun lobbyOperationSupport() = setOf(LobbyOperationKind.SET_TEAM, LobbyOperationKind.MOVE_PLAYER, LobbyOperationKind.UPDATE_SETTINGS, LobbyOperationKind.SET_TEAMS_LOCKED)
+                override fun applyGuardedLobbyAction(request: LobbyRequest, expected: LobbyWritePrecondition): OperationResult {
+                    val raw = game.snapshot().copy(lobbySettings = settings, teamsLocked = lock)
+                    val scope = MessageScope(raw.sessionId.value, game.messageInstanceId, raw.generation.value, RoomPhase.LOBBY)
+                    if (expected != LobbyFactsProjector.precondition(scope, raw)) return OperationResult.Rejected(RejectReason.STALE_GENERATION)
+                    return applyLobbyAction(request)
+                }
                 override fun applyLobbyAction(request: LobbyRequest): OperationResult {
                     actions += request.action
                     onAction?.let { return it(request.action) }
@@ -368,5 +375,79 @@ class RoomAutomationCoordinatorTest {
         assertThrows(IllegalStateException::class.java) { f.coordinator.configure(RoomWriteSelection()) }
         f.coordinator.abort()
         assertTrue(f.coordinator.idle)
+    }
+
+    @Test fun legacyStartAllowsNativeControllerElectionWithoutAnyNewLobbyFacts() {
+        val game = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            players = listOf(PlayerView(PlayerId("one"), generation, 0, true, true, 1, ai = false, spectator = false))
+        }
+        val session = GameSession(game.ports()); val c = session.automationCoordinator
+        val starter = PluginRoomAutomationAdapter("starter", session) { true }
+        starter.subscribe { assertEquals(RoomStartResult.ACCEPTED, starter.requestStart(it)) }
+        c.begin(session.snapshot()); starter.observe(session.snapshot()); c.executeLobby()
+        assertEquals(OperationResult.Accepted, session.refreshRoomController())
+        c.executeLifecycle()
+        assertEquals(1, game.startCalls); assertEquals(EnginePhase.IN_MATCH, game.phase)
+        assertEquals(AutomationExecutionState.SUBMITTED, starter.drainExecutions().results.single().state)
+    }
+
+    @Test fun allowingControllerElectionDoesNotAllowRosterOrRuleChangesBeforeStart() {
+        for (mutation in listOf<(Fixture) -> Unit>(
+            { f -> f.game.players = f.game.players.map { it.copy(joinSequence = 99) } },
+            { f -> f.settings = f.settings.copy(noNukes = true) },
+        )) {
+            val f = Fixture(); val starter = f.adapter("starter")
+            starter.subscribe { assertEquals(RoomStartResult.ACCEPTED, starter.requestStart(it)) }
+            f.coordinator.begin(f.session.snapshot()); starter.observe(f.session.snapshot()); f.coordinator.executeLobby()
+            f.session.refreshRoomController(); mutation(f); f.coordinator.executeLifecycle()
+            assertEquals(0, f.game.startCalls)
+            assertEquals("STALE_FACTS", starter.drainExecutions().results.single().code)
+        }
+    }
+
+    @Test fun controllerChangeInsideOuterStartGuardIsStillRejectedAfterNativeElectionWasAccepted() {
+        val game = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            players = listOf(PlayerView(PlayerId("one"), generation, 0, true, true, 1, ai = false, spectator = false))
+        }
+        var insideStart = false
+        val session = GameSession(game.ports(), startGuard = { start ->
+            insideStart = true; game.controller = null; start()
+        })
+        val c = session.automationCoordinator; val starter = PluginRoomAutomationAdapter("starter", session) { true }
+        starter.subscribe { assertEquals(RoomStartResult.ACCEPTED, starter.requestStart(it)) }
+        c.begin(session.snapshot()); starter.observe(session.snapshot()); c.executeLobby(); session.refreshRoomController()
+        c.executeLifecycle()
+        assertTrue(insideStart); assertEquals(0, game.startCalls)
+        assertEquals(AutomationExecutionState.REJECTED, starter.drainExecutions().results.single().state)
+    }
+
+    @Test fun selectedStartGatePolicyChangingControllerRejectsBeforeBackendSubmission() {
+        val game = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            players = listOf(PlayerView(PlayerId("one"), generation, 0, true, true, 1, ai = false, spectator = false))
+        }
+        val roomRef = tserver.room.RoomRef(tserver.room.ServerRef(tserver.room.ClusterId("test"),
+            tserver.room.ServerId("test")), tserver.room.RoomInstanceId("test"))
+        val policies = tserver.runtime.policy.RoomPolicyRuntime(roomRef,
+            tserver.api.policy.PolicySelection(startGates = setOf(tserver.api.policy.PolicyId("gate", "change-controller"))))
+        var invocations = 0
+        policies.forOwner("gate") { true }.registerStartGate("change-controller") {
+            invocations++
+            assertEquals(PlayerId("one"), game.controller)
+            game.controller = null
+            tserver.api.policy.GateDecision.Allow
+        }
+        val session = GameSession(game.ports(), policyRuntime = policies)
+        val c = session.automationCoordinator; val starter = PluginRoomAutomationAdapter("starter", session) { true }
+        starter.subscribe { assertEquals(RoomStartResult.ACCEPTED, starter.requestStart(it)) }
+        c.begin(session.snapshot()); starter.observe(session.snapshot()); c.executeLobby()
+        assertEquals(OperationResult.Accepted, session.refreshRoomController())
+        c.executeLifecycle()
+        assertEquals(1, invocations, "the selected RoomPolicyRuntime callback must actually execute")
+        assertEquals(0, game.startCalls); assertEquals(EnginePhase.LOBBY, game.phase)
+        val receipt = starter.drainExecutions().results.single()
+        assertEquals(AutomationExecutionState.REJECTED, receipt.state); assertEquals("STALE_FACTS", receipt.code)
     }
 }

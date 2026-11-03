@@ -15,10 +15,12 @@ class ResolvedRoomSpecTest {
         val authorization = RoomPluginAuthorization(consume)
         val owners = mutableMapOf("p" to authorization)
         val defaults = RoomSpecDefaults(components = components, authorizations = owners,
-            policySelection = PolicySelection(startGates = gates))
+            policySelection = PolicySelection(startGates = gates), lobbyActionGates = gates)
         components.clear(); gates.clear(); consume.clear(); owners.clear()
         assertEquals(setOf(StandardRoomComponents.ENTRY_FLOW), defaults.components)
         assertEquals(setOf(PolicyId("p", "ready")), defaults.policySelection.startGates)
+        assertEquals(setOf(PolicyId("p", "ready")), defaults.lobbyActionGates)
+        assertThrows(UnsupportedOperationException::class.java) { (defaults.lobbyActionGates as MutableSet<*>).clear() }
         assertEquals(setOf(StandardRoomCapabilities.CONNECTION), defaults.authorizations.getValue("p").consume)
         assertThrows(UnsupportedOperationException::class.java) { (defaults.components as MutableSet<*>).clear() }
         assertThrows(UnsupportedOperationException::class.java) { (authorization.consume as MutableSet<*>).clear() }
@@ -52,10 +54,13 @@ class ResolvedRoomSpecTest {
         val spec = ResolvedRoomSpec("test", 1, 2, StandardRoomTypes.GAME, emptySet(), true, emptySet(),
             pluginOwners, emptySet(), pluginOwners, mapOf("p" to RoomPluginAuthorization()),
             PolicySelection(startGates = gates), ConnectionAdmissionSelection(gates), pluginOwners,
-            mapOf("p" to ResolvedRoomPlugin("p", "1", 7)), listOf(report), sourceMap, mapOf("id" to "test"), "1".repeat(64))
+            mapOf("p" to ResolvedRoomPlugin("p", "1", 7)), listOf(report), sourceMap, mapOf("id" to "test"), "1".repeat(64), lobbyActionGates = gates)
         gates.clear(); origins.clear(); sourceMap.clear(); pluginOwners.clear(); reportFields.clear()
         assertEquals(setOf("p"), spec.requiredPlugins)
         assertEquals(setOf(PolicyId("p", "ready")), spec.policySelection.startGates)
+        assertEquals(setOf(PolicyId("p", "ready")), spec.lobbyActionGates)
+        assertTrue("native-lobby-gate-support" in spec.runtimeChecks)
+        assertThrows(UnsupportedOperationException::class.java) { (spec.lobbyActionGates as MutableSet<*>).clear() }
         assertEquals(setOf(PolicyId("p", "ready")), spec.connectionAdmissionSelection.policies)
         assertEquals(1, spec.fieldSources.getValue("id").size)
         assertEquals(setOf("policies.start_gates"), spec.recommendationImports.single().appliedFields)

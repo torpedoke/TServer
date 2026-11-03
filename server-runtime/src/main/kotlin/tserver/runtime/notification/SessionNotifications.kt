@@ -11,6 +11,9 @@ import tserver.api.RoomEventListener
 import tserver.api.RoomMember
 import tserver.api.RoomEventOrigin
 import tserver.api.RoomPhase
+import tserver.api.match.MatchHistoryFailure
+import tserver.api.match.MatchHistoryResult
+import tserver.api.match.MatchHistorySession
 import tserver.game.ConnectionEvent
 import tserver.game.EnginePhase
 import tserver.game.LobbyTeam
@@ -64,6 +67,7 @@ class SessionNotifications(
     private val subscriptions = LinkedHashSet<Subscription>()
     private val services = LinkedHashSet<PluginServices>()
     private val roomView = SessionRoomView()
+    private val matchHistory = SessionMatchHistory()
     private val closed = AtomicBoolean(false)
     private var presentation: RoomPresentationDispatcher? = null
 
@@ -127,12 +131,20 @@ class SessionNotifications(
         // 宿主在会话线程构造本服务；若当前已处于战役室或对局，先把这次上下文绑定为
         // 插件消息的初始作用域，避免插件在 onEnable 中发送时被误判为未就绪。
         currentScope = initialScope()
+        currentScope?.let { scope ->
+            // initialScope 已证实该 session 的真实消息 instance，首轮接收采样故障也不丢掉它。
+            observedSessionId = scope.sessionId
+            observedInstanceId = scope.instanceId
+            observedGeneration = MatchGeneration(scope.generation)
+            matchHistory.observeScope(scope)
+        }
     }
 
     private fun initialScope(): MessageScope? = try {
         val room = session.messageSnapshot()
         val report = session.report()
-        if (room == null || room.sessionId != report.sessionId) null
+        if (room == null || room.sessionId != report.sessionId ||
+            room.generation != report.generation || room.phase != report.phase) null
         else when (room.phase) {
             EnginePhase.LOBBY -> MessageScope(room.sessionId.value, room.instanceId,
                 room.generation.value, RoomPhase.LOBBY)
@@ -167,14 +179,17 @@ class SessionNotifications(
         val report = try { session.report() } catch (error: Exception) {
             // 阶段报告读不到并不证明房间已消失：保留目录，但不能继续授予旧阶段消息作用域。
             currentScope = null
+            matchHistory.unavailable()
             logger.log(Level.WARNING, "读取会话阶段失败，跳过本轮通知", error); return
         }
+        matchHistory.observeSession(report.sessionId.value)
         if (report.sessionId.value != snapshot.sessionId.value ||
             report.generation != snapshot.generation
         ) {
             // 引擎采样与阶段报告不是同一上下文，旧目录和旧阶段作用域都不能继续对外发布。
             currentScope = null
             roomView.clear()
+            matchHistory.unavailable()
             return
         }
         // 房间阶段以阶段报告为准；消息快照只补充实例与收件人，不能决定阶段是否存在。
@@ -183,7 +198,15 @@ class SessionNotifications(
             EnginePhase.IN_MATCH -> RoomPhase.IN_MATCH
             else -> null
         }
-        if (phase == null) { currentScope = null; roomView.clear(); return }
+        if (phase == null) {
+            currentScope = null
+            roomView.clear()
+            matchHistory.invalidate()
+            observedSessionId = null
+            observedInstanceId = null
+            observedGeneration = null
+            return
+        }
 
         if (observedSessionId != snapshot.sessionId.value) {
             observedSessionId = snapshot.sessionId.value
@@ -215,9 +238,11 @@ class SessionNotifications(
         if (instanceId == null) {
             // 从未确认过消息实例：没有可发布的阶段作用域；保留已有目录，不伪造连接。
             currentScope = null
+            matchHistory.unavailable()
             return
         }
         val scope = MessageScope(snapshot.sessionId.value, instanceId, snapshot.generation.value, phase)
+        matchHistory.observeScope(scope)
         currentScope = trustedRoom?.let { scope }
         val recipients = trustedRoom?.recipients ?: emptyList()
         // 适配器实例变化说明消息连接引用整体换代，旧连接不再在线。
@@ -346,7 +371,7 @@ class SessionNotifications(
         if (!remember(finishedGenerations, snapshot.generation.value)) return
         val result = event.result
         val number = if (startedGeneration == snapshot.generation) matchNumber else matchNumber.coerceAtLeast(1L)
-        pending += RoomEvent.MatchFinished(
+        val finished = RoomEvent.MatchFinished(
             scope = scope,
             number = number,
             source = when (result.source) {
@@ -356,6 +381,9 @@ class SessionNotifications(
             winners = immutableParticipants(result.winners),
             losers = immutableParticipants(result.losers),
         )
+        // 在唯一事实确认点记账；不依赖订阅数/查询，也不重放 RoomEvent。
+        matchHistory.record(finished, result.context.tick, snapshot, roomView.snapshotForHost())
+        pending += finished
     }
 
     private fun observeLifecycle(
@@ -521,9 +549,18 @@ class SessionNotifications(
 
         val messages: PluginMessages = PluginMessageBridge(sender, grants, ::currentScope, active)
 
+        private fun leaseActive(): Boolean = !serviceClosed.get() && !closed.get() &&
+            try { active() } catch (_: Exception) { false }
+
         val events: PluginEvents = object : PluginEvents {
             override fun subscribe(listener: RoomEventListener): Registration =
-                this@SessionNotifications.subscribe(owner, listener, active)
+                this@SessionNotifications.subscribe(owner, listener, ::leaseActive)
+
+            override fun matchHistory(afterSequence: Long, limit: Int, expectedSession: MatchHistorySession?): MatchHistoryResult {
+                if (Thread.currentThread() !== ownerThread) return MatchHistoryResult.Rejected(MatchHistoryFailure.WRONG_THREAD)
+                if (!leaseActive()) return MatchHistoryResult.Rejected(MatchHistoryFailure.OWNER_CLOSED)
+                return this@SessionNotifications.matchHistory.query(afterSequence, limit, expectedSession)
+            }
         }
 
         val roomView: tserver.api.room.PluginRoomView = this@SessionNotifications.roomView.lease(active)
@@ -540,6 +577,7 @@ class SessionNotifications(
     /** 关闭后不再注册或分发；已提交网络的内容不会被撤回。 */
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        matchHistory.close()
         val open = synchronized(lock) {
             subscriptions.forEach { it.closed = true }
             subscriptions.clear()

@@ -19,6 +19,8 @@ class Official115LobbyObservationTest {
         @JvmField var h = 1f
         @JvmField var i = false
         @JvmField var l = false
+        @JvmField var n = true
+        @JvmField var o = false
     }
     @Test fun mapsEveryExistingRuleAndNormalizesSkirmishPathWithoutFilesystemScan() {
         val rules = Rules()
@@ -38,6 +40,14 @@ class Official115LobbyObservationTest {
         assertEquals(1.5f, changed.incomeMultiplier)
         assertTrue(changed.noNukes && changed.sharedControl)
         assertEquals(StartingCredits.Preset(0), initial.startingCredits, "old sample is detached")
+    }
+    @Test fun additionalRulesUseRealValuesAndCapacityRemainsUnknownWhenNotSampled() {
+        val rules = Rules()
+        val reader = Official115LobbyObservation(Rules::class.java)
+        assertEquals(LobbyRulesObservation(true, false, null), reader.rules(rules, null))
+        rules.n = false; rules.o = true
+        assertEquals(LobbyRulesObservation(false, true, 16), reader.rules(rules, 16))
+        assertNull(reader.rules(rules, 0).capacity)
     }
     @Test fun unreadableOrInvalidSettingsDoNotInventDefaults() {
         val reader = Official115LobbyObservation(Rules::class.java)
@@ -64,6 +74,9 @@ class Official115LobbyObservationTest {
             roomType.getField("h").setFloat(room, 2f)
             roomType.getField("i").setBoolean(room, true)
             roomType.getField("l").setBoolean(room, true)
+            roomType.getField("n").setBoolean(room, true)
+            roomType.getField("o").setBoolean(room, false)
+            assertEquals(LobbyRulesObservation(true, false, 16), reader.rules(room, 16))
             val observed = requireNotNull(reader.read(room))
             assertEquals(AiDifficulty.VERY_EASY, observed.aiDifficulty)
             assertEquals(StartingCredits.Preset(8), observed.startingCredits)

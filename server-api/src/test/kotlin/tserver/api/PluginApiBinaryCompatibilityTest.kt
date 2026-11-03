@@ -17,8 +17,8 @@ import tserver.api.room.MatchRoster
  */
 class PluginApiBinaryCompatibilityTest {
     @Test
-    fun `api ten retains the version six baseline`() {
-        assertEquals(10, PluginApiLevel.CURRENT)
+    fun `api eleven retains the version six baseline`() {
+        assertEquals(11, PluginApiLevel.CURRENT)
         assertEquals(6, PluginApiLevel.MINIMUM)
     }
 

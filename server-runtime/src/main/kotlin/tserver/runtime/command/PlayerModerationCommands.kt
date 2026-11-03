@@ -169,7 +169,7 @@ internal fun registerPlayerModerationCommands(registry: CommandRegistry, session
                 generation = scope.generation,
                 action = LobbyAction.RemovePlayer(targetId),
             )
-            removeAiReply(session.applyLobbyAction(request))
+            removeAiReply(session.applyTrustedLobbyAction(request))
         }
     })
 
@@ -206,7 +206,7 @@ internal fun registerPlayerModerationCommands(registry: CommandRegistry, session
                 target = context[target],
             )
             val submitted = context[reason]?.let { request.copy(reason = it) } ?: request
-            kickReply(session.kickPlayer(submitted))
+            kickReply(session.kickTrustedPlayer(submitted))
         }
     })
 }

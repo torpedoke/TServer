@@ -3,6 +3,8 @@ package tserver.runtime.plugin
 import tserver.api.*
 import tserver.api.application.RoomDiagnosticsSnapshot
 import tserver.api.application.RoomConfigurationDiagnostic
+import tserver.api.application.RoomWriterDiagnostic
+import tserver.api.application.RoomAutomationDiagnostic
 import tserver.api.application.PluginRuntimeDiagnostic
 import tserver.api.application.PolicyProviderDiagnostic
 import tserver.api.application.PluginResources
@@ -102,6 +104,7 @@ class RoomCompositionPluginHost(
     presentationSelection: PresentationSelection = PresentationSelection(),
     presentationGrants: Map<String, Set<PresentationSlot>> = emptyMap(),
     private val lobbyWriters: tserver.runtime.room.RoomWriteSelection = tserver.runtime.room.RoomWriteSelection(),
+    lobbyActionGates: Set<PolicyId> = policyRuntime?.lobbyActionSelection().orEmpty(),
 ) : AutoCloseable {
     private enum class State { NEW, ASSEMBLING, RUNNING, FAILED, CLOSING, CLOSED }
     private val ownerThread = Thread.currentThread()
@@ -111,12 +114,14 @@ class RoomCompositionPluginHost(
     private val excluded = excludedDefaults.toSet()
     private val permissions = grants.toMap()
     private val hostCapabilities = availableHostCapabilities.toSet()
+    private val selectedLobbyGates = Collections.unmodifiableSet(LinkedHashSet(lobbyActionGates))
     private val allowedPolicies = policyGrants?.mapValues { it.value.toSet() }
     private val allowedAdmission = connectionAdmissionGrants?.toSet()
     private val budgets = pluginBudgets.toMap()
     private val allowedPresentations = presentationGrants.mapValues { it.value.toSet() }
     val presentationRuntime = tserver.runtime.notification.RoomPresentationRuntime(presentationSelection)
     private val required = requiredPlugins.toSet() + selectedPolicyProviders + lobbyWriters.owners +
+        selectedLobbyGates.map { it.owner } +
         PresentationSlot.entries.mapNotNull { presentationSelection.selected(it)?.owner }
     private val loaded = mutableListOf<Lease>()
     private val unclaimedLoaders = mutableListOf<URLClassLoader>()
@@ -128,6 +133,8 @@ class RoomCompositionPluginHost(
     private var roomHost: ComposedRoomHost? = null
     private var callbackDepth = 0
     private var resolvedSession: RoomPluginSessionServices? = null
+    private var writerSupportValidated = false
+    private var cachedAutomationDiagnostic: RoomAutomationDiagnostic? = null
     private val announcements = tserver.runtime.notification.ReturnAnnouncementRegistry {
         resolvedSession?.returnAnnouncementsChanged?.invoke(it)
     }
@@ -161,14 +168,14 @@ class RoomCompositionPluginHost(
             val owner = provider.id.substringBefore(':')
             val authorized = if (provider.domain == "CONNECTION_ADMISSION")
                 connectionAdmission != null && (allowedAdmission == null || owner in allowedAdmission)
-            else policyRuntime != null && (allowedPolicies == null ||
-                PolicyDomain.entries.any { it.name == provider.domain && it in allowedPolicies[owner].orEmpty() })
+            else policyRuntime != null && PolicyDomain.entries.any { it.name == provider.domain && it in policyDomains(owner) }
             provider.copy(authorized = authorized)
         }
-        val writerProviders = listOf("LOBBY_TEAMS_WRITER" to lobbyWriters.teams, "LOBBY_SETTINGS_WRITER" to lobbyWriters.settings)
+        val writerProviders = listOf("LOBBY_TEAMS_WRITER" to lobbyWriters.teams, "LOBBY_SETTINGS_WRITER" to lobbyWriters.settings,
+            "LOBBY_MEMBERS_WRITER" to lobbyWriters.members, "LOBBY_MODERATION_WRITER" to lobbyWriters.moderation)
             .mapNotNull { (domain, owner) -> owner?.let {
                 val live = loaded.any { it.descriptor.id == owner && it.active && it.enabled }
-                PolicyProviderDiagnostic(domain, owner, live, true, true, live)
+                PolicyProviderDiagnostic(domain, owner, live, true, writerSupportValidated && live, writerSupportValidated && live)
             } }
         val plugins = installed.map { descriptor ->
             val lease = loaded.firstOrNull { it.descriptor.id == descriptor.id }
@@ -190,11 +197,21 @@ class RoomCompositionPluginHost(
             val owner = presentation.provider?.substringBefore(':')
             presentation.copy(authorized = owner == null || allowedPresentations[owner].orEmpty().any { it.key == presentation.slot })
         }
+        val automation = captureAutomationDiagnostic()
         return RoomDiagnosticsSnapshot(ref, if (lastFailure != null && state == State.CLOSED) "FAILED" else state.name,
             policyRuntime?.now() ?: java.time.Instant.now(), ++diagnosticSequence, configuration, plugins, providers + writerProviders,
             policyRuntime?.diagnosticDecisions().orEmpty() + connectionAdmission?.diagnosticDecisions().orEmpty(),
             policyRuntime?.diagnosticProtections().orEmpty(), policyRuntime?.diagnosticIntents().orEmpty(),
-            connectionAdmission?.diagnosticStates().orEmpty(), presentations)
+            connectionAdmission?.diagnosticStates().orEmpty(), presentations,
+            RoomWriterDiagnostic(lobbyWriters.teams, lobbyWriters.settings, lobbyWriters.members, lobbyWriters.moderation), automation)
+    }
+
+    private fun captureAutomationDiagnostic(): RoomAutomationDiagnostic? {
+        resolvedSession?.commands?.lobbyAutomationDiagnosticSnapshot()?.let { snapshot ->
+            cachedAutomationDiagnostic = RoomAutomationDiagnostic(snapshot.boundary, snapshot.pending, snapshot.unknownScope,
+                snapshot.rejectedAdmissions, snapshot.rejectedExecutions, snapshot.droppedReceipts, snapshot.lastCodes.lastOrNull())
+        }
+        return cachedAutomationDiagnostic
     }
 
     fun open(): RoomResult<RoomRef> {
@@ -202,6 +219,10 @@ class RoomCompositionPluginHost(
         if (state != State.NEW || callbackDepth != 0) return RoomResult.Rejected(RoomFailure.INVALID_STATE)
         state = State.ASSEMBLING
         return try {
+            check(selectedLobbyGates.isEmpty() || policyRuntime != null) { "Selected lobby action gates require a real policy runtime" }
+            if (policyRuntime != null && policyRuntime.lobbyActionSelection() != selectedLobbyGates) {
+                policyRuntime.selectLobbyActions(selectedLobbyGates)
+            }
             preparePlugins()
             val plan = builder.plan(type, selectedComponents, includeDefaults, excluded)
             for (lease in loaded.filter { it.active }) {
@@ -230,8 +251,17 @@ class RoomCompositionPluginHost(
             } else {
                 val instance = requireNotNull(host.room)
                 resolveSession()
-                check(lobbyWriters.owners.isEmpty() || resolvedSession != null) { "Lobby writer selection requires official session services" }
-                resolvedSession?.commands?.configureLobbyWriters(lobbyWriters)
+                validateLobbyBackend()
+                try {
+                    resolvedSession?.commands?.configureLobbyWriters(lobbyWriters)
+                    writerSupportValidated = resolvedSession != null
+                } catch (error: Throwable) {
+                    if (lobbyWriters.owners.isNotEmpty()) {
+                        lastFailure = "LOBBY_WRITER_UNSUPPORTED"
+                        lobbyWriters.owners.forEach { diagnosticFailures[it] = "LOBBY_WRITER_UNSUPPORTED" }
+                    }
+                    throw error
+                }
                 for (lease in loaded.toList()) enable(lease, instance, plan)
                 catalog.diagnostics.requireEnabled(required + plan.owners.filterNotNull(), enabledPluginIds())
                 check(instance.state == ComposedRoomState.READY) { "Component provider was revoked during activation" }
@@ -259,6 +289,23 @@ class RoomCompositionPluginHost(
         resolvedSession = sessionServices() ?: commands?.let { RoomPluginSessionServices(it, notifications) }
         resolvedSession?.installPresentation?.invoke(presentationRuntime)
     }
+
+    /** Runs after the native component opens, but before plugin enable or admission activation. */
+    private fun validateLobbyBackend() {
+        if (selectedLobbyGates.isNotEmpty() && resolvedSession?.commands?.supportsNativeLobbyGate() != true) {
+            lastFailure = "NATIVE_LOBBY_GATE_UNSUPPORTED"
+            selectedLobbyGates.forEach { diagnosticFailures[it.owner] = "NATIVE_LOBBY_GATE_UNSUPPORTED" }
+            error("Selected lobby action gates require a supported native lobby gate backend; PROTOCOL is unsupported")
+        }
+        if (lobbyWriters.owners.isNotEmpty() && resolvedSession == null) {
+            lastFailure = "LOBBY_WRITER_UNSUPPORTED"
+            lobbyWriters.owners.forEach { diagnosticFailures[it] = "LOBBY_WRITER_UNSUPPORTED" }
+            error("Lobby writer selection requires supported official session services")
+        }
+    }
+
+    private fun policyDomains(owner: String): Set<PolicyDomain> = allowedPolicies?.get(owner)
+        ?: if (allowedPolicies == null) PolicyDomain.entries.filter { it != PolicyDomain.LOBBY_ACTION_GATE }.toSet() else emptySet()
 
     private fun validatePolicySelections() {
         policyRuntime?.requireValidSelection()
@@ -454,7 +501,7 @@ class RoomCompositionPluginHost(
             override fun register(slot: PresentationSlot, name: String, provider: PresentationProvider): Registration =
                 own(lease) { rawPresentation.register(slot, name, provider) }
         }
-        val domains = allowedPolicies?.get(descriptor.id) ?: if (allowedPolicies == null) PolicyDomain.entries.toSet() else emptySet()
+        val domains = policyDomains(descriptor.id)
         val rawPolicies = policyRuntime?.forOwner(descriptor.id) { lease.active } ?: PluginPolicies.Unsupported
         val policies = if (policyRuntime == null || domains.isEmpty()) PluginPolicies.Unsupported else object : PluginPolicies {
             private fun register(domain: PolicyDomain, action: () -> Registration): Registration {
@@ -466,6 +513,7 @@ class RoomCompositionPluginHost(
             override fun registerStartGate(name: String, policy: StartGatePolicy) = register(PolicyDomain.START_GATE) { rawPolicies.registerStartGate(name, policy) }
             override fun registerAdmissionGate(name: String, policy: AdmissionGatePolicy) = register(PolicyDomain.ADMISSION_GATE) { rawPolicies.registerAdmissionGate(name, policy) }
             override fun registerAutomaticEnd(name: String, policy: AutomaticEndPolicy) = register(PolicyDomain.AUTOMATIC_END) { rawPolicies.registerAutomaticEnd(name, policy) }
+            override fun registerLobbyActionGate(name: String, policy: LobbyActionGatePolicy) = register(PolicyDomain.LOBBY_ACTION_GATE) { rawPolicies.registerLobbyActionGate(name, policy) }
         }
         val admission = if (allowedAdmission == null || descriptor.id in allowedAdmission) {
             connectionAdmission?.forOwner(descriptor.id) { lease.active } ?: PluginConnectionAdmission.Unsupported
@@ -518,6 +566,11 @@ class RoomCompositionPluginHost(
             }
             override val events: PluginEvents = if (base.events === PluginEvents.Unsupported) base.events else object : PluginEvents {
                 override fun subscribe(listener: RoomEventListener): Registration = own(lease) { base.events.subscribe(listener) }
+                override fun matchHistory(afterSequence: Long, limit: Int,
+                                          expectedSession: tserver.api.match.MatchHistorySession?): tserver.api.match.MatchHistoryResult {
+                    checkActive(lease)
+                    return base.events.matchHistory(afterSequence, limit, expectedSession)
+                }
             }
             override val roomView: PluginRoomView = if (base.roomView === PluginRoomView.Unsupported) base.roomView else object : PluginRoomView by base.roomView {
                 override fun subscribe(listener: RoomViewListener): Registration = own(lease) { base.roomView.subscribe(listener) }
@@ -528,6 +581,22 @@ class RoomCompositionPluginHost(
                     get() = if (base.roomAutomation.lobbyAutomation === PluginLobbyAutomation.Unsupported) {
                         PluginLobbyAutomation.Unsupported
                     } else object : PluginLobbyAutomation by base.roomAutomation.lobbyAutomation {
+                        override fun snapshot(snapshot: AutomationSnapshot): LobbyStateResult {
+                            checkActive(lease)
+                            return base.roomAutomation.lobbyAutomation.snapshot(snapshot)
+                        }
+                        override fun submit(snapshot: AutomationSnapshot, operationKey: String, plan: LobbyPlan): LobbyPlanSubmission {
+                            checkActive(lease)
+                            return base.roomAutomation.lobbyAutomation.submit(snapshot, operationKey, plan)
+                        }
+                        override fun operation(id: LobbyOperationId): LobbyPlanLookup {
+                            checkActive(lease)
+                            return base.roomAutomation.lobbyAutomation.operation(id)
+                        }
+                        override fun cancel(id: LobbyOperationId): LobbyCancelResult {
+                            checkActive(lease)
+                            return base.roomAutomation.lobbyAutomation.cancel(id)
+                        }
                         override fun players(snapshot: AutomationSnapshot): LobbyPlayersResult {
                             checkActive(lease)
                             return base.roomAutomation.lobbyAutomation.players(snapshot)
@@ -658,6 +727,7 @@ class RoomCompositionPluginHost(
         for (loader in unclaimedLoaders.toList()) attempt { loader.close(); unclaimedLoaders.remove(loader) }
         if (loaded.isEmpty() && unclaimedLoaders.isEmpty()) attempt { builder.close() }
         if (loaded.isEmpty() && unclaimedLoaders.isEmpty() && failure == null) {
+            captureAutomationDiagnostic()
             resolvedSession = null
             state = State.CLOSED
         }

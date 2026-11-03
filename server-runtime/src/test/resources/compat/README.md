@@ -111,3 +111,14 @@ Compiled once on 2026-11-03 against the actual pre-change distributed API-9 SDK,
 - File: api9-lobby-writer.jar; main: example.compat.LegacyLobbyWriter; descriptor API: 9.
 - Built using javac -encoding UTF-8 -proc:none with only sdk9.jar on the classpath. Source is archived beside this record as LegacyLobbyWriter.java.txt; the SDK/build evidence is in .testlab/scheduling-coordination-20261103/api9-fixture.
 - Test loads these bytes using production RoomSpec and the unified host. Explicit writer configuration is required; no selection denies the old write. The unchanged consumer reads before/after submitting to demonstrate observation-stage isolation. This proves binary loading and documented migration, not unchanged synchronous read-after-write semantics.
+
+# API 10 frozen execution consumer
+
+Compiled once on 2026-11-03 before the API11 work, with only the actual distributed API10 SDK and JDK21 javac. Never rebuild the fixture in the compatibility test or add runtime/headless imports.
+
+- SDK SHA-256: d9c465108af67f1eef4259a01889e867424e0a99613ecf22b4076d0fdd55a085
+- Plugin SHA-256: f9c40d904e1a6a7be1bd155711f3f32614fcfa0d2b7f8dcf8e489f81677d1186
+- Descriptor: frozen-api10, api-version=10; source beside this file in FrozenApi10.java.txt.
+- Uses the existing automation subscription, bounded execution receipts and lobby read method; real production loader tests must use these unchanged class bytes on API11. It proves binary loading and existing method behavior, not every historic plugin or client feature.
+
+- Packaging-only correction during API11 integration: the descriptor originally used invalid uppercase `lifecycle=ROOM`; it is now `lifecycle=room`. No class was recompiled or modified. `example/compat/FrozenApi10.class` SHA-256 remains `1bd6eadc4c94e82ed73bd17ac4777c2c6479af9b70a945a36ed8fdef7a0c9f74`. Original JAR SHA-256 was `23b5ba447938e0b9efc84f30b60d88d372a027a99e4b55ef1407ed95a73a2619`; updated JAR hash is recorded above.

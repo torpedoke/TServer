@@ -135,4 +135,64 @@ class SessionRoomViewTest {
         assertNotEquals(first, lease.current().currentMatch)
         view.close()
     }
+
+    @Test
+    fun `trusted start ID joins engine origin while connection loss and resync keep frozen AI roster`() {
+        val view = SessionRoomView(id = { error("must use logical match ID") })
+        val lease = view.lease { true }
+        val origin = MatchTimeOrigin("engine-match", java.time.Instant.EPOCH, 1)
+        val facts = MatchStartFacts(origin, generation, 0)
+        val ai = player("ai", 1, false).copy(ai = true, remoteHuman = false)
+        val human = player("human", 0)
+        view.observe(snapshot(listOf(human), listOf(human, ai), listOf(human, ai)).copy(startFacts = facts), scope, emptyList())
+        val first = lease.current()
+        assertEquals(origin.matchId, first.currentMatch!!.matchId.value)
+        assertEquals(RosterState.READY, first.roster!!.state)
+        view.observe(snapshot(emptyList(), listOf(human.copy(connected = false), ai)).copy(startFacts = facts, tick = 0),
+            scope.copy(instanceId = "reconnected"), emptyList())
+        assertEquals(first.currentMatch, lease.current().currentMatch)
+        assertEquals(first.roster!!.entries, lease.current().roster!!.entries)
+        assertTrue(lease.current().roster!!.entries.all { it.connectionAtStart == null })
+        view.close()
+    }
+
+    @Test
+    fun `trusted origin alone cannot fabricate complete roster and new match resets it`() {
+        var now = 0L
+        val view = SessionRoomView(clock = { now }, collectionTimeoutNanos = 10)
+        val lease = view.lease { true }
+        val alice = player("alice", 0)
+        val origin = MatchTimeOrigin("one", java.time.Instant.EPOCH, 1)
+        val facts = MatchStartFacts(origin, generation, 0)
+        view.observe(snapshot(listOf(alice)).copy(startFacts = facts), scope, emptyList())
+        now = 11
+        view.observe(snapshot(listOf(alice)).copy(startFacts = facts), scope, emptyList())
+        assertEquals(RosterState.INCOMPLETE, lease.current().roster!!.state)
+        assertEquals("one", lease.current().currentMatch!!.matchId.value)
+        view.observe(snapshot(listOf(alice), start = listOf(alice)).copy(startFacts = facts), scope, emptyList())
+        assertEquals(RosterState.READY, lease.current().roster!!.state)
+        val next = facts.copy(origin = origin.copy(matchId = "two"))
+        view.observe(snapshot(emptyList()).copy(startFacts = next), scope, emptyList())
+        assertEquals("two", lease.current().currentMatch!!.matchId.value)
+        assertEquals(RosterState.COLLECTING, lease.current().roster!!.state)
+        assertTrue(lease.current().roster!!.entries.isEmpty())
+        view.close()
+    }
+
+    @Test
+    fun `mismatched generation evidence cannot make ready and clear retires previous roster`() {
+        val view = SessionRoomView(id = { "fallback" })
+        val lease = view.lease { true }
+        val alice = player("alice", 0)
+        val facts = MatchStartFacts(MatchTimeOrigin("old", java.time.Instant.EPOCH, 1), MatchGeneration(2), 0)
+        view.observe(snapshot(listOf(alice), start = listOf(alice)).copy(startFacts = facts), scope, emptyList())
+        assertEquals(RosterState.CONFLICT, lease.current().roster!!.state)
+        view.clear()
+        view.observe(snapshot(emptyList()), scope, emptyList())
+        assertEquals(RosterState.COLLECTING, lease.current().roster!!.state)
+        assertTrue(lease.current().roster!!.entries.isEmpty())
+        view.observe(snapshot(listOf(alice)), scope.copy(sessionId = "another"), emptyList())
+        assertNull(view.snapshotForHost())
+        view.close()
+    }
 }
