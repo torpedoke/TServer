@@ -32,7 +32,7 @@ internal class Official115LobbyMembers(networkType: Class<*>, private val player
     private val disconnecting = connectionType.getDeclaredField("a").apply { check(trySetAccessible()) }
 
     fun apply(net: Any, target: Official115Connection, actor: Any?, controller: Any?,
-        position: LobbyPosition?, team: LobbyTeam?): OperationResult {
+        position: LobbyPosition?, team: LobbyTeam?, allowSwap: Boolean = true): OperationResult {
         val result = synchronized(lock.get(net)) {
             if (!server.getBoolean(net) || started.getBoolean(net) || starting.invoke(net) == true) {
                 return@synchronized rejected(RejectReason.INVALID_STATE)
@@ -66,6 +66,13 @@ internal class Official115LobbyMembers(networkType: Class<*>, private val player
                         -3
                     }
                 }
+            }
+            if (!allowSwap && position is LobbyPosition.Slot) {
+                val occupant = playerAt.invoke(null, destination)
+                if (occupant != null && occupant !== player) return@synchronized OperationResult.Rejected(
+                    RejectReason.INVALID_STATE, tserver.game.OperationRejectionDetail(
+                        tserver.game.OperationFailureCode.STALE_FACTS, "lobby-coordination",
+                        mapOf(tserver.game.EXECUTION_NOT_STARTED to "true", "reason" to "destination_occupied")))
             }
             if (!privileged && position is LobbyPosition.Slot) {
                 val occupant = playerAt.invoke(null, destination)

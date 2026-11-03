@@ -101,3 +101,13 @@ public final class AdmissionIntentPlugin implements Plugin {
   }
 }
 ```
+
+# Frozen API 9 lobby writer fixture
+
+Compiled once on 2026-11-03 against the actual pre-change distributed API-9 SDK, before producing the API-10 SDK. The class never references API-10 execution receipts. Do not recompile it as part of tests or upgrade it when changing the SDK.
+
+- SDK SHA-256: 89a7c3ab0ae76e5e5144d95c0f0ece9587ead9994332ef950d8f8dd383876fa0
+- Plugin JAR SHA-256: 9625dc96a9ff2b5214f6fb8f8bd36941206b98f9eb479312516c5815a93b8e09
+- File: api9-lobby-writer.jar; main: example.compat.LegacyLobbyWriter; descriptor API: 9.
+- Built using javac -encoding UTF-8 -proc:none with only sdk9.jar on the classpath. Source is archived beside this record as LegacyLobbyWriter.java.txt; the SDK/build evidence is in .testlab/scheduling-coordination-20261103/api9-fixture.
+- Test loads these bytes using production RoomSpec and the unified host. Explicit writer configuration is required; no selection denies the old write. The unchanged consumer reads before/after submitting to demonstrate observation-stage isolation. This proves binary loading and documented migration, not unchanged synchronous read-after-write semantics.

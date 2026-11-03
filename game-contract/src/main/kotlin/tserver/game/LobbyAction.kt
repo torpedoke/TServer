@@ -47,6 +47,7 @@ data class LobbySettingsPatch(
     val incomeMultiplier: Float? = null,
     val noNukes: Boolean? = null,
     val sharedControl: Boolean? = null,
+    val teamsLocked: Boolean? = null,
 )
 
 sealed interface LobbyAction {
@@ -54,9 +55,11 @@ sealed interface LobbyAction {
     data object AddAi : LobbyAction
     /** 目标是当前名册中的玩家或 AI；真人断开和 AI 清理交给官方执行器。 */
     data class RemovePlayer(val player: PlayerId) : LobbyAction
-    /** team=null 保留现有队伍；expectedSlot 是可选的旧位置前置条件，防止排队期间目标已换位。 */
+    /** team=null 不显式指定队伍，由适配器按现有队伍及观战/固定队伍规则处理；expectedSlot 防止排队期间目标已换位。 */
     data class MovePlayer(val player: PlayerId, val position: LobbyPosition,
-        val team: LobbyTeam? = null, val expectedSlot: Int? = null) : LobbyAction
+        val team: LobbyTeam? = null, val expectedSlot: Int? = null,
+        /** Plugin single-player moves cannot silently swap an unrelated occupant. */
+        val allowSwap: Boolean = true) : LobbyAction
     data class SetTeam(val player: PlayerId, val team: LobbyTeam, val expectedSlot: Int? = null) : LobbyAction
 }
 

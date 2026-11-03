@@ -1,3 +1,54 @@
+public final class tserver/api/AutomationExecutionBatch {
+	public fun <init> ()V
+	public fun <init> (Ljava/util/List;Ljava/lang/Long;Z)V
+	public synthetic fun <init> (Ljava/util/List;Ljava/lang/Long;ZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun getDroppedThroughSequence ()Ljava/lang/Long;
+	public final fun getResults ()Ljava/util/List;
+	public final fun getSupported ()Z
+}
+
+public final class tserver/api/AutomationExecutionResult {
+	public fun <init> (JJLtserver/api/MessageScope;Ltserver/api/AutomationOperationKind;Ltserver/api/AutomationExecutionState;Ljava/lang/String;)V
+	public final fun component1 ()J
+	public final fun component2 ()J
+	public final fun component3 ()Ltserver/api/MessageScope;
+	public final fun component4 ()Ltserver/api/AutomationOperationKind;
+	public final fun component5 ()Ltserver/api/AutomationExecutionState;
+	public final fun component6 ()Ljava/lang/String;
+	public final fun copy (JJLtserver/api/MessageScope;Ltserver/api/AutomationOperationKind;Ltserver/api/AutomationExecutionState;Ljava/lang/String;)Ltserver/api/AutomationExecutionResult;
+	public static synthetic fun copy$default (Ltserver/api/AutomationExecutionResult;JJLtserver/api/MessageScope;Ltserver/api/AutomationOperationKind;Ltserver/api/AutomationExecutionState;Ljava/lang/String;ILjava/lang/Object;)Ltserver/api/AutomationExecutionResult;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getBoundary ()J
+	public final fun getCode ()Ljava/lang/String;
+	public final fun getKind ()Ltserver/api/AutomationOperationKind;
+	public final fun getScope ()Ltserver/api/MessageScope;
+	public final fun getSequence ()J
+	public final fun getState ()Ltserver/api/AutomationExecutionState;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/AutomationExecutionState : java/lang/Enum {
+	public static final field CONFIRMED Ltserver/api/AutomationExecutionState;
+	public static final field REJECTED Ltserver/api/AutomationExecutionState;
+	public static final field SUBMITTED Ltserver/api/AutomationExecutionState;
+	public static final field UNKNOWN Ltserver/api/AutomationExecutionState;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/AutomationExecutionState;
+	public static fun values ()[Ltserver/api/AutomationExecutionState;
+}
+
+public final class tserver/api/AutomationOperationKind : java/lang/Enum {
+	public static final field MOVE_PLAYER Ltserver/api/AutomationOperationKind;
+	public static final field RETURN_TO_LOBBY Ltserver/api/AutomationOperationKind;
+	public static final field SET_TEAM Ltserver/api/AutomationOperationKind;
+	public static final field START Ltserver/api/AutomationOperationKind;
+	public static final field UPDATE_SETTINGS Ltserver/api/AutomationOperationKind;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/AutomationOperationKind;
+	public static fun values ()[Ltserver/api/AutomationOperationKind;
+}
+
 public final class tserver/api/AutomationPlayer {
 	public fun <init> (Ljava/lang/String;IZZLjava/lang/Boolean;Ljava/lang/Boolean;)V
 	public final fun component1 ()Ljava/lang/String;
@@ -122,6 +173,133 @@ public final class tserver/api/HostCapability : java/lang/Enum {
 	public final fun getId ()Ljava/lang/String;
 	public static fun valueOf (Ljava/lang/String;)Ltserver/api/HostCapability;
 	public static fun values ()[Ltserver/api/HostCapability;
+}
+
+public final class tserver/api/LobbyAiDifficulty : java/lang/Enum {
+	public static final field EASY Ltserver/api/LobbyAiDifficulty;
+	public static final field HARD Ltserver/api/LobbyAiDifficulty;
+	public static final field IMPOSSIBLE Ltserver/api/LobbyAiDifficulty;
+	public static final field NORMAL Ltserver/api/LobbyAiDifficulty;
+	public static final field VERY_EASY Ltserver/api/LobbyAiDifficulty;
+	public static final field VERY_HARD Ltserver/api/LobbyAiDifficulty;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/LobbyAiDifficulty;
+	public static fun values ()[Ltserver/api/LobbyAiDifficulty;
+}
+
+public final class tserver/api/LobbyAutomationResult : java/lang/Enum {
+	public static final field ACCEPTED Ltserver/api/LobbyAutomationResult;
+	public static final field CONFLICT Ltserver/api/LobbyAutomationResult;
+	public static final field FAILED Ltserver/api/LobbyAutomationResult;
+	public static final field INVALID_ARGUMENT Ltserver/api/LobbyAutomationResult;
+	public static final field NOT_ALLOWED Ltserver/api/LobbyAutomationResult;
+	public static final field STALE Ltserver/api/LobbyAutomationResult;
+	public static final field UNAVAILABLE Ltserver/api/LobbyAutomationResult;
+	public static final field WRONG_PHASE Ltserver/api/LobbyAutomationResult;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/LobbyAutomationResult;
+	public static fun values ()[Ltserver/api/LobbyAutomationResult;
+}
+
+public final class tserver/api/LobbyFogMode : java/lang/Enum {
+	public static final field BASIC Ltserver/api/LobbyFogMode;
+	public static final field LINE_OF_SIGHT Ltserver/api/LobbyFogMode;
+	public static final field NONE Ltserver/api/LobbyFogMode;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/LobbyFogMode;
+	public static fun values ()[Ltserver/api/LobbyFogMode;
+}
+
+public final class tserver/api/LobbyMapSelection {
+	public fun <init> (Ltserver/api/LobbyMapType;Ljava/lang/String;)V
+	public final fun component1 ()Ltserver/api/LobbyMapType;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun copy (Ltserver/api/LobbyMapType;Ljava/lang/String;)Ltserver/api/LobbyMapSelection;
+	public static synthetic fun copy$default (Ltserver/api/LobbyMapSelection;Ltserver/api/LobbyMapType;Ljava/lang/String;ILjava/lang/Object;)Ltserver/api/LobbyMapSelection;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getId ()Ljava/lang/String;
+	public final fun getType ()Ltserver/api/LobbyMapType;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/LobbyMapType : java/lang/Enum {
+	public static final field CUSTOM Ltserver/api/LobbyMapType;
+	public static final field SAVED_GAME Ltserver/api/LobbyMapType;
+	public static final field SKIRMISH Ltserver/api/LobbyMapType;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/LobbyMapType;
+	public static fun values ()[Ltserver/api/LobbyMapType;
+}
+
+public final class tserver/api/LobbyPlayerState {
+	public fun <init> (Ljava/lang/String;ILjava/lang/Integer;ZLjava/lang/Boolean;Ljava/lang/Boolean;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()I
+	public final fun component3 ()Ljava/lang/Integer;
+	public final fun component4 ()Z
+	public final fun component5 ()Ljava/lang/Boolean;
+	public final fun component6 ()Ljava/lang/Boolean;
+	public final fun copy (Ljava/lang/String;ILjava/lang/Integer;ZLjava/lang/Boolean;Ljava/lang/Boolean;)Ltserver/api/LobbyPlayerState;
+	public static synthetic fun copy$default (Ltserver/api/LobbyPlayerState;Ljava/lang/String;ILjava/lang/Integer;ZLjava/lang/Boolean;Ljava/lang/Boolean;ILjava/lang/Object;)Ltserver/api/LobbyPlayerState;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAi ()Ljava/lang/Boolean;
+	public final fun getConnected ()Z
+	public final fun getPlayerId ()Ljava/lang/String;
+	public final fun getSlot ()I
+	public final fun getSpectator ()Ljava/lang/Boolean;
+	public final fun getTeam ()Ljava/lang/Integer;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/api/LobbyPlayersResult {
+}
+
+public final class tserver/api/LobbyPlayersResult$Available : tserver/api/LobbyPlayersResult {
+	public fun <init> (Ljava/util/List;Ljava/lang/Boolean;)V
+	public synthetic fun <init> (Ljava/util/List;Ljava/lang/Boolean;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/util/List;
+	public final fun component2 ()Ljava/lang/Boolean;
+	public final fun copy (Ljava/util/List;Ljava/lang/Boolean;)Ltserver/api/LobbyPlayersResult$Available;
+	public static synthetic fun copy$default (Ltserver/api/LobbyPlayersResult$Available;Ljava/util/List;Ljava/lang/Boolean;ILjava/lang/Object;)Ltserver/api/LobbyPlayersResult$Available;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getPlayers ()Ljava/util/List;
+	public final fun getTeamsLocked ()Ljava/lang/Boolean;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/LobbyPlayersResult$Rejected : tserver/api/LobbyPlayersResult {
+	public fun <init> (Ltserver/api/LobbyAutomationResult;)V
+	public final fun component1 ()Ltserver/api/LobbyAutomationResult;
+	public final fun copy (Ltserver/api/LobbyAutomationResult;)Ltserver/api/LobbyPlayersResult$Rejected;
+	public static synthetic fun copy$default (Ltserver/api/LobbyPlayersResult$Rejected;Ltserver/api/LobbyAutomationResult;ILjava/lang/Object;)Ltserver/api/LobbyPlayersResult$Rejected;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getReason ()Ltserver/api/LobbyAutomationResult;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/api/LobbyStartingCredits {
+}
+
+public final class tserver/api/LobbyStartingCredits$Default : tserver/api/LobbyStartingCredits {
+	public static final field INSTANCE Ltserver/api/LobbyStartingCredits$Default;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/LobbyStartingCredits$Preset : tserver/api/LobbyStartingCredits {
+	public fun <init> (I)V
+	public final fun component1 ()I
+	public final fun copy (I)Ltserver/api/LobbyStartingCredits$Preset;
+	public static synthetic fun copy$default (Ltserver/api/LobbyStartingCredits$Preset;IILjava/lang/Object;)Ltserver/api/LobbyStartingCredits$Preset;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getIndex ()I
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
 }
 
 public final class tserver/api/MessageColor : java/lang/Enum {
@@ -292,6 +470,30 @@ public final class tserver/api/PluginEvents$Unsupported : tserver/api/PluginEven
 	public fun subscribe (Ltserver/api/RoomEventListener;)Ltserver/api/Registration;
 }
 
+public abstract interface class tserver/api/PluginLobbyAutomation {
+	public abstract fun movePlayer (Ltserver/api/AutomationSnapshot;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;Ljava/lang/Integer;)Ltserver/api/LobbyAutomationResult;
+	public static synthetic fun movePlayer$default (Ltserver/api/PluginLobbyAutomation;Ltserver/api/AutomationSnapshot;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;Ljava/lang/Integer;ILjava/lang/Object;)Ltserver/api/LobbyAutomationResult;
+	public abstract fun players (Ltserver/api/AutomationSnapshot;)Ltserver/api/LobbyPlayersResult;
+	public abstract fun setTeam (Ltserver/api/AutomationSnapshot;Ljava/lang/String;ILjava/lang/Integer;)Ltserver/api/LobbyAutomationResult;
+	public static synthetic fun setTeam$default (Ltserver/api/PluginLobbyAutomation;Ltserver/api/AutomationSnapshot;Ljava/lang/String;ILjava/lang/Integer;ILjava/lang/Object;)Ltserver/api/LobbyAutomationResult;
+	public abstract fun updateSettings (Ltserver/api/AutomationSnapshot;Ltserver/api/LobbyMapSelection;Ltserver/api/LobbyAiDifficulty;Ljava/lang/String;Ltserver/api/LobbyFogMode;Ltserver/api/LobbyStartingCredits;Ljava/lang/Float;Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;)Ltserver/api/LobbyAutomationResult;
+	public static synthetic fun updateSettings$default (Ltserver/api/PluginLobbyAutomation;Ltserver/api/AutomationSnapshot;Ltserver/api/LobbyMapSelection;Ltserver/api/LobbyAiDifficulty;Ljava/lang/String;Ltserver/api/LobbyFogMode;Ltserver/api/LobbyStartingCredits;Ljava/lang/Float;Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;ILjava/lang/Object;)Ltserver/api/LobbyAutomationResult;
+}
+
+public final class tserver/api/PluginLobbyAutomation$DefaultImpls {
+	public static synthetic fun movePlayer$default (Ltserver/api/PluginLobbyAutomation;Ltserver/api/AutomationSnapshot;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;Ljava/lang/Integer;ILjava/lang/Object;)Ltserver/api/LobbyAutomationResult;
+	public static synthetic fun setTeam$default (Ltserver/api/PluginLobbyAutomation;Ltserver/api/AutomationSnapshot;Ljava/lang/String;ILjava/lang/Integer;ILjava/lang/Object;)Ltserver/api/LobbyAutomationResult;
+	public static synthetic fun updateSettings$default (Ltserver/api/PluginLobbyAutomation;Ltserver/api/AutomationSnapshot;Ltserver/api/LobbyMapSelection;Ltserver/api/LobbyAiDifficulty;Ljava/lang/String;Ltserver/api/LobbyFogMode;Ltserver/api/LobbyStartingCredits;Ljava/lang/Float;Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;ILjava/lang/Object;)Ltserver/api/LobbyAutomationResult;
+}
+
+public final class tserver/api/PluginLobbyAutomation$Unsupported : tserver/api/PluginLobbyAutomation {
+	public static final field INSTANCE Ltserver/api/PluginLobbyAutomation$Unsupported;
+	public fun movePlayer (Ltserver/api/AutomationSnapshot;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;Ljava/lang/Integer;)Ltserver/api/LobbyAutomationResult;
+	public fun players (Ltserver/api/AutomationSnapshot;)Ltserver/api/LobbyPlayersResult;
+	public fun setTeam (Ltserver/api/AutomationSnapshot;Ljava/lang/String;ILjava/lang/Integer;)Ltserver/api/LobbyAutomationResult;
+	public fun updateSettings (Ltserver/api/AutomationSnapshot;Ltserver/api/LobbyMapSelection;Ltserver/api/LobbyAiDifficulty;Ljava/lang/String;Ltserver/api/LobbyFogMode;Ltserver/api/LobbyStartingCredits;Ljava/lang/Float;Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;)Ltserver/api/LobbyAutomationResult;
+}
+
 public final class tserver/api/PluginMessageFailure : java/lang/Enum {
 	public static final field DENIED Ltserver/api/PluginMessageFailure;
 	public static final field INVALID_CONTENT Ltserver/api/PluginMessageFailure;
@@ -395,6 +597,8 @@ public final class tserver/api/PluginMessages$Unsupported : tserver/api/PluginMe
 }
 
 public abstract interface class tserver/api/PluginRoomAutomation {
+	public fun drainExecutions ()Ltserver/api/AutomationExecutionBatch;
+	public fun getLobbyAutomation ()Ltserver/api/PluginLobbyAutomation;
 	public fun requestReturnToLobby (Ltserver/api/AutomationSnapshot;I)Ltserver/api/RoomReturnResult;
 	public static synthetic fun requestReturnToLobby$default (Ltserver/api/PluginRoomAutomation;Ltserver/api/AutomationSnapshot;IILjava/lang/Object;)Ltserver/api/RoomReturnResult;
 	public abstract fun requestStart (Ltserver/api/AutomationSnapshot;)Ltserver/api/RoomStartResult;
@@ -402,12 +606,16 @@ public abstract interface class tserver/api/PluginRoomAutomation {
 }
 
 public final class tserver/api/PluginRoomAutomation$DefaultImpls {
+	public static fun drainExecutions (Ltserver/api/PluginRoomAutomation;)Ltserver/api/AutomationExecutionBatch;
+	public static fun getLobbyAutomation (Ltserver/api/PluginRoomAutomation;)Ltserver/api/PluginLobbyAutomation;
 	public static fun requestReturnToLobby (Ltserver/api/PluginRoomAutomation;Ltserver/api/AutomationSnapshot;I)Ltserver/api/RoomReturnResult;
 	public static synthetic fun requestReturnToLobby$default (Ltserver/api/PluginRoomAutomation;Ltserver/api/AutomationSnapshot;IILjava/lang/Object;)Ltserver/api/RoomReturnResult;
 }
 
 public final class tserver/api/PluginRoomAutomation$Unsupported : tserver/api/PluginRoomAutomation {
 	public static final field INSTANCE Ltserver/api/PluginRoomAutomation$Unsupported;
+	public fun drainExecutions ()Ltserver/api/AutomationExecutionBatch;
+	public fun getLobbyAutomation ()Ltserver/api/PluginLobbyAutomation;
 	public fun requestReturnToLobby (Ltserver/api/AutomationSnapshot;I)Ltserver/api/RoomReturnResult;
 	public fun requestStart (Ltserver/api/AutomationSnapshot;)Ltserver/api/RoomStartResult;
 	public fun subscribe (Ltserver/api/RoomAutomationListener;)Ltserver/api/Registration;
@@ -3562,12 +3770,15 @@ public final class tserver/api/room/RoomViewResult$Rejected : tserver/api/room/R
 
 public final class tserver/api/room/RoomViewSnapshot {
 	public fun <init> (Ltserver/api/MessageScope;JLjava/lang/Long;Ljava/util/List;Ltserver/api/match/MatchRef;Ltserver/api/room/MatchRoster;)V
+	public fun <init> (Ltserver/api/MessageScope;JLjava/lang/Long;Ljava/util/List;Ltserver/api/match/MatchRef;Ltserver/api/room/MatchRoster;Ljava/lang/Boolean;)V
+	public synthetic fun <init> (Ltserver/api/MessageScope;JLjava/lang/Long;Ljava/util/List;Ltserver/api/match/MatchRef;Ltserver/api/room/MatchRoster;Ljava/lang/Boolean;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public final fun getConnections ()Ljava/util/List;
 	public final fun getCurrentMatch ()Ltserver/api/match/MatchRef;
 	public final fun getRevision ()J
 	public final fun getRoster ()Ltserver/api/room/MatchRoster;
 	public final fun getSampledTick ()Ljava/lang/Long;
 	public final fun getScope ()Ltserver/api/MessageScope;
+	public final fun getTeamsLocked ()Ljava/lang/Boolean;
 }
 
 public final class tserver/api/room/RosterProblem : java/lang/Enum {

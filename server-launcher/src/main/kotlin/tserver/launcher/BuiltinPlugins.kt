@@ -14,6 +14,7 @@ internal object BuiltinPlugins {
         "tserver-unit-commands.jar" to "tserver-unit-commands",
         "tserver-admin.jar" to "tserver-admin",
         "tserver-auto-start.jar" to "tserver-auto-start",
+        "tserver-fixed-teams.jar" to "tserver-fixed-teams",
     )
 
     fun distributionDirectory(): Path? {

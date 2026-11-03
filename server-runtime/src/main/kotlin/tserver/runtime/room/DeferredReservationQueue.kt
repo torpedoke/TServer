@@ -130,4 +130,13 @@ class DeferredReservationQueue(
             it.admission?.let { req -> runtime?.cancel(req.requestId) }
         }
     }
+
+    /** Confirmed room release retires pending work and detaches the old scope's evaluator. */
+    fun resetAfterConfirmedRoomRelease() = synchronized(lock) {
+        records.values.filter { it.result == null }.forEach {
+            complete(it, RoomResult.Rejected(RoomFailure.STALE_ROOM))
+            it.admission?.let { request -> runtime?.cancel(request.requestId) }
+        }
+        runtime = null
+    }
 }

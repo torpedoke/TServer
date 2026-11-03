@@ -18,6 +18,7 @@ import tserver.runtime.plugin.PluginCatalog
 
 /** Persistent application process; each official engine has its own JVM, CWD, token and control port. */
 internal class DeploymentRuntime(private val config: DeploymentConfiguration, private val root: Path) : AutoCloseable {
+    private val modSyncPorts = deploymentModSyncPorts(config.rooms, config.port)
     private inner class Worker(val template: DeployedRoom, val slot: Int) : AutoCloseable {
         val ref = RoomRef(config.server, RoomInstanceId(UUID.randomUUID().toString()))
         val specId = "${template.id}-$slot"
@@ -126,12 +127,8 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
             Official115RuntimeHome.prepare(requireNotNull(EngineDirectory.resolve()), home)
             ServerDirectory.prepare(data)
             // Seed room configuration once; room-specific edits persist through worker recreation.
-            val file = data.resolve("config/server.properties")
-            Files.createDirectories(file.parent)
-            if (!Files.exists(file)) {
-                val base = root.resolve("config/server.properties")
-                if (Files.exists(base)) Files.copy(base, file) else Files.writeString(file, "", Charsets.UTF_8)
-            }
+            val file = prepareRoomConfiguration(root, data)
+            println("[RoomConfiguration] spec=$specId source=$file rootChangesDoNotOverwrite=true modSyncPort=${modSyncPorts[specId] ?: 0}")
             val executable = Path.of(System.getProperty("java.home"), "bin", if (System.getProperty("os.name").startsWith("Windows")) "java.exe" else "java")
             val cp = System.getProperty("java.class.path").split(File.pathSeparator).joinToString(File.pathSeparator) { Path.of(it).toAbsolutePath().toString() }
             val envelope = RoomWire.ref(ref).apply {
@@ -151,6 +148,9 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
                 put(EngineDirectory.ENV_OVERRIDE, requireNotNull(EngineDirectory.resolve()).toAbsolutePath().toString())
                 put("TSERVER_ROOM_WORKER", RoomWire.gson.toJson(envelope)); put("TSERVER_WORKER_TOKEN", token)
                 put("TSERVER_ROOM_PORT", port.toString()); put("TSERVER_SHARED_HOME", root.toString())
+                put("TSERVER_ROOM_MOD_SYNC_PORT", (modSyncPorts[specId] ?: 0).toString())
+                put("TSERVER_ROOM_PUBLIC_HOST", config.publicHost)
+                put("TSERVER_ROOM_SYNC_ID", UUID.nameUUIDFromBytes("${config.server.cluster.value}:${config.server.server.value}:$specId".toByteArray(Charsets.UTF_8)).toString())
                 put("TSERVER_PARENT_PID", ProcessHandle.current().pid().toString())
                 put("TSERVER_PARENT_STARTED", ProcessHandle.current().info().startInstant().orElseThrow().toString())
             }

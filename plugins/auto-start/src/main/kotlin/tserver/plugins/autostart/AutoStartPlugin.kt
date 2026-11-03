@@ -83,6 +83,15 @@ class AutoStartPlugin(private val clock: () -> Long = System::nanoTime) : Plugin
     private fun observe(context: PluginContext, snapshot: AutomationSnapshot) {
         if (!active) return
         latest = snapshot
+        val receipts = context.roomAutomation.drainExecutions()
+        if (receipts.droppedThroughSequence != null)
+            context.logger.warning("自动开局回执有缺口，不能据空回执判断执行成功")
+        receipts.results.filter { it.kind == AutomationOperationKind.START &&
+            it.state in setOf(AutomationExecutionState.REJECTED, AutomationExecutionState.UNKNOWN) }.forEach {
+            context.logger.warning("自动开局执行结果：state=${it.state} code=${it.code} sequence=${it.sequence}")
+            if (it.scope == snapshot.scope) say(context, snapshot.scope,
+                "自动开局未确认成功（${it.code}），请房主检查后使用 autostart on；不会自动重试。")
+        }
         if (scope != snapshot.scope) {
             scope = snapshot.scope
             roster = null

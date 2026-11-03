@@ -35,7 +35,8 @@ internal fun registerRoomStartCommands(registry: CommandRegistry, session: GameS
                     RejectReason.RELEASE_FAILED,
                     RejectReason.OPEN_FAILED ->
                         CommandStatus.FAILED
-                }, startFailureMessage(result.reason))
+                }, if (result.detail != null) "开始对局失败：" + tserver.runtime.operationRejectionText(result)
+                    else startFailureMessage(result.reason))
             }
         }
     })

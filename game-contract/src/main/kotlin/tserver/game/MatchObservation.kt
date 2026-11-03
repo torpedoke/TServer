@@ -65,6 +65,8 @@ data class MatchSnapshot(
      * 不得用首次采样的 participants 或消息收件人猜成完整名单。
      */
     val startParticipants: List<PlayerView>? = null,
+    /** 官方房间队伍锁；null 表示尚未支持或未成功采样。 */
+    val teamsLocked: Boolean? = null,
 )
 
 interface MatchObservation {

@@ -47,6 +47,7 @@ internal class SessionRoomView(
         val state: RosterState?,
         val entries: List<MatchRosterEntry>,
         val problems: List<RosterProblem>,
+        val teamsLocked: Boolean?,
     )
 
     internal inner class Lease(private val active: () -> Boolean) : PluginRoomView, AutoCloseable {
@@ -169,7 +170,8 @@ internal class SessionRoomView(
             RosterState.CONFLICT -> listOf(requireNotNull(conflict))
             else -> emptyList()
         }
-        val next = Summary(scope, connections, match, state, entries, problems)
+        val teamsLocked = snapshot.teamsLocked
+        val next = Summary(scope, connections, match, state, entries, problems, teamsLocked)
         val previous = summary
         val changed = previous != next
         if (changed) {
@@ -179,7 +181,7 @@ internal class SessionRoomView(
             summary = next
         }
         val roster = match?.let { MatchRoster(it, requireNotNull(state), rosterRevision, entries, problems) }
-        val view = RoomViewSnapshot(scope, revision, snapshot.tick, connections, match, roster)
+        val view = RoomViewSnapshot(scope, revision, snapshot.tick, connections, match, roster, teamsLocked)
         current = view
         if (changed) listeners.toList().forEach { listener ->
             if (!listener.closed && isActive(listener)) try {

@@ -3,6 +3,8 @@ package tserver.runtime.command
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import tserver.game.*
+import tserver.game.LobbyMapSelection
+import tserver.game.LobbyMapType
 import tserver.runtime.FakeGame
 import tserver.runtime.GameSession
 import tserver.runtime.message.MessageGrants

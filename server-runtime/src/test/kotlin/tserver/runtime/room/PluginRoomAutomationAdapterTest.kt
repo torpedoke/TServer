@@ -11,6 +11,10 @@ import tserver.runtime.GameSession
 import java.util.concurrent.atomic.AtomicReference
 
 class PluginRoomAutomationAdapterTest {
+    private fun selected(session: GameSession): GameSession = session.also {
+        it.automationCoordinator.configure(RoomWriteSelection("test-plugin", "test-plugin"))
+    }
+
     private fun game() = FakeGame().apply {
         phase = EnginePhase.LOBBY
         players = listOf(PlayerView(PlayerId("one"), generation, 0, true, true, 1, ai = false, spectator = false))
@@ -230,7 +234,7 @@ class PluginRoomAutomationAdapterTest {
                     return null
                 }
             }
-            val adapter = PluginRoomAutomationAdapter(GameSession(game.ports().copy(room = room))) { true }
+            val adapter = PluginRoomAutomationAdapter(selected(GameSession(game.ports().copy(room = room)))) { true }
             val samples = mutableListOf<AutomationSnapshot>()
             var result: RoomReturnResult? = null
             adapter.subscribe {
@@ -257,7 +261,7 @@ class PluginRoomAutomationAdapterTest {
         val room = object : tserver.game.RoomControl by game {
             override fun messageSnapshot() = if (unavailable) null else game.messageSnapshot()
         }
-        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports().copy(room = room))) { true }
+        val adapter = PluginRoomAutomationAdapter(selected(GameSession(game.ports().copy(room = room)))) { true }
         var callbacks = 0
         adapter.subscribe { callbacks++ }
         adapter.observe(game.snapshot())
@@ -298,7 +302,7 @@ class PluginRoomAutomationAdapterTest {
                 else -> game.messageSnapshot()
             }
         }
-        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports().copy(room = room))) { true }
+        val adapter = PluginRoomAutomationAdapter(selected(GameSession(game.ports().copy(room = room)))) { true }
         var callbacks = 0
         adapter.subscribe { callbacks++ }
         adapter.observe(game.snapshot())
@@ -321,7 +325,7 @@ class PluginRoomAutomationAdapterTest {
         val room = object : tserver.game.RoomControl by game {
             override fun messageSnapshot() = if (unavailable) null else game.messageSnapshot()
         }
-        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports().copy(room = room))) { true }
+        val adapter = PluginRoomAutomationAdapter(selected(GameSession(game.ports().copy(room = room)))) { true }
         var result: RoomStartResult? = null
         var callbacks = 0
         adapter.subscribe {
@@ -348,4 +352,255 @@ class PluginRoomAutomationAdapterTest {
         assertEquals(1, game.lastReturnDelay)
     }
 
+    @Test
+    fun `lobby automation uses the current callback and real roster snapshot`() {
+        val game = game()
+        val results = mutableListOf<LobbyAutomationResult>()
+        var actions = mutableListOf<tserver.game.LobbyAction>()
+        val room = object : tserver.game.RoomControl by game {
+            override fun applyLobbyAction(request: tserver.game.LobbyRequest): tserver.game.OperationResult {
+                actions += request.action
+                game.players = when (val action = request.action) {
+                    is tserver.game.LobbyAction.SetTeam -> game.players.map { player ->
+                        if (player.id == action.player) player.copy(team = action.team) else player
+                    }
+                    is tserver.game.LobbyAction.MovePlayer -> game.players.map { player ->
+                        if (player.id == action.player) player.copy(
+                            slot = (action.position as? tserver.game.LobbyPosition.Slot)?.index ?: player.slot,
+                            team = action.team ?: player.team,
+                        ) else player
+                    }
+                    else -> game.players
+                }
+                return tserver.game.OperationResult.Accepted
+            }
+        }
+        val actual = PluginRoomAutomationAdapter(selected(GameSession(game.ports().copy(room = room)))) { true }
+        actual.subscribe { snapshot ->
+            results += actual.lobbyAutomation.setTeam(snapshot, "one", 2, expectedSlot = 0)
+            results += actual.lobbyAutomation.movePlayer(snapshot, "one", slot = 0, team = 3, expectedSlot = 0)
+        }
+        actual.observe(game.snapshot())
+        assertEquals(listOf(LobbyAutomationResult.ACCEPTED, LobbyAutomationResult.ACCEPTED), results)
+        assertEquals(
+            listOf(
+                tserver.game.LobbyAction.SetTeam(PlayerId("one"), tserver.game.LobbyTeam.Fixed(2), 0),
+                tserver.game.LobbyAction.MovePlayer(
+                    PlayerId("one"), tserver.game.LobbyPosition.Slot(0),
+                    tserver.game.LobbyTeam.Fixed(3), 0, allowSwap = false,
+                ),
+            ),
+            actions,
+        )
+        val retained = results.size
+        actual.observe(game.snapshot())
+        assertTrue(retained == 2, "callbacks are not replayed by the adapter")
+    }
+
+    @Test
+    fun `move without team retains current team and supports spectator default position`() {
+        val game = game().apply {
+            players = players.map { it.copy(team = tserver.game.LobbyTeam.Fixed(2)) }
+        }
+        val actions = mutableListOf<tserver.game.LobbyAction>()
+        val room = object : tserver.game.RoomControl by game {
+            override fun applyLobbyAction(request: tserver.game.LobbyRequest): tserver.game.OperationResult {
+                actions += request.action
+                game.players = when (val action = request.action) {
+                    is tserver.game.LobbyAction.MovePlayer -> game.players.map { player ->
+                        if (player.id == action.player) player.copy(
+                            slot = (action.position as? tserver.game.LobbyPosition.Slot)?.index ?: player.slot,
+                            team = action.team ?: player.team,
+                        ) else player
+                    }
+                    else -> game.players
+                }
+                return tserver.game.OperationResult.Accepted
+            }
+        }
+        val adapter = PluginRoomAutomationAdapter(selected(GameSession(game.ports().copy(room = room)))) { true }
+        val results = mutableListOf<LobbyAutomationResult>()
+        adapter.subscribe { snapshot ->
+            results += adapter.lobbyAutomation.movePlayer(snapshot, "one", slot = 0)
+            results += adapter.lobbyAutomation.movePlayer(snapshot, "one")
+        }
+        adapter.observe(game.snapshot())
+        assertEquals(listOf(LobbyAutomationResult.ACCEPTED, LobbyAutomationResult.ACCEPTED), results)
+        assertEquals(
+            listOf(
+                tserver.game.LobbyAction.MovePlayer(
+                    PlayerId("one"), tserver.game.LobbyPosition.Slot(0), null, 0, allowSwap = false,
+                ),
+                tserver.game.LobbyAction.MovePlayer(
+                    PlayerId("one"), tserver.game.LobbyPosition.Spectator, null, 0, allowSwap = false,
+                ),
+            ),
+            actions,
+        )
+        assertEquals(tserver.game.LobbyTeam.Fixed(2), game.players.single().team)
+    }
+
+    @Test
+    fun `lobby automation rejects stale cross generation cross room and disconnected facts`() {
+        val game = game()
+        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports())) { true }
+        var retained: AutomationSnapshot? = null
+        val results = mutableListOf<LobbyAutomationResult>()
+        adapter.subscribe {
+            retained = it
+            results += adapter.lobbyAutomation.setTeam(it, "missing", 1)
+            results += adapter.lobbyAutomation.setTeam(it, "one", 1, expectedSlot = 9)
+        }
+        adapter.observe(game.snapshot())
+        assertEquals(
+            listOf(LobbyAutomationResult.INVALID_ARGUMENT, LobbyAutomationResult.CONFLICT),
+            results,
+        )
+        assertEquals(LobbyAutomationResult.STALE, adapter.lobbyAutomation.setTeam(retained!!, "one", 1))
+
+        val other = game()
+        val otherAdapter = PluginRoomAutomationAdapter(GameSession(other.ports())) { true }
+        val foreignScope = AutomationSnapshot(
+            MessageScope("other", "other-instance", other.generation.value, RoomPhase.LOBBY),
+            listOf(AutomationPlayer("one", 0, true, true, false, false)),
+        )
+        var crossRoom: LobbyAutomationResult? = null
+        otherAdapter.subscribe { crossRoom = otherAdapter.lobbyAutomation.setTeam(foreignScope, "one", 1) }
+        otherAdapter.observe(other.snapshot())
+        assertEquals(LobbyAutomationResult.STALE, crossRoom)
+
+        val disconnected = game()
+        disconnected.players = disconnected.players.map { it.copy(connected = false) }
+        val disconnectedAdapter = PluginRoomAutomationAdapter(GameSession(disconnected.ports())) { true }
+        var disconnectedResult: LobbyAutomationResult? = null
+        disconnectedAdapter.subscribe {
+            disconnectedResult = disconnectedAdapter.lobbyAutomation.setTeam(it, "one", 1)
+        }
+        disconnectedAdapter.observe(disconnected.snapshot())
+        assertEquals(LobbyAutomationResult.CONFLICT, disconnectedResult)
+    }
+
+    @Test
+    fun `lobby automation rejects wrong phase thread and revoked lease before mutation`() {
+        val game = game().apply { phase = EnginePhase.IN_MATCH }
+        var active = true
+        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports())) { active }
+        val results = mutableListOf<LobbyAutomationResult>()
+        adapter.subscribe { snapshot ->
+            results += adapter.lobbyAutomation.updateSettings(snapshot, teamsLocked = true)
+            val fromThread = AtomicReference<LobbyAutomationResult>()
+            Thread {
+                fromThread.set(adapter.lobbyAutomation.updateSettings(snapshot, teamsLocked = true))
+            }.apply { start(); join() }
+            results += fromThread.get()
+            active = false
+            results += adapter.lobbyAutomation.updateSettings(snapshot, teamsLocked = true)
+        }
+        adapter.observe(game.snapshot())
+        assertEquals(
+            listOf(
+                LobbyAutomationResult.WRONG_PHASE,
+                LobbyAutomationResult.STALE,
+                LobbyAutomationResult.STALE,
+            ),
+            results,
+        )
+    }
+
+    @Test
+    fun `lobby automation maps engine outcomes and validates settings arguments`() {
+        for ((reason, expected) in listOf(
+            tserver.game.RejectReason.NOT_AUTHORIZED to LobbyAutomationResult.NOT_ALLOWED,
+            tserver.game.RejectReason.INVALID_ARGUMENT to LobbyAutomationResult.INVALID_ARGUMENT,
+            tserver.game.RejectReason.UNSUPPORTED to LobbyAutomationResult.UNAVAILABLE,
+            tserver.game.RejectReason.LOAD_FAILED to LobbyAutomationResult.FAILED,
+        )) {
+            val game = game()
+            val room = object : tserver.game.RoomControl by game {
+                override fun applyLobbyAction(request: tserver.game.LobbyRequest) =
+                    tserver.game.OperationResult.Rejected(reason)
+            }
+            val adapter = PluginRoomAutomationAdapter(selected(GameSession(game.ports().copy(room = room)))) { true }
+            var result: LobbyAutomationResult? = null
+            var emptySettings: LobbyAutomationResult? = null
+            adapter.subscribe {
+                result = adapter.lobbyAutomation.setTeam(it, "one", 1)
+                emptySettings = adapter.lobbyAutomation.updateSettings(it)
+            }
+            adapter.observe(game.snapshot())
+            assertEquals(LobbyAutomationResult.ACCEPTED, result)
+            assertEquals(LobbyAutomationResult.INVALID_ARGUMENT, emptySettings)
+            val receipt = adapter.drainExecutions().results.single()
+            assertEquals(reason.name, receipt.code)
+            assertEquals(AutomationExecutionState.REJECTED, receipt.state)
+        }
+    }
+
+    @Test
+    fun `queued start receipts preserve rejection detail without claiming execution success`() {
+        val cases = listOf(
+            tserver.game.OperationFailureCode.HANDSHAKES_PENDING to RoomStartResult.FAILED,
+            tserver.game.OperationFailureCode.MAP_NOT_SELECTED to RoomStartResult.FAILED,
+            tserver.game.OperationFailureCode.MAP_SOURCE_UNAVAILABLE to RoomStartResult.FAILED,
+            tserver.game.OperationFailureCode.ALREADY_STARTING to RoomStartResult.FAILED,
+            tserver.game.OperationFailureCode.POLICY_DENIED to RoomStartResult.FAILED,
+            tserver.game.OperationFailureCode.WRONG_PHASE to RoomStartResult.WRONG_PHASE,
+        )
+        for ((code, expected) in cases) {
+            val game = game().apply {
+                startResult = tserver.game.OperationResult.Rejected(
+                    tserver.game.RejectReason.INVALID_STATE,
+                    tserver.game.OperationRejectionDetail(code, "test"),
+                )
+            }
+            val adapter = PluginRoomAutomationAdapter(GameSession(game.ports())) { true }
+            var result: RoomStartResult? = null
+            adapter.subscribe { result = adapter.requestStart(it) }
+            adapter.observe(game.snapshot())
+            assertEquals(RoomStartResult.ACCEPTED, result, code.name)
+            val receipt = adapter.drainExecutions().results.single()
+            assertEquals(code.name, receipt.code)
+            assertEquals(AutomationExecutionState.UNKNOWN, receipt.state)
+            assertEquals(1, game.startCalls)
+        }
+
+        val detailFree = game().apply {
+            startResult = tserver.game.OperationResult.Rejected(tserver.game.RejectReason.INVALID_STATE)
+        }
+        val adapter = PluginRoomAutomationAdapter(GameSession(detailFree.ports())) { true }
+        var result: RoomStartResult? = null
+        adapter.subscribe { result = adapter.requestStart(it) }
+        adapter.observe(detailFree.snapshot())
+        assertEquals(RoomStartResult.ACCEPTED, result)
+        assertEquals(AutomationExecutionState.UNKNOWN, adapter.drainExecutions().results.single().state)
+    }
+
+    @Test
+    fun `queued lobby receipts retain detailed rejection without guessing unsubmitted effects`() {
+        val cases = listOf(
+            null to LobbyAutomationResult.CONFLICT,
+            tserver.game.OperationFailureCode.HANDSHAKES_PENDING to LobbyAutomationResult.FAILED,
+            tserver.game.OperationFailureCode.MAP_CAPACITY_MISMATCH to LobbyAutomationResult.FAILED,
+            tserver.game.OperationFailureCode.STALE_FACTS to LobbyAutomationResult.STALE,
+            tserver.game.OperationFailureCode.WRONG_PHASE to LobbyAutomationResult.WRONG_PHASE,
+        )
+        for ((code, expected) in cases) {
+            val game = game()
+            val room = object : tserver.game.RoomControl by game {
+                override fun applyLobbyAction(request: tserver.game.LobbyRequest) =
+                    tserver.game.OperationResult.Rejected(
+                        tserver.game.RejectReason.INVALID_STATE,
+                        code?.let { tserver.game.OperationRejectionDetail(it, "test") },
+                    )
+            }
+            val adapter = PluginRoomAutomationAdapter(selected(GameSession(game.ports().copy(room = room)))) { true }
+            var result: LobbyAutomationResult? = null
+            adapter.subscribe { result = adapter.lobbyAutomation.setTeam(it, "one", 1) }
+            adapter.observe(game.snapshot())
+            assertEquals(LobbyAutomationResult.ACCEPTED, result, code?.name ?: "no detail")
+            val receipt = adapter.drainExecutions().results.single()
+            assertEquals(code?.name ?: "INVALID_STATE", receipt.code)
+            assertEquals(AutomationExecutionState.UNKNOWN, receipt.state)
+        }
+    }
 }

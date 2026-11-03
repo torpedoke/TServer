@@ -1,0 +1,43 @@
+package tserver.headless.official115
+
+import tserver.game.*
+import java.lang.reflect.Modifier
+
+/** Reads existing official rule fields on the game thread; no filesystem scan or writable engine exposure. */
+internal class Official115LobbyObservation(roomType: Class<*>) {
+    private val kind = roomType.getField("a").also { require(it.type.isEnum && !Modifier.isStatic(it.modifiers)) }
+    private val map = field(roomType, "b", String::class.java)
+    private val credits = field(roomType, "c", Int::class.javaPrimitiveType!!)
+    private val fog = field(roomType, "d", Int::class.javaPrimitiveType!!)
+    private val ai = field(roomType, "f", Int::class.javaPrimitiveType!!)
+    private val units = field(roomType, "g", Int::class.javaPrimitiveType!!)
+    private val income = field(roomType, "h", Float::class.javaPrimitiveType!!)
+    private val noNukes = field(roomType, "i", Boolean::class.javaPrimitiveType!!)
+    private val shared = field(roomType, "l", Boolean::class.javaPrimitiveType!!)
+    private val skirmish = kind.type.getField("a").get(null)
+    private val custom = kind.type.getField("b").get(null)
+    private val saved = kind.type.getField("c").get(null)
+
+    fun read(room: Any): LobbySettings? {
+        val selectedType = when (kind.get(room)) {
+            skirmish -> LobbyMapType.SKIRMISH
+            custom -> LobbyMapType.CUSTOM
+            saved -> LobbyMapType.SAVED_GAME
+            else -> return null
+        }
+        val name = (map.get(room) as? String)?.replace('\\', '/')?.takeIf { it.isNotBlank() } ?: return null
+        val path = if (selectedType == LobbyMapType.SKIRMISH && !name.startsWith("maps/skirmish/")) "maps/skirmish/$name" else name
+        val creditIndex = credits.getInt(room).takeIf { it in 0..8 } ?: return null
+        val fogMode = when (fog.getInt(room)) { 0 -> FogMode.NONE; 1 -> FogMode.BASIC; 2 -> FogMode.LINE_OF_SIGHT; else -> return null }
+        val aiValue = ai.getInt(room)
+        val aiDifficulty = AiDifficulty.entries.singleOrNull { Official115LobbySettings.aiValue(it) == aiValue } ?: return null
+        val unitId = units.getInt(room).takeIf { it >= 0 } ?: return null
+        val multiplier = income.getFloat(room).takeIf { it.isFinite() && it > 0 } ?: return null
+        return LobbySettings(LobbyMapSelection(selectedType, LobbyMapId(path)), aiDifficulty, StartingUnitsId(unitId.toString()),
+            fogMode, StartingCredits.Preset(creditIndex), multiplier, noNukes.getBoolean(room), shared.getBoolean(room))
+    }
+
+    private fun field(type: Class<*>, name: String, expected: Class<*>) = type.getField(name).also {
+        require(it.type == expected && !Modifier.isStatic(it.modifiers)) { "Unexpected official lobby field: $name" }
+    }
+}

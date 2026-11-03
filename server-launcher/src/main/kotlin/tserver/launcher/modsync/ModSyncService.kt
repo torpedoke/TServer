@@ -307,10 +307,10 @@ internal class ModSyncService(
 
     /** 开局门控：任何未 synced 的 Presence 都阻止开局；不修改锁步或校验语义。 */
     fun guardStart(start: () -> OperationResult): OperationResult {
-        val (blocked, guarded) = synchronized(mutex) {
+        val (pendingSync, guarded) = synchronized(mutex) {
             prunePeers()
             val current = room
-            if (current == null || !current.lobby) return@synchronized false to false
+            if (current == null || !current.lobby) return@synchronized 0 to false
             val unsynced = peers.values.filter { it.phase != PHASE_SYNCED }.map(::view)
             if (unsynced.isNotEmpty() || admitted.isNotEmpty()) {
                 val now = clock()
@@ -321,14 +321,16 @@ internal class ModSyncService(
                     )
                     lastBlockedLog = now
                 }
-                true to false
+                (unsynced.size + admitted.size) to false
             } else {
                 startingKey = roomKey
                 room = current.copy(lobby = false)
-                false to true
+                0 to true
             }
         }
-        if (blocked) return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        if (pendingSync > 0) return OperationResult.Rejected(RejectReason.INVALID_STATE,
+            tserver.game.OperationRejectionDetail(tserver.game.OperationFailureCode.MOD_SYNC_PENDING, "mod-sync",
+                mapOf(tserver.game.EXECUTION_NOT_STARTED to "true", "pending" to pendingSync.toString())))
         if (!guarded) return start()
         var accepted = false
         try {

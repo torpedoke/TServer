@@ -222,7 +222,28 @@ class PluginNativeServices(private val backend: StorageBackend? = null, val runt
     }
 
     /** 宿主线程每次循环调用；限制本轮服务请求与 IO 回调数量，不阻塞房间推进。 */
-    fun drain() { serviceBroker.drain(); runtime.drain() }
+    private var drainIoFirst = false
+    private var drainingCallbacks = false
+    fun drain() {
+        check(!drainingCallbacks) { "Native callback boundary cannot reenter" }
+        drainingCallbacks = true
+        try {
+            // Capture both before either subsystem may submit into the other.
+            val services = serviceBroker.captureBoundary()
+            val io = runtime.captureBoundary()
+            val started = System.nanoTime()
+            fun remaining() = (4_000_000L - (System.nanoTime() - started)).coerceAtLeast(0)
+            val ioFirst = drainIoFirst
+            drainIoFirst = !drainIoFirst
+            if (ioFirst) {
+                runtime.drain(io, maxNanos = minOf(2_000_000L, remaining()))
+                serviceBroker.drain(services, maxNanos = minOf(2_000_000L, remaining()))
+            } else {
+                serviceBroker.drain(services, maxNanos = minOf(2_000_000L, remaining()))
+                runtime.drain(io, maxNanos = minOf(2_000_000L, remaining()))
+            }
+        } finally { drainingCallbacks = false }
+    }
 
     /**
      * 只发起非阻塞关闭。该方法不满足 AutoCloseable 的完整释放语义；

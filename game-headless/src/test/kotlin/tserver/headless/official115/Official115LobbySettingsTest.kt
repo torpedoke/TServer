@@ -27,6 +27,16 @@ class Official115LobbySettingsTest {
     }
 
     @Test
+    fun `team lock command writes the official team lock rule`() {
+        val lock = Official115LobbySettings.patch("teamlock", "true")!!
+        assertEquals(true, lock.teamsLocked)
+        assertEquals(mapOf("team_lock" to "true"), Official115LobbySettings.rules(lock))
+        val unlock = Official115LobbySettings.patch("teamlock", "false")!!
+        assertEquals(false, unlock.teamsLocked)
+        assertEquals(mapOf("team_lock" to "false"), Official115LobbySettings.rules(unlock))
+    }
+
+    @Test
     fun `fog and ai difficulty map onto the vanilla ladder`() {
         assertEquals(FogMode.NONE, Official115LobbySettings.patch("fog", "off")!!.fog)
         assertEquals(FogMode.BASIC, Official115LobbySettings.patch("fog", "on")!!.fog)
@@ -58,6 +68,7 @@ class Official115LobbySettingsTest {
             fog = FogMode.BASIC,
             incomeMultiplier = 2.5f,
             sharedControl = true,
+            teamsLocked = true,
         )
         assertEquals(
             linkedMapOf(
@@ -66,6 +77,7 @@ class Official115LobbySettingsTest {
                 "starting_units" to "3",
                 "income_multiplier" to "2.5",
                 "shared_control" to "true",
+                "team_lock" to "true",
             ),
             Official115LobbySettings.rules(combined),
         )

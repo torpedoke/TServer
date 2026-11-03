@@ -6,6 +6,51 @@ import tserver.api.io.CallbackTargetResult
 import tserver.api.schedule.*
 
 class PluginSchedulerTest {
+    @Test fun newlySubmittedTimersNeverJoinCurrentDrain() {
+        val runtime = PluginIoRuntime(nanoTime = { 0L })
+        try {
+            val owner = runtime.owner(false, { true }) { IoScope("room") }
+            val target = owner.roomTarget()
+            val called = mutableListOf<String>()
+            owner.scheduler.after(target, 0) {
+                called += "outer"
+                owner.scheduler.after(target, 0) { called += "inner" }
+                assertThrows(IllegalStateException::class.java) { runtime.drain() }
+            }
+            assertEquals(1, runtime.drain())
+            assertEquals(listOf("outer"), called)
+            assertEquals(1, runtime.drain())
+            assertEquals(listOf("outer", "inner"), called)
+        } finally { runtime.close(); runtime.awaitTermination(1000) }
+    }
+
+    @Test fun roundRobinPersistsAcrossDrainsEvenWhenOnlyOneCallbackFits() {
+        val runtime = PluginIoRuntime(nanoTime = { 0L })
+        try {
+            val seen = mutableListOf<Int>()
+            repeat(5) { i ->
+                val owner = runtime.owner(false, { true }) { IoScope("room") }
+                repeat(3) { owner.scheduler.after(owner.roomTarget(), 0) { seen += i } }
+            }
+            repeat(5) { assertEquals(1, runtime.drain(maxCallbacks = 1)) }
+            assertEquals(listOf(0, 1, 2, 3, 4), seen)
+        } finally { runtime.close(); runtime.awaitTermination(1000) }
+    }
+
+    @Test fun capturedCutIsSingleUseAndDoesNotIncludeLaterTimers() {
+        val runtime = PluginIoRuntime(nanoTime = { 0L })
+        try {
+            val owner = runtime.owner(false, { true }) { IoScope("room") }
+            val cut = runtime.captureBoundary()
+            var seen = 0
+            owner.scheduler.after(owner.roomTarget(), 0) { seen++ }
+            assertEquals(0, runtime.drain(cut))
+            assertThrows(IllegalStateException::class.java) { runtime.drain(cut) }
+            assertEquals(1, runtime.drain())
+            assertEquals(1, seen)
+        } finally { runtime.close(); runtime.awaitTermination(1000) }
+    }
+
     private fun PluginIoRuntime.Owner.roomTarget() =
         (targets.currentRoom() as CallbackTargetResult.Captured).target
     private fun PluginIoRuntime.Owner.matchTarget() =

@@ -90,6 +90,7 @@ class RoomSpecDefaults(
     val limits: RoomSpecBudgets = RoomSpecBudgets(),
     val hardBudgetLimits: RoomSpecBudgets = RoomSpecBudgets(),
     val presentationSelection: PresentationSelection = PresentationSelection(),
+    val lobbyWriters: RoomWriteSelection = RoomWriteSelection(),
 ) {
     val components = roomSpecSet(components)
     val excludedDefaults = roomSpecSet(excludedDefaults)
@@ -146,6 +147,7 @@ class ResolvedRoomSpec(
     val limits: RoomSpecBudgets = RoomSpecBudgets(),
     runtimeChecks: Set<String> = setOf("component-graph", "capability-contracts", "policy-registrations", "service-readiness", "presentation-registrations"),
     val presentationSelection: PresentationSelection = PresentationSelection(),
+    val lobbyWriters: RoomWriteSelection = RoomWriteSelection(),
 ) {
     val components = roomSpecSet(components)
     val excludedDefaults = roomSpecSet(excludedDefaults)

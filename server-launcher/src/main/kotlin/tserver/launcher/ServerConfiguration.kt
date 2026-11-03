@@ -76,6 +76,9 @@ internal data class ServerConfiguration(
                     "# mods.sync.server_id=\nmods.sync.public_list=true\n",
                 Charsets.UTF_8, StandardOpenOption.CREATE_NEW)
             val properties = Properties().apply { Files.newBufferedReader(file, Charsets.UTF_8).use(::load) }
+            unknownServerConfigurationKeys(properties).forEach { key ->
+                System.err.println("[WARN] 未识别的 server.properties 配置键：$key（不会生效）")
+            }
             // 非法配置统一以 IllegalArgumentException 明确失败，与 server.port/plugins.disabled 一致。
             val allow = when (val value = properties.getProperty("room.allow_controller_return", "true").trim()) {
                 "true" -> true

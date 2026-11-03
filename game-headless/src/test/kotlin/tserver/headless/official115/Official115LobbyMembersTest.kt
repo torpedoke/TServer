@@ -25,6 +25,15 @@ class Official115LobbyMembersTest {
     private fun apply(target: Official115Connection = record(), actor: Any? = host,
         position: LobbyPosition? = null, team: LobbyTeam? = null) = members.apply(net, target, actor, host, position, team)
 
+    @Test fun pluginMoveRechecksDestinationUnderOfficialMemberLock() {
+        val result = members.apply(net, record(), null, host, LobbyPosition.Slot(0), LobbyTeam.Fixed(1), allowSwap = false)
+        assertTrue(result is OperationResult.Rejected)
+        assertEquals("true", (result as OperationResult.Rejected).detail!!.context[EXECUTION_NOT_STARTED])
+        assertEquals(0, net.moves)
+        assertSame(host.z, MemberTestPlayer.k(0))
+        assertEquals(OperationResult.Accepted, members.apply(net, record(), null, host, LobbyPosition.Slot(2), LobbyTeam.Fixed(1), allowSwap = false))
+    }
+
     @Test
     fun `host swaps occupied slots through official executor and broadcasts final team`() {
         assertEquals(OperationResult.Accepted, apply(position = LobbyPosition.Slot(0), team = LobbyTeam.Auto))

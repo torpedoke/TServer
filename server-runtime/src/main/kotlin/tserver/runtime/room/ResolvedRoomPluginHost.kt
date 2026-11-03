@@ -48,5 +48,6 @@ fun ResolvedRoomSpec.createPluginHost(
         availableHostCapabilities = availableHostCapabilities, policyGrants = policyGrants,
         connectionAdmissionGrants = connectionAdmissionGrants, pluginBudgets = budgets,
         presentationSelection = presentationSelection, presentationGrants = presentationGrants,
+        lobbyWriters = lobbyWriters,
     )
 }

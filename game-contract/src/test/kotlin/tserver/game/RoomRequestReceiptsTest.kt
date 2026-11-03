@@ -38,4 +38,26 @@ class RoomRequestReceiptsTest {
             assertEquals(RoomRequestResult.Rejected(reason), OperationResult.Rejected(reason).toRoomRequestResult())
         }
     }
+
+    @Test
+    fun `detail is frozen and only explicit no-execution evidence upgrades uncertain rejection`() {
+        val mutable = linkedMapOf("stage" to "preflight")
+        val detail = OperationRejectionDetail(OperationFailureCode.MAP_NOT_SELECTED, "engine", mutable)
+        mutable["stage"] = "changed"
+        assertEquals("preflight", detail.context["stage"])
+        assertThrows(UnsupportedOperationException::class.java) {
+            (detail.context as MutableMap<String, String>)["stage"] = "mutated"
+        }
+
+        assertEquals(
+            RoomRequestResult.Unknown(RoomRequestUnknownReason.EXECUTION_UNCERTAIN, detail),
+            OperationResult.Rejected(RejectReason.INVALID_STATE, detail).toRoomRequestResult(),
+        )
+        val proven = OperationRejectionDetail(OperationFailureCode.ALREADY_STARTING, "engine",
+            mapOf(EXECUTION_NOT_STARTED to "true"))
+        assertEquals(
+            RoomRequestResult.Rejected(RejectReason.INVALID_STATE, proven),
+            OperationResult.Rejected(RejectReason.INVALID_STATE, proven).toRoomRequestResult(),
+        )
+    }
 }

@@ -40,6 +40,7 @@ internal object Official115LobbySettings {
             // 客户端发的是“核弹是否允许”，契约存的是 noNukes，必须取反。
             "nukes" -> booleanValue(value)?.let { allowed -> LobbySettingsPatch(noNukes = !allowed) }
             "sharedcontrol" -> booleanValue(value)?.let { LobbySettingsPatch(sharedControl = it) }
+            "teamlock" -> booleanValue(value)?.let { LobbySettingsPatch(teamsLocked = it) }
             else -> null
         }
     }
@@ -104,6 +105,7 @@ internal object Official115LobbySettings {
         patch.incomeMultiplier?.let { rules["income_multiplier"] = it.toString() }
         patch.noNukes?.let { rules["no_nukes"] = it.toString() }
         patch.sharedControl?.let { rules["shared_control"] = it.toString() }
+        patch.teamsLocked?.let { rules["team_lock"] = it.toString() }
         return rules
     }
 

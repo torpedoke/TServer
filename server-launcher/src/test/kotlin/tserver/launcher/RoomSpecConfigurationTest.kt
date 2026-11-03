@@ -16,6 +16,24 @@ import java.util.jar.JarEntry
 import java.util.jar.JarOutputStream
 
 class RoomSpecConfigurationTest {
+    @Test fun lobbyWritersAreExplicitRequiredSingleOwnersAndEnterEffectiveDigest() {
+        jar("teams", "")
+        jar("options", "")
+        val catalog = PluginCatalog.scan(root)
+        val empty = resolve("", catalog)
+        assertNull(empty.lobbyWriters.teams)
+        assertEquals("none", empty.effectiveValues["writers.teams"])
+        val selected = resolve("room.spec.writers.teams=teams\nroom.spec.writers.settings=options", catalog)
+        assertEquals("teams", selected.lobbyWriters.teams)
+        assertEquals("options", selected.lobbyWriters.settings)
+        assertTrue(selected.requiredPlugins.containsAll(setOf("teams", "options")))
+        assertNotEquals(empty.effectiveDigest, selected.effectiveDigest)
+        for (bad in listOf("room.spec.writers.teams=teams,options", "room.spec.writers.teams=missing",
+            "room.spec.writers.teams=teams\nroom.spec.plugins.disabled=teams")) {
+            assertThrows(IllegalArgumentException::class.java) { resolve(bad, catalog) }
+        }
+    }
+
     @TempDir lateinit var root: Path
 
     @Test fun emptyCatalogNeedsNoDirectoryAndDefaultsAreUnapplied() {

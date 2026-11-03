@@ -16,10 +16,42 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
     private val token: String, port: Int, private val joinInMatch: Boolean = false,
     connectionAdmissionRequired: Boolean = false,
 ) : AutoCloseable {
+    val configuredCapacity = capacity
     val ledger = RoomAdmissionLedger(ref, spec.compatibility, endpoint, capacity, mode = AdmissionMode.OPEN)
+    private val startAdmissionGuard = StartAdmissionGuard(ledger)
+    private var registrationCapacity: (() -> Int?)? = null
+    fun attachRegistrationCapacity(source: () -> Int?) { registrationCapacity = source }
+    private var actualCapacity: Int? = null
+    private var lastStartResult: OperationResult? = null
     private val reserves = DeferredReservationQueue(ledger, connectionAdmissionRequired)
     private var connectionAdmission: ConnectionAdmissionRuntime? = null
     private var advanceConnectionAdmission = true
+    fun prepareNewRoomSession() {
+        ledger.resetAfterConfirmedRoomRelease()
+        reserves.resetAfterConfirmedRoomRelease()
+        connectionAdmission = null
+        advanceConnectionAdmission = true
+        lastStartResult = null
+        wasMatch = false
+        samplingFailed = false
+        actualCapacity = null
+        snapshot.set(null)
+        synchronized(results) {
+            drainQueue(RoomFailure.STALE_ROOM)
+        }
+        selections.clear()
+        greeted.clear()
+        input.clear()
+        activeSession = null
+        activeTransport = null
+        draining = false
+    }
+    private fun drainQueue(failure: RoomFailure) {
+        repeat(queue.size) {
+            val request = queue.poll() ?: return@repeat
+            results.computeIfPresent(request.str("requestId")) { _, old -> old.first to RoomWire.reject(failure) }
+        }
+    }
     fun attachConnectionAdmission(runtime: ConnectionAdmissionRuntime, advanceRuntime: Boolean = true) {
         require(runtime.room == ref)
         reserves.attach(runtime)
@@ -103,9 +135,11 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
         }
     }
     fun guardStart(start: () -> OperationResult): OperationResult {
-        if (entry || ledger.beginStart() !is RoomResult.Value) return OperationResult.Rejected(RejectReason.INVALID_STATE)
-        val result = start()
-        if (result is OperationResult.Rejected) ledger.endStart()
+        val result = if (entry) OperationResult.Rejected(RejectReason.INVALID_STATE,
+            OperationRejectionDetail(OperationFailureCode.WRONG_PHASE, "admission", mapOf(EXECUTION_NOT_STARTED to "true", "role" to "ENTRY")))
+            else startAdmissionGuard.start(start)
+        lastStartResult = result
+        println("[StartAttempt] room=${ref.instance.value} result=${tserver.runtime.operationDiagnostic(result)}")
         return result
     }
     private var wasMatch = false
@@ -139,6 +173,12 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
             return
         }
         val sampleStarted = System.nanoTime()
+        val confirmedCapacity = requireNotNull(registrationCapacity?.invoke()) { "Registration capacity unavailable" }
+        require(confirmedCapacity >= configuredCapacity) {
+            "Engine capacity $confirmedCapacity is below configured capacity $configuredCapacity"
+        }
+        actualCapacity = confirmedCapacity
+        ledger.updateCapacity(minOf(configuredCapacity, confirmedCapacity))
         val report = session.report()
         val lobby = report.phase == EnginePhase.LOBBY
         if (wasMatch && lobby) ledger.endStart()
@@ -201,6 +241,10 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
             current.capabilities + RoomCapability.BATTLEROOM + if (entry) emptySet() else setOf(RoomCapability.AUTHORITATIVE_GAME), pools)
         val value = RoomWire.descriptor(descriptor).apply {
             addProperty("ready", lobby || wasMatch)
+            addProperty("configuredCapacity", configuredCapacity)
+            addProperty("engineCapacity", actualCapacity)
+            addProperty("starting", ledger.startInProgress())
+            lastStartResult?.let { addProperty("lastStart", tserver.runtime.operationDiagnostic(it)) }
             add("connections", JsonArray().apply { connections.forEach { state ->
                 add(RoomWire.connection(state.ref).apply { selections[state.ref]?.let { addProperty("selection", it) } })
             } })

@@ -86,6 +86,45 @@ class RoomAdmissionLedger(
         else RoomResult.Rejected(RoomFailure.NOT_READY)
     }
 
+    /** A rejected, unsubmitted attempt must not leave a hidden start barrier.
+     * An existing submitted start is never rolled back by a second caller.
+     */
+    @Synchronized
+    fun tryBeginStart(): RoomResult<Unit> {
+        if (starting) return RoomResult.Rejected(RoomFailure.INVALID_STATE)
+        expire()
+        if (closed) return RoomResult.Rejected(RoomFailure.STALE_ROOM)
+        // Check live handshakes before cancelling reservations. A rejected attempt must leave
+        // both admission publication and unrelated reservation grants intact.
+        if (directClaims.isNotEmpty() || records.values.any { it.state == ReservationState.CLAIMED }) {
+            return RoomResult.Rejected(RoomFailure.NOT_READY)
+        }
+        return beginStart()
+    }
+
+    @Synchronized fun startInProgress(): Boolean = starting
+
+    /**
+     * The previous room has been confirmed released. Keep terminal reservation history for
+     * reconciliation, but make every old grant non-redeemable and start the new room closed
+     * until fresh facts are published.
+     */
+    @Synchronized
+    fun resetAfterConfirmedRoomRelease() {
+        check(!closed) { "Cannot reset a closed admission ledger" }
+        records.values.filter { it.state == ReservationState.RESERVED || it.state == ReservationState.CLAIMED }.forEach {
+            it.state = ReservationState.CANCELLED
+        }
+        tokens.clear()
+        directClaims.clear()
+        admitted.clear()
+        existingOccupancy = 0
+        starting = false
+        accepting = false
+        publishedAt = nanoTime()
+        validForNanos = 0
+    }
+
     /** 开局取消或回到战役室后由宿主显式解除门控，再发布最新准入事实。 */
     @Synchronized
     fun endStart() {
@@ -239,7 +278,9 @@ class RoomAdmissionLedger(
         val now = nanoTime()
         records.entries.removeIf { (_, record) ->
             val remove = record.state !in setOf(ReservationState.RESERVED, ReservationState.CLAIMED) && now - record.created >= retention.toNanos()
-            if (remove) tokens.remove(record.grant.token)
+            if (remove) {
+                tokens.remove(record.grant.token)
+            }
             remove
         }
     }

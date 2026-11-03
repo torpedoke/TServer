@@ -13,6 +13,8 @@ internal data class DeployedRoom(
     val entryStrategy: tserver.runtime.room.entry.EntryWaitStrategy = tserver.runtime.room.entry.EntryWaitStrategy.AUTO_REDIRECT,
     /** 对局中也开放准入：入口按房号直接跳转，由官方引擎裁决是否为原玩家重连。仅对 GAME 房间生效。 */
     val joinInMatch: Boolean = false,
+    /** Base HTTP port per worker; 0 disables synchronization, null uses single-room automatic selection. */
+    val modSyncPort: Int? = null,
 )
 internal data class ControlPeer(val server: ServerRef, val uri: URI, val token: String)
 { override fun toString() = "ControlPeer(server=$server, uri=$uri, token=<redacted>)" }
@@ -42,7 +44,7 @@ internal data class DeploymentConfiguration(
                     r.get("min")?.asInt ?: 1, r.get("max")?.asInt ?: 1,
                     r.get("routeCluster")?.asString?.let(::ClusterId),
                     tserver.runtime.room.entry.EntryWaitStrategy.valueOf(r.get("entryStrategy")?.asString ?: "AUTO_REDIRECT"),
-                    r.get("joinInMatch")?.asBoolean ?: false)
+                    r.get("joinInMatch")?.asBoolean ?: false, r.get("modSyncPort")?.asInt)
             }
             require(rooms.isNotEmpty() && rooms.size <= 64 && rooms.map { it.id }.distinct().size == rooms.size)
             require(rooms.all { it.min in 0..it.max && it.max in 1..32 && it.port in 1..65535 && it.port + it.max - 1 <= 65535 })
@@ -50,6 +52,7 @@ internal data class DeploymentConfiguration(
             val ports = rooms.flatMap { r -> (0 until r.max).map { r.port + it } }
             val port = o.get("controlPort").asInt
             require(port in 1..65535 && port !in ports && ports.distinct().size == ports.size)
+            deploymentModSyncPorts(rooms, port) // Validate the entire port plan before starting any process.
             val publicHost = o.str("publicHost").also { RedirectEndpoint(it, 1) }
             val peers = o.getAsJsonArray("peers")?.map { e ->
                 val p = e.asJsonObject

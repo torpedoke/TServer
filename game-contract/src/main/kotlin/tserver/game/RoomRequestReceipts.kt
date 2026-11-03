@@ -27,8 +27,14 @@ enum class RoomRequestInvalidation { SCOPE_CHANGED, CLOSED }
 sealed interface RoomRequestResult {
     data object Accepted : RoomRequestResult
     /** Only a trusted handler that knows execution did not occur may assert a definite rejection. */
-    data class Rejected(val reason: RejectReason) : RoomRequestResult
-    data class Unknown(val reason: RoomRequestUnknownReason) : RoomRequestResult
+    data class Rejected(
+        val reason: RejectReason,
+        val detail: OperationRejectionDetail? = null,
+    ) : RoomRequestResult
+    data class Unknown(
+        val reason: RoomRequestUnknownReason,
+        val detail: OperationRejectionDetail? = null,
+    ) : RoomRequestResult
 }
 
 /**
@@ -39,9 +45,13 @@ sealed interface RoomRequestResult {
  */
 fun OperationResult.toRoomRequestResult(): RoomRequestResult = when (this) {
     OperationResult.Accepted -> RoomRequestResult.Accepted
-    is OperationResult.Rejected -> if (reason in setOf(RejectReason.INVALID_STATE, RejectReason.OPEN_FAILED, RejectReason.RELEASE_FAILED))
-        RoomRequestResult.Unknown(RoomRequestUnknownReason.EXECUTION_UNCERTAIN)
-    else RoomRequestResult.Rejected(reason)
+    is OperationResult.Rejected -> when {
+        reason !in setOf(RejectReason.INVALID_STATE, RejectReason.OPEN_FAILED, RejectReason.RELEASE_FAILED) ->
+            RoomRequestResult.Rejected(reason, detail)
+        detail?.context?.get(EXECUTION_NOT_STARTED) == "true" ->
+            RoomRequestResult.Rejected(reason, detail)
+        else -> RoomRequestResult.Unknown(RoomRequestUnknownReason.EXECUTION_UNCERTAIN, detail)
+    }
 }
 
 data class RoomRequestTransition(

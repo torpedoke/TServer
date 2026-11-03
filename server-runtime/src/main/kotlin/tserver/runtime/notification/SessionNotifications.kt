@@ -161,6 +161,8 @@ class SessionNotifications(
     ) {
         check(Thread.currentThread() === ownerThread) { "房间事件必须在宿主线程观察" }
         if (closed.get()) return
+        // Freeze subscription membership before room-view/event callbacks can register more listeners.
+        val eventRecipients = synchronized(lock) { subscriptions.toList() }
         val declared = Collections.unmodifiableList(ArrayList(matchEvents))
         val report = try { session.report() } catch (error: Exception) {
             // 阶段报告读不到并不证明房间已消失：保留目录，但不能继续授予旧阶段消息作用域。
@@ -255,7 +257,7 @@ class SessionNotifications(
         }
         lifecycle?.let { observeLifecycle(it, snapshot, scope, pending) }
         pending.forEach { presentation?.enqueue(it) }
-        if (pending.isNotEmpty()) dispatch(pending)
+        if (pending.isNotEmpty()) dispatch(pending, eventRecipients)
     }
 
     private fun observeConnections(
@@ -441,8 +443,7 @@ class SessionNotifications(
     }
 
     /** 宿主线程串行回调；单个监听器异常不能阻止其他插件，事件值在分发前已不可变。 */
-    private fun dispatch(events: List<RoomEvent>) {
-        val recipients = synchronized(lock) { subscriptions.toList() }
+    private fun dispatch(events: List<RoomEvent>, recipients: List<Subscription> = synchronized(lock) { subscriptions.toList() }) {
         if (recipients.isEmpty()) return
         events.forEach { event ->
             recipients.forEach { subscription ->

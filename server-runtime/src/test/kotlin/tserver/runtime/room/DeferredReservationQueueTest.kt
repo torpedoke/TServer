@@ -120,6 +120,38 @@ class DeferredReservationQueueTest {
         assertNull(q.submit("op", request("changed")))
     }
 
+    @Test fun confirmedReleaseRetiresPendingAndDetachesOldPolicyRuntime() {
+        val l = ledger()
+        val q = DeferredReservationQueue(l, nanoTime = { now })
+        val oldRuntime = runtime()
+        var oldCalls = 0
+        oldRuntime.forOwner("plugin") { true }.register("check") { _, _ -> oldCalls++ }
+        q.attach(oldRuntime)
+        assertNull(q.submit("old", request()))
+
+        q.resetAfterConfirmedRoomRelease()
+        assertEquals(RoomResult.Rejected(RoomFailure.STALE_ROOM), q.status("old"))
+        assertTrue(q.contains("old"))
+        now += Duration.ofMinutes(1).toNanos()
+        q.step()
+        assertEquals(0, oldCalls)
+
+        val newRuntime = runtime()
+        var newCalls = 0
+        newRuntime.forOwner("plugin") { true }.register("check") { _, completion ->
+            newCalls++
+            completion.complete(ConnectionAdmissionDecision.Allow)
+        }
+        q.attach(newRuntime)
+        assertNull(q.submit("new", request("new")))
+        q.step()
+        newRuntime.step()
+        newRuntime.step()
+        q.step()
+        assertTrue(q.status("new") is RoomResult.Value)
+        assertEquals(1, newCalls)
+    }
+
     @Test fun duplicateQueriesAndConflictsPreserveOriginalRetentionDeadline() {
         val q = DeferredReservationQueue(ledger(), policiesRequired = true, maxPending = 1, maxHistory = 1,
             nanoTime = { now })

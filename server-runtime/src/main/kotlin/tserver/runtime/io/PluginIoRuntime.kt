@@ -37,6 +37,7 @@ class PluginIoRuntime(
     @Volatile private var closed = false
     @Volatile private var fatalFailure: Throwable? = null
     private var draining = false
+    private var lastCallbackOwner = 0L
     private var lastOwner = 0L
     private var nextOwner = 0L
     private val threads: List<Thread>
@@ -480,13 +481,38 @@ class PluginIoRuntime(
         }
     }
 
-    /** 每轮最多 8 条/2ms，每个租约最多 2 条；不等待物理 IO。 */
-    fun drain(maxCallbacks: Int = 8, maxNanos: Long = 2_000_000): Int {
+    /** A single-use work cut; newly completed IO and newly due timers wait for the next drain. */
+    internal class DrainBoundary internal constructor(
+        internal val runtime: PluginIoRuntime,
+        internal val io: Set<Long>,
+        internal val timers: Set<Long>,
+    ) { internal var consumed = false }
+
+    internal fun captureBoundary(): DrainBoundary {
         check(Thread.currentThread() === hostThread && !draining)
+        val now = nanoTime()
+        return synchronized(lock) {
+            // Timeouts at the cut are eligible now; timeouts produced by later callbacks are not.
+            expire()
+            DrainBoundary(this, tasks.values.filter { it.delivery == TaskDelivery.READY }.mapTo(linkedSetOf()) { it.id },
+                scheduled.values.filter { it.state == ScheduledTaskState.SCHEDULED && now - it.due >= 0 }.mapTo(linkedSetOf()) { it.id })
+        }
+    }
+
+    /** 每轮最多 8 条/2ms，每个租约最多 2 条；预算不抢占已进入的回调。 */
+    fun drain(maxCallbacks: Int = 8, maxNanos: Long = 2_000_000): Int = drain(captureBoundary(), maxCallbacks, maxNanos)
+
+    internal fun drain(boundary: DrainBoundary, maxCallbacks: Int = 8, maxNanos: Long = 2_000_000): Int {
+        check(Thread.currentThread() === hostThread && !draining)
+        check(boundary.runtime === this && !boundary.consumed) { "IO boundary must belong to this runtime and be single use" }
+        require(maxCallbacks > 0 && maxNanos >= 0)
+        boundary.consumed = true
         fatalFailure?.let { throw it }
         draining = true
         val started = nanoTime()
         val deliveredByOwner = hashMapOf<Long, Int>()
+        val remainingIo = boundary.io.toMutableSet()
+        val remainingTimers = boundary.timers.toMutableSet()
         var count = 0
         try {
             // 宿主回调必须先离开 IO 锁；锁内只消费这里取得的缓存快照。
@@ -509,20 +535,28 @@ class PluginIoRuntime(
             }
             while (count < maxCallbacks && nanoTime() - started < maxNanos) {
                 val (task, scheduledTask) = synchronized(lock) {
-                    val io = tasks.values.firstOrNull { it.delivery == TaskDelivery.READY &&
+                    val eligibleIo = tasks.values.filter { it.id in remainingIo && it.delivery == TaskDelivery.READY &&
                         deliveredByOwner.getOrDefault(it.owner.id, 0) < 2 }
-                    val timer = scheduled.values.firstOrNull { it.state == ScheduledTaskState.SCHEDULED &&
-                        nanoTime() - it.due >= 0 && deliveredByOwner.getOrDefault(it.owner.id, 0) < 2 }
+                    val eligibleTimers = scheduled.values.filter { it.id in remainingTimers && it.state == ScheduledTaskState.SCHEDULED &&
+                        deliveredByOwner.getOrDefault(it.owner.id, 0) < 2 }
+                    val candidates = (eligibleIo.map { it.owner.id } + eligibleTimers.map { it.owner.id }).distinct().sorted()
+                    val selectedOwner = candidates.firstOrNull { it > lastCallbackOwner } ?: candidates.firstOrNull()
+                    val io = eligibleIo.firstOrNull { it.owner.id == selectedOwner }
+                    val timer = eligibleTimers.firstOrNull { it.owner.id == selectedOwner }
+                    if (selectedOwner != null) lastCallbackOwner = selectedOwner
                     if (timer != null && (preferScheduled || io == null)) {
                         preferScheduled = false
+                        remainingTimers.remove(timer.id)
                         timer.state = ScheduledTaskState.RUNNING
                         null to timer
                     } else if (io != null) {
                         preferScheduled = true
+                        remainingIo.remove(io.id)
                         io.delivered = true; io.callbackRunning = true
                         io to null
                     } else null to null
                 }
+
                 if (scheduledTask != null) {
                     deliverScheduled(scheduledTask)
                     deliveredByOwner.merge(scheduledTask.owner.id, 1, Int::plus)

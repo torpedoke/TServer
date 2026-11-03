@@ -21,14 +21,32 @@ fun interface RoomAutomationListener { fun observe(snapshot: AutomationSnapshot)
 
 enum class RoomStartResult { ACCEPTED, STALE, WRONG_PHASE, UNAVAILABLE, FAILED }
 
+enum class LobbyAutomationResult {
+    ACCEPTED,
+    STALE,
+    WRONG_PHASE,
+    NOT_ALLOWED,
+    INVALID_ARGUMENT,
+    CONFLICT,
+    UNAVAILABLE,
+    FAILED,
+}
+
 /**
  * 房间级自动化窄接口。每租约最多一个观察者，由宿主驱动，不创建插件线程。
  * 开局只允许在观察回调内使用该次快照；宿主重新核对名册、阶段、代次和租约。
- * ACCEPTED 仅代表已提交，实际开局以之后的阶段事实为准。
+ * ACCEPTED 仅代表进入本轮宿主执行队列，实际开局以执行回执及之后的阶段事实为准。
  * 对局内消息快照短暂不可用时，宿主可沿用同会话/代次/阶段已确认的实例标识继续回调；
  * players 仍来自本轮引擎快照，该回调不证明消息收件人可用。大厅开局不使用此降级路径。
  */
 interface PluginRoomAutomation {
+    /**
+     * API 10. Drain this lease's bounded execution receipts on its host thread.
+     * Requests accepted in observe are executed only after the observation boundary closes.
+     * An empty batch does not prove execution completed. Legacy methods remain binary compatible.
+     */
+    fun drainExecutions(): AutomationExecutionBatch = AutomationExecutionBatch(supported = false)
+
     fun subscribe(listener: RoomAutomationListener): Registration
     fun requestStart(snapshot: AutomationSnapshot): RoomStartResult
 
@@ -40,11 +58,96 @@ interface PluginRoomAutomation {
 
     /**
      * 从当前观察回调请求整局返回战役室。只允许使用同一次 observe 的快照；
-     * 宿主持久化代次、阶段与租约校验，ACCEPTED 只代表已提交，完成以
+     * 宿主持久化代次、阶段与租约校验，ACCEPTED 只代表进入宿主执行队列，完成以
      * [RoomEvent.ReturnedToLobby] 为准。
      * 内部构建新增接口：插件 JAR 须与提供本方法的宿主同包升级。
      */
     fun requestReturnToLobby(snapshot: AutomationSnapshot, delaySeconds: Int = 0): RoomReturnResult =
         RoomReturnResult.UNAVAILABLE
 
+    /**
+     * 大厅队伍编排写入口。默认不支持，API 9 插件可按宿主能力探测后使用。
+     *
+     * 每个请求都必须使用同一次 [RoomAutomationListener.observe] 收到的快照。
+     * 宿主在执行前重新核对租约、执行线程、会话/代次/实例、阶段和真实名册。
+     * [LobbyAutomationResult.ACCEPTED] 仅表示内部大厅动作已进入本轮宿主执行队列，不代表引擎已执行，也不代表
+     * 所有客户端已经观察到新队伍或位置。
+     */
+    val lobbyAutomation: PluginLobbyAutomation get() = PluginLobbyAutomation.Unsupported
+}
+
+/** 大厅编排请求只暴露玩家 ID、队伍和槽位，不泄漏引擎 actor 或协议数字。 */
+interface PluginLobbyAutomation {
+    /** 同一轮真实名册的槽位、队伍和连接状态；不缓存旧回调中的事实。
+     * 本回调排队的写入不会反映在返回值中，必须等后续观察/执行回执。 */
+    fun players(snapshot: AutomationSnapshot): LobbyPlayersResult
+
+    fun setTeam(snapshot: AutomationSnapshot, playerId: String, team: Int,
+                expectedSlot: Int? = null): LobbyAutomationResult
+
+    /**
+     * 单玩家移动；slot=null请求观战，team=null不显式覆盖引擎的观战/普通队伍规则。
+     * 不交换已占用位置。宿主绑定本轮原位置；换位后要再次定位请等下一轮事实。
+     */
+    fun movePlayer(snapshot: AutomationSnapshot, playerId: String, slot: Int? = null,
+                   team: Int? = null, expectedSlot: Int? = null): LobbyAutomationResult
+
+    fun updateSettings(snapshot: AutomationSnapshot, map: LobbyMapSelection? = null,
+                       aiDifficulty: LobbyAiDifficulty? = null, startingUnits: String? = null,
+                       fog: LobbyFogMode? = null, startingCredits: LobbyStartingCredits? = null,
+                       incomeMultiplier: Float? = null, noNukes: Boolean? = null,
+                       sharedControl: Boolean? = null, teamsLocked: Boolean? = null): LobbyAutomationResult
+
+    object Unsupported : PluginLobbyAutomation {
+        override fun players(snapshot: AutomationSnapshot): LobbyPlayersResult =
+            LobbyPlayersResult.Rejected(LobbyAutomationResult.UNAVAILABLE)
+
+        override fun setTeam(snapshot: AutomationSnapshot, playerId: String, team: Int,
+                             expectedSlot: Int?): LobbyAutomationResult = LobbyAutomationResult.UNAVAILABLE
+
+        override fun movePlayer(snapshot: AutomationSnapshot, playerId: String, slot: Int?,
+                                team: Int?, expectedSlot: Int?): LobbyAutomationResult =
+            LobbyAutomationResult.UNAVAILABLE
+
+        override fun updateSettings(
+            snapshot: AutomationSnapshot,
+            map: LobbyMapSelection?,
+            aiDifficulty: LobbyAiDifficulty?,
+            startingUnits: String?,
+            fog: LobbyFogMode?,
+            startingCredits: LobbyStartingCredits?,
+            incomeMultiplier: Float?,
+            noNukes: Boolean?,
+            sharedControl: Boolean?,
+            teamsLocked: Boolean?,
+        ): LobbyAutomationResult = LobbyAutomationResult.UNAVAILABLE
+    }
+}
+
+data class LobbyPlayerState(
+    val playerId: String,
+    val slot: Int,
+    val team: Int?,
+    val connected: Boolean,
+    val ai: Boolean?,
+    val spectator: Boolean?,
+)
+
+sealed interface LobbyPlayersResult {
+    data class Available(
+        val players: List<LobbyPlayerState>,
+        /** null 表示宿主尚未提供可信的锁定采样，不能当作未锁定或已锁定。 */
+        val teamsLocked: Boolean? = null,
+    ) : LobbyPlayersResult
+    data class Rejected(val reason: LobbyAutomationResult) : LobbyPlayersResult
+}
+
+/** 与内部 lobby-contract 解耦的稳定配置值。 */
+enum class LobbyMapType { SKIRMISH, CUSTOM, SAVED_GAME }
+data class LobbyMapSelection(val type: LobbyMapType, val id: String)
+enum class LobbyAiDifficulty { VERY_EASY, EASY, NORMAL, HARD, VERY_HARD, IMPOSSIBLE }
+enum class LobbyFogMode { NONE, BASIC, LINE_OF_SIGHT }
+sealed interface LobbyStartingCredits {
+    data object Default : LobbyStartingCredits
+    data class Preset(val index: Int) : LobbyStartingCredits
 }

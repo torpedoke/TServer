@@ -31,7 +31,7 @@ class SdkOnlyAdmissionIntentPluginTest {
         val room = RoomRef(ServerRef(ClusterId("test"), ServerId("server")), RoomInstanceId("room"))
         val game = FakeGame().apply { phase = EnginePhase.IN_MATCH; deferReturn = true }
         val policies = RoomPolicyRuntime(room, PolicySelection(automaticEnd = PolicyId(OWNER, "cancel-plan")))
-        val admission = ConnectionAdmissionRuntime(room, ConnectionAdmissionSelection(setOf(PolicyId(OWNER, "name-rule"))), supported = true)
+        val admission = ConnectionAdmissionRuntime(room, ConnectionAdmissionSelection(setOf(PolicyId(OWNER, "name-rule"))), supported = true, nanoTime = { 0L })
         val session = GameSession(game.ports(), policyRuntime = policies)
         val auto = RoomAutoReturn(RoomAutoReturnPolicy(ResultReturnPolicy.DISABLED, emptyGrace = Duration.ZERO), System::nanoTime, policies)
         val scope = MessageScope("fake", game.messageInstanceId, game.generation.value, RoomPhase.IN_MATCH)

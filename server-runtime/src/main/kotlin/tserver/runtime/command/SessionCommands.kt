@@ -37,10 +37,31 @@ class SessionCommands private constructor(
     }
     private val automation = mutableListOf<tserver.runtime.room.PluginRoomAutomationAdapter>()
 
+    internal class AutomationBoundary internal constructor(
+        internal val callbacks: List<Pair<tserver.runtime.room.PluginRoomAutomationAdapter, Long>>,
+    )
+    internal fun captureAutomationBoundary(): AutomationBoundary = AutomationBoundary(
+        automation.toList().mapNotNull { adapter -> adapter.captureObserver()?.let { adapter to it } })
+
     /** 在通知阶段之后使用同轮快照驱动插件，所有回调仍在唯一会话线程。 */
-    fun observePlugins(snapshot: tserver.game.MatchSnapshot, confirmedScope: tserver.api.MessageScope? = null) {
-        automation.toList().forEach { it.observe(snapshot, confirmedScope) }
+    fun observePlugins(snapshot: tserver.game.MatchSnapshot, confirmedScope: tserver.api.MessageScope? = null) =
+        observePlugins(snapshot, confirmedScope, captureAutomationBoundary())
+
+    internal fun observePlugins(snapshot: tserver.game.MatchSnapshot, confirmedScope: tserver.api.MessageScope?, boundary: AutomationBoundary) {
+        val coordinator = session.automationCoordinator
+        val ownsBoundary = coordinator.idle
+        if (ownsBoundary) coordinator.begin(snapshot)
+        try {
+            boundary.callbacks.forEach { (adapter, revision) -> adapter.observeCaptured(snapshot, confirmedScope, revision) }
+            if (ownsBoundary) {
+                coordinator.executeLobby()
+                coordinator.executeLifecycle()
+            }
+        } finally { if (ownsBoundary && !coordinator.idle) coordinator.abort() }
     }
+
+    internal fun configureLobbyWriters(selection: tserver.runtime.room.RoomWriteSelection) =
+        session.automationCoordinator.configure(selection)
 
     internal fun pluginRoomAutomation(owner: String, active: () -> Boolean): tserver.api.PluginRoomAutomation =
         tserver.runtime.room.PluginRoomAutomationAdapter(owner, session, active)

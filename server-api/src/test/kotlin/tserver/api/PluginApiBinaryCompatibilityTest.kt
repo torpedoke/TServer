@@ -5,6 +5,10 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Constructor
+import tserver.api.room.RoomViewSnapshot
+import tserver.api.room.ConnectionView
+import tserver.api.match.MatchRef
+import tserver.api.room.MatchRoster
 
 /**
  * API 6 是一次有意的基线断裂：自动结束 facts/operation 新增字段，MATCH_RESULT 显式迁为 MATCH_DISPOSAL。
@@ -13,9 +17,20 @@ import java.lang.reflect.Constructor
  */
 class PluginApiBinaryCompatibilityTest {
     @Test
-    fun `api eight retains the version six baseline`() {
-        assertEquals(8, PluginApiLevel.CURRENT)
+    fun `api ten retains the version six baseline`() {
+        assertEquals(10, PluginApiLevel.CURRENT)
         assertEquals(6, PluginApiLevel.MINIMUM)
+    }
+
+    @Test
+    fun `automation execution batches detach results and default implementations preserve old entry points`() {
+        val results = mutableListOf(AutomationExecutionResult(1, 1, MessageScope("s", "i", 1, RoomPhase.LOBBY),
+            AutomationOperationKind.SET_TEAM, AutomationExecutionState.CONFIRMED, "LOBBY_EFFECT_OBSERVED"))
+        val batch = AutomationExecutionBatch(results)
+        results.clear()
+        assertEquals(1, batch.results.size)
+        assertThrows(UnsupportedOperationException::class.java) { (batch.results as MutableList).clear() }
+        assertEquals(false, PluginRoomAutomation.Unsupported.drainExecutions().supported)
     }
 
     @Test
@@ -89,5 +104,26 @@ class PluginApiBinaryCompatibilityTest {
         val full = RoomMember(MessageTarget("s", "i", "p"), "alice", 0, null, false, "participant-1", "client-1")
         assertEquals("participant-1", full.participantId)
         assertEquals("client-1", full.clientFingerprint)
+    }
+
+    @Test
+    fun `room view snapshot retains its pre-lock six argument constructor`() {
+        val constructor = RoomViewSnapshot::class.java.getConstructor(
+            MessageScope::class.java,
+            Long::class.javaPrimitiveType,
+            Long::class.javaObjectType,
+            List::class.java,
+            MatchRef::class.java,
+            MatchRoster::class.java,
+        )
+        val instance = constructor.newInstance(*arrayOf<Any?>(
+            MessageScope("s", "i", 1, RoomPhase.LOBBY),
+            1L,
+            null,
+            emptyList<ConnectionView>(),
+            null,
+            null,
+        )) as RoomViewSnapshot
+        assertNull(instance.teamsLocked)
     }
 }

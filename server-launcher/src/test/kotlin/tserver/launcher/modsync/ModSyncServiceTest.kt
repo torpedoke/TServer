@@ -181,7 +181,7 @@ class ModSyncServiceTest {
                 starts += 1
                 OperationResult.Accepted
             }
-            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), blocked)
+            assertEquals(tserver.game.OperationFailureCode.MOD_SYNC_PENDING, (blocked as OperationResult.Rejected).detail?.code)
             assertEquals(0, starts)
             assertEquals(200, putPeer(base, service, "p2", "Bob", "synced", secondSecret).statusCode())
 
@@ -268,9 +268,9 @@ class ModSyncServiceTest {
             val connection = Any()
             assertTrue(service.allowsChecksumMismatch(connection, "Alice", "127.0.0.1"))
             now = TimeUnit.SECONDS.toNanos(46)
-            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), service.guardStart { OperationResult.Accepted })
+            assertEquals(tserver.game.OperationFailureCode.MOD_SYNC_PENDING, (service.guardStart { OperationResult.Accepted } as OperationResult.Rejected).detail?.code)
             service.connectionClosed(Any())
-            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), service.guardStart { OperationResult.Accepted })
+            assertEquals(tserver.game.OperationFailureCode.MOD_SYNC_PENDING, (service.guardStart { OperationResult.Accepted } as OperationResult.Rejected).detail?.code)
             service.connectionClosed(connection)
             assertEquals(OperationResult.Accepted, service.guardStart { OperationResult.Accepted })
         }
@@ -301,14 +301,14 @@ class ModSyncServiceTest {
             val connection = Any()
             assertTrue(service.allowsChecksumMismatch(connection, "Alice", "127.0.0.1"))
             assertTrue(service.deletePeer(service.roomKey(), "p1", secret, null))
-            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), service.guardStart { OperationResult.Accepted })
+            assertEquals(tserver.game.OperationFailureCode.MOD_SYNC_PENDING, (service.guardStart { OperationResult.Accepted } as OperationResult.Rejected).detail?.code)
             assertThrows(RuntimeException::class.java) {
                 service.upsertPeer(service.roomKey(), "p1", ModSyncService.PeerUpdate("Alice", "synced"), "wrong", "127.0.0.1")
             }
             val restored = service.upsertPeer(service.roomKey(), "p1", ModSyncService.PeerUpdate("Alice", "applying"), secret, "127.0.0.1")!!
             assertEquals(secret, restored.peerSecret)
             now = TimeUnit.SECONDS.toNanos(46)
-            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), service.guardStart { OperationResult.Accepted })
+            assertEquals(tserver.game.OperationFailureCode.MOD_SYNC_PENDING, (service.guardStart { OperationResult.Accepted } as OperationResult.Rejected).detail?.code)
             service.upsertPeer(service.roomKey(), "p1", ModSyncService.PeerUpdate("Alice", "synced"), secret, "127.0.0.1")
             assertEquals(OperationResult.Accepted, service.guardStart { OperationResult.Accepted })
         }

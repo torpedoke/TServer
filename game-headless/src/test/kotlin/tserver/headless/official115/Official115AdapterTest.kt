@@ -33,6 +33,8 @@ import tserver.game.MatchTimeOrigin
 import tserver.game.MessageAppearance
 import tserver.game.OperationResult
 import tserver.game.RejectReason
+import tserver.game.OperationFailureCode
+import tserver.game.EXECUTION_NOT_STARTED
 import tserver.game.Submission
 import java.nio.file.Files
 import java.nio.file.Path
@@ -41,6 +43,24 @@ import java.util.jar.JarOutputStream
 import java.util.jar.JarEntry
 
 class Official115AdapterTest {
+    @Test fun lobbyRulesAreReadFromBackendNotFabricatedByAdapter(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        var settings: tserver.game.LobbySettings? = null
+        val adapter = Official115Adapter(dir) { _, _ -> object : Official115Engine {
+            override fun start() {}
+            override fun close() {}
+            override val lobbySettings: tserver.game.LobbySettings? get() = settings
+        } }
+        try {
+            assertEquals(OperationResult.Accepted, adapter.load())
+            assertNull(adapter.snapshot().lobbySettings)
+            settings = tserver.game.LobbySettings(LobbyMapSelection(LobbyMapType.SKIRMISH, LobbyMapId("map")),
+                tserver.game.AiDifficulty.NORMAL, tserver.game.StartingUnitsId("1"), tserver.game.FogMode.BASIC,
+                tserver.game.StartingCredits.Preset(0), 1f, false, true)
+            assertEquals(settings, adapter.snapshot().lobbySettings)
+        } finally { adapter.destroy() }
+    }
+
     @Test
     fun `registration capacity is unavailable before load and after close and preserves backend ceiling`(@TempDir dir: Path) {
         prepareDirectory(dir)
@@ -63,6 +83,30 @@ class Official115AdapterTest {
         } finally { adapter.destroy() }
         capacity = 24
         assertNull(adapter.registrationCapacity())
+    }
+
+    @Test
+    fun `adapter refuses to start when backend never reached requested capacity`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        val configured = object : Official115Engine {
+            override fun registrationCapacity() = 10
+            override fun start() {}
+            override fun openLobby(): Boolean = true
+            override fun ensureRegistrationCapacity(): OperationResult =
+                OperationResult.Rejected(RejectReason.INVALID_CONFIGURATION,
+                    tserver.game.OperationRejectionDetail(OperationFailureCode.ENGINE_START_REJECTED, "capacity",
+                        mapOf("requestedCapacity" to "16", "engineCapacity" to "10",
+                            EXECUTION_NOT_STARTED to "true")))
+            override fun close() {}
+        }
+        val factoryAdapter = Official115Adapter(dir) { _, _ -> configured }
+        try {
+            assertEquals(OperationResult.Accepted, factoryAdapter.load())
+            val rejected = factoryAdapter.openLobby() as OperationResult.Rejected
+            assertEquals(OperationFailureCode.ENGINE_START_REJECTED, rejected.detail?.code)
+            assertEquals("16", rejected.detail?.context?.get("requestedCapacity"))
+            assertEquals("10", rejected.detail?.context?.get("engineCapacity"))
+        } finally { factoryAdapter.destroy() }
     }
 
     @Test
@@ -315,7 +359,9 @@ class Official115AdapterTest {
         try {
             assertEquals(OperationResult.Accepted, adapter.load())
             assertEquals(OperationResult.Accepted, adapter.openLobby())
-            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), adapter.startMatch())
+            val disabled = adapter.startMatch() as OperationResult.Rejected
+            assertEquals(RejectReason.INVALID_STATE, disabled.reason)
+            assertEquals(OperationFailureCode.POLICY_DENIED, disabled.detail?.code)
             assertEquals(EnginePhase.LOBBY, adapter.report().phase)
             assertThrows(IllegalStateException::class.java) { adapter.disableMatchStart() }
         } finally { adapter.destroy() }
@@ -973,6 +1019,8 @@ class Official115AdapterTest {
     private class KickEngine : Official115Engine {
         var failSpawn = false
         var spawned = 0
+        var capacity: Int? = null
+        var lockedTeams: Boolean? = null
         override fun spawnUnit(request: tserver.game.UnitSpawnRequest, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitSpawnSubmission {
             if (!inMatch) return tserver.game.UnitSpawnSubmission.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
             val current = context(resyncs)
@@ -1053,6 +1101,8 @@ class Official115AdapterTest {
             assignControllerError?.let { throw it }
             return assignControllerResult
         }
+        override fun registrationCapacity(): Int? = capacity
+        override val teamsLocked: Boolean? get() = lockedTeams
         override fun connections(): List<Official115Connection> {
             check(!rejectSampling) { "network callback must not sample engine" }
             samples++
@@ -1378,7 +1428,7 @@ class Official115AdapterTest {
                 override fun connections() = records
                 override fun assignController(connection: Any?) = true
                 override fun updateMember(target: Official115Connection, actor: Any?, position: tserver.game.LobbyPosition?,
-                    team: LobbyTeam?): OperationResult {
+                    team: LobbyTeam?, allowSwap: Boolean): OperationResult {
                     applied += target
                     actors += actor
                     return OperationResult.Accepted
@@ -1749,7 +1799,9 @@ class Official115AdapterTest {
             }
         }
         assertEquals(OperationResult.Accepted, adapter.load())
-        assertEquals(OperationResult.Rejected(RejectReason.OPEN_FAILED), adapter.openLobby())
+        val first = adapter.openLobby() as OperationResult.Rejected
+        assertEquals(RejectReason.OPEN_FAILED, first.reason)
+        assertEquals(OperationFailureCode.ENGINE_START_REJECTED, first.detail?.code)
         assertEquals(EnginePhase.READY, adapter.report().phase)
         assertEquals(OperationResult.Accepted, adapter.openLobby())
         assertEquals(EnginePhase.LOBBY, adapter.report().phase)
@@ -1968,6 +2020,7 @@ class Official115AdapterTest {
     fun `controller can add an ai and it shows up in the roster`(@TempDir dir: Path) {
         prepareDirectory(dir)
         val human = Any()
+        var teamsLocked: Boolean? = false
         var records: List<Official115Connection> = listOf(
             Official115Connection(human, null, 0, true, true, name = "Alice", teamIndex = 0, pingMillis = 12),
         )
@@ -1975,6 +2028,7 @@ class Official115AdapterTest {
             object : Official115Engine {
                 private var hosting = false
                 override val lobbyOpen: Boolean get() = hosting
+                override val teamsLocked: Boolean? get() = teamsLocked
                 override fun start() { }
                 override fun openLobby(): Boolean {
                     hosting = true
@@ -1999,10 +2053,13 @@ class Official115AdapterTest {
             adapter.assignController(RoomControllerAssignment(controller, adapter.report().generation)),
         )
         assertEquals(1, adapter.snapshot().players.size)
+        assertEquals(false, adapter.snapshot().teamsLocked)
+        teamsLocked = true
 
         val request = LobbyRequest(RoomActor.Player(controller), adapter.report().generation, LobbyAction.AddAi)
         assertEquals(OperationResult.Accepted, adapter.applyLobbyAction(request))
         val after = adapter.snapshot()
+        assertEquals(true, after.teamsLocked)
         assertEquals(2, after.players.size)
         val ai = after.players.single { it.ai == true }
         assertEquals(1, ai.slot)

@@ -262,6 +262,18 @@ class RoomHostApplicationBackendTest {
     }
 
     @Test
+    fun `uncertain return rejection remains unknown in management`() {
+        val fixture = Fixture()
+        fixture.execute(ServerAction.OpenRoom(fixture.backend.hostContext()))
+        val room = requireNotNull(fixture.backend.snapshot().room)
+        fixture.room.returnResult = Rejected(RejectReason.INVALID_STATE)
+        fixture.room.endOperation = endOperation(99, SessionEndState.FAILED).copy(uncertain = true)
+        val result = fixture.execute(ServerAction.ReturnToLobby(fixture.backend.hostContext(), room.context))
+        assertEquals(OperationState.UNKNOWN, result.state)
+        assertEquals(OperationFailure.OUTCOME_UNKNOWN, result.failure)
+    }
+
+    @Test
     fun `published snapshot is served without sampling the room again`() {
         val fixture = Fixture()
         fixture.backend.markReady()

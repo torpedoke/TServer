@@ -101,6 +101,7 @@ class RoomCompositionPluginHost(
     pluginBudgets: Map<String, RoomPluginBudget> = emptyMap(),
     presentationSelection: PresentationSelection = PresentationSelection(),
     presentationGrants: Map<String, Set<PresentationSlot>> = emptyMap(),
+    private val lobbyWriters: tserver.runtime.room.RoomWriteSelection = tserver.runtime.room.RoomWriteSelection(),
 ) : AutoCloseable {
     private enum class State { NEW, ASSEMBLING, RUNNING, FAILED, CLOSING, CLOSED }
     private val ownerThread = Thread.currentThread()
@@ -115,7 +116,7 @@ class RoomCompositionPluginHost(
     private val budgets = pluginBudgets.toMap()
     private val allowedPresentations = presentationGrants.mapValues { it.value.toSet() }
     val presentationRuntime = tserver.runtime.notification.RoomPresentationRuntime(presentationSelection)
-    private val required = requiredPlugins.toSet() + selectedPolicyProviders +
+    private val required = requiredPlugins.toSet() + selectedPolicyProviders + lobbyWriters.owners +
         PresentationSlot.entries.mapNotNull { presentationSelection.selected(it)?.owner }
     private val loaded = mutableListOf<Lease>()
     private val unclaimedLoaders = mutableListOf<URLClassLoader>()
@@ -164,6 +165,11 @@ class RoomCompositionPluginHost(
                 PolicyDomain.entries.any { it.name == provider.domain && it in allowedPolicies[owner].orEmpty() })
             provider.copy(authorized = authorized)
         }
+        val writerProviders = listOf("LOBBY_TEAMS_WRITER" to lobbyWriters.teams, "LOBBY_SETTINGS_WRITER" to lobbyWriters.settings)
+            .mapNotNull { (domain, owner) -> owner?.let {
+                val live = loaded.any { it.descriptor.id == owner && it.active && it.enabled }
+                PolicyProviderDiagnostic(domain, owner, live, true, true, live)
+            } }
         val plugins = installed.map { descriptor ->
             val lease = loaded.firstOrNull { it.descriptor.id == descriptor.id }
             val grants = permissions[descriptor.id] ?: RoomPluginGrants()
@@ -185,7 +191,7 @@ class RoomCompositionPluginHost(
             presentation.copy(authorized = owner == null || allowedPresentations[owner].orEmpty().any { it.key == presentation.slot })
         }
         return RoomDiagnosticsSnapshot(ref, if (lastFailure != null && state == State.CLOSED) "FAILED" else state.name,
-            policyRuntime?.now() ?: java.time.Instant.now(), ++diagnosticSequence, configuration, plugins, providers,
+            policyRuntime?.now() ?: java.time.Instant.now(), ++diagnosticSequence, configuration, plugins, providers + writerProviders,
             policyRuntime?.diagnosticDecisions().orEmpty() + connectionAdmission?.diagnosticDecisions().orEmpty(),
             policyRuntime?.diagnosticProtections().orEmpty(), policyRuntime?.diagnosticIntents().orEmpty(),
             connectionAdmission?.diagnosticStates().orEmpty(), presentations)
@@ -224,6 +230,8 @@ class RoomCompositionPluginHost(
             } else {
                 val instance = requireNotNull(host.room)
                 resolveSession()
+                check(lobbyWriters.owners.isEmpty() || resolvedSession != null) { "Lobby writer selection requires official session services" }
+                resolvedSession?.commands?.configureLobbyWriters(lobbyWriters)
                 for (lease in loaded.toList()) enable(lease, instance, plan)
                 catalog.diagnostics.requireEnabled(required + plan.owners.filterNotNull(), enabledPluginIds())
                 check(instance.state == ComposedRoomState.READY) { "Component provider was revoked during activation" }
@@ -516,6 +524,43 @@ class RoomCompositionPluginHost(
             }
             override val roomAutomation: PluginRoomAutomation = if (base.roomAutomation === PluginRoomAutomation.Unsupported) base.roomAutomation else object : PluginRoomAutomation by base.roomAutomation {
                 override fun subscribe(listener: RoomAutomationListener): Registration = own(lease) { base.roomAutomation.subscribe(listener) }
+                override val lobbyAutomation: PluginLobbyAutomation
+                    get() = if (base.roomAutomation.lobbyAutomation === PluginLobbyAutomation.Unsupported) {
+                        PluginLobbyAutomation.Unsupported
+                    } else object : PluginLobbyAutomation by base.roomAutomation.lobbyAutomation {
+                        override fun players(snapshot: AutomationSnapshot): LobbyPlayersResult {
+                            checkActive(lease)
+                            return base.roomAutomation.lobbyAutomation.players(snapshot)
+                        }
+                        override fun setTeam(snapshot: AutomationSnapshot, playerId: String, team: Int,
+                                             expectedSlot: Int?): LobbyAutomationResult {
+                            checkActive(lease)
+                            return base.roomAutomation.lobbyAutomation.setTeam(snapshot, playerId, team, expectedSlot)
+                        }
+                        override fun movePlayer(snapshot: AutomationSnapshot, playerId: String, slot: Int?,
+                                                team: Int?, expectedSlot: Int?): LobbyAutomationResult {
+                            checkActive(lease)
+                            return base.roomAutomation.lobbyAutomation.movePlayer(snapshot, playerId, slot, team, expectedSlot)
+                        }
+                        override fun updateSettings(
+                            snapshot: AutomationSnapshot,
+                            map: LobbyMapSelection?,
+                            aiDifficulty: LobbyAiDifficulty?,
+                            startingUnits: String?,
+                            fog: LobbyFogMode?,
+                            startingCredits: LobbyStartingCredits?,
+                            incomeMultiplier: Float?,
+                            noNukes: Boolean?,
+                            sharedControl: Boolean?,
+                            teamsLocked: Boolean?,
+                        ): LobbyAutomationResult {
+                            checkActive(lease)
+                            return base.roomAutomation.lobbyAutomation.updateSettings(
+                                snapshot, map, aiDifficulty, startingUnits, fog, startingCredits,
+                                incomeMultiplier, noNukes, sharedControl, teamsLocked,
+                            )
+                        }
+                    }
             }
             override val presentation: PluginPresentation = presentation
             override val services: PluginServiceRegistry = services

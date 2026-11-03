@@ -6,6 +6,8 @@ import tserver.game.GamePorts
 import tserver.game.LobbyAssignment
 import tserver.game.LockstepCommand
 import tserver.game.MatchSnapshot
+import tserver.game.OperationFailureCode
+import tserver.game.OperationRejectionDetail
 import tserver.game.OperationResult
 import tserver.game.PlayerId
 import tserver.game.PlayerKickRequest
@@ -169,7 +171,7 @@ class GameSession(
                 p.id == snapshot.controller, p.remoteHuman, p.ai, p.spectator, p.participantId?.value)
         }
         GateSample(report, snapshot, tserver.api.room.RoomViewSnapshot(scope, ++gateFactsRevision, snapshot.tick,
-            connections, null, null))
+            connections, null, null, snapshot.teamsLocked))
     } catch (_: Exception) { null } }
 
     private fun gateFactsCurrent(sample: GateSample): Boolean = try {
@@ -181,18 +183,26 @@ class GameSession(
             room.sessionId == report.sessionId && room.generation == report.generation && room.phase == report.phase &&
             current.sessionId == sample.snapshot.sessionId && current.generation == sample.snapshot.generation &&
             current.players == sample.snapshot.players && current.controller == sample.snapshot.controller &&
-            current.lobbySettings == sample.snapshot.lobbySettings
+            current.lobbySettings == sample.snapshot.lobbySettings && current.teamsLocked == sample.snapshot.teamsLocked
     } catch (_: Exception) { false }
 
     private fun evaluateStartGate(): OperationResult {
         val runtime = policyRuntime ?: return OperationResult.Accepted
         if (runtime.selection().startGates.isEmpty()) return OperationResult.Accepted
-        val sample = sampleGateFacts() ?: return OperationResult.Rejected(RejectReason.INVALID_STATE)
-        if (sample.report.phase != EnginePhase.LOBBY) return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        val sample = sampleGateFacts() ?: return startRejected(OperationFailureCode.FACTS_UNAVAILABLE)
+        if (sample.report.phase != EnginePhase.LOBBY) return startRejected(OperationFailureCode.WRONG_PHASE,
+            mapOf("phase" to sample.report.phase.name))
         val evaluation = runtime.evaluateStart(sample.view.scope, tserver.room.GamePhase.LOBBY, sample.view)
-        return if (evaluation.decision == GateDecision.Allow && runtime.isCurrent(evaluation) && gateFactsCurrent(sample))
-            OperationResult.Accepted else OperationResult.Rejected(RejectReason.INVALID_STATE)
+        val denied = evaluation.decision as? GateDecision.Deny
+        if (denied != null) return startRejected(OperationFailureCode.POLICY_DENIED, mapOf("reason" to denied.reason.name))
+        return if (runtime.isCurrent(evaluation) && gateFactsCurrent(sample)) OperationResult.Accepted
+            else startRejected(OperationFailureCode.STALE_FACTS)
     }
+
+    private fun startRejected(code: OperationFailureCode, context: Map<String, String> = emptyMap()): OperationResult.Rejected =
+        OperationResult.Rejected(RejectReason.INVALID_STATE, OperationRejectionDetail(code, "session", context + (tserver.game.EXECUTION_NOT_STARTED to "true")))
+
+    internal val automationCoordinator = tserver.runtime.room.RoomAutomationCoordinator(this)
 
     fun snapshot(): MatchSnapshot = ports.observation.snapshot()
 
@@ -345,7 +355,7 @@ class GameSession(
     }
 
     private fun requestAcknowledgement(result: OperationResult, submission: RoomRequestSubmission): RoomRequestResult =
-        if (result is OperationResult.Rejected && !submission.enteredBackend) RoomRequestResult.Rejected(result.reason)
+        if (result is OperationResult.Rejected && !submission.enteredBackend) RoomRequestResult.Rejected(result.reason, result.detail)
         else result.toRoomRequestResult()
 
     private fun combineRequestFailures(first: Throwable, second: Throwable): Throwable {
@@ -409,6 +419,8 @@ class GameSession(
     fun applyLobbyAction(request: LobbyRequest): OperationResult = applyLobbyAction(request, RoomRequestSubmission())
 
     private fun applyLobbyAction(request: LobbyRequest, submission: RoomRequestSubmission): OperationResult {
+        if (automationCoordinator.collecting) return startRejected(OperationFailureCode.POLICY_DENIED,
+            mapOf("coordination" to "OBSERVATION_READ_ONLY"))
         if (lifecycle.blocksMutations()) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         val report = report()
         if (report.phase != EnginePhase.LOBBY) return OperationResult.Rejected(phaseReason(report.phase))
@@ -455,7 +467,7 @@ class GameSession(
         return submission.invoke { ports.room.applyLobbyAction(request) }
     }
 
-    private fun validLobbyArguments(action: LobbyAction): Boolean = when (action) {
+    internal fun validLobbyArguments(action: LobbyAction): Boolean = when (action) {
         is LobbyAction.UpdateSettings -> with(action.patch) {
             val selectedMap = map
             val units = startingUnits
@@ -577,6 +589,9 @@ class GameSession(
 
     private fun requestStartMatch(actor: PlayerId, generation: MatchGeneration,
                                   submission: RoomRequestSubmission): OperationResult {
+        automationCoordinator.startBlock(report())?.let {
+            return startRejected(OperationFailureCode.POLICY_DENIED, mapOf("coordination" to it))
+        }
         if (lifecycle.blocksMutations()) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         if (phase() != EnginePhase.LOBBY) return rejectedForPhase()
         val snapshot = snapshot()
@@ -606,7 +621,13 @@ class GameSession(
     }
 
     // 从战役室开始对局
-    fun startMatch(): OperationResult {
+    fun startMatch(): OperationResult = startMatch { true }
+
+    /** Revalidate the initiating plugin after StartGate callbacks, immediately before engine submission. */
+    internal fun startMatch(authorized: () -> Boolean): OperationResult {
+        automationCoordinator.startBlock(report())?.let {
+            return startRejected(OperationFailureCode.POLICY_DENIED, mapOf("coordination" to it))
+        }
         if (lifecycle.blocksMutations()) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         // 启动检查, 现在是否在战役室, 允许开局吗?
         if (report().phase != EnginePhase.LOBBY) {
@@ -616,7 +637,9 @@ class GameSession(
         // 在战役室那就启动
         return startGuard {
             val gate = evaluateStartGate()
-            if (gate is OperationResult.Rejected) gate else ports.lifecycle.startMatch()
+            if (gate is OperationResult.Rejected) gate
+            else if (!authorized()) startRejected(OperationFailureCode.STALE_FACTS)
+            else ports.lifecycle.startMatch()
         }
     }
 

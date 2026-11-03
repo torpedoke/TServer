@@ -30,7 +30,8 @@ class RoomSpecInput internal constructor(values: Map<String, RoomSpecValue<Strin
 object RoomSpecConfiguration {
     private val singleDomains = setOf(RoomSpecPolicyDomain.CONTROLLER, RoomSpecPolicyDomain.AUTOMATIC_END)
     private val basicKeys = setOf("id", "schema", "desired_revision", "type", "components", "include_defaults",
-        "excluded_defaults", "plugins.enabled", "plugins.disabled", "plugins.required", "recommendations.import")
+        "excluded_defaults", "plugins.enabled", "plugins.disabled", "plugins.required", "recommendations.import",
+        "writers.teams", "writers.settings")
     private val budgetKeys = setOf("max_components", "max_components_per_plugin", "max_resources_per_plugin",
         "connection_max_pending", "connection_max_requests_per_step")
     private val ownerKey = Regex("grants\\.([a-z][a-z0-9_-]{0,63})\\.(consume|provide|policy_domains|presentation_slots|budget\\.max_components|budget\\.max_resources)")
@@ -98,6 +99,8 @@ object RoomSpecConfiguration {
             "include_defaults" to defaults.includeDefaults.toString(), "excluded_defaults" to join(defaults.excludedDefaults.map { it.value }),
             "plugins.enabled" to join(defaults.enabledPlugins ?: available.keys), "plugins.disabled" to join(defaults.disabledPlugins),
             "plugins.required" to join(legacyRoomRequired), "recommendations.import" to "",
+            "writers.teams" to (defaults.lobbyWriters.teams ?: "none"),
+            "writers.settings" to (defaults.lobbyWriters.settings ?: "none"),
             "policies.controller" to (defaults.policySelection.controller?.toString() ?: "default"),
             "policies.automatic_end" to (defaults.policySelection.automaticEnd?.toString() ?: "default"),
             "policies.start_gates" to join(defaults.policySelection.startGates.map { it.toString() }),
@@ -110,6 +113,7 @@ object RoomSpecConfiguration {
             putAuthorization(builtin, owner, defaults.authorizations[owner] ?: defaults.defaultAuthorization)
         }
         val reset = LinkedHashMap(builtin).apply {
+            put("writers.teams", "none"); put("writers.settings", "none")
             PresentationSlot.entries.forEach { put("presentations.${it.key}", "default") }
             singleDomains.forEach { put("policies.${it.key}", "default") }
             RoomSpecPolicyDomain.entries.filter { it !in singleDomains }.forEach { put("policies.${it.key}", "") }
@@ -283,7 +287,10 @@ object RoomSpecConfiguration {
         } }
         val presentationSelection = PresentationSelection(presentations[PresentationSlot.WELCOME],
             presentations[PresentationSlot.LIFECYCLE_COUNTDOWN], presentations[PresentationSlot.RETURN_TO_LOBBY])
-        val providers = selected.values.flatten().map { it.owner }.toSet() + presentations.values.filterNotNull().map { it.owner }
+        val lobbyWriters = RoomWriteSelection(value("writers.teams").takeUnless { it == "none" },
+            value("writers.settings").takeUnless { it == "none" })
+        require(lobbyWriters.owners.all { it in enabled }) { "Lobby writer is unknown, disabled, or not enabled" }
+        val providers = selected.values.flatten().map { it.owner }.toSet() + presentations.values.filterNotNull().map { it.owner } + lobbyWriters.owners
         required += providers
         values["plugins.enabled"] = join(enabled)
         if (requested != enabled) sources["plugins.enabled"] = sources["plugins.enabled"].orEmpty() + sources["plugins.disabled"].orEmpty()
@@ -309,7 +316,7 @@ object RoomSpecConfiguration {
                 selected.getValue(RoomSpecPolicyDomain.CONTROLLER).singleOrNull(), selected.getValue(RoomSpecPolicyDomain.AUTOMATIC_END).singleOrNull(),
                 selected.getValue(RoomSpecPolicyDomain.START_GATE), selected.getValue(RoomSpecPolicyDomain.ADMISSION_GATE)), connection,
             providers, plugins, reports, sources, values, roomConfigurationDigest(values), limits,
-            presentationSelection = presentationSelection)
+            presentationSelection = presentationSelection, lobbyWriters = lobbyWriters)
     }
 
     private fun known(key: String): Boolean = key in basicKeys || RoomSpecPolicyDomain.entries.any { key == "policies.${it.key}" } ||
@@ -326,6 +333,9 @@ object RoomSpecConfiguration {
         }
         key == "components" || key == "excluded_defaults" -> join(tokens(value).map { RoomComponentId(it).value })
         key in setOf("plugins.enabled", "plugins.disabled", "plugins.required") -> join(tokens(value).also { require(it.all(pluginId::matches)) { "Invalid plugin ID: $key" } })
+        key.startsWith("writers.") -> value.also {
+            require(it == "none" || pluginId.matches(it)) { "A single plugin ID or none is required: $key" }
+        }
         key.startsWith("policies.") -> {
             val ids = tokens(value).map(::policy)
             require(singleDomains.none { key == "policies.${it.key}" } || ids.size == 1) { "Single policy expected: $key (use @default for built-in)" }

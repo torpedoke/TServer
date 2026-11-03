@@ -42,7 +42,7 @@ class StandaloneAdmissionControllerTest {
         val game = FakeGame().apply { phase = EnginePhase.LOBBY }; val l = ledger()
         val controller = StandaloneAdmissionController(l, GameSession(game.ports()), { 2 }, { true })
         controller.step(); l.claimDirect(conn("one")); var calls = 0
-        assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), controller.guardStart { calls++; OperationResult.Accepted })
+        assertEquals(OperationFailureCode.HANDSHAKES_PENDING, (controller.guardStart { calls++; OperationResult.Accepted } as OperationResult.Rejected).detail?.code)
         assertEquals(0, calls)
         assertEquals(RoomResult.Value(Unit), l.admit(conn("one")))
         assertEquals(OperationResult.Accepted, controller.guardStart { calls++; game.phase = EnginePhase.IN_MATCH; OperationResult.Accepted })
@@ -56,7 +56,7 @@ class StandaloneAdmissionControllerTest {
             if (slow) now += Duration.ofSeconds(5).toNanos(); 2
         }, { if (changed) game.phase = EnginePhase.IN_MATCH; true }, nanoTime = { now })
         controller.step()
-        assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), controller.guardStart { OperationResult.Rejected(RejectReason.INVALID_STATE) })
+        assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT), controller.guardStart { OperationResult.Rejected(RejectReason.INVALID_ARGUMENT) })
         controller.step(); assertEquals(RoomResult.Value(Unit), l.claimDirect(conn("one"))); l.left(conn("one"))
         slow = true; controller.step(); assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), l.claimDirect(conn("two")))
         slow = false; changed = true; controller.step(); assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), l.claimDirect(conn("three")))

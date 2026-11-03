@@ -61,16 +61,14 @@ private fun runServer(): Int {
     }
     val serverDir = ServerDirectory.resolve()
     serverDir?.let { ServerDirectory.prepare(it) }
-    val configuration = try { ServerConfiguration.load(serverDir).let { loaded ->
-        System.getenv("TSERVER_ROOM_PORT")?.let { port -> loaded.copy(listenPort = port.toInt(), autoOpen = true,
-            modSync = loaded.modSync.copy(enabled = false), hostPolicy = if (System.getenv("TSERVER_ROOM_WORKER")?.contains("ENTRY") == true)
-                tserver.runtime.RoomHostPolicyMode.NONE else loaded.hostPolicy) } ?: loaded
-    } } catch (error: Exception) {
+    val configuration = try { workerConfiguration(ServerConfiguration.load(serverDir), System.getenv())
+    } catch (error: Exception) {
         System.err.println("服务器配置无效：${error.message}"); return 1
     }
     try { configuration.validateConnectionAdmissionBackend("OFFICIAL", deferredBackendSupported = true) }
     catch (error: IllegalArgumentException) { System.err.println("准入配置无效：" + error.message); return 1 }
     val workerControl = WorkerControl.fromEnvironment()
+    println(effectiveConfiguration(configuration, serverDir, workerControl?.configuredCapacity))
     val sharedDir = System.getenv("TSERVER_SHARED_HOME")?.let(java.nio.file.Path::of) ?: serverDir
     // Web 配置独立于官方引擎配置；非法值在启动前明确失败，且不回显 token。
     val webConfiguration = try { WebConfiguration.load(if (System.getenv("TSERVER_ROOM_WORKER") != null) null else serverDir) } catch (error: Exception) {
@@ -152,6 +150,7 @@ private fun runServer(): Int {
     val hostId = java.util.UUID.randomUUID().toString()
     val localServer = workerControl?.ref?.server ?: tserver.room.ServerRef(tserver.room.ClusterId("local"), tserver.room.ServerId(hostId))
     val host = RoomHost {
+        workerControl?.prepareNewRoomSession()
         lateinit var composed: tserver.runtime.room.ComposedGameRoom
         composed = tserver.runtime.room.ComposedGameRoom(localServer,
             { workerControl?.ref ?: tserver.room.RoomRef(localServer, tserver.room.RoomInstanceId(java.util.UUID.randomUUID().toString())) },
@@ -162,8 +161,9 @@ private fun runServer(): Int {
                     commandPrefixes, listenPort = configuration.listenPort,
                     modsDir = sharedDir?.resolve("mods"), enabledMods = configuration.enabledMods,
                     allowedUnitActions = configuration.allowedUnitActions, serverOnlyActions = configuration.serverOnlyUnitActions,
-                    spawnUnitTypes = configuration.allowedSpawnTypes)
+                    spawnUnitTypes = configuration.allowedSpawnTypes, requestedCapacity = workerControl?.configuredCapacity)
                 activeAdapter = adapter
+                workerControl?.attachRegistrationCapacity(adapter::registrationCapacity)
                 if (workerControl?.entry == true) { adapter.disableMatchStart(); adapter.setEntryChat(workerControl::entryInput) }
                 val admissionRuntime = requireNotNull(composed.connectionAdmissionRuntime)
                 workerControl?.attachConnectionAdmission(admissionRuntime, advanceRuntime = false)
@@ -489,12 +489,12 @@ private fun closeWeb(web: WebApplicationRuntime): Boolean =
 
 private fun OperationResult.toChinese(): String = when (this) {
     Accepted -> "成功"
-    is Rejected -> "拒绝（${reason.toChinese()}）"
+    is Rejected -> "拒绝（${tserver.runtime.operationRejectionText(this)}）"
 }
 
 private fun tserver.game.RejectReason.toChinese(): String = when (this) {
     tserver.game.RejectReason.UNSUPPORTED -> "暂不支持"
-    tserver.game.RejectReason.INVALID_STATE -> "当前阶段不允许此操作"
+    tserver.game.RejectReason.INVALID_STATE -> "操作条件不满足，服务端未提供细化原因"
     tserver.game.RejectReason.STALE_GENERATION -> "对局代次已过期"
     tserver.game.RejectReason.DESTROYED -> "服务器已关闭"
     tserver.game.RejectReason.INVALID_CONFIGURATION -> "运行配置无效"

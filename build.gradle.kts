@@ -58,3 +58,15 @@ tasks.register("pluginSdk") {
     description = "Build the plugin SDK and its sources jar."
     dependsOn(pluginSdkJar, pluginSdkSourcesJar)
 }
+
+val pythonExecutable = providers.environmentVariable("PYTHON").orElse("python")
+tasks.register<Exec>("testReleaseScripts") {
+    group = "verification"
+    description = "Run the self-contained Python tests for release packaging and verification."
+    commandLine(
+        pythonExecutable.get(),
+        "-X",
+        "utf8",
+        rootProject.file("scripts/test_release_distribution.py").absolutePath,
+    )
+}

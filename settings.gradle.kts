@@ -40,9 +40,11 @@ include(
     "plugin-unit-commands",
     "plugin-admin-panel",
     "plugin-auto-start",
+    "plugin-fixed-teams",
 )
 project(":plugin-room-commands").projectDir = file("plugins/room-commands")
 project(":plugin-room-messages").projectDir = file("plugins/room-messages")
 project(":plugin-unit-commands").projectDir = file("plugins/unit-commands")
 project(":plugin-admin-panel").projectDir = file("plugins/admin-panel")
 project(":plugin-auto-start").projectDir = file("plugins/auto-start")
+project(":plugin-fixed-teams").projectDir = file("plugins/fixed-teams")
