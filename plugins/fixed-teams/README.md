@@ -61,7 +61,7 @@ room.spec.recommendations.import=tserver-fixed-teams:fixed-teams@0.1.0#<插件JA
 
 ACCEPTED只证明进入本轮队列，所有自动化观察完成后才执行。插件通过下次观察的真实名册/锁状态确认已应用，并消费drainExecutions回执。UNKNOWN或回执丢失时停止当前scope自动重试，管理员核验后重建房间；不能靠停用再启用清除宿主保护。
 
-writers.teams同时覆盖改队、换位、队伍锁，未配置时拒绝插件写入。StartGate推荐导入不会自动授权writer，仍需显式补上该配置。修改选择需要重建房间；旧宿主不认识新回执，不能只降描述符后继续使用此版插件。
+writers.teams同时覆盖改队、换位、队伍锁，未配置时拒绝插件写入。StartGate推荐导入不会自动授权writer，仍需显式补上该配置。writer选择来自server.properties：部署OFFICIAL须重建worker JVM重读房间文件；单进程Main须重启宿主进程，单纯room restart不重读。这里与本插件自身配置在onEnable重读是两种边界。旧宿主不认识新回执，不能只降描述符后继续使用此版插件。
 
 ## 验证范围
 
