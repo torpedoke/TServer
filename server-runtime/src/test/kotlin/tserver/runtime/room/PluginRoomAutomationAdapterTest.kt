@@ -181,6 +181,60 @@ class PluginRoomAutomationAdapterTest {
     }
 
     @Test
+    fun `sync reservations are separate facts and block start until registration completes`() {
+        val game = game()
+        var pending = 2
+        val session = GameSession(game.ports(), syncPendingProvider = { pending })
+        val adapter = PluginRoomAutomationAdapter(session) { true }
+        val counts = mutableListOf<Int>()
+        val results = mutableListOf<RoomStartResult>()
+        adapter.subscribe { snapshot ->
+            counts += snapshot.syncPending
+            assertEquals(1, snapshot.players.size, "同步占位不能伪造成已连接玩家")
+            results += adapter.requestStart(snapshot)
+        }
+        adapter.observe(game.snapshot())
+        assertEquals(0, game.startCalls)
+        pending = 0
+        adapter.observe(game.snapshot())
+        assertEquals(listOf(2, 0), counts)
+        assertEquals(listOf(RoomStartResult.UNAVAILABLE, RoomStartResult.ACCEPTED), results)
+        assertEquals(1, game.startCalls)
+    }
+
+    @Test
+    fun `sync reservation arriving within callback invalidates earlier ready fact`() {
+        val game = game()
+        var pending = 0
+        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports(), syncPendingProvider = { pending })) { true }
+        var result: RoomStartResult? = null
+        adapter.subscribe { snapshot ->
+            assertEquals(0, snapshot.syncPending)
+            pending = 1
+            result = adapter.requestStart(snapshot)
+        }
+        adapter.observe(game.snapshot())
+        assertEquals(RoomStartResult.STALE, result)
+        assertEquals(0, game.startCalls)
+    }
+
+    @Test
+    fun `final session guard still arbitrates after automation fact is checked`() {
+        val game = game()
+        var guarded = false
+        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports(), startGuard = {
+            guarded = true
+            tserver.game.OperationResult.Rejected(tserver.game.RejectReason.INVALID_STATE)
+        })) { true }
+        var result: RoomStartResult? = null
+        adapter.subscribe { result = adapter.requestStart(it) }
+        adapter.observe(game.snapshot())
+        assertTrue(guarded)
+        assertEquals(RoomStartResult.WRONG_PHASE, result)
+        assertEquals(0, game.startCalls)
+    }
+
+    @Test
     fun `phase generation and adapter instance changes invalidate the request`() {
         for (mutation in listOf<(FakeGame) -> Unit>(
             { it.phase = EnginePhase.IN_MATCH },

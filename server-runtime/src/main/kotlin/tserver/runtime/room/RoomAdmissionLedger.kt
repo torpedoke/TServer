@@ -12,7 +12,7 @@ class RoomAdmissionLedger(
     val room: RoomRef,
     private val compatibility: CompatibilityKey,
     private val endpoint: RedirectEndpoint,
-    private val capacity: Int,
+    private var capacity: Int,
     existingOccupancy: Int = 0,
     accepting: Boolean = false,
     private val mode: AdmissionMode = AdmissionMode.HANDOFF_ONLY,
@@ -28,7 +28,12 @@ class RoomAdmissionLedger(
     ) {
         fun snapshot() = ReservationSnapshot(grant.id, request.transfer, request.target, state, connection)
     }
+    data class SyncLeaseSnapshot(val scope: String, val remainingMillis: Long, val state: ReservationState,
+        val capacity: RoomCapacity, val syncPending: Int)
+    private class SyncRecord(val scope: String, val token: String, val created: Long,
+        var touched: Long, var state: ReservationState = ReservationState.RESERVED, var connection: ConnectionRef? = null)
     private var existingOccupancy = existingOccupancy
+    private var existingRevision = 0L
     private var accepting = accepting
     private var publishedAt: Long? = null
     private var validForNanos: Long = 0
@@ -37,19 +42,38 @@ class RoomAdmissionLedger(
     private val tokens = mutableMapOf<HandoffToken, Record>()
     private val admitted = mutableSetOf<ConnectionRef>()
     private val directClaims = mutableMapOf<ConnectionRef, Long>()
+    private var syncScope: String? = null
+    private val syncRecords = linkedMapOf<String, SyncRecord>()
     private var closed = false
 
     init { require(capacity >= 0 && existingOccupancy >= 0 && maxRecords > 0 && endpoint.query == null) }
 
     /** 由房间编排线程采样后发布；锁内不读取引擎或执行插件回调。 */
     @Synchronized
-    fun publish(accepting: Boolean, existingOccupancy: Int, validFor: java.time.Duration? = null) {
+    fun publish(accepting: Boolean, existingOccupancy: Int, validFor: java.time.Duration? = null,
+        expectedExistingRevision: Long? = null) {
         require(existingOccupancy >= 0)
         require(validFor == null || (!validFor.isNegative && !validFor.isZero && validFor <= java.time.Duration.ofMinutes(5)))
+        if (expectedExistingRevision != null && expectedExistingRevision != existingRevision) return
         this.accepting = accepting && !starting
         this.existingOccupancy = existingOccupancy
         publishedAt = validFor?.let { nanoTime() }
         validForNanos = validFor?.toNanos() ?: 0
+    }
+    @Synchronized fun existingOccupancyRevision(): Long = existingRevision
+    /** A configured worker limit cannot promise more slots than the loaded official engine owns. */
+    @Synchronized fun limitToPhysical(physicalLimit: Int) {
+        require(physicalLimit >= 0)
+        capacity = minOf(capacity, physicalLimit)
+    }
+    /** Invoke on the game thread, never while waiting for that thread from a network callback. */
+    @Synchronized fun addExistingSlot(action: () -> Boolean): Boolean {
+        expire()
+        if (closed || !accepting || !gateFresh() || starting || capacitySnapshot().available == 0) return false
+        if (!action()) return false
+        existingOccupancy++
+        existingRevision++
+        return true
     }
 
     private fun gateFresh(): Boolean = publishedAt?.let { nanoTime() - it < validForNanos } ?: true
@@ -59,6 +83,9 @@ class RoomAdmissionLedger(
     fun beginStart(): RoomResult<Unit> {
         expire()
         if (closed) return RoomResult.Rejected(RoomFailure.STALE_ROOM)
+        // A synchronizing client owns real capacity and must finish/cancel/expire before starting.
+        // Unlike the short handoff reservations below it cannot be silently cancelled by start.
+        if (syncPendingCountInternal() > 0) return RoomResult.Rejected(RoomFailure.NOT_READY)
         accepting = false
         starting = true
         // 未认领的预留不能在开局门控之后开始新握手，也不应阻塞已在途握手收敛。
@@ -76,6 +103,79 @@ class RoomAdmissionLedger(
         starting = false
     }
 
+    /** Same capacity lock as ordinary/handoff admission. Scope is the immutable Direct manifest instance. */
+    @Synchronized fun publishSyncScope(scope: String?) {
+        if (syncScope == scope) return
+        syncScope = scope
+        syncRecords.values.filter { it.state == ReservationState.RESERVED || it.state == ReservationState.CLAIMED }
+            .forEach { it.state = ReservationState.CANCELLED }
+    }
+
+    @Synchronized fun reserveSync(scope: String, token: String): RoomResult<SyncLeaseSnapshot> {
+        expire()
+        if (!validSyncToken(token)) return RoomResult.Rejected(RoomFailure.INVALID_ARGUMENT)
+        if (closed || scope != syncScope) return RoomResult.Rejected(RoomFailure.STALE_ROOM)
+        syncRecords[token]?.let { old ->
+            if (old.scope != scope) return RoomResult.Rejected(RoomFailure.STALE_ROOM)
+            return syncResult(old)
+        }
+        if (!accepting || !gateFresh() || starting || mode == AdmissionMode.CLOSED) return RoomResult.Rejected(RoomFailure.NOT_READY)
+        if (records.size + syncRecords.size >= maxRecords) return RoomResult.Rejected(RoomFailure.LIMIT_REACHED)
+        if (capacitySnapshot().available == 0) return RoomResult.Rejected(RoomFailure.FULL)
+        val now = nanoTime()
+        val record = SyncRecord(scope, token, now, now)
+        syncRecords[token] = record
+        return syncResult(record)
+    }
+
+    @Synchronized fun renewSync(scope: String, token: String): RoomResult<SyncLeaseSnapshot> {
+        expire()
+        val record = syncRecords[token]?.takeIf { it.scope == scope } ?: return RoomResult.Rejected(RoomFailure.NOT_FOUND)
+        if (closed || scope != syncScope && record.state != ReservationState.ADMITTED) return RoomResult.Rejected(RoomFailure.STALE_ROOM)
+        if (record.state in setOf(ReservationState.RESERVED, ReservationState.CLAIMED)) {
+            if (!accepting || !gateFresh() || starting) return RoomResult.Rejected(RoomFailure.NOT_READY)
+            record.touched = nanoTime()
+        }
+        return syncResult(record)
+    }
+
+    /** Cancellation cannot revoke an already admitted player or free an in-flight engine slot early. */
+    @Synchronized fun releaseSync(scope: String, token: String): RoomResult<Unit> {
+        expire()
+        val record = syncRecords[token]?.takeIf { it.scope == scope } ?: return RoomResult.Rejected(RoomFailure.NOT_FOUND)
+        if (record.state == ReservationState.RESERVED || record.state == ReservationState.CLAIMED) record.state = ReservationState.CANCELLED
+        return RoomResult.Value(Unit)
+    }
+
+    @Synchronized fun claimSync(token: String, connection: ConnectionRef): RoomResult<Unit> {
+        expire()
+        if (closed || connection.room != room) return RoomResult.Rejected(RoomFailure.STALE_ROOM)
+        val record = syncRecords[token] ?: return RoomResult.Rejected(RoomFailure.NOT_FOUND)
+        if (record.scope != syncScope) return RoomResult.Rejected(RoomFailure.STALE_ROOM)
+        if (record.connection == connection && (record.state == ReservationState.CLAIMED ||
+                record.state == ReservationState.ADMITTED && connection in admitted)) return RoomResult.Value(Unit)
+        if (record.state == ReservationState.EXPIRED) return RoomResult.Rejected(RoomFailure.EXPIRED)
+        if (record.state != ReservationState.RESERVED || isKnown(connection)) return RoomResult.Rejected(RoomFailure.INVALID_STATE)
+        if (!accepting || !gateFresh() || starting || mode == AdmissionMode.CLOSED) return RoomResult.Rejected(RoomFailure.NOT_READY)
+        if (overCapacity()) return RoomResult.Rejected(RoomFailure.FULL)
+        record.connection = connection
+        record.state = ReservationState.CLAIMED
+        return RoomResult.Value(Unit)
+    }
+
+    @Synchronized fun syncPendingCount(): Int { expire(); return syncPendingCountInternal() }
+    private fun syncPendingCountInternal(): Int = syncRecords.values.count {
+        it.state == ReservationState.RESERVED || it.connection != null && it.connection !in admitted
+    }
+    private fun syncResult(record: SyncRecord): RoomResult<SyncLeaseSnapshot> = when (record.state) {
+        ReservationState.RESERVED, ReservationState.CLAIMED, ReservationState.ADMITTED -> RoomResult.Value(
+            SyncLeaseSnapshot(record.scope, if (record.state == ReservationState.ADMITTED) SYNC_TTL_MILLIS else minOf(SYNC_TTL_NANOS - (nanoTime() - record.touched),
+                SYNC_MAX_NANOS - (nanoTime() - record.created)).coerceAtLeast(0) / 1_000_000,
+                record.state, sampleCapacity(), syncPendingCountInternal()))
+        ReservationState.EXPIRED -> RoomResult.Rejected(RoomFailure.EXPIRED)
+        else -> RoomResult.Rejected(RoomFailure.INVALID_STATE)
+    }
+
     @Synchronized override fun reserve(request: ReservationRequest): RoomCall<ReservationGrant> {
         expire()
         if (closed || request.target != room) return rejected(RoomFailure.STALE_ROOM)
@@ -89,7 +189,7 @@ class RoomAdmissionLedger(
         }
         if (!accepting || !gateFresh() || mode == AdmissionMode.CLOSED) return rejected(RoomFailure.NOT_READY)
         if (request.compatibility != compatibility) return rejected(RoomFailure.INCOMPATIBLE)
-        if (records.size >= maxRecords) return rejected(RoomFailure.LIMIT_REACHED)
+        if (records.size + syncRecords.size >= maxRecords) return rejected(RoomFailure.LIMIT_REACHED)
         if (capacitySnapshot().available == 0) return rejected(RoomFailure.FULL)
         val grant = ReservationGrant(
             ReservationId(UUID.randomUUID().toString()), request.transfer, room, endpoint,
@@ -158,9 +258,11 @@ class RoomAdmissionLedger(
         if (!gateFresh() || (!accepting && !starting) || mode == AdmissionMode.CLOSED) return RoomResult.Rejected(RoomFailure.NOT_READY)
         if (overCapacity()) return RoomResult.Rejected(RoomFailure.FULL)
         val record = records.values.firstOrNull { it.connection == connection && it.state == ReservationState.CLAIMED }
-        if (record == null && connection !in directClaims) return RoomResult.Rejected(RoomFailure.NOT_FOUND)
+        val sync = syncRecords.values.firstOrNull { it.connection == connection && it.state == ReservationState.CLAIMED }
+        if (record == null && sync == null && connection !in directClaims) return RoomResult.Rejected(RoomFailure.NOT_FOUND)
         directClaims.remove(connection)
         record?.state = ReservationState.ADMITTED
+        sync?.let { it.state = ReservationState.ADMITTED; it.touched = nanoTime() }
         admitted += connection
         return RoomResult.Value(Unit)
     }
@@ -169,6 +271,10 @@ class RoomAdmissionLedger(
     @Synchronized fun left(connection: ConnectionRef) {
         admitted.remove(connection)
         directClaims.remove(connection)
+        syncRecords.values.filter { it.connection == connection }.forEach {
+            it.connection = null
+            if (it.state == ReservationState.CLAIMED || it.state == ReservationState.ADMITTED) it.state = ReservationState.FAILED
+        }
         records.values.filter { it.connection == connection && it.state == ReservationState.CLAIMED }.forEach {
             it.state = ReservationState.FAILED
             tokens.remove(it.grant.token)
@@ -186,7 +292,7 @@ class RoomAdmissionLedger(
         val existing = existingOccupancy
         check(existing >= 0) { "Negative existing occupancy" }
         val occupied = (existing.toLong() + admitted.size).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-        return RoomCapacity(capacity, occupied, directClaims.size + records.values.count {
+        return RoomCapacity(capacity, occupied, directClaims.size + syncPendingCountInternal() + records.values.count {
             it.state == ReservationState.RESERVED || it.state == ReservationState.CLAIMED
         })
     }
@@ -208,6 +314,8 @@ class RoomAdmissionLedger(
         tokens.clear()
         directClaims.clear()
         admitted.clear()
+        syncRecords.clear()
+        syncScope = null
     }
 
     /** Retain request identity for at least the maximum request budget; never evict live handshakes. */
@@ -220,10 +328,15 @@ class RoomAdmissionLedger(
             if (remove) tokens.remove(record.grant.token)
             remove
         }
+        syncRecords.entries.removeIf { (_, record) ->
+            record.connection == null && record.state !in setOf(ReservationState.RESERVED, ReservationState.CLAIMED) &&
+                now - record.created >= retention.toNanos()
+        }
     }
 
     private fun isKnown(connection: ConnectionRef): Boolean = connection in admitted || connection in directClaims ||
-        records.values.any { it.connection == connection && it.state == ReservationState.CLAIMED }
+        records.values.any { it.connection == connection && it.state == ReservationState.CLAIMED } ||
+        syncRecords.values.any { it.connection == connection }
 
     private fun overCapacity(): Boolean = sampleCapacity().let { it.occupied.toLong() + it.pending > it.limit }
 
@@ -235,8 +348,18 @@ class RoomAdmissionLedger(
             tokens.remove(it.grant.token)
         }
         directClaims.entries.removeIf { now - it.value >= java.time.Duration.ofSeconds(30).toNanos() }
+        syncRecords.values.filter { (it.state == ReservationState.RESERVED || it.state == ReservationState.CLAIMED) &&
+            (now - it.touched >= SYNC_TTL_NANOS || now - it.created >= SYNC_MAX_NANOS) }.forEach { it.state = ReservationState.EXPIRED }
     }
 
     private fun <T> value(value: T): RoomCall<T> = RoomCall.completed(RoomResult.Value(value))
     private fun <T> rejected(reason: RoomFailure): RoomCall<T> = RoomCall.completed(RoomResult.Rejected(reason))
+    companion object {
+        const val SYNC_QUERY_PREFIX = "txjsmd2_"
+        const val SYNC_TTL_MILLIS = 90_000L
+        const val SYNC_RENEW_MILLIS = 30_000L
+        private const val SYNC_TTL_NANOS = SYNC_TTL_MILLIS * 1_000_000
+        private const val SYNC_MAX_NANOS = 60L * 60 * 1_000_000_000
+        private fun validSyncToken(token: String) = token.matches(Regex("[0-9a-f]{64}"))
+    }
 }

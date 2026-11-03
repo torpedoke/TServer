@@ -1,5 +1,7 @@
 # 外部接口：RWJS 模组同步协议 v1（同游戏端口 HTTP）
 
+> 2026-11-02 实现说明：此 HTTP 方案继续保留为草案。已实现的同游戏端口方案采用客户端现有 `TXJSMD1\n` 二进制 Direct，见 [TXJS Direct 模组同步协议 v1](TXJS-Direct模组同步协议v1.md)。两者 wire format 不兼容，不得用本文 HTTP 请求测试当前 Direct 入口。
+
 | 项目 | 内容 |
 |---|---|
 | 协议名称 | `rwjs-mod-sync` |

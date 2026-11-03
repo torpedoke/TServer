@@ -10,7 +10,14 @@ data class AutomationPlayer(
     val spectator: Boolean?,
 )
 
-data class AutomationSnapshot(val scope: MessageScope, val players: List<AutomationPlayer>)
+data class AutomationSnapshot @JvmOverloads constructor(
+    val scope: MessageScope,
+    val players: List<AutomationPlayer>,
+    /** 尚未完成游戏注册的有效模组同步占位；不能作为已经参战的真人计数。 */
+    val syncPending: Int = 0,
+) {
+    init { require(syncPending >= 0) }
+}
 
 fun interface RoomAutomationListener { fun observe(snapshot: AutomationSnapshot) }
 
@@ -45,7 +52,7 @@ data class RoomLifecycleModeDefinition(
 
 /**
  * 房间级自动化窄接口。每租约最多一个观察者，由宿主驱动，不创建插件线程。
- * 开局只允许在观察回调内使用该次快照；宿主重新核对名册、阶段、代次和租约。
+ * 开局只允许在观察回调内使用该次快照；宿主重新核对名册、阶段、代次、同步占位和租约。
  * ACCEPTED 仅代表已提交，实际开局以之后的阶段事实为准。
  * 对局内消息快照短暂不可用时，宿主可沿用同会话/代次/阶段已确认的实例标识继续回调；
  * players 仍来自本轮引擎快照，该回调不证明消息收件人可用。大厅开局不使用此降级路径。

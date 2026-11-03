@@ -1,0 +1,111 @@
+package tserver.headless.official115
+
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.jar.JarFile
+import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Assumptions.assumeTrue
+import org.junit.jupiter.api.Test
+
+class GamePortModSyncIngressTest {
+    @Test
+    fun `fragmented prefix is routed only after all eight bytes and original bytes replay intact`() {
+        ServerSocket(0, 16, InetAddress.getLoopbackAddress()).use { server ->
+            GamePortModSyncIngress(server, { socket ->
+                val input = java.io.DataInputStream(socket.getInputStream())
+                assertEquals(0, input.readInt())
+                assertEquals(1, input.readInt())
+                assertEquals(42, socket.getInputStream().read())
+                socket.getOutputStream().write(99)
+            }).use { ingress ->
+                Socket(InetAddress.getLoopbackAddress(), server.localPort).use { direct ->
+                    direct.soTimeout = 3_000
+                    GamePortModSyncIngress.MAGIC.forEach { byte ->
+                        direct.getOutputStream().write(byte.toInt())
+                        direct.getOutputStream().flush()
+                        Thread.sleep(10)
+                    }
+                    direct.getOutputStream().write(byteArrayOf(0, 0, 0, 0, 0, 0, 0, 1, 42))
+                    assertEquals(99, direct.getInputStream().read())
+                    assertEquals(-1, direct.getInputStream().read())
+                }
+                Socket(InetAddress.getLoopbackAddress(), server.localPort).use { client ->
+                    val original = byteArrayOf(84, 88, 0, 127, -1, 5)
+                    client.getOutputStream().write(original)
+                    ingress.acceptGame().use { game ->
+                        assertArrayEquals(original, game.getInputStream().readNBytes(original.size))
+                        assertEquals(client.localPort, game.port)
+                        assertEquals(client.localAddress, game.inetAddress)
+                        game.getOutputStream().write(17)
+                        assertEquals(17, client.getInputStream().read())
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `slow direct prefix does not block ordinary game admission and no-byte client reaches handshake`() {
+        ServerSocket(0, 16, InetAddress.getLoopbackAddress()).use { server ->
+            GamePortModSyncIngress(server, { fail("Incomplete prefix entered handler") }).use { ingress ->
+                Socket(InetAddress.getLoopbackAddress(), server.localPort).use { slow ->
+                    slow.getOutputStream().write('T'.code)
+                    Socket(InetAddress.getLoopbackAddress(), server.localPort).use { ordinary ->
+                        ordinary.getOutputStream().write(byteArrayOf(0, 0, 0, 3))
+                        val began = System.nanoTime()
+                        ingress.acceptGame().use { game ->
+                            assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - began) < 1_500)
+                            assertEquals(ordinary.localPort, game.port)
+                            assertEquals(0, game.getInputStream().read())
+                        }
+                    }
+                    Socket(InetAddress.getLoopbackAddress(), server.localPort).use { waiting ->
+                        waiting.soTimeout = 3_000
+                        ingress.acceptGame().use { game ->
+                            assertEquals(waiting.localPort, game.port)
+                            game.getOutputStream().write(7)
+                            assertEquals(7, waiting.getInputStream().read())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `closing ingress wakes official accept and cancels classified transfer`() {
+        ServerSocket(0, 16, InetAddress.getLoopbackAddress()).use { server ->
+            val pool = Executors.newSingleThreadExecutor()
+            val ingress = GamePortModSyncIngress(server, { it.getInputStream().read() })
+            try {
+                val accepted = pool.submit<Socket> { ingress.acceptGame() }
+                Socket(InetAddress.getLoopbackAddress(), server.localPort).use { direct ->
+                    direct.soTimeout = 3_000
+                    direct.getOutputStream().write(GamePortModSyncIngress.MAGIC)
+                    ingress.close()
+                    assertThrows(java.util.concurrent.ExecutionException::class.java) { accepted.get(3, TimeUnit.SECONDS) }
+                    assertEquals(-1, direct.getInputStream().read())
+                }
+            } finally { ingress.close(); pool.shutdownNow() }
+        }
+    }
+
+    @Test
+    fun `accept patch loads verified official class without changing original jar`() {
+        val home = listOfNotNull(System.getenv("TSERVER_GAME_DIR")?.let(Path::of),
+            Path.of("D:/APP/Steam/steamapps/common/Rusted Warfare")).firstOrNull { Files.isRegularFile(it.resolve("game-lib.jar")) }
+        assumeTrue(home != null, "Official engine fixture unavailable")
+        val bytes = JarFile(home!!.resolve("game-lib.jar").toFile()).use { jar ->
+            jar.getInputStream(jar.getJarEntry(Official115DirectModSyncPatch.TARGET.replace('.', '/') + ".class")).use { it.readBytes() }
+        }
+        assertTrue(Official115DirectModSyncPatch.patch(bytes).isNotEmpty())
+        Official115ClassLoader.open(home).use { loader ->
+            assertNotNull(loader.loadClass(Official115DirectModSyncPatch.TARGET).getMethod("run"))
+        }
+    }
+}

@@ -81,6 +81,7 @@ internal class PluginRoomAutomationAdapter(
             return RoomStartResult.STALE
         }
         if (snapshot.scope.phase != RoomPhase.LOBBY) return RoomStartResult.WRONG_PHASE
+        if (snapshot.syncPending > 0) return RoomStartResult.UNAVAILABLE
         if (submitted == snapshot.scope) return RoomStartResult.STALE
         // 观察期间其他插件/官方请求可能修改名册；执行前重新采样，不能用旧人数开局。
         val fresh = sample(session.snapshot()) ?: return RoomStartResult.STALE
@@ -200,7 +201,7 @@ internal class PluginRoomAutomationAdapter(
         val players = snapshot.players.filter { it.generation == report.generation }.map {
             AutomationPlayer(it.id.value, it.slot, it.connected, it.remoteHuman, it.ai, it.spectator)
         }.sortedBy { it.id }
-        return AutomationSnapshot(scope, Collections.unmodifiableList(players))
+        return AutomationSnapshot(scope, Collections.unmodifiableList(players), session.syncPending())
     }
 
     override fun close() {

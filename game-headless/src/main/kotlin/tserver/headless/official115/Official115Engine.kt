@@ -60,6 +60,9 @@ internal interface Official115Engine : AutoCloseable {
     /** 不扫描文件、不跨游戏线程；null 表示尚未成功开房。 */
     val modExports: List<Official115ModExport>? get() = null
     fun setChecksumAdmission(policy: Official115ChecksumAdmissionPolicy?) {}
+    fun setDirectModSync(handler: Official115DirectModSyncHandler?) {}
+    fun setSlotAdmission(policy: tserver.game.RegistrationAdmission?) {}
+    fun admissionCapacity(): Int? = null
     /** 当前真实单位表校验和；未开房或尚未采样时为 null。 */
     fun unitsChecksum(): Int? = null
     fun connections(): List<Official115Connection> = emptyList()
@@ -126,6 +129,8 @@ internal class Official115EngineRuntime(
     private var factoryAttempted = false
     private var network: Any? = null
     @Volatile private var checksumAdmission: Official115ChecksumAdmissionPolicy? = null
+    @Volatile private var directModSync: Official115DirectModSyncHandler? = null
+    @Volatile private var slotAdmission: tserver.game.RegistrationAdmission? = null
     @Volatile private var listener: ServerSocket? = null
     private var hostingAttempted = false
     private val networkType = Class.forName("com.corrodinggames.rts.gameFramework.j.ad", false, loader)
@@ -348,6 +353,7 @@ internal class Official115EngineRuntime(
         network = bindings.engineClass.getField("bX").get(created)
         check(network != null) { "官方网络对象尚未就绪" }
         checksumAdmission?.let { Official115ChecksumAdmission.install(requireNotNull(network), it) }
+        directModSync?.let { Official115DirectModSync.install(requireNotNull(network), it) }
         Unit
     }
 
@@ -357,6 +363,13 @@ internal class Official115EngineRuntime(
         if (policy == null) Official115ChecksumAdmission.clear(owner)
         else Official115ChecksumAdmission.install(owner, policy)
     }
+
+    override fun setDirectModSync(handler: Official115DirectModSyncHandler?) {
+        check(network == null) { "Direct mod sync must be installed before engine startup" }
+        directModSync = handler
+    }
+    override fun setSlotAdmission(policy: tserver.game.RegistrationAdmission?) { slotAdmission = policy }
+    override fun admissionCapacity(): Int? = withLoader { onGameThread { playerSlotCountField.getInt(null) } }
 
     override fun unitsChecksum(): Int? = withLoader {
         val created = engine ?: return@withLoader null
@@ -694,9 +707,12 @@ internal class Official115EngineRuntime(
             if (!lobbyOpen || startPending) return@onGameThread false
             val net = requireNotNull(network)
             if (!serverFlagField.getBoolean(net)) return@onGameThread false
-            val before = aiSlots()
-            addAiMethod.invoke(net)
-            aiSlots().size > before.size
+            val add = {
+                val before = aiSlots()
+                addAiMethod.invoke(net)
+                aiSlots().size > before.size
+            }
+            slotAdmission?.addExistingSlot(add) ?: add()
         }
     }
 
@@ -1129,6 +1145,10 @@ internal class Official115EngineRuntime(
                 // 未进入官方断开流程时没有可安全补完的 111 连接；登记记录保留到真正的重试。
                 check(!hostingAttempted) { "官方连接断开状态不确定，不能强制收尾" }
             }
+            // Keep the official acceptor blocked until its own disconnect marks it stopped and
+            // closes the listener. Earlier ingress shutdown would look like an unexpected accept
+            // failure and trigger the official automatic listener-recreation branch.
+            (network ?: instance).let(Official115DirectModSync::clear)
             stopMethod.invoke(instance)
             if (gameThread?.isAlive == true) throw IOException("官方游戏线程仍在运行")
             solvers.stop(instance)

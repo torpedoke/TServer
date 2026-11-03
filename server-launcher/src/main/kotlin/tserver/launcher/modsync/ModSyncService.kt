@@ -25,6 +25,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import tserver.game.OperationResult
 import tserver.game.RejectReason
 import tserver.web.transport.JvmHttpDefaults
+import tserver.runtime.room.RoomAdmissionLedger
+import tserver.room.RoomResult
 
 /**
  * TXJS 现有 relaymod 协议的只读服务器端。
@@ -127,9 +129,12 @@ internal class ModSyncService(
     private val admitted = java.util.IdentityHashMap<Any, AdmittedConnection>()
     private val ownedFiles = java.util.concurrent.ConcurrentHashMap.newKeySet<Path>()
     @Volatile private var packing = false
+    @Volatile private var admissionLedger: RoomAdmissionLedger? = null
+    fun attachAdmission(ledger: RoomAdmissionLedger?) { admissionLedger = ledger }
+    fun syncPending(): Int = admissionLedger?.syncPendingCount() ?: 0
 
     fun start(): InetSocketAddress? = synchronized(mutex) {
-        if (!configuration.enabled) return null
+        if (!configuration.enabled || !configuration.httpEnabled) return null
         check(!closed.get())
         check(server == null)
         JvmHttpDefaults.applyOnce()
@@ -172,6 +177,29 @@ internal class ModSyncService(
 
     fun roomKey(): String = roomKey
 
+    /** Called by the independent game-port IO worker after prefix classification. */
+    fun serveDirect(socket: java.net.Socket) = DirectModSyncProtocol.serve(socket) {
+        synchronized(mutex) {
+            if (closed.get() || !configuration.enabled) null
+            else room?.let { DirectSyncRoom(it.scope, it.status, it.gameVersion,
+                it.lobby && startingKey != roomKey, it.hostUnitsChecksum, it.mods) }
+        }
+    }
+    fun serveDirectV2(socket: java.net.Socket) = DirectModSyncProtocol.serveV2(socket, {
+        synchronized(mutex) {
+            if (closed.get() || !configuration.enabled) null
+            else room?.let { DirectSyncRoom(it.scope, it.status, it.gameVersion,
+                it.lobby && startingKey != roomKey, it.hostUnitsChecksum, it.mods) }
+        }
+    }, object : DirectModSyncProtocol.LeaseAuthority {
+        override fun reserve(scope: String, token: String) = admissionLedger?.reserveSync(scope, token)
+            ?: RoomResult.Rejected(tserver.room.RoomFailure.NOT_READY)
+        override fun renew(scope: String, token: String) = admissionLedger?.renewSync(scope, token)
+            ?: RoomResult.Rejected(tserver.room.RoomFailure.NOT_FOUND)
+        override fun release(scope: String, token: String) = admissionLedger?.releaseSync(scope, token)
+            ?: RoomResult.Rejected(tserver.room.RoomFailure.NOT_FOUND)
+    })
+
     /**
      * 宿主循环调用。只在游戏线程采到 checksum 后开始打包；不在这里做文件 IO。
      */
@@ -183,6 +211,7 @@ internal class ModSyncService(
         gameVersion: String = GAME_VERSION,
     ) {
         if (!configuration.enabled || closed.get()) return
+        admissionLedger?.publishSyncScope(scope)
         val toPack: Pair<String, List<SyncSource>>? = synchronized(mutex) {
             prunePeers()
             if (scope == null || sources == null) {
@@ -323,6 +352,7 @@ internal class ModSyncService(
                 }
                 true to false
             } else {
+                if (admissionLedger?.beginStart()?.let { it !is RoomResult.Value } == true) return@synchronized true to false
                 startingKey = roomKey
                 room = current.copy(lobby = false)
                 false to true
@@ -338,6 +368,7 @@ internal class ModSyncService(
                 if (startingKey == roomKey) startingKey = null
                 if (!accepted) room = room?.copy(lobby = true)
             }
+            if (!accepted) admissionLedger?.endStart()
         }
     }
 

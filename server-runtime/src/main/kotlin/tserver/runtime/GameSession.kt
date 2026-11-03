@@ -56,7 +56,9 @@ class GameSession(
     /** 同一个门控覆盖房主、控制台和自动开局；不修改锁步/校验语义。 */
     private val startGuard: ((() -> OperationResult) -> OperationResult) = { start -> start() },
     lifecycleNanoTime: () -> Long = System::nanoTime,
+    private val syncPendingProvider: () -> Int = { 0 },
 ) {
+    fun syncPending(): Int = syncPendingProvider().coerceAtLeast(0)
     private val unitQueryLimiter = tserver.runtime.gameplay.UnitQueryRateLimiter(unitQueriesPerSecond, queryClock)
     private val lifecycle = SessionLifecycle(ports.lifecycle, nanoTime = lifecycleNanoTime)
     private val outcomes = SessionMatchOutcomes(outcomePolicy)

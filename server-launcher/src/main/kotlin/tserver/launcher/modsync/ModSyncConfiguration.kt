@@ -22,6 +22,8 @@ internal data class ModSyncConfiguration(
     val publicList: Boolean = true,
     val maxModBytes: Long = 128L * 1024 * 1024,
     val maxTotalBytes: Long = 256L * 1024 * 1024,
+    /** Direct 使用游戏 TCP 端口；关闭本项只关闭旧 relaymod HTTP/列表端口。 */
+    val httpEnabled: Boolean = true,
 ) {
     companion object {
         fun defaultPort(gamePort: Int): Int = when {
@@ -39,6 +41,7 @@ internal data class ModSyncConfiguration(
                 }
 
             val enabled = bool("mods.sync.enabled", true)
+            val httpEnabled = bool("mods.sync.http.enabled", true)
             val bind = p.getProperty("mods.sync.bind", "0.0.0.0").trim()
             require(bind.isNotEmpty() && bind.length <= 253 && bind.none { it.isWhitespace() || it in "/?#@" }) {
                 "mods.sync.bind 必须是监听 IP 或主机名"
@@ -50,7 +53,7 @@ internal data class ModSyncConfiguration(
             }
 
             val port = number("mods.sync.port", defaultPort(gamePort).toLong(), 65_535).toInt()
-            require(!enabled || port != gamePort) { "Mod 同步 HTTP 端口不能与游戏端口相同" }
+            require(!enabled || !httpEnabled || port != gamePort) { "Mod 同步 HTTP 端口不能与游戏端口相同" }
             val advertise = p.getProperty("mods.sync.advertise_host", "").trim()
             require(advertise.length <= 253 && advertise.none { it.isWhitespace() || it in "/?#@" }) {
                 "mods.sync.advertise_host 必须是 host 或 IP，不能包含协议、端口或路径"
@@ -68,7 +71,7 @@ internal data class ModSyncConfiguration(
             val maxTotal = number("mods.sync.max_total_bytes", 256L * 1024 * 1024, 1024L * 1024 * 1024)
             require(maxTotal >= maxMod) { "mods.sync.max_total_bytes 不能小于 max_mod_bytes" }
             return ModSyncConfiguration(
-                enabled, bind, port, advertise, roomName, serverId, publicList, maxMod, maxTotal,
+                enabled, bind, port, advertise, roomName, serverId, publicList, maxMod, maxTotal, httpEnabled,
             )
         }
     }

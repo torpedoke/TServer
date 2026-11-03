@@ -34,6 +34,64 @@ class AutoStartPluginTest {
     }
 
     @Test
+    fun `full roster waits for every sync reservation before beginning countdown`(@TempDir dir: Path) {
+        val run = Running(dir)
+        run.observe(syncPending = 2)
+        run.now = 30_000_000_000L
+        run.observe(syncPending = 1)
+        assertEquals(0, run.context.starts)
+        assertTrue(run.context.messagesSent.isEmpty(), "同步占位不能启动或填充真人倒计时")
+        assertTrue(run.command("status").text.contains("等待模组同步"))
+        run.observe(syncPending = 0)
+        run.now = 39_999_999_999L
+        run.observe()
+        assertEquals(0, run.context.starts)
+        run.now++
+        run.observe()
+        assertEquals(1, run.context.starts)
+    }
+
+    @Test
+    fun `new sync cancels active countdown and same roster gets a complete new countdown`(@TempDir dir: Path) {
+        val run = Running(dir)
+        run.observe()
+        run.now = 9_000_000_000L
+        repeat(3) { run.observe(syncPending = 1) }
+        run.now = 100_000_000_000L
+        run.observe(syncPending = 1)
+        assertEquals(0, run.context.starts)
+        assertEquals(1, run.context.messagesSent.count { it.text.contains("正在同步模组") })
+        run.observe()
+        run.now = 109_999_999_999L
+        run.observe()
+        assertEquals(0, run.context.starts)
+        run.now++
+        run.observe()
+        assertEquals(1, run.context.starts)
+        assertEquals(2, run.context.messagesSent.count { it.text.contains("人数已达标") })
+    }
+
+    @Test
+    fun `sync change clears rejected start suppression for unchanged roster`(@TempDir dir: Path) {
+        val run = Running(dir)
+        run.context.startResult = RoomStartResult.STALE
+        run.observe()
+        run.now = 10_000_000_000L
+        run.observe()
+        assertEquals(1, run.context.starts)
+        run.context.startResult = RoomStartResult.ACCEPTED
+        run.observe(syncPending = 1)
+        run.now = 20_000_000_000L
+        run.observe()
+        run.now = 29_999_999_999L
+        run.observe()
+        assertEquals(1, run.context.starts)
+        run.now++
+        run.observe()
+        assertEquals(2, run.context.starts, "同步结束后不应要求房主手动 autostart on")
+    }
+
+    @Test
     fun `AI spectators disconnected and unknown players do not fill a room`(@TempDir dir: Path) {
         val run = Running(dir)
         val human = player("one")
@@ -185,8 +243,8 @@ class AutoStartPluginTest {
             plugin.onEnable(context)
         }
         fun observe(players: List<AutomationPlayer> = listOf(player("one"), player("two")),
-                    phase: RoomPhase = RoomPhase.LOBBY, generation: Long = 1) {
-            context.listener!!.observe(AutomationSnapshot(MessageScope("session", "instance", generation, phase), players))
+                    phase: RoomPhase = RoomPhase.LOBBY, generation: Long = 1, syncPending: Int = 0) {
+            context.listener!!.observe(AutomationSnapshot(MessageScope("session", "instance", generation, phase), players, syncPending))
         }
         fun command(action: String) = context.handler!!.execute(object : CommandCall {
             override fun argument(name: String) = action

@@ -55,7 +55,7 @@ internal data class ServerConfiguration(
                     "# 自动结束模式：内置 return_to_lobby/close_room/restart_room；插件模式写作 plugin-id:mode\n" +
                     "room.end.mode=return_to_lobby\n" +
                     "# TXJS relaymod 兼容服务；HTTP 默认游戏端口+2（+1 保留给管理面）\n" +
-                    "mods.sync.enabled=true\nmods.sync.bind=0.0.0.0\n" +
+                    "mods.sync.enabled=true\nmods.sync.http.enabled=true\nmods.sync.bind=0.0.0.0\n" +
                     "# mods.sync.advertise_host=192.168.1.2\n" +
                     "# mods.sync.port=5125\n" +
                     "# mods.sync.server_id=\nmods.sync.public_list=true\n",

@@ -17,12 +17,14 @@ internal class Official115ClassLoader private constructor(
     urls: Array<URL>,
     parent: ClassLoader,
     private val patchRegistrationChecksum: Boolean,
+    private val patchQueryLogs: Boolean,
     private val serverOnlyActions: Set<String>,
 ) : URLClassLoader(urls, parent) {
 
     override fun findClass(name: String): Class<*> {
         if (name != Official115NetworkEnginePatch.TARGET &&
-            name != Official115ChecksumAdmissionPatch.TARGET
+            name != Official115ChecksumAdmissionPatch.TARGET &&
+            name != Official115DirectModSyncPatch.TARGET
         ) return super.findClass(name)
         val resource = findResource(name.replace('.', '/') + ".class") ?: throw ClassNotFoundException(name)
         // jar: URL 默认缓存的 JarFile 不归 URLClassLoader.close 管理，Windows 会因此无法替换 JAR。
@@ -31,11 +33,13 @@ internal class Official115ClassLoader private constructor(
         var patched = original
         if (name == Official115NetworkEnginePatch.TARGET) {
             patched = Official115NetworkEnginePatch.patch(patched)
+            if (patchQueryLogs) patched = Official115QueryLogPatch.patch(patched)
             patched = Official115ClientActionPatch.patch(patched, required = serverOnlyActions.isNotEmpty())
         }
         if (patchRegistrationChecksum && name == Official115ChecksumAdmissionPatch.TARGET) {
             patched = Official115ChecksumAdmissionPatch.patch(patched)
         }
+        if (name == Official115DirectModSyncPatch.TARGET) patched = Official115DirectModSyncPatch.patch(patched)
         return defineClass(name, patched, 0, patched.size)
     }
 
@@ -59,6 +63,7 @@ internal class Official115ClassLoader private constructor(
             parent: ClassLoader = Official115ClassLoader::class.java.classLoader,
             patchRegistrationChecksum: Boolean = true,
             serverOnlyActions: Set<String> = emptySet(),
+            patchQueryLogs: Boolean = true,
         ): Official115ClassLoader {
             val directory = gameDir.toAbsolutePath().normalize()
             val gameJar = directory.resolve("game-lib.jar")
@@ -78,6 +83,7 @@ internal class Official115ClassLoader private constructor(
                 jars.map { it.toUri().toURL() }.toTypedArray(),
                 parent,
                 patchRegistrationChecksum,
+                patchQueryLogs,
                 serverOnlyActions.toSet(),
             ).also {
                 Official115ClientActions.register(it, serverOnlyActions)

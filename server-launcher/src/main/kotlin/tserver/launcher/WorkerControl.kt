@@ -86,6 +86,7 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
         return result
     }
     private var wasMatch = false
+    private val matchReturn = AdmissionMatchReturn()
     private var samplingFailed = false
 
     fun sampleFailure(error: Exception) {
@@ -115,9 +116,10 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
             return
         }
         val sampleStarted = System.nanoTime()
+        val occupancyRevision = ledger.existingOccupancyRevision()
         val report = session.report()
         val lobby = report.phase == EnginePhase.LOBBY
-        if (wasMatch && lobby) ledger.endStart()
+        matchReturn.observe(ledger, report.phase)
         wasMatch = report.phase == EnginePhase.IN_MATCH
         val transport = SessionConnectionTransport(ref, session)
         // Stable transport identity is retained separately below.
@@ -141,7 +143,7 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
         val connections = requireNotNull(current.snapshot()) { "Connection snapshot unavailable" }
         require(gameSnapshot.sessionId == report.sessionId && gameSnapshot.generation == report.generation) { "Stale game snapshot" }
         val remaining = freshness.toNanos() - (System.nanoTime() - sampleStarted)
-        if (remaining > 0) ledger.publish(lobby && !draining && admissionOpen, gameSnapshot.players.count { it.ai == true }, Duration.ofNanos(remaining))
+        if (remaining > 0) ledger.publish(lobby && !draining && admissionOpen, gameSnapshot.players.count { it.ai == true }, Duration.ofNanos(remaining), occupancyRevision)
         else ledger.publish(false, gameSnapshot.players.count { it.ai == true })
         repeat(8) {
             val request = queue.poll() ?: return@repeat

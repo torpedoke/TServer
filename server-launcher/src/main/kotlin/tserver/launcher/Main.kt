@@ -64,7 +64,7 @@ private fun runServer(): Int {
     serverDir?.let { ServerDirectory.prepare(it) }
     val configuration = try { ServerConfiguration.load(serverDir).let { loaded ->
         System.getenv("TSERVER_ROOM_PORT")?.let { port -> loaded.copy(listenPort = port.toInt(), autoOpen = true,
-            modSync = loaded.modSync.copy(enabled = false), hostPolicy = if (System.getenv("TSERVER_ROOM_WORKER")?.contains("ENTRY") == true)
+            modSync = loaded.modSync.copy(httpEnabled = false), hostPolicy = if (System.getenv("TSERVER_ROOM_WORKER")?.contains("ENTRY") == true)
                 tserver.runtime.RoomHostPolicyMode.NONE else loaded.hostPolicy) } ?: loaded
     } } catch (error: Exception) {
         System.err.println("服务器配置无效：${error.message}"); return 1
@@ -83,7 +83,7 @@ private fun runServer(): Int {
         web = if (webConfiguration.enabled) {
             LauncherPortUse(LauncherService.WEB, webConfiguration.port, webConfiguration.bindAddress)
         } else null,
-        modSync = if (modSyncRoot != null) {
+        modSync = if (modSyncRoot != null && configuration.modSync.httpEnabled) {
             LauncherPortUse(
                 LauncherService.MOD_SYNC,
                 configuration.modSync.port,
@@ -135,6 +135,10 @@ private fun runServer(): Int {
     }
     val hostId = java.util.UUID.randomUUID().toString()
     val localServer = workerControl?.ref?.server ?: tserver.room.ServerRef(tserver.room.ClusterId("local"), tserver.room.ServerId(hostId))
+    val admissionLedger = java.util.concurrent.atomic.AtomicReference(workerControl?.ledger)
+    var localAdmissionSession: String? = null
+    var admissionCapacitySession: String? = null
+    val localAdmissionPublication = LocalAdmissionPublication()
     val compositionRequired = catalog?.forLifecycle(tserver.runtime.plugin.PluginLifecycle.ROOM).orEmpty()
         .filter { it.requiresCompositionHost() && it.id in configuration.requiredPlugins }.mapTo(linkedSetOf()) { it.id }
     val host = RoomHost {
@@ -150,14 +154,22 @@ private fun runServer(): Int {
                     allowedUnitActions = configuration.allowedUnitActions, serverOnlyActions = configuration.serverOnlyUnitActions,
                     spawnUnitTypes = configuration.allowedSpawnTypes)
                 activeAdapter = adapter
+                modSync?.let { sync -> adapter.setDirectModSync(object : tserver.headless.official115.Official115DirectModSyncHandler {
+                    override fun handle(socket: java.net.Socket) = sync.serveDirect(socket)
+                    override fun handleV2(socket: java.net.Socket) = sync.serveDirectV2(socket)
+                }) }
                 if (workerControl?.entry == true) { adapter.disableMatchStart(); adapter.setEntryChat(workerControl::entryInput) }
-                val registration = workerControl?.let { tserver.runtime.room.LedgerRegistrationAdmission(it.ledger) }
                 adapter.setRegistrationAdmission(object : tserver.game.RegistrationAdmission {
-                    override fun beforeRegister(connection: tserver.room.ConnectionId, query: String?): String? =
-                        if (!composed.acceptsRegistration) "Room is not ready" else registration?.beforeRegister(connection, query)
-                    override fun registered(connection: tserver.room.ConnectionId): Boolean =
-                        composed.acceptsRegistration && (registration?.registered(connection) ?: true)
-                    override fun closed(connection: tserver.room.ConnectionId) { registration?.closed(connection) }
+                    private fun policy() = admissionLedger.get()?.let { tserver.runtime.room.LedgerRegistrationAdmission(it) }
+                    override fun beforeRegister(connection: tserver.room.ConnectionId, query: String?): String? {
+                        if (!composed.acceptsRegistration) return "Room is not ready"
+                        val policy = policy()
+                        return policy?.beforeRegister(connection, query) ?: if (policy == null && modSync != null) "Admission is preparing" else null
+                    }
+                    override fun registered(connection: tserver.room.ConnectionId): Boolean = composed.acceptsRegistration &&
+                        (policy()?.registered(connection) ?: (modSync == null))
+                    override fun closed(connection: tserver.room.ConnectionId) { policy()?.closed(connection) }
+                    override fun addExistingSlot(action: () -> Boolean) = policy()?.addExistingSlot(action) ?: if (modSync == null) action() else false
                 })
                 adapter.setChecksumAdmission(object : tserver.headless.official115.Official115ChecksumAdmissionPolicy {
                     override fun allows(connection: Any, name: String?, ip: String?): Boolean =
@@ -174,7 +186,7 @@ private fun runServer(): Int {
                         startGuard = { start ->
                             val guarded = { modSync?.guardStart(start) ?: start() }
                             workerControl?.guardStart(guarded) ?: guarded()
-                        }),
+                        }, syncPendingProvider = { admissionLedger.get()?.syncPendingCount() ?: 0 }),
                     serverDir = serverDir,
                     applicationCatalog = catalog,
                     debugPolicy = tserver.runtime.command.DebugCommandPolicy(configuration.debugAllowRoomController),
@@ -208,6 +220,32 @@ private fun runServer(): Int {
         }
         if (active && publishedUnitsChecksum == null) {
             publishedUnitsChecksum = adapter.unitsChecksum()?.toLong()
+        }
+        if (active && admissionCapacitySession != report.sessionId.value) {
+            admissionLedger.get()?.limitToPhysical(adapter.admissionCapacity() ?: return)
+            admissionCapacitySession = report.sessionId.value
+        }
+        if (modSync != null) {
+            if (workerControl == null) {
+                if (active && localAdmissionSession != report.sessionId.value) {
+                    val capacity = adapter.admissionCapacity() ?: return
+                    require(capacity in 1..1024)
+                    admissionLedger.getAndSet(tserver.runtime.room.RoomAdmissionLedger(
+                        tserver.room.RoomRef(localServer, tserver.room.RoomInstanceId(report.sessionId.value)),
+                        tserver.room.CompatibilityKey("176", report.sessionId.value),
+                        tserver.room.RedirectEndpoint("127.0.0.1", configuration.listenPort), capacity,
+                        mode = tserver.room.AdmissionMode.OPEN,
+                    ))?.close()
+                    localAdmissionSession = report.sessionId.value
+                }
+                val ledger = admissionLedger.get()
+                val revision = ledger?.existingOccupancyRevision()
+                val ai = if (active) host.room?.hosted?.session?.snapshot()?.players?.count { it.ai == true } ?: 0 else 0
+                if (ledger != null && revision != null) localAdmissionPublication.publish(ledger,
+                    report?.phase.takeIf { active }, active && adapter.acceptsPreJoinModSync(), ai, revision)
+                if (!active) ledger?.publishSyncScope(null)
+            }
+            modSync.attachAdmission(admissionLedger.get())
         }
         modSync?.observe(
             scope = scope,
@@ -269,6 +307,7 @@ private fun runServer(): Int {
             modSync?.start()?.let {
                 println("[ModSync] 默认开启：${modSync.endpoint()}，room=${modSync.roomKey()}，列表=${modSync.endpoint()}/servers")
             }
+            if (modSync != null) println("[ModSync] Direct v1/v2 已启用：游戏 TCP ${configuration.listenPort}，TXJSMD1/TXJSMD2 独立短连接（v2 支持真实槽位预约）")
         } catch (error: Exception) {
             System.err.println("ModSync 启动失败：${error.message}")
             return 1

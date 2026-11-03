@@ -36,8 +36,8 @@ class Official115ClassLoaderPatchBridgeTest {
             Class.forName(fqn, false, this@Official115ClassLoaderPatchBridgeTest.javaClass.classLoader)
         }
 
-        // 这个夹具只模拟返厅调用点，不包含真实包 110 方法；关闭校验和补丁以专注桥接验证。
-        Official115ClassLoader.open(dir, patchRegistrationChecksum = false).use { loader ->
+        // 这个夹具只模拟返厅调用点；不包含真实包 110 或 query 日志，关闭相应补丁。
+        Official115ClassLoader.open(dir, patchRegistrationChecksum = false, patchQueryLogs = false).use { loader ->
             val type = Class.forName(fqn, true, loader)
             assertSame(loader, type.classLoader)
             val engine = type.getConstructor().newInstance()
