@@ -132,7 +132,7 @@ internal class Official115EngineRuntime(
     @Volatile private var directModSync: Official115DirectModSyncHandler? = null
     @Volatile private var slotAdmission: tserver.game.RegistrationAdmission? = null
     @Volatile private var listener: ServerSocket? = null
-    private var hostingAttempted = false
+    private val hosting = Official115HostingAttempt()
     private val networkType = Class.forName("com.corrodinggames.rts.gameFramework.j.ad", false, loader)
     private val hostMethod = networkType.getMethod("b", Boolean::class.javaPrimitiveType)
     private val disconnectMethod = networkType.getMethod("b", String::class.java)
@@ -696,7 +696,7 @@ internal class Official115EngineRuntime(
         }
         runShutdownDisconnect(
             alive = gameThread?.isAlive == true,
-            onThread = { onGameThread(track) },
+            onThread = { onGameThread(action = track) },
             direct = track,
         )
     }
@@ -948,7 +948,7 @@ internal class Official115EngineRuntime(
 
     override fun observeResyncCount(await: Boolean, observer: (Int) -> Unit) {
         val sample = { observer(network?.let(resyncCountField::getInt) ?: 0) }
-        if (await) withLoader { onGameThread(sample) }
+        if (await) withLoader { onGameThread(action = sample) }
         else if (gameThread?.isAlive == true && resyncObservationPending.compareAndSet(false, true)) {
             gameQueue().add(Runnable {
                 try { sample() } finally { resyncObservationPending.set(false) }
@@ -958,7 +958,7 @@ internal class Official115EngineRuntime(
 
     override fun openLobby(): Boolean = withLoader {
         if (lobbyOpen) return@withLoader true
-        onGameThread {
+        onGameThread(timeoutMillis = Official115OperationTimeouts.OPEN_LOBBY_MILLIS) {
             val net = requireNotNull(network)
             val settingsObject = requireNotNull(settings) { "官方设置对象尚未就绪" }
             // TODO(HTTP兼容): 接入官方列表/HTTPS 时补齐 Android HTTP 空桩，再验证开启路径。
@@ -971,34 +971,37 @@ internal class Official115EngineRuntime(
             check(settingsPortField.getInt(settingsObject) == listenPort) {
                 "官方 networkPort 写入未生效：期望 $listenPort"
             }
-            hostingAttempted = true
-            if (hostMethod.invoke(net, false) != true) {
-                disconnectMethod.invoke(net, "TServer hosting failed")
-                hostingAttempted = false
-                return@onGameThread false
+            // close may have begun while Mod parsing was running after a timeout. Never start
+            // listening late, or let cleanup miss a host attempt that is already in progress.
+            hosting.open {
+                if (hostMethod.invoke(net, false) != true) {
+                    disconnectMethod.invoke(net, "TServer hosting failed")
+                    hosting.disconnected()
+                    return@open false
+                }
+                val home = Path.of("").toAbsolutePath().normalize()
+                modExports = loadedMods.map { mod ->
+                    Official115ModExport(mod.id, mods?.displayName(mod.id) ?: mod.id, home.resolve("assets/builtin_mods_enabled").resolve(mod.id), mod.contentDigest, home)
+                }
+                hostPlayer.detachDefaultHost(net)
+                println("内部房主已移出普通玩家槽位。")
+                val acceptor = acceptorField.get(net) ?: error("官方 TCP 接收器未创建")
+                val tcp = socketField.get(acceptor) as? ServerSocket ?: error("官方 TCP socket 未创建")
+                val udpAcceptor = udpAcceptorField.get(net) ?: error("官方 UDP 接收器未创建")
+                val udp = socketField.get(udpAcceptor) as? ServerSocket ?: error("官方 UDP socket 未创建")
+                listener = tcp
+                check(lobbyOpen) { "官方开房返回成功但 TCP 监听未就绪" }
+                val appliedPort = networkPortField.getInt(net)
+                check(appliedPort == listenPort) {
+                    "官方网络端口字段与配置不一致：期望 $listenPort，实际 $appliedPort"
+                }
+                // 回读真实 socket：TCP 与 UDP 都必须落在配置端口，日志一致不算数。
+                check(Official115ListenPorts.allMatch(listenPort, tcp.localPort, udp.localPort)) {
+                    "官方监听端口与配置不一致：期望 $listenPort，TCP=${tcp.localPort}，UDP=${udp.localPort}"
+                }
+                println("官方监听端口：TCP=${tcp.localPort} UDP=${udp.localPort}（配置 $listenPort）")
+                true
             }
-            val home = Path.of("").toAbsolutePath().normalize()
-            modExports = loadedMods.map { mod ->
-                Official115ModExport(mod.id, mods?.displayName(mod.id) ?: mod.id, home.resolve("assets/builtin_mods_enabled").resolve(mod.id), mod.contentDigest, home)
-            }
-            hostPlayer.detachDefaultHost(net)
-            println("内部房主已移出普通玩家槽位。")
-            val acceptor = acceptorField.get(net) ?: error("官方 TCP 接收器未创建")
-            val tcp = socketField.get(acceptor) as? ServerSocket ?: error("官方 TCP socket 未创建")
-            val udpAcceptor = udpAcceptorField.get(net) ?: error("官方 UDP 接收器未创建")
-            val udp = socketField.get(udpAcceptor) as? ServerSocket ?: error("官方 UDP socket 未创建")
-            listener = tcp
-            check(lobbyOpen) { "官方开房返回成功但 TCP 监听未就绪" }
-            val appliedPort = networkPortField.getInt(net)
-            check(appliedPort == listenPort) {
-                "官方网络端口字段与配置不一致：期望 $listenPort，实际 $appliedPort"
-            }
-            // 回读真实 socket：TCP 与 UDP 都必须落在配置端口，日志一致不算数。
-            check(Official115ListenPorts.allMatch(listenPort, tcp.localPort, udp.localPort)) {
-                "官方监听端口与配置不一致：期望 $listenPort，TCP=${tcp.localPort}，UDP=${udp.localPort}"
-            }
-            println("官方监听端口：TCP=${tcp.localPort} UDP=${udp.localPort}（配置 $listenPort）")
-            true
         }
     }
 
@@ -1017,7 +1020,8 @@ internal class Official115EngineRuntime(
         return queue as ConcurrentLinkedQueue<Runnable>
     }
 
-    private fun <T> onGameThread(action: () -> T): T {
+    private fun <T> onGameThread(timeoutMillis: Long = Official115OperationTimeouts.GAME_THREAD_MILLIS, action: () -> T): T {
+        require(timeoutMillis > 0)
         val thread = requireNotNull(gameThread)
         check(thread.isAlive) { "官方游戏线程已退出" }
         if (Thread.currentThread() === thread) return action()
@@ -1025,13 +1029,16 @@ internal class Official115EngineRuntime(
         val task = FutureTask<T> { withLoader(action) }
         queue.add(task)
         return try {
-            task.get(10, TimeUnit.SECONDS)
+            task.get(timeoutMillis, TimeUnit.MILLISECONDS)
         } catch (error: ExecutionException) {
             throw error.cause ?: error
         } catch (error: Exception) {
             // 取消尚未执行的任务；运行中的任务可能已生效，上层必须销毁而非重发。
             task.cancel(false)
             queue.remove(task)
+            if (error is java.util.concurrent.TimeoutException) throw java.util.concurrent.TimeoutException(
+                "Official game-thread operation timed out after ${timeoutMillis}ms"
+            ).apply { initCause(error) }
             throw error
         }
     }
@@ -1117,6 +1124,7 @@ internal class Official115EngineRuntime(
     }
 
     override fun close() = withLoader {
+        val hostingAttempted = hosting.beginClose()
         modExports = null
         // 工厂中途抛错时，官方可能已经发布部分单例，仍尝试通过正式停止入口回收。
         val instance = engine ?: if (factoryAttempted) bindings.singletonGetter.invoke(null) else null
@@ -1140,10 +1148,7 @@ internal class Official115EngineRuntime(
                 connectionShutdown.closeAll("TServer shutdown")
                 check(listener?.isClosed != false) { "官方监听尚未关闭" }
                 listener = null
-                hostingAttempted = false
-            } else {
-                // 未进入官方断开流程时没有可安全补完的 111 连接；登记记录保留到真正的重试。
-                check(!hostingAttempted) { "官方连接断开状态不确定，不能强制收尾" }
+                hosting.disconnected()
             }
             // Keep the official acceptor blocked until its own disconnect marks it stopped and
             // closes the listener. Earlier ingress shutdown would look like an unexpected accept

@@ -456,7 +456,9 @@ class Official115Adapter internal constructor(
         if (!ready) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         return try {
             val runtime = requireNotNull(engine)
-            val accepted = requireNotNull(initialization).call { runtime.openLobby() }
+            val accepted = requireNotNull(initialization).call(
+                timeoutMillis = Official115OperationTimeouts.OPEN_LOBBY_CALL_MILLIS,
+            ) { runtime.openLobby() }
             if (accepted && runtime.lobbyOpen) OperationResult.Accepted
             else OperationResult.Rejected(RejectReason.OPEN_FAILED)
         } catch (error: Throwable) {
