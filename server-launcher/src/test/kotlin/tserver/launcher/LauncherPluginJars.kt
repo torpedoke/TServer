@@ -20,7 +20,7 @@ internal object LauncherPluginJars {
         JarOutputStream(Files.newOutputStream(file)).use { jar ->
             jar.putNextEntry(JarEntry("tserver-plugin.properties"))
             val properties = buildString {
-                append("id=$id\nname=Fixture $id\nversion=1\nauthor=Tests\napi-version=6\n")
+                append("id=$id\nname=Fixture $id\nversion=1\nauthor=Tests\napi-version=${tserver.api.PluginApiLevel.CURRENT}\n")
                 append("lifecycle=application\nmain=${main.name}\n")
                 if (webPath != null) append("web-path=$webPath\n")
                 if (serverAccess != null) append("server-access=$serverAccess\n")

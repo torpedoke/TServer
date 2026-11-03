@@ -11,41 +11,20 @@ data class AutomationPlayer(
 )
 
 /**
- * The API 6–11 primary constructor and generated component/copy JVM descriptors are frozen.
- * [syncPending] is an observation-only fact outside the data-class value: equality, hashing,
- * destructuring and copy still use scope/players/controller only. Copies reset syncPending to 0;
- * neither a copy nor a caller-constructed snapshot grants the original observe callback authority.
+ * 本轮自动化观察事实；同步占位参与复制、相等性和解构。
+ * 操作只接受当前观察回调借出的原始快照，复制件或自行构造的等值快照不授予操作权限。
  */
 data class AutomationSnapshot(
     val scope: MessageScope,
     val players: List<AutomationPlayer>,
     /** 宿主快照中的当前房主；null 表示无房主。用于插件判断房主是否仍在场。 */
     val controller: String? = null,
-) {
-    private var observedSyncPending: Int = 0
-
     /** 尚未完成游戏注册的有效模组同步占位；不能作为已经参战的真人计数。 */
-    val syncPending: Int get() = observedSyncPending
-
-    /** Additive host entry point; never add this field to the primary constructor. */
-    constructor(scope: MessageScope, players: List<AutomationPlayer>, controller: String?, syncPending: Int) :
-        this(scope, players, controller) {
+    val syncPending: Int = 0,
+) {
+    init {
         require(syncPending >= 0) { "syncPending must be non-negative" }
-        observedSyncPending = syncPending
     }
-
-    /** Pre-controller JVM constructor retained for already-compiled two-field callers. */
-    constructor(scope: MessageScope, players: List<AutomationPlayer>) : this(scope, players, null)
-
-    /**
-     * Pre-controller copy and copy$default JVM bridges. A distinct Kotlin name keeps the
-     * API 6–11 generated copy overload/default masks unchanged for new source callers too.
-     */
-    @JvmName("copy")
-    fun legacyCopy(
-        scope: MessageScope = this.scope,
-        players: List<AutomationPlayer> = this.players,
-    ): AutomationSnapshot = AutomationSnapshot(scope, players, controller)
 }
 
 fun interface RoomAutomationListener { fun observe(snapshot: AutomationSnapshot) }
@@ -74,7 +53,7 @@ interface PluginRoomAutomation {
     /**
      * API 10. Drain this lease's bounded execution receipts on its host thread.
      * Requests accepted in observe are executed only after the observation boundary closes.
-     * An empty batch does not prove execution completed. Legacy methods remain binary compatible.
+     * An empty batch does not prove execution completed.
      */
     fun drainExecutions(): AutomationExecutionBatch = AutomationExecutionBatch(supported = false)
 

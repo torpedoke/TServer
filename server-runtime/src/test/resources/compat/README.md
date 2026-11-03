@@ -1,3 +1,7 @@
+# 历史插件 JAR：仅用于旧基线拒绝测试
+
+API12 起不再承诺旧插件可运行。以下冻结 JAR 的历史来源和哈希保留，当前正向功能验收使用当前 SDK 独立编译；这些 JAR 不改描述符，不重新生成用来冒充兼容。
+
 # Frozen API 5 plugin fixture
 
 This JAR was compiled once on 2026-11-02 with JDK 21 against the pre-D1 SDK,

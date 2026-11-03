@@ -56,7 +56,8 @@ public final class BasicRoomFeaturesProbe implements Plugin {
             Files.createDirectories(data);
             config = properties(data.resolve("probe.properties"));
             require(Runtime.version().feature() == 21, "JDK21 required");
-            require(PluginApiLevel.CURRENT == 11, "SDK API11 required");
+            require(PluginApiLevel.CURRENT == Integer.parseInt(required("api.level")),
+                    "SDK API level differs from the verified release");
             capacity = Integer.parseInt(required("capacity"));
             int seconds = Integer.parseInt(required("timeout.seconds"));
             require(seconds >= 1 && seconds <= 180, "Invalid bounded timeout");
@@ -67,6 +68,7 @@ public final class BasicRoomFeaturesProbe implements Plugin {
             require(custom.getId().contains("/") && custom.getId().contains(" "), "Full nested CUSTOM fixture ID required");
             require(hash(Path.of(required("fixture.path"))).equals(required("fixture.sha256")), "Fixture hash mismatch before start");
             trace("ENABLED", Map.of("case", required("case"), "capacity", capacity, "customId", custom.getId(),
+                  "apiLevel", PluginApiLevel.CURRENT,
                   "aiSpectator", spectatorEnabled ? "STRICT_REQUESTED" : "NOT_COVERED", "clientAcknowledgement", false));
             automation = value.getRoomAutomation();
             lobby = automation.getLobbyAutomation();
@@ -203,7 +205,7 @@ public final class BasicRoomFeaturesProbe implements Plugin {
             case 7 -> {
                 if (!spectatorEnabled) {
                     trace("NOT_COVERED", Map.of("feature", "AI spectator roundtrip", "reason",
-                          "API11 has no AI-specific support flag; official115 AI observation enumerates ordinary slots only"));
+                          "The API has no AI-specific support flag; official115 AI observation enumerates ordinary slots only"));
                     step = 9;
                     return;
                 }

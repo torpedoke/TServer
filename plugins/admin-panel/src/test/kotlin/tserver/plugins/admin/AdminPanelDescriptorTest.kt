@@ -23,7 +23,7 @@ class AdminPanelDescriptorTest {
 
         assertEquals("tserver-admin", properties.getProperty("id"))
         assertEquals("TServer Admin", properties.getProperty("name"))
-        assertEquals("8", properties.getProperty("api-version"))
+        assertEquals(tserver.api.PluginApiLevel.CURRENT.toString(), properties.getProperty("api-version"))
         assertEquals("application", properties.getProperty("lifecycle"))
         assertEquals("admin", properties.getProperty("web-path"))
         assertEquals("tserver.plugins.admin.AdminPanelPlugin", properties.getProperty("main"))

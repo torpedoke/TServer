@@ -56,16 +56,6 @@ class RoomViewSnapshot(
     /** null 表示当前后端未采样；不能把缺失字段解释为未锁定。 */
     val teamsLocked: Boolean? = null,
 ) {
-    /** API 6 二进制入口；新增事实只能通过后续构造器提供。 */
-    constructor(
-        scope: MessageScope,
-        revision: Long,
-        sampledTick: Long?,
-        connections: List<ConnectionView>,
-        currentMatch: MatchRef?,
-        roster: MatchRoster?,
-    ) : this(scope, revision, sampledTick, connections, currentMatch, roster, null)
-
     val connections: List<ConnectionView> = Collections.unmodifiableList(ArrayList(connections))
 }
 

@@ -1,7 +1,9 @@
-"""SDK-only API11 integration test using isolated real official115 room workers.
+"""SDK-only integration test using isolated real official115 room workers.
 
 Prerequisites: ./gradlew pluginSdk :server-launcher:installDist and a verified
 TSERVER_TEST_ENGINE_DIR (or dist/dev/tserver/engine/official115). JDK 21 required.
+Uses the current source API baseline for installDist, or verified release metadata
+for a frozen candidate; the SDK must agree with that API level.
 Builds the external plugin using only the distributed SDK and JDK, exercises
 13-seat vanilla and 16-seat explicit-Mod workers, then stops only its own workers.
 Does not connect to production, does not prove client/effect ACK, and never
@@ -19,6 +21,8 @@ import time
 import urllib.request
 import uuid
 import zipfile
+
+from release_common import MANIFEST_NAME, ReleaseError, parse_api_level, verify_package
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_ID = "public-lobby-probe"
@@ -47,7 +51,19 @@ def rpc(port, token, target, operation):
         return json.load(response)
 
 
-def build_probe(java_bin, sdk, install, run):
+def probe_api_level(install):
+    # Never stamp the current source level onto an explicitly frozen older candidate.
+    if install.resolve() == (ROOT / "server-launcher/build/install/tserver").resolve() and not (install / MANIFEST_NAME).exists():
+        level = parse_api_level(ROOT)
+    else:
+        level = verify_package(install)["apiLevel"]
+    current = level["current"]
+    if type(current) is not int or current <= 0:
+        raise ReleaseError("Probe API level must be a positive integer")
+    return current
+
+
+def build_probe(java_bin, sdk, install, run, api_level):
     source = ROOT / "scripts/probes/PublicLobbyProbe.java"
     classes = run / "probe-classes"
     classes.mkdir()
@@ -58,7 +74,7 @@ def build_probe(java_bin, sdk, install, run):
     subprocess.run(command, cwd=ROOT, check=True)
     descriptor = (
         f"id={PLUGIN_ID}\nname=SDK public capability probe\nversion=1\nauthor=TServer tests\n"
-        "api-version=11\nmain=example.probe.PublicLobbyProbe\nlifecycle=room\n"
+        f"api-version={api_level}\nmain=example.probe.PublicLobbyProbe\nlifecycle=room\n"
         "host-capabilities.required=core.room.automation,core.room.view,core.room.policies,core.events,core.gameplay\n"
         f"room.policy.providers.lobby_action_gates={PLUGIN_ID}:deny-nukes\n"
     )
@@ -71,7 +87,7 @@ def build_probe(java_bin, sdk, install, run):
         assert not any(name.startswith(("tserver/", "com/corrodinggames/"))
                        for name in packaged.namelist()), "The test plugin must not embed host or engine classes"
     (run / "sdk-provenance.json").write_text(json.dumps({
-        "jdk": str(java_bin.parent), "sdk": str(sdk),
+        "jdk": str(java_bin.parent), "sdk": str(sdk), "apiLevel": api_level,
         "sdkSha256": hashlib.sha256(sdk.read_bytes()).hexdigest(),
         "sourceSha256": hashlib.sha256(source.read_bytes()).hexdigest(),
         "pluginSha256": hashlib.sha256(jar.read_bytes()).hexdigest(),
@@ -82,7 +98,7 @@ def build_probe(java_bin, sdk, install, run):
     return jar
 
 
-def exercise(capacity, java_bin, engine, install, probe, run):
+def exercise(capacity, java_bin, engine, install, probe, run, api_level):
     home = run / f"capacity-{capacity}"
     (home / "config").mkdir(parents=True)
     plugin = home / "plugins" / PLUGIN_ID
@@ -104,7 +120,7 @@ def exercise(capacity, java_bin, engine, install, probe, run):
     (home / "config/server.properties").write_text("\n".join(settings) + "\n", encoding="utf-8")
     used = set()
     game, control, sync = (reserve_candidate_port(used) for _ in range(3))
-    target = {"cluster": "isolated-public-api11", "server": "local", "instance": f"capacity-{capacity}"}
+    target = {"cluster": f"isolated-public-api{api_level}", "server": "local", "instance": f"capacity-{capacity}"}
     envelope = {**target, "spec": "smoke", "role": "GAME", "mode": "REDIRECT", "protocol": "official115",
                 "content": "test-mod" if allow_spawn else "vanilla", "capacity": capacity,
                 "controlPort": control, "pools": [], "endpoint": {"host": "127.0.0.1", "port": game}}
@@ -112,7 +128,7 @@ def exercise(capacity, java_bin, engine, install, probe, run):
     token = uuid.uuid4().hex  # Never written to the evidence or source config.
     env.update(TSERVER_HOME=str(home), TSERVER_GAME_DIR=str(engine), TSERVER_ROOM_WORKER=json.dumps(envelope),
                TSERVER_WORKER_TOKEN=token, TSERVER_ROOM_PORT=str(game), TSERVER_ROOM_MOD_SYNC_PORT=str(sync),
-               TSERVER_ROOM_PUBLIC_HOST="127.0.0.1", TSERVER_ROOM_SYNC_ID=f"api11-smoke-{capacity}")
+               TSERVER_ROOM_PUBLIC_HOST="127.0.0.1", TSERVER_ROOM_SYNC_ID=f"api{api_level}-smoke-{capacity}")
     for key in ["TSERVER_ONCE", "TSERVER_DEPLOYMENT", "TSERVER_COORDINATOR"]:
         env.pop(key, None)
     held_connections = []
@@ -120,6 +136,7 @@ def exercise(capacity, java_bin, engine, install, probe, run):
         java = java_bin / ("java.exe" if os.name == "nt" else "java")
         process = subprocess.Popen(
             [str(java), "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8",
+             f"-Dtserver.probe.apiLevel={api_level}",
              "-cp", str(install / "lib/*"), "tserver.launcher.MainKt"],
             cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         try:
@@ -148,7 +165,7 @@ def exercise(capacity, java_bin, engine, install, probe, run):
             assert process.returncode == 0, process.returncode
             print(f"PASS capacity={capacity} actual 2-AI READY + lobby plans + gate denial + history + tracked spawn; "
                   f"spawnWhitelist={allow_spawn}", flush=True)
-            return {"capacity": capacity, "spawnWhitelist": allow_spawn, "status": "PASS", "workerExit": 0}
+            return {"capacity": capacity, "apiLevel": api_level, "spawnWhitelist": allow_spawn, "status": "PASS", "workerExit": 0}
         finally:
             if process.poll() is None:
                 try:
@@ -189,9 +206,10 @@ def main():
     print("EVIDENCE=" + str(run), flush=True)
     summary = []
     try:
-        probe = build_probe(java_bin, sdk, install, run)
+        api_level = probe_api_level(install)
+        probe = build_probe(java_bin, sdk, install, run, api_level)
         for capacity in (13, 16):
-            summary.append(exercise(capacity, java_bin, engine, install, probe, run))
+            summary.append(exercise(capacity, java_bin, engine, install, probe, run, api_level))
     except Exception as error:
         summary.append({"status": "FAIL", "error": str(error)})
         raise

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""SDK-only API11 / real official115 basic-room probe (JDK 21, Python 3.10+).
+"""SDK-only / real official115 basic-room probe (JDK 21, Python 3.10+).
 
 Uses a frozen release, never Gradle or an existing room home. Defaults to both
 vanilla (capacity 13) and the explicit search-withdraw test Mod (capacity 16).
+The API level comes from the verified release, not the current checkout.
 The official two-player TMX is copied unchanged to a Chinese CUSTOM path.
 
 Example (also accepts --java-home, or JAVA_HOME pointing to JDK 21):
@@ -13,7 +14,7 @@ The SDK-only compiler and worker wire protocol follow test-public-capabilities.p
 that runner/source are NOT imported, rewritten, or patched at runtime. The only
 plugin classpath is the supplied SDK. PASS is server-side evidence, NOT PC/Android
 Mod, map-download, packet, or gameplay-effect acknowledgement. No live-client ACK
-is simulated. AI spectating is opt-in because API11 has no AI-specific support
+is simulated. AI spectating is opt-in because the API has no AI-specific support
 flag and this official115 snapshot enumerates AI only in ordinary slots. Enabling
 --exercise-ai-spectator makes every spectator step mandatory; failure is not SKIP.
 """
@@ -38,6 +39,8 @@ import urllib.request
 import uuid
 import zipfile
 
+from release_common import verify_package
+
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_ID = "basic-room-features-probe"
 CUSTOM_ID = "基础功能探针/官方 双人地图.tmx"
@@ -54,7 +57,7 @@ NOT_COVERED = [
     "Return-to-lobby/rematch and SAVED_GAME (not part of this bounded minimum chain)",
 ]
 AI_SPECTATOR_GAP = (
-    "AI spectator roundtrip NOT_COVERED by default: API11 MOVE_PLAYER is not an AI-specific "
+    "AI spectator roundtrip NOT_COVERED by default: MOVE_PLAYER is not an AI-specific "
     "capability; official115 appendAiSlots enumerates player.c ordinary slots, not the extra "
     "spectator range. A stable observable AI incarnation there is not promised. "
     "--exercise-ai-spectator is a strict opt-in test, never a reject-to-skip fallback."
@@ -130,8 +133,10 @@ def verify_inputs(args, run):
     # Refuse an unmarked online/installDist room: all executable inputs must match
     # the explicit frozen release. Never copy its config, plugins, maps or mods.
     manifest_path = install / "release-manifest.json"
+    verified = verify_package(install)
     release = json.loads(manifest_path.read_text(encoding="utf-8"))
-    require(release.get("apiLevel", {}).get("current") == 11, "Frozen release must declare API11")
+    api_level = verified["apiLevel"]["current"]
+    require(type(api_level) is int and api_level > 0, "Frozen release must declare a positive integer API level")
     frozen = {}
     for item in release["files"]:
         relative = PurePosixPath(item["path"])
@@ -170,10 +175,10 @@ def verify_inputs(args, run):
         "installedJars": libraries, "engineFiles": engine_files, "fixture": fixture,
         "sdkApiClassCount": len(sdk_api), "sdkPublicClassesEqualFrozenApi": True,
     })
-    return install, engine, sdk, fixture
+    return install, engine, sdk, fixture, api_level
 
 
-def build_probe(args, install, sdk, run):
+def build_probe(args, install, sdk, run, api_level):
     home = args.java_home or (Path(os.environ["JAVA_HOME"]) if os.getenv("JAVA_HOME") else None)
     if home is None:
         compiler = shutil.which("javac")
@@ -201,7 +206,7 @@ def build_probe(args, install, sdk, run):
     (run / "javac.log").write_bytes(completed.stdout)
     require(completed.returncode == 0, f"SDK-only javac failed: {run / 'javac.log'}")
     descriptor = (f"id={PLUGIN_ID}\nname=SDK basic room features probe\nversion=1\nauthor=TServer tests\n"
-                  "api-version=11\nmain=example.probe.BasicRoomFeaturesProbe\nlifecycle=room\n"
+                  f"api-version={api_level}\nmain=example.probe.BasicRoomFeaturesProbe\nlifecycle=room\n"
                   "host-capabilities.required=core.room.automation,core.room.view,core.gameplay\n")
     jar = run / "basic-room-features-probe.jar"
     with zipfile.ZipFile(jar, "w", zipfile.ZIP_DEFLATED) as output:
@@ -219,7 +224,7 @@ def build_probe(args, install, sdk, run):
         "jdk": str(java_bin.parent), "versions": versions, "sdk": str(sdk), "sdkSha256": sha256(sdk),
         "source": str(source), "sourceSha256": sha256(source), "runnerSha256": sha256(Path(__file__)),
         "pluginJar": str(jar), "pluginSha256": sha256(jar), "pluginEntries": names,
-        "compileClasspath": [str(sdk)], "javacCommand": command, "install": str(install),
+        "compileClasspath": [str(sdk)], "javacCommand": command, "install": str(install), "apiLevel": api_level,
     })
     return java, jar
 
@@ -442,7 +447,7 @@ def verify_modsync(process, plugin, home, sync, sync_id, game, expected_files, e
     return manifest, room_key, downloads
 
 
-def exercise(args, name, capacity, java, install, engine, jar, fixture, run):
+def exercise(args, name, capacity, java, install, engine, jar, fixture, run, api_level):
     started = time.monotonic()
     deadline = started + args.case_seconds - 20  # Reserve bounded shutdown time inside the case budget.
     home = run / name
@@ -454,10 +459,10 @@ def exercise(args, name, capacity, java, install, engine, jar, fixture, run):
     token = secrets.token_hex(32)  # In memory and the child env only. Not config, argv, or evidence.
     process = log = None
     held = []
-    result = {"case": name, "status": "FAIL", "capacity": capacity, "home": str(home),
+    result = {"case": name, "status": "FAIL", "capacity": capacity, "home": str(home), "apiLevel": api_level,
               "notCovered": NOT_COVERED + ([] if args.exercise_ai_spectator else [AI_SPECTATOR_GAP]),
               "clientAcknowledgement": False}
-    target = {"cluster": "isolated-basic-api11", "server": "local", "instance": uuid.uuid4().hex}
+    target = {"cluster": f"isolated-basic-api{api_level}", "server": "local", "instance": uuid.uuid4().hex}
     control = None
     try:
         custom = home / "maps" / CUSTOM_ID
@@ -479,7 +484,8 @@ def exercise(args, name, capacity, java, install, engine, jar, fixture, run):
                                                          "displayName": expected_name, "files": expected_files})
         shutil.copy2(jar, home / "plugins" / jar.name)
         write_properties(plugin / "probe.properties", {
-            "case": name, "capacity": capacity, "skirmish.id": fixture["skirmishId"], "custom.id": CUSTOM_ID,
+            "case": name, "capacity": capacity, "api.level": api_level,
+            "skirmish.id": fixture["skirmishId"], "custom.id": CUSTOM_ID,
             "fixture.sha256": fixture["sourceSha256"], "fixture.path": str(custom),
             "case.nonce": uuid.uuid4().hex, "timeout.seconds": max(20, int(remaining(deadline, args.case_seconds))),
             "ai.spectator": str(args.exercise_ai_spectator).lower(),
@@ -654,17 +660,18 @@ def main():
     require(not output.is_relative_to(install_root) and not output.is_relative_to(engine_root), "Cannot write evidence inside frozen inputs")
     run = output / ("official-basic-" + time.strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8])
     run.mkdir(parents=True, exist_ok=False)
-    summary = {"status": "FAIL", "apiLevel": 11, "evidence": str(run), "cases": [],
+    summary = {"status": "FAIL", "apiLevel": None, "evidence": str(run), "cases": [],
                "scope": "Real official engine + SDK readbacks + local ModSync source/manifest; not client ACK",
                "notCovered": NOT_COVERED + ([] if args.exercise_ai_spectator else [AI_SPECTATOR_GAP])}
     print("EVIDENCE=" + str(run), flush=True)
     try:
-        install, engine, sdk, fixture = verify_inputs(args, run)
-        java, jar = build_probe(args, install, sdk, run)
+        install, engine, sdk, fixture, api_level = verify_inputs(args, run)
+        summary["apiLevel"] = api_level
+        java, jar = build_probe(args, install, sdk, run, api_level)
         for name, capacity in (("vanilla", 13), ("explicit-mod", 16)):
             if args.case not in ("both", name):
                 continue
-            result = exercise(args, name, capacity, java, install, engine, jar, fixture, run)
+            result = exercise(args, name, capacity, java, install, engine, jar, fixture, run, api_level)
             summary["cases"].append(result)
             write_json(run / "summary.json", summary)
             if result.get("interrupted"):

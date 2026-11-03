@@ -16,6 +16,8 @@ public final class PublicLobbyProbe implements Plugin {
   private boolean failed=false, startSent=false, inMatchVerified=false;
   private final List<String> evidence=new ArrayList<>();
   public void onEnable(PluginContext c) {
+    require(PluginApiLevel.CURRENT == Integer.getInteger("tserver.probe.apiLevel", -1),
+            "SDK API level differs from the selected source/release baseline");
     context=c; automation=c.getRoomAutomation(); lobby=automation.getLobbyAutomation();
     gate=c.getPolicies().registerLobbyActionGate("deny-nukes", facts -> {
       if (facts.getRequest() instanceof LobbyActionIntent.UpdateSettings) {

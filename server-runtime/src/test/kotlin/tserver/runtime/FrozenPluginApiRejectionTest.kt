@@ -25,7 +25,7 @@ class FrozenPluginApiRejectionTest {
         assertTrue(catalog.descriptors.isEmpty())
         val diagnostic = catalog.diagnostics.snapshot().single()
         assertEquals("API_MISMATCH", diagnostic.code)
-        assertTrue(diagnostic.detail.contains("${tserver.api.PluginApiLevel.MINIMUM}..${tserver.api.PluginApiLevel.CURRENT}"))
+        assertTrue(diagnostic.detail.contains("仅支持当前开发基线 ${tserver.api.PluginApiLevel.CURRENT}"))
         assertTrue(diagnostic.detail.contains("5"))
         val session = GameSession(FakeGame().ports())
         SessionMessages(SessionMessageTransport(session)).use { messages ->
@@ -39,4 +39,26 @@ class FrozenPluginApiRejectionTest {
         assertNull(System.getProperty("tserver.test.api5.initialized"))
         assertNull(System.getProperty("tserver.test.api5.enabled"))
     }
+    @Test fun `previously supported plugin jars are now rejected with an actionable rebuild diagnostic`(@TempDir directory: Path) {
+        val fixtures = listOf(
+            6 to "api6-deadline-plugin.jar",
+            7 to "api7-admission-intent-plugin.jar",
+            9 to "api9-lobby-writer.jar",
+            10 to "api10-execution-plugin.jar",
+        )
+        for ((version, file) in fixtures) {
+            val plugins = Files.createDirectory(directory.resolve("api-" + version))
+            requireNotNull(javaClass.getResourceAsStream("/compat/" + file)).use {
+                Files.copy(it, plugins.resolve(file))
+            }
+            val catalog = PluginCatalog.scan(plugins)
+            assertTrue(catalog.descriptors.isEmpty(), "Old bytecode must not reach activation")
+            val diagnostic = catalog.diagnostics.snapshot().single()
+            assertEquals("API_MISMATCH", diagnostic.code)
+            assertTrue(diagnostic.detail.contains("插件 API " + version))
+            assertTrue(diagnostic.detail.contains("仅支持当前开发基线 " + tserver.api.PluginApiLevel.CURRENT))
+            assertTrue(diagnostic.detail.contains("重新编译"))
+        }
+    }
+
 }

@@ -3,10 +3,12 @@ package tserver.runtime.application
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import tserver.api.PluginApiLevel
 import tserver.api.policy.PolicyId
 import tserver.api.policy.PolicySelection
 import tserver.game.*
 import tserver.room.*
+import tserver.runtime.CurrentSdkPluginJar
 import tserver.runtime.FakeGame
 import tserver.runtime.GameSession
 import tserver.runtime.SessionEndReason
@@ -16,25 +18,21 @@ import tserver.runtime.message.SessionMessages
 import tserver.runtime.plugin.PluginCatalog
 import tserver.runtime.plugin.PluginHost
 import tserver.runtime.policy.RoomPolicyRuntime
-import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Clock
 import java.time.Duration
 import java.time.Instant
 import java.time.ZoneOffset
 
-/** Loads independently javac-compiled SDK-only bytes through the production descriptor and classloader path. */
+/** Compiles against the current SDK and loads through the production descriptor and classloader path. */
 class SdkOnlyAutomaticEndPluginTest {
     @Test fun `SDK-only independent jar selects deadline policy with default rules disabled`(@TempDir directory: Path) {
-        requireNotNull(javaClass.getResourceAsStream("/compat/api6-deadline-plugin.jar")).use {
-            Files.copy(it, directory.resolve("deadline.jar"))
-        }
-        assertEquals("ba14dedb60755ea99a3bd9e6f126057bcf67badced6cddfeb8f514536d270b8f",
-            java.security.MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(directory.resolve("deadline.jar")))
-                .joinToString("") { "%02x".format(it) })
-        assertEquals(11, tserver.api.PluginApiLevel.CURRENT)
+        CurrentSdkPluginJar.compile(directory, "/sdk/DeadlinePlugin.java.txt",
+            "external-deadline", "example.sdk.DeadlinePlugin",
+            requiredHostCapabilities = setOf("core.room.policies"))
         val catalog = PluginCatalog.scan(directory)
         assertEquals(listOf("external-deadline"), catalog.descriptors.map { it.id })
+        assertEquals(listOf(PluginApiLevel.CURRENT), catalog.descriptors.map { it.apiVersion })
         var nanos = 0L
         val game = FakeGame().apply {
             phase = EnginePhase.IN_MATCH

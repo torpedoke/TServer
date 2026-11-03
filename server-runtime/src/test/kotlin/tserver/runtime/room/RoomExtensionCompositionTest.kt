@@ -286,10 +286,9 @@ class RoomExtensionCompositionTest {
         assertTrue(second.room.admissionOpen())
     }
 
-    @Test fun api8SdkPresentersUseProductionSelectionDiagnosticsAndSendExactlyOneWelcome() {
+    @Test fun currentSdkPresentersUseProductionSelectionDiagnosticsAndSendExactlyOneWelcome() {
         Suite(presentation = true).use { suite ->
-            assertTrue(PluginApiLevel.CURRENT >= 8, "This fixture uses the API 8 presentation contract")
-            assertTrue(suite.catalog.descriptors.all { it.apiVersion == 8 })
+            assertTrue(suite.catalog.descriptors.all { it.apiVersion == PluginApiLevel.CURRENT })
             for (selected in listOf("alpha", "beta")) {
                 val run = suite.room(null, presentationSelection = PresentationSelection(welcome = PresentationId(selected, "welcome")))
                 assertEquals(OperationResult.Accepted, run.room.open())

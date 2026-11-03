@@ -62,7 +62,7 @@ class PluginRoomAutomationAdapterTest {
         val results = mutableListOf<RoomStartResult>()
         adapter.subscribe { snapshot ->
             counts += snapshot.syncPending
-            assertEquals("one", snapshot.controller, "API11 controller must coexist with the additive sync fact")
+            assertEquals("one", snapshot.controller, "controller and sync count must be published together")
             assertEquals(1, snapshot.players.size, "同步占位不能伪造成已连接玩家")
             assertEquals(0, game.startCalls, "request acceptance must not execute inside observe")
             results += adapter.requestStart(snapshot)
@@ -104,7 +104,7 @@ class PluginRoomAutomationAdapterTest {
         adapter.subscribe { result = adapter.requestStart(it) }
         adapter.observe(game.snapshot())
         assertTrue(guarded)
-        assertEquals(RoomStartResult.ACCEPTED, result, "API10+ acceptance means queued, not executed")
+        assertEquals(RoomStartResult.ACCEPTED, result, "ACCEPTED means queued, not executed")
         val receipt = adapter.drainExecutions().results.single()
         assertEquals(AutomationOperationKind.START, receipt.kind)
         assertEquals(AutomationExecutionState.UNKNOWN, receipt.state)
@@ -156,23 +156,41 @@ class PluginRoomAutomationAdapterTest {
     }
 
     @Test
-    fun `copy cannot erase pending sync authority and legacy lobby reads detect a changed count`() {
+    fun `copied and reconstructed sync facts never grant current callback authority`() {
+        val game = game()
+        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports(), syncPendingProvider = { 1 })) { true }
+        val results = mutableListOf<RoomStartResult>()
+        adapter.subscribe { snapshot ->
+            val copied = snapshot.copy()
+            assertEquals(snapshot, copied)
+            assertNotSame(snapshot, copied)
+            assertEquals(1, copied.syncPending, "copy must preserve the observed sync count")
+            results += adapter.requestStart(copied)
+            results += adapter.requestStart(snapshot.copy(syncPending = 0))
+            results += adapter.requestStart(AutomationSnapshot(snapshot.scope, snapshot.players,
+                snapshot.controller, snapshot.syncPending))
+            results += adapter.requestStart(snapshot)
+        }
+        adapter.observe(game.snapshot())
+        assertEquals(listOf(RoomStartResult.STALE, RoomStartResult.STALE, RoomStartResult.STALE,
+            RoomStartResult.UNAVAILABLE), results)
+        assertTrue(adapter.drainExecutions().results.isEmpty(), "no unauthorized copy may enter the execution queue")
+        assertEquals(0, game.startCalls)
+    }
+
+    @Test
+    fun `lobby reads reject a sync count changed during the callback`() {
         val game = game()
         var pending = 1
         val adapter = PluginRoomAutomationAdapter(GameSession(game.ports(), syncPendingProvider = { pending })) { true }
-        var copiedResult: RoomStartResult? = null
-        var readResult: LobbyPlayersResult? = null
+        var result: LobbyPlayersResult? = null
         adapter.subscribe { snapshot ->
-            val copied = snapshot.copy()
-            assertEquals(snapshot, copied, "data-class equality intentionally omits observation-only facts")
-            assertEquals(0, copied.syncPending)
-            copiedResult = adapter.requestStart(copied)
+            assertEquals(1, snapshot.syncPending)
             pending = 2
-            readResult = adapter.lobbyAutomation.players(snapshot)
+            result = adapter.lobbyAutomation.players(snapshot)
         }
         adapter.observe(game.snapshot())
-        assertEquals(RoomStartResult.STALE, copiedResult)
-        assertEquals(LobbyAutomationResult.STALE, (readResult as LobbyPlayersResult.Rejected).reason)
+        assertEquals(LobbyAutomationResult.STALE, (result as LobbyPlayersResult.Rejected).reason)
         assertEquals(0, game.startCalls)
     }
 

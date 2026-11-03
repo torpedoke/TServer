@@ -1,0 +1,18 @@
+package example.sdk;
+import java.time.Duration;
+import tserver.api.Plugin;
+import tserver.api.PluginContext;
+import tserver.api.policy.AutomaticEndAction;
+import tserver.api.policy.AutomaticEndDecision;
+public final class DeadlinePlugin implements Plugin {
+    @Override public void onEnable(PluginContext context) {
+        context.getPolicies().registerAutomaticEnd("deadline", facts -> {
+            Duration elapsed = facts.getMatchElapsed();
+            if (elapsed == null || elapsed.compareTo(Duration.ofSeconds(30)) < 0) {
+                return AutomaticEndDecision.Wait.INSTANCE;
+            }
+            return new AutomaticEndDecision.Propose(AutomaticEndAction.RETURN_TO_LOBBY,
+                Duration.ofSeconds(2), "deadline");
+        });
+    }
+}

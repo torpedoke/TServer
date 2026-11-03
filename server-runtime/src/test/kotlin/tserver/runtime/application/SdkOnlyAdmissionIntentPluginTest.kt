@@ -4,10 +4,12 @@ import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import tserver.api.MessageScope
+import tserver.api.PluginApiLevel
 import tserver.api.RoomPhase
 import tserver.api.policy.*
 import tserver.game.*
 import tserver.room.*
+import tserver.runtime.CurrentSdkPluginJar
 import tserver.runtime.FakeGame
 import tserver.runtime.GameSession
 import tserver.runtime.command.SessionCommands
@@ -17,17 +19,16 @@ import tserver.runtime.plugin.PluginCatalog
 import tserver.runtime.plugin.PluginHost
 import tserver.runtime.policy.RoomPolicyRuntime
 import tserver.runtime.room.*
-import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
 
-/** SDK-only independently compiled bytes, with production descriptor/host/private classloader. Fake backend only. */
+/** Fresh current SDK-only Java bytes, with production descriptor/host/private classloader. Fake backend only. */
 class SdkOnlyAdmissionIntentPluginTest {
     @Test fun `independent plugin distinguishes applicants and cancels protected accepted plan`(@TempDir directory: Path) {
-        val plugin = directory.resolve("probe.jar")
-        requireNotNull(javaClass.getResourceAsStream("/compat/api7-admission-intent-plugin.jar")).use { Files.copy(it, plugin) }
-        assertEquals("67efdff61d5aa23ebb6e608a7a2c138c3e79932e9be191b5da28b0ba88f6b0ca",
-            java.security.MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(plugin)).joinToString("") { "%02x".format(it) })
+        CurrentSdkPluginJar.compile(directory, "/sdk/AdmissionIntentPlugin.java.txt",
+            OWNER, "example.sdk.AdmissionIntentPlugin",
+            requiredHostCapabilities = setOf("core.room.policies", "core.room.automatic-end-intents",
+                "core.room.connection-admission"))
         val room = RoomRef(ServerRef(ClusterId("test"), ServerId("server")), RoomInstanceId("room"))
         val game = FakeGame().apply { phase = EnginePhase.IN_MATCH; deferReturn = true }
         val policies = RoomPolicyRuntime(room, PolicySelection(automaticEnd = PolicyId(OWNER, "cancel-plan")))
@@ -38,6 +39,8 @@ class SdkOnlyAdmissionIntentPluginTest {
         SessionMessages(SessionMessageTransport(session)).use { messages ->
             SessionCommands(session, messages).use { commands ->
                 val catalog = PluginCatalog.scan(directory)
+                assertEquals(listOf(OWNER), catalog.descriptors.map { it.id })
+                assertEquals(listOf(PluginApiLevel.CURRENT), catalog.descriptors.map { it.apiVersion })
                 lateinit var allowed: ConnectionAdmissionRequest
                 PluginHost(directory, commands, catalog = catalog, policyRuntime = policies, connectionAdmission = admission).use { host ->
                     host.start()
@@ -59,7 +62,7 @@ class SdkOnlyAdmissionIntentPluginTest {
                     val protection = policies.forOwnerProtection("settlement") { true }.acquire(AutomaticEndProtectionRequest(
                         scope, AutomaticEndProtectionKind.MATCH_DISPOSAL, "settlement", "protect", Duration.ofSeconds(20)))
                     auto.observe(session, game.snapshot())
-                    val receipt = policies.forOwnerIntents(OWNER) { true }.find(scope, "sdk7-plan")!!
+                    val receipt = policies.forOwnerIntents(OWNER) { true }.find(scope, "sdk-plan")!!
                     assertEquals(AutomaticEndIntentState.PLANNED, receipt.state)
                     assertEquals(0, game.returnCalls)
                     auto.observeScope(session) // deferred receipt notification can cancel, but cannot directly execute.

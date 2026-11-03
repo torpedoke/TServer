@@ -278,17 +278,25 @@ def parse_api_level(source_root: Path) -> dict:
         raise ReleaseError(f"cannot determine plugin API level; missing {relative.as_posix()}")
     text = path.read_text(encoding="utf-8")
 
-    def constant(name: str) -> int:
-        match = re.search(
-            rf"\bconst\s+val\s+{name}\s*:\s*Int\s*=\s*(\d+)\b",
+    def constant(name: str, current: int | None = None) -> int:
+        declarations = re.findall(
+            rf"^[ \t]*const[ \t]+val[ \t]+{name}[ \t]*:[ \t]*Int[ \t]*=[ \t]*([^\r\n]*)",
             text,
+            re.MULTILINE,
         )
-        if match is None:
-            raise ReleaseError(f"cannot parse PluginApiLevel.{name} from {relative.as_posix()}")
-        return int(match.group(1))
+        match = (re.fullmatch(r"([0-9]+|CURRENT)[ \t]*;?[ \t]*(?://[^\r\n]*)?", declarations[0].strip())
+                 if len(declarations) == 1 else None)
+        if match is not None:
+            value = match.group(1)
+            if value.isdecimal():
+                return int(value)
+            # The only supported alias is MINIMUM = CURRENT; never evaluate Kotlin.
+            if name == "MINIMUM" and current is not None:
+                return current
+        raise ReleaseError(f"cannot parse PluginApiLevel.{name} from {relative.as_posix()}")
 
     current = constant("CURRENT")
-    minimum = constant("MINIMUM")
+    minimum = constant("MINIMUM", current)
     if minimum > current:
         raise ReleaseError(f"invalid API range: minimum {minimum} exceeds current {current}")
     return {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 import sys
@@ -9,6 +10,8 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -37,6 +40,20 @@ def run_git(root: Path, *args: str) -> None:
         raise AssertionError(result.stderr.decode("utf-8", errors="replace"))
 
 
+def write_api_source(root: Path, current: str = "8", minimum: str = "6") -> Path:
+    api = root / "server-api/src/main/kotlin/tserver/api/PluginApiLevel.kt"
+    api.parent.mkdir(parents=True, exist_ok=True)
+    api.write_text(
+        "package tserver.api\n"
+        "object PluginApiLevel {\n"
+        f"    const val CURRENT: Int = {current}\n"
+        f"    const val MINIMUM: Int = {minimum}\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    return api
+
+
 def make_repo(root: Path) -> None:
     run_git(root, "init", "-q")
     run_git(root, "config", "user.email", "release-test@example.invalid")
@@ -46,16 +63,7 @@ def make_repo(root: Path) -> None:
         encoding="utf-8",
     )
     (root / "build.gradle.kts").write_text('version = "0.1.0"\n', encoding="utf-8")
-    api = root / "server-api/src/main/kotlin/tserver/api/PluginApiLevel.kt"
-    api.parent.mkdir(parents=True)
-    api.write_text(
-        "package tserver.api\n"
-        "object PluginApiLevel {\n"
-        "    const val CURRENT: Int = 8\n"
-        "    const val MINIMUM: Int = 6\n"
-        "}\n",
-        encoding="utf-8",
-    )
+    write_api_source(root)  # Keep the historical numeric-range fixture.
     run_git(root, "add", ".")
     run_git(root, "commit", "-qm", "fixture")
 
@@ -112,6 +120,62 @@ def write_fixture_manifest(
     return manifest
 
 
+class ParseApiLevelTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def test_historical_numeric_range(self) -> None:
+        api = write_api_source(self.root)
+        self.assertEqual(
+            {"current": 8, "minimum": 6, "source": api.relative_to(self.root).as_posix()},
+            parse_api_level(self.root),
+        )
+
+    def test_minimum_alias_follows_current(self) -> None:
+        for current in (12, 13):
+            with self.subTest(current=current):
+                write_api_source(self.root, str(current), "CURRENT")
+                level = parse_api_level(self.root)
+                self.assertEqual(current, level["current"])
+                self.assertEqual(current, level["minimum"])
+
+    def test_alias_with_line_comment_and_semicolon(self) -> None:
+        write_api_source(self.root, "12; // baseline", "CURRENT // same generation only")
+        self.assertEqual(12, parse_api_level(self.root)["minimum"])
+
+    def test_unsupported_constants_are_rejected_not_partially_parsed(self) -> None:
+        invalid = (
+            ("CURRENT", "CURRENT"), ("MINIMUM", "12"), ("BASELINE", "CURRENT"),
+            ("12", "BASELINE"), ("12", "MINIMUM"), ("12", "PluginApiLevel.CURRENT"),
+            ("12 + 1", "12"), ("12", "CURRENT - 1"), ("12", "11 + 1"),
+            ("12L", "12"), ("12", "12.0"), ("12", "-1"), ("12", "CURRENTLY"),
+        )
+        for current, minimum in invalid:
+            with self.subTest(current=current, minimum=minimum):
+                write_api_source(self.root, current, minimum)
+                with self.assertRaisesRegex(ReleaseError, "cannot parse PluginApiLevel"):
+                    parse_api_level(self.root)
+
+    def test_minimum_above_current_is_rejected(self) -> None:
+        write_api_source(self.root, "12", "13")
+        with self.assertRaisesRegex(ReleaseError, "minimum 13 exceeds current 12"):
+            parse_api_level(self.root)
+
+    def test_missing_or_duplicate_baseline_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ReleaseError, "missing"):
+            parse_api_level(self.root)
+        api = write_api_source(self.root, "12", "CURRENT")
+        text = api.read_text(encoding="utf-8")
+        api.write_text(text.replace("    const val MINIMUM: Int = CURRENT\n", ""), encoding="utf-8")
+        with self.assertRaisesRegex(ReleaseError, "PluginApiLevel.MINIMUM"):
+            parse_api_level(self.root)
+        api.write_text(text + "const val CURRENT: Int = 13\n", encoding="utf-8")
+        with self.assertRaisesRegex(ReleaseError, "PluginApiLevel.CURRENT"):
+            parse_api_level(self.root)
+
+
 class ReleaseDistributionTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -144,6 +208,82 @@ class ReleaseDistributionTest(unittest.TestCase):
         self.assertGreaterEqual(result["fileCount"], 4)
         self.assertEqual(2, result["jarCount"])
         self.assertEqual("MATCH", verify_package(self.package, self.root)["sourceCheck"]["result"])
+
+    def test_same_level_alias_release_verifies_against_source(self) -> None:
+        write_api_source(self.root, "12", "CURRENT")
+        manifest = write_fixture_manifest(self.root, self.package)
+        result = verify_package(self.package, self.root)
+        self.assertEqual(12, manifest["apiLevel"]["current"])
+        self.assertEqual(12, manifest["apiLevel"]["minimum"])
+        self.assertEqual(manifest["apiLevel"], result["apiLevel"])
+        self.assertEqual("MATCH", result["sourceCheck"]["result"])
+
+    def test_historical_manifest_is_not_relabelled_after_source_baseline_changes(self) -> None:
+        manifest = write_fixture_manifest(self.root, self.package)
+        before = (self.package / MANIFEST_NAME).read_bytes()
+        write_api_source(self.root, "12", "CURRENT")
+        self.assertEqual(manifest["apiLevel"], verify_package(self.package)["apiLevel"])
+        self.assertEqual(before, (self.package / MANIFEST_NAME).read_bytes())
+        with self.assertRaisesRegex(ReleaseError, "dirty state mismatch|fingerprint"):
+            verify_package(self.package, self.root)
+
+    def test_source_api_mismatch_fails_even_with_matching_source_fingerprint(self) -> None:
+        old_level = parse_api_level(self.root)
+        write_api_source(self.root, "12", "CURRENT")
+        write_fixture_manifest(self.root, self.package, api_level=old_level)
+        with self.assertRaisesRegex(ReleaseError, "source API level"):
+            verify_package(self.package, self.root)
+
+    def load_probe(self, filename: str):
+        spec = importlib.util.spec_from_file_location("release_probe_test", SCRIPT_DIR / filename)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_public_probe_uses_current_source_only_for_install_dist(self) -> None:
+        probe = self.load_probe("test-public-capabilities.py")
+        with patch.object(probe, "ROOT", self.root):
+            for current in (12, 13):
+                write_api_source(self.root, str(current), "CURRENT")
+                self.assertEqual(current, probe.probe_api_level(self.root / "server-launcher/build/install/tserver"))
+            with self.assertRaisesRegex(ReleaseError, "missing release-manifest.json"):
+                probe.probe_api_level(self.package)
+
+    def test_public_probe_uses_verified_candidate_level_without_relabelling(self) -> None:
+        probe = self.load_probe("test-public-capabilities.py")
+        write_fixture_manifest(self.root, self.package)
+        before = (self.package / MANIFEST_NAME).read_bytes()
+        write_api_source(self.root, "12", "CURRENT")
+        with patch.object(probe, "ROOT", self.root):
+            self.assertEqual(8, probe.probe_api_level(self.package))
+            self.assertEqual(before, (self.package / MANIFEST_NAME).read_bytes())
+            (self.package / "maps/README.txt").write_text("tampered\n", encoding="utf-8")
+            with self.assertRaisesRegex(ReleaseError, "hash/size mismatch"):
+                probe.probe_api_level(self.package)
+
+    def test_basic_probe_uses_verified_level_and_retains_sdk_and_hash_checks(self) -> None:
+        probe = self.load_probe("test-basic-room-features.py")
+        engine = self.package / "engine/official115"
+        maps = engine / "assets/maps/skirmish"
+        maps.mkdir(parents=True)
+        (engine / "game-lib.jar").write_bytes(b"fixture-engine-not-executed")
+        (maps / "[p2]fixture.tmx").write_text("fixture-map-not-executed", encoding="utf-8")
+        sdk = self.root / "dist/sdk.jar"
+        add_jar_bytes(sdk, {"tserver/api/PluginApiLevel.class": b"fixture-api-class"})
+        write_api_source(self.root, "12", "CURRENT")
+        write_fixture_manifest(self.root, self.package)
+        write_api_source(self.root, "13", "CURRENT")
+        run = self.root / ".testlab/probe-inputs"
+        run.mkdir(parents=True)
+        args = SimpleNamespace(install_dir=self.package, engine_dir=engine, sdk=sdk, official_map=None)
+        with patch.object(probe, "ROOT", self.root):
+            self.assertEqual(12, probe.verify_inputs(args, run)[-1])
+            add_jar_bytes(sdk, {"tserver/api/PluginApiLevel.class": b"different-api-class"})
+            with self.assertRaisesRegex(AssertionError, "SDK public classes differ"):
+                probe.verify_inputs(args, run)
+            (engine / "game-lib.jar").write_bytes(b"tampered-engine")
+            with self.assertRaisesRegex(ReleaseError, "hash/size mismatch"):
+                probe.verify_inputs(args, run)
 
     def test_tampered_file_fails(self) -> None:
         write_fixture_manifest(self.root, self.package)
