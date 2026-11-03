@@ -84,4 +84,118 @@ class DeferredLedgerRegistrationAdmissionTest {
             assertFalse(gate.registered(ConnectionId("a")))
         }
     }
+
+    @Test fun syncLeaseUsesBothDeferredPolicyStagesWithoutDoubleCountingItsSeat() {
+        val l = ledger().apply { publishSyncScope("scope") }
+        val token = "a".repeat(64)
+        val query = RoomAdmissionLedger.SYNC_QUERY_PREFIX + token
+        l.reserveSync("scope", token).value()
+        val r = runtime()
+        val stages = mutableListOf<ConnectionAdmissionStage>()
+        r.forOwner("p") { true }.register("check") { facts, completion ->
+            stages += facts.stage
+            assertNull(facts.identity.verifiedSubject)
+            completion.complete(ConnectionAdmissionDecision.Allow)
+        }
+        val gate = LedgerRegistrationAdmission(l, r, nanoTime = { now })
+        val ticket = gate.enqueue(attempt(query = query))
+        assertNotNull(gate.beforeRegister(ConnectionId("a"), query))
+        assertEquals(RoomCapacity(1, 0, 1), l.capacitySnapshot())
+        r.step(); r.step(); ticket.poll(); r.step(); r.step()
+        assertEquals(DeferredRegistrationDecision.Allow, ticket.poll())
+        assertEquals(listOf(ConnectionAdmissionStage.CLAIM, ConnectionAdmissionStage.FINAL_REGISTER), stages)
+        assertNotNull(gate.beforeRegister(ConnectionId("a"), RoomAdmissionLedger.SYNC_QUERY_PREFIX + "b".repeat(64)))
+        assertNull(gate.beforeRegister(ConnectionId("a"), query))
+        assertEquals(RoomCapacity(1, 0, 1), l.capacitySnapshot())
+        assertTrue(gate.registered(ConnectionId("a")))
+        assertEquals(RoomCapacity(1, 1, 0), l.capacitySnapshot())
+        ticket.cancel()
+        l.releaseSync("scope", token)
+        assertEquals(RoomCapacity(1, 1, 0), l.capacitySnapshot())
+        gate.closed(ConnectionId("a"))
+        assertEquals(RoomCapacity(1, 0, 0), l.capacitySnapshot())
+    }
+
+    @Test fun syncFinalPolicyDenialCannotRedeemAnExistingReservation() {
+        val l = ledger().apply { publishSyncScope("scope") }
+        val token = "a".repeat(64)
+        val query = RoomAdmissionLedger.SYNC_QUERY_PREFIX + token
+        l.reserveSync("scope", token).value()
+        val r = runtime()
+        r.forOwner("p") { true }.register("check") { facts, completion -> completion.complete(
+            if (facts.stage == ConnectionAdmissionStage.FINAL_REGISTER) ConnectionAdmissionDecision.Deny(ConnectionAdmissionReason.POLICY)
+            else ConnectionAdmissionDecision.Allow) }
+        val gate = LedgerRegistrationAdmission(l, r, nanoTime = { now })
+        val ticket = gate.enqueue(attempt(query = query))
+        r.step(); r.step(); ticket.poll(); r.step(); r.step()
+        assertTrue(ticket.poll() is DeferredRegistrationDecision.Deny)
+        assertNotNull(gate.beforeRegister(ConnectionId("a"), query))
+        assertFalse(gate.registered(ConnectionId("a")))
+        assertEquals(ReservationState.RESERVED, l.renewSync("scope", token).value().state)
+        assertEquals(RoomCapacity(1, 0, 1), l.capacitySnapshot())
+        l.releaseSync("scope", token)
+        assertEquals(RoomCapacity(1, 0, 0), l.capacitySnapshot())
+    }
+
+    @Test fun enteredSyncCancellationExpiryAndPolicyRevocationWaitForRealClose() {
+        for (case in 0..4) {
+            now = 0L
+            val l = ledger().apply { publishSyncScope("scope") }
+            val token = "a".repeat(64)
+            val query = RoomAdmissionLedger.SYNC_QUERY_PREFIX + token
+            l.reserveSync("scope", token).value()
+            val r = runtime()
+            r.forOwner("p") { true }.register("check") { _, completion -> completion.complete(ConnectionAdmissionDecision.Allow) }
+            val gate = LedgerRegistrationAdmission(l, r, nanoTime = { now })
+            val ticket = gate.enqueue(attempt(query = query))
+            r.step(); r.step(); ticket.poll(); r.step(); r.step()
+            assertEquals(DeferredRegistrationDecision.Allow, ticket.poll())
+            assertNull(gate.beforeRegister(ConnectionId("a"), query))
+            when (case) {
+                0 -> ticket.cancel()
+                1 -> now = Duration.ofSeconds(5).toNanos()
+                2 -> r.revokeOwner("p")
+                3 -> l.releaseSync("scope", token)
+                else -> now = Duration.ofSeconds(90).toNanos()
+            }
+            assertFalse(gate.registered(ConnectionId("a")))
+            assertFalse(ticket.validateAllow())
+            assertEquals(RoomCapacity(1, 0, 1), l.capacitySnapshot(), "case=$case")
+            assertEquals(1, l.syncPendingCount())
+            assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), l.tryBeginStart())
+            assertFalse(l.startInProgress())
+            assertTrue(l.claimDirect(ConnectionRef(room, ConnectionId("a"))) is RoomResult.Rejected)
+            assertEquals(RoomResult.Rejected(RoomFailure.FULL), l.reserveSync("scope", "b".repeat(64)))
+            assertFalse(gate.addExistingSlot { fail("Seat must wait for native close") })
+            gate.closed(ConnectionId("a"))
+            gate.closed(ConnectionId("a"))
+            assertEquals(RoomCapacity(1, 0, 0), l.capacitySnapshot())
+            assertTrue(l.reserveSync("scope", "b".repeat(64)) is RoomResult.Value)
+        }
+    }
+
+    @Test fun enteredOrdinaryAndHandoffCancellationAlsoWaitForRetirement() {
+        for (handoff in listOf(false, true)) {
+            now = 0L
+            val l = ledger()
+            val query = if (handoff) l.reserve(ReservationRequest(TransferId("transfer"), connection("entry"), room,
+                CompatibilityKey("p", "c"), testBudget)).result().value().token.value else null
+            val gate = LedgerRegistrationAdmission(l, nanoTime = { now })
+            val ticket = gate.enqueue(attempt(query = query))
+            assertEquals(DeferredRegistrationDecision.Allow, ticket.poll())
+            assertNull(gate.beforeRegister(ConnectionId("a"), query))
+            ticket.cancel()
+            assertFalse(gate.registered(ConnectionId("a")))
+            assertEquals(RoomCapacity(1, 0, 1), l.capacitySnapshot())
+            assertEquals(0, l.syncPendingCount())
+            now = Duration.ofMinutes(11).toNanos()
+            l.maintain()
+            assertEquals(RoomCapacity(1, 0, 1), l.capacitySnapshot())
+            assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), l.tryBeginStart())
+            assertFalse(l.startInProgress())
+            assertTrue(l.claimDirect(ConnectionRef(room, ConnectionId("a"))) is RoomResult.Rejected)
+            gate.closed(ConnectionId("a"))
+            assertEquals(RoomCapacity(1, 0, 0), l.capacitySnapshot())
+        }
+    }
 }

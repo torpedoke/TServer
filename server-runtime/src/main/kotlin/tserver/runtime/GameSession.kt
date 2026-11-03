@@ -81,7 +81,9 @@ class GameSession(
     lifecycleNanoTime: () -> Long = System::nanoTime,
     private val policyRuntime: RoomPolicyRuntime? = null,
     private var publishedRoomView: (() -> tserver.api.room.RoomViewSnapshot?)? = null,
+    private val syncPendingProvider: () -> Int = { 0 },
 ) {
+    fun syncPending(): Int = syncPendingProvider().coerceAtLeast(0)
     private val unitQueryLimiter = tserver.runtime.gameplay.UnitQueryRateLimiter(unitQueriesPerSecond, queryClock)
     private val lifecycle = SessionLifecycle(ports.lifecycle, nanoTime = lifecycleNanoTime,
         wallTime = { policyRuntime?.now() ?: java.time.Instant.now() })

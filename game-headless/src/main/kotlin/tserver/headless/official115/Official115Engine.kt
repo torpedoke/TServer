@@ -111,6 +111,9 @@ internal interface Official115Engine : AutoCloseable {
     /** 不扫描文件、不跨游戏线程；null 表示尚未成功开房。 */
     val modExports: List<Official115ModExport>? get() = null
     fun setChecksumAdmission(policy: Official115ChecksumAdmissionPolicy?) {}
+    fun setDirectModSync(handler: Official115DirectModSyncHandler?) {}
+    fun setSlotAdmission(policy: tserver.game.RegistrationAdmission?) {}
+    fun admissionCapacity(): Int? = registrationCapacity()
     /** 当前真实单位表校验和；未开房或尚未采样时为 null。 */
     fun unitsChecksum(): Int? = null
     fun connections(): List<Official115Connection> = emptyList()
@@ -212,8 +215,10 @@ internal class Official115EngineRuntime(
     private var factoryAttempted = false
     private var network: Any? = null
     @Volatile private var checksumAdmission: Official115ChecksumAdmissionPolicy? = null
+    @Volatile private var directModSync: Official115DirectModSyncHandler? = null
+    @Volatile private var slotAdmission: tserver.game.RegistrationAdmission? = null
     @Volatile private var listener: ServerSocket? = null
-    private var hostingAttempted = false
+    private val hosting = Official115HostingAttempt()
     @Volatile private var lastOpenRejection: OperationResult.Rejected? = null
     private val networkType = Class.forName("com.corrodinggames.rts.gameFramework.j.ad", false, loader)
     private val hostMethod = networkType.getMethod("b", Boolean::class.javaPrimitiveType)
@@ -552,6 +557,7 @@ internal class Official115EngineRuntime(
             connectionRetirements = retirements
         }
         checksumAdmission?.let { Official115ChecksumAdmission.install(requireNotNull(network), it) }
+        directModSync?.let { Official115DirectModSync.install(requireNotNull(network), it) }
         onGameThread { sampleRegistrationCapacity() }
         Unit
     }
@@ -562,6 +568,12 @@ internal class Official115EngineRuntime(
         if (policy == null) Official115ChecksumAdmission.clear(owner)
         else Official115ChecksumAdmission.install(owner, policy)
     }
+
+    override fun setDirectModSync(handler: Official115DirectModSyncHandler?) {
+        check(network == null) { "Direct mod sync must be installed before engine startup" }
+        directModSync = handler
+    }
+    override fun setSlotAdmission(policy: tserver.game.RegistrationAdmission?) { slotAdmission = policy }
 
     override fun unitsChecksum(): Int? = withLoader {
         val created = engine ?: return@withLoader null
@@ -1026,7 +1038,7 @@ internal class Official115EngineRuntime(
         }
         runShutdownDisconnect(
             alive = gameThread?.isAlive == true,
-            onThread = { onGameThread(track) },
+            onThread = { onGameThread(action = track) },
             direct = track,
         )
     }
@@ -1120,30 +1132,32 @@ internal class Official115EngineRuntime(
                 return@onGameThread rejection(RejectReason.INVALID_STATE, OperationFailureCode.POLICY_DENIED,
                     "engine", mapOf("reason" to "not_server"))
             }
-            val capacity = readOrdinaryRegistrationCapacity(playerType)
-                ?: return@onGameThread rejection(RejectReason.INVALID_CONFIGURATION,
-                    OperationFailureCode.FACTS_UNAVAILABLE, "engine", mapOf("reason" to "capacity-unavailable"))
-            val free = (0 until capacity).any { playerAtMethod.invoke(null, it) == null }
-            if (!free) {
-                return@onGameThread rejection(RejectReason.INVALID_STATE, OperationFailureCode.NO_FREE_SLOTS,
-                    "engine", mapOf("engineCapacity" to capacity.toString(), "occupied" to capacity.toString()))
+            admitOfficial115AiSlot(slotAdmission) add@{
+                val capacity = readOrdinaryRegistrationCapacity(playerType)
+                    ?: return@add rejection(RejectReason.INVALID_CONFIGURATION,
+                        OperationFailureCode.FACTS_UNAVAILABLE, "engine", mapOf("reason" to "capacity-unavailable"))
+                val free = (0 until capacity).any { playerAtMethod.invoke(null, it) == null }
+                if (!free) {
+                    return@add rejection(RejectReason.INVALID_STATE, OperationFailureCode.NO_FREE_SLOTS,
+                        "engine", mapOf("engineCapacity" to capacity.toString(), "occupied" to capacity.toString()))
+                }
+                val before = aiSlots()
+                val possibleSlot = nextFreePlayerSlotMethod.invoke(null) as Int
+                val added = try {
+                    addAiMethod.invoke(net)
+                    aiSlots().size > before.size
+                } catch (error: java.lang.reflect.InvocationTargetException) {
+                    return@add rejection(RejectReason.INVALID_STATE,
+                        OperationFailureCode.ENGINE_OPERATION_UNCONFIRMED, "engine",
+                        mapOf("operation" to "add-ai", "engineCapacity" to capacity.toString(),
+                            "failure" to (error.cause?.javaClass?.simpleName ?: error.javaClass.simpleName)),
+                        executionNotStarted = false)
+                }
+                if (added) OperationResult.Accepted
+                else rejection(RejectReason.INVALID_STATE, OperationFailureCode.ENGINE_OPERATION_UNCONFIRMED,
+                    "engine", mapOf("operation" to "add-ai", "engineCapacity" to capacity.toString(),
+                        "freeSlotBefore" to possibleSlot.toString()), executionNotStarted = false)
             }
-            val before = aiSlots()
-            val possibleSlot = nextFreePlayerSlotMethod.invoke(null) as Int
-            val added = try {
-                addAiMethod.invoke(net)
-                aiSlots().size > before.size
-            } catch (error: java.lang.reflect.InvocationTargetException) {
-                return@onGameThread rejection(RejectReason.INVALID_STATE,
-                    OperationFailureCode.ENGINE_OPERATION_UNCONFIRMED, "engine",
-                    mapOf("operation" to "add-ai", "engineCapacity" to capacity.toString(),
-                        "failure" to (error.cause?.javaClass?.simpleName ?: error.javaClass.simpleName)),
-                    executionNotStarted = false)
-            }
-            if (added) OperationResult.Accepted
-            else rejection(RejectReason.INVALID_STATE, OperationFailureCode.ENGINE_OPERATION_UNCONFIRMED,
-                "engine", mapOf("operation" to "add-ai", "engineCapacity" to capacity.toString(),
-                    "freeSlotBefore" to possibleSlot.toString()), executionNotStarted = false)
         }
     }
 
@@ -1469,7 +1483,7 @@ internal class Official115EngineRuntime(
 
     override fun observeResyncCount(await: Boolean, observer: (Int) -> Unit) {
         val sample = { observer(network?.let(resyncCountField::getInt) ?: 0) }
-        if (await) withLoader { onGameThread(sample) }
+        if (await) withLoader { onGameThread(action = sample) }
         else if (gameThread?.isAlive == true && resyncObservationPending.compareAndSet(false, true)) {
             gameQueue().add(Runnable {
                 try { sample() } finally { resyncObservationPending.set(false) }
@@ -1480,7 +1494,7 @@ internal class Official115EngineRuntime(
     override fun openLobby(): Boolean = withLoader {
         lastOpenRejection = null
         if (lobbyOpen) return@withLoader true
-        onGameThread {
+        onGameThread(timeoutMillis = Official115OperationTimeouts.OPEN_LOBBY_MILLIS) {
             val net = requireNotNull(network)
             val settingsObject = requireNotNull(settings) { "官方设置对象尚未就绪" }
             // TODO(HTTP兼容): 接入官方列表/HTTPS 时补齐 Android HTTP 空桩，再验证开启路径。
@@ -1493,51 +1507,56 @@ internal class Official115EngineRuntime(
             check(settingsPortField.getInt(settingsObject) == listenPort) {
                 "官方 networkPort 写入未生效：期望 $listenPort"
             }
-            hostingAttempted = true
-            if (hostMethod.invoke(net, false) != true) {
-                disconnectMethod.invoke(net, "TServer hosting failed")
-                hostingAttempted = false
-                return@onGameThread false
-            }
-            val home = Path.of("").toAbsolutePath().normalize()
-            modExports = loadedMods.map { mod ->
-                Official115ModExport(mod.id, mods?.displayName(mod.id) ?: mod.id, home.resolve("assets/builtin_mods_enabled").resolve(mod.id), mod.contentDigest, home)
-            }
-            hostPlayer.detachDefaultHost(net)
-            println("内部房主已移出普通玩家槽位。")
-            val acceptor = acceptorField.get(net) ?: error("官方 TCP 接收器未创建")
-            val tcp = socketField.get(acceptor) as? ServerSocket ?: error("官方 TCP socket 未创建")
-            val udpAcceptor = udpAcceptorField.get(net) ?: error("官方 UDP 接收器未创建")
-            val udp = socketField.get(udpAcceptor) as? ServerSocket ?: error("官方 UDP socket 未创建")
-            listener = tcp
-            check(lobbyOpen) { "官方开房返回成功但 TCP 监听未就绪" }
-            val appliedPort = networkPortField.getInt(net)
-            check(appliedPort == listenPort) {
-                "官方网络端口字段与配置不一致：期望 $listenPort，实际 $appliedPort"
-            }
-            // 回读真实 socket：TCP 与 UDP 都必须落在配置端口，日志一致不算数。
-            check(Official115ListenPorts.allMatch(listenPort, tcp.localPort, udp.localPort)) {
-                "官方监听端口与配置不一致：期望 $listenPort，TCP=${tcp.localPort}，UDP=${udp.localPort}"
-            }
-            val expectedCapacity = requestedCapacity
-            if (expectedCapacity != null) {
-                sampleRegistrationCapacity()
-                val actual = registrationCapacitySample
-                if (actual == null || actual < expectedCapacity) {
-                    lastOpenRejection = rejection(RejectReason.INVALID_CONFIGURATION,
-                        OperationFailureCode.ENGINE_START_REJECTED, "capacity",
-                        mapOf("stage" to "verify-after-host", "requestedCapacity" to expectedCapacity.toString(),
-                            "engineCapacity" to (actual?.toString() ?: "unavailable")))
-                    runCatching { disconnectMethod.invoke(net, "TServer capacity verification failed") }
-                    runCatching { tcp.close() }
-                    runCatching { udp.close() }
-                    hostingAttempted = false
-                    listener = null
-                    return@onGameThread false
+            // close may have begun while Mod parsing was running after a timeout. Never start
+            // listening late, or let cleanup miss a host attempt that is already in progress.
+            hosting.open {
+                if (hostMethod.invoke(net, false) != true) {
+                    disconnectMethod.invoke(net, "TServer hosting failed")
+                    hosting.disconnected()
+                    return@open false
                 }
+                hostPlayer.detachDefaultHost(net)
+                println("内部房主已移出普通玩家槽位。")
+                val acceptor = acceptorField.get(net) ?: error("官方 TCP 接收器未创建")
+                val tcp = socketField.get(acceptor) as? ServerSocket ?: error("官方 TCP socket 未创建")
+                val udpAcceptor = udpAcceptorField.get(net) ?: error("官方 UDP 接收器未创建")
+                val udp = socketField.get(udpAcceptor) as? ServerSocket ?: error("官方 UDP socket 未创建")
+                listener = tcp
+                check(lobbyOpen) { "官方开房返回成功但 TCP 监听未就绪" }
+                val appliedPort = networkPortField.getInt(net)
+                check(appliedPort == listenPort) {
+                    "官方网络端口字段与配置不一致：期望 $listenPort，实际 $appliedPort"
+                }
+                // 回读真实 socket：TCP 与 UDP 都必须落在配置端口，日志一致不算数。
+                check(Official115ListenPorts.allMatch(listenPort, tcp.localPort, udp.localPort)) {
+                    "官方监听端口与配置不一致：期望 $listenPort，TCP=${tcp.localPort}，UDP=${udp.localPort}"
+                }
+                sampleRegistrationCapacity()
+                val expectedCapacity = requestedCapacity
+                if (expectedCapacity != null) {
+                    val actual = registrationCapacitySample
+                    if (actual == null || actual < expectedCapacity) {
+                        lastOpenRejection = rejection(RejectReason.INVALID_CONFIGURATION,
+                            OperationFailureCode.ENGINE_START_REJECTED, "capacity",
+                            mapOf("stage" to "verify-after-host", "requestedCapacity" to expectedCapacity.toString(),
+                                "engineCapacity" to (actual?.toString() ?: "unavailable")))
+                        trackLiveConnections(net)
+                        runCatching { disconnectMethod.invoke(net, "TServer capacity verification failed") }
+                        runCatching { tcp.close() }
+                        runCatching { udp.close() }
+                        // Keep the cleanup obligation for tracked connections/retirements,
+                        // including a failed disconnect, until close() finishes it.
+                        if (tcp.isClosed) listener = null
+                        return@open false
+                    }
+                }
+                val home = Path.of("").toAbsolutePath().normalize()
+                modExports = loadedMods.map { mod ->
+                    Official115ModExport(mod.id, mods?.displayName(mod.id) ?: mod.id, home.resolve("assets/builtin_mods_enabled").resolve(mod.id), mod.contentDigest, home)
+                }
+                println("官方监听端口：TCP=${tcp.localPort} UDP=${udp.localPort}（配置 $listenPort）")
+                true
             }
-            println("官方监听端口：TCP=${tcp.localPort} UDP=${udp.localPort}（配置 $listenPort）")
-            true
         }
     }
 
@@ -1564,7 +1583,8 @@ internal class Official115EngineRuntime(
         return queue as ConcurrentLinkedQueue<Runnable>
     }
 
-    private fun <T> onGameThread(action: () -> T): T {
+    private fun <T> onGameThread(timeoutMillis: Long = Official115OperationTimeouts.GAME_THREAD_MILLIS, action: () -> T): T {
+        require(timeoutMillis > 0)
         val thread = requireNotNull(gameThread)
         check(thread.isAlive) { "官方游戏线程已退出" }
         if (Thread.currentThread() === thread) return action()
@@ -1572,13 +1592,16 @@ internal class Official115EngineRuntime(
         val task = FutureTask<T> { withLoader(action) }
         queue.add(task)
         return try {
-            task.get(10, TimeUnit.SECONDS)
+            task.get(timeoutMillis, TimeUnit.MILLISECONDS)
         } catch (error: ExecutionException) {
             throw error.cause ?: error
         } catch (error: Exception) {
             // 取消尚未执行的任务；运行中的任务可能已生效，上层必须销毁而非重发。
             task.cancel(false)
             queue.remove(task)
+            if (error is java.util.concurrent.TimeoutException) throw java.util.concurrent.TimeoutException(
+                "Official game-thread operation timed out after ${timeoutMillis}ms"
+            ).apply { initCause(error) }
             throw error
         }
     }
@@ -1692,6 +1715,7 @@ internal class Official115EngineRuntime(
     }
 
     override fun close() = withLoader {
+        val hostingAttempted = hosting.beginClose()
         registrationCapacitySample = null
         teamsLockedSample = null
         lobbySettingsSample = null
@@ -1728,15 +1752,16 @@ internal class Official115EngineRuntime(
                 connectionShutdown.closeAll("TServer shutdown")
                 check(listener?.isClosed != false) { "官方监听尚未关闭" }
                 listener = null
-                hostingAttempted = false
-            } else {
-                // 未进入官方断开流程时没有可安全补完的 111 连接；登记记录保留到真正的重试。
-                check(!hostingAttempted) { "官方连接断开状态不确定，不能强制收尾" }
+                hosting.disconnected()
             }
             connectionRetirements?.let { retirements ->
                 runShutdownDisconnect(gameThread?.isAlive == true,
                     { onGameThread { retirements.drainForShutdown() } }, { retirements.drainForShutdown() })
             }
+            // Keep the official acceptor blocked until its own disconnect marks it stopped and
+            // closes the listener. Earlier ingress shutdown would look like an unexpected accept
+            // failure and trigger the official automatic listener-recreation branch.
+            (network ?: instance).let(Official115DirectModSync::clear)
             stopMethod.invoke(instance)
             if (gameThread?.isAlive == true) throw IOException("官方游戏线程仍在运行")
             solvers.stop(instance)
@@ -1791,3 +1816,20 @@ internal fun readOrdinaryRegistrationCapacity(playerType: Class<*>): Int? = runC
     val allSlots = total.getInt(null)
     capacity.takeIf { it > 0 && allSlots >= it }
 }.getOrNull()
+
+/** Bridge the Boolean slot ledger without discarding API11's detailed native-operation result.
+ * The policy invokes [add] synchronously on the game thread, inside its reservation lock. */
+internal fun admitOfficial115AiSlot(
+    admission: tserver.game.RegistrationAdmission?,
+    add: () -> OperationResult,
+): OperationResult {
+    if (admission == null) return add()
+    var result: OperationResult? = null
+    admission.addExistingSlot {
+        add().also { result = it } == OperationResult.Accepted
+    }
+    return result ?: OperationResult.Rejected(RejectReason.INVALID_STATE, operationRejectionDetail(
+        OperationFailureCode.POLICY_DENIED, "admission",
+        mapOf("operation" to "add-ai", "reason" to "slot-admission-unavailable", EXECUTION_NOT_STARTED to "true"),
+    ))
+}

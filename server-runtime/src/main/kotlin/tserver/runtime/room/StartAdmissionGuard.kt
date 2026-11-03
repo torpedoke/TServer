@@ -8,7 +8,8 @@ class StartAdmissionGuard(private val ledger: RoomAdmissionLedger) {
     fun start(action: () -> OperationResult): OperationResult {
         val attempt = ledger.tryBeginStart()
         if (attempt is RoomResult.Rejected) {
-            val code = if (attempt.reason == RoomFailure.NOT_READY) OperationFailureCode.HANDSHAKES_PENDING
+            val code = if (attempt.reason == RoomFailure.NOT_READY && ledger.syncPendingCount() > 0) OperationFailureCode.MOD_SYNC_PENDING
+                else if (attempt.reason == RoomFailure.NOT_READY) OperationFailureCode.HANDSHAKES_PENDING
                 else if (attempt.reason == RoomFailure.INVALID_STATE) OperationFailureCode.ALREADY_STARTING
                 else OperationFailureCode.FACTS_UNAVAILABLE
             val capacity = ledger.capacitySnapshot()

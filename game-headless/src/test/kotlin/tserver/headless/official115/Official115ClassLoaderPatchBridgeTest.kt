@@ -1,6 +1,9 @@
 package tserver.headless.official115
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
@@ -29,6 +32,31 @@ class Official115ClassLoaderPatchBridgeTest {
         Files.delete(dir.resolve("game-lib.jar"))
     }
 
+    @Test
+    fun `direct ingress query logs capacity deferred registration and retirement patches coexist`() {
+        val home = listOfNotNull(
+            System.getenv("TSERVER_GAME_DIR")?.let(Path::of),
+            Path.of("../dist/dev/tserver/engine/official115"),
+        ).firstOrNull { Files.isRegularFile(it.resolve("game-lib.jar")) }
+        assumeTrue(home != null, "Official engine fixture unavailable")
+        // Use the full production patch combination, without initializing the engine or listening.
+        Official115ClassLoader.open(requireNotNull(home), registrationSuspensionEnabled = true,
+            requestedCapacity = 16, retirementSerializationEnabled = true).use { loader ->
+            assertTrue(loader.registrationSuspensionEnabled)
+            assertTrue(loader.retirementSerializationEnabled)
+            val network = Class.forName(Official115RegistrationPatch.TARGET, false, loader)
+            assertSame(loader, network.classLoader)
+            val packet = loader.loadClass("com.corrodinggames.rts.gameFramework.j.au")
+            assertNotNull(network.getDeclaredMethod(Official115RegistrationPatch.ORIGINAL_SYSTEM, packet))
+            assertNotNull(loader.loadClass(Official115DirectModSyncPatch.TARGET).getMethod("run"))
+            val connection = loader.loadClass(Official115ConnectionRetirementPatch.TARGET)
+            assertNotNull(connection.getDeclaredMethod(Official115ConnectionRetirementPatch.ORIGINAL_REMOTE,
+                Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, String::class.java))
+            assertNotNull(connection.getDeclaredMethod(Official115ConnectionRetirementPatch.ORIGINAL_LOCAL))
+            assertNotNull(loader.loadClass(Official115ConnectionRetirementPatch.SEND_WORKER).getMethod("run"))
+        }
+    }
+
     private fun verifyAnnouncementBridge(dir: Path) {
         writeGameJar(dir)
         // 宿主自己没有这个官方类；能执行说明补丁与接点都来自隔离加载器加父委派。
@@ -36,8 +64,8 @@ class Official115ClassLoaderPatchBridgeTest {
             Class.forName(fqn, false, this@Official115ClassLoaderPatchBridgeTest.javaClass.classLoader)
         }
 
-        // 这个夹具只模拟返厅调用点，不包含真实包 110 方法；关闭校验和补丁以专注桥接验证。
-        Official115ClassLoader.open(dir, patchRegistrationChecksum = false).use { loader ->
+        // 这个夹具只模拟返厅调用点；不包含真实包 110 或 query 日志，关闭相应补丁。
+        Official115ClassLoader.open(dir, patchRegistrationChecksum = false, patchQueryLogs = false).use { loader ->
             val type = Class.forName(fqn, true, loader)
             assertSame(loader, type.classLoader)
             val engine = type.getConstructor().newInstance()

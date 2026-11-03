@@ -39,11 +39,16 @@ class DeploymentServicePortsTest {
             "TSERVER_ROOM_WORKER" to "{\"role\":\"GAME\"}")
         val applied = workerConfiguration(settings, env)
         assertEquals(5123, applied.listenPort); assertTrue(applied.autoOpen)
-        assertTrue(applied.modSync.enabled); assertEquals(5125, applied.modSync.port)
+        assertTrue(applied.modSync.enabled); assertTrue(applied.modSync.httpEnabled); assertEquals(5125, applied.modSync.port)
         assertEquals("example.test", applied.modSync.advertiseHost)
         assertEquals("live:main:0", applied.modSync.serverId)
         assertFalse(workerConfiguration(settings.copy(modSync = settings.modSync.copy(enabled = false)), env).modSync.enabled)
-        assertFalse(workerConfiguration(settings, env + ("TSERVER_ROOM_MOD_SYNC_PORT" to "0")).modSync.enabled)
+        val directOnly = workerConfiguration(settings, env + ("TSERVER_ROOM_MOD_SYNC_PORT" to "0")).modSync
+        assertTrue(directOnly.enabled); assertFalse(directOnly.httpEnabled)
+        val noAllocatedHttp = workerConfiguration(settings, env - "TSERVER_ROOM_MOD_SYNC_PORT").modSync
+        assertTrue(noAllocatedHttp.enabled); assertFalse(noAllocatedHttp.httpEnabled)
+        val disabledHttp = workerConfiguration(settings.copy(modSync = settings.modSync.copy(httpEnabled = false)), env).modSync
+        assertTrue(disabledHttp.enabled); assertFalse(disabledHttp.httpEnabled)
         assertThrows(IllegalArgumentException::class.java) { workerConfiguration(settings, env + ("TSERVER_ROOM_MOD_SYNC_PORT" to "oops")) }
         assertEquals(settings, workerConfiguration(settings, emptyMap()))
     }
@@ -58,6 +63,7 @@ class DeploymentServicePortsTest {
         assertEquals("mods.enabled=first\n", Files.readString(file))
         val properties = Properties().apply {
             setProperty("server.prot", "secret-value"); setProperty("mods.enabled", "valid")
+            setProperty("mods.sync.http.enabled", "false")
             setProperty("room.spec.type", "room"); setProperty("room.policies.start_gates", "")
         }
         assertEquals(listOf("server.prot"), unknownServerConfigurationKeys(properties))

@@ -33,6 +33,7 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
         advanceConnectionAdmission = true
         lastStartResult = null
         wasMatch = false
+        sawMatch = false
         samplingFailed = false
         actualCapacity = null
         snapshot.set(null)
@@ -143,6 +144,7 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
         return result
     }
     private var wasMatch = false
+    private var sawMatch = false
     private var samplingFailed = false
 
     fun sampleFailure(error: Exception) {
@@ -173,6 +175,7 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
             return
         }
         val sampleStarted = System.nanoTime()
+        val occupancyRevision = ledger.existingOccupancyRevision()
         val confirmedCapacity = requireNotNull(registrationCapacity?.invoke()) { "Registration capacity unavailable" }
         require(confirmedCapacity >= configuredCapacity) {
             "Engine capacity $confirmedCapacity is below configured capacity $configuredCapacity"
@@ -181,7 +184,8 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
         ledger.updateCapacity(minOf(configuredCapacity, confirmedCapacity))
         val report = session.report()
         val lobby = report.phase == EnginePhase.LOBBY
-        if (wasMatch && lobby) ledger.endStart()
+        if (sawMatch && lobby) { ledger.endStart(); sawMatch = false }
+        if (report.phase == EnginePhase.IN_MATCH) sawMatch = true
         // joinInMatch：开局门控只保护开局过渡本身；对局中要解除，否则原玩家重连会被 NOT_READY 拒绝。
         if (report.phase == EnginePhase.IN_MATCH && joinInMatch) ledger.endStart()
         wasMatch = report.phase == EnginePhase.IN_MATCH
@@ -209,7 +213,7 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
         val remaining = freshness.toNanos() - (System.nanoTime() - sampleStarted)
         // joinInMatch：对局中也开放准入，由引擎决定是否为原玩家重连；默认仍只在大厅接纳。
         val admitting = (lobby || joinInMatch && !entry) && !draining && admissionOpen && session.admissionPolicyAllows()
-        if (remaining > 0) ledger.publish(admitting, gameSnapshot.players.count { it.ai == true }, Duration.ofNanos(remaining))
+        if (remaining > 0) ledger.publish(admitting, gameSnapshot.players.count { it.ai == true }, Duration.ofNanos(remaining), occupancyRevision)
         else ledger.invalidatePublication()
         if (advanceConnectionAdmission) connectionAdmission?.step()
         reserves.step()

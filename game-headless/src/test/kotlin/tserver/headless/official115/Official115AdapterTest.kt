@@ -310,18 +310,24 @@ class Official115AdapterTest {
             override fun close() {}
         } }
         assertNull(adapter.registrationCapacity())
+        assertNull(adapter.admissionCapacity())
         try {
             assertEquals(OperationResult.Accepted, adapter.load())
             assertEquals(24, adapter.registrationCapacity())
+            assertEquals(24, adapter.admissionCapacity())
             capacity = 0
             assertNull(adapter.registrationCapacity())
+            assertNull(adapter.admissionCapacity())
             capacity = -1
             assertNull(adapter.registrationCapacity())
+            assertNull(adapter.admissionCapacity())
             capacity = null
             assertNull(adapter.registrationCapacity())
+            assertNull(adapter.admissionCapacity())
         } finally { adapter.destroy() }
         capacity = 24
         assertNull(adapter.registrationCapacity())
+        assertNull(adapter.admissionCapacity())
     }
 
     @Test
@@ -346,6 +352,80 @@ class Official115AdapterTest {
             assertEquals("16", rejected.detail?.context?.get("requestedCapacity"))
             assertEquals("10", rejected.detail?.context?.get("engineCapacity"))
         } finally { factoryAdapter.destroy() }
+    }
+
+    @Test
+    fun `direct handler and shared deferred slot policy are installed before engine startup`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        val events = mutableListOf<String>()
+        val direct = Official115DirectModSyncHandler { error("No socket is expected during startup") }
+        val sharedAdmission = object : tserver.game.DeferredRegistrationAdmission {
+            override fun enqueue(attempt: tserver.game.RegistrationAttempt): tserver.game.DeferredRegistrationTicket =
+                error("No registration is expected during startup")
+            override fun beforeRegister(connection: tserver.room.ConnectionId, query: String?): String? = null
+            override fun registered(connection: tserver.room.ConnectionId) = true
+            override fun closed(connection: tserver.room.ConnectionId) {}
+        }
+        val runtime = object : Official115Engine {
+            override fun setDirectModSync(handler: Official115DirectModSyncHandler?) {
+                assertSame(direct, handler)
+                events += "direct"
+            }
+            override fun setSlotAdmission(policy: tserver.game.RegistrationAdmission?) {
+                assertSame(sharedAdmission, policy)
+                events += "slots"
+            }
+            override fun supportsDeferredRegistration() = true
+            override fun start() { events += "start" }
+            override fun installDeferredRegistration(admission: tserver.game.DeferredRegistrationAdmission,
+                identity: (Any) -> tserver.room.ConnectionId?, scope: () -> Long): Boolean {
+                assertSame(sharedAdmission, admission)
+                events += "deferred"
+                return true
+            }
+            override fun close() {}
+        }
+        val adapter = Official115Adapter(dir) { loader, _ ->
+            assertTrue(loader.registrationSuspensionEnabled)
+            assertTrue(loader.retirementSerializationEnabled)
+            runtime
+        }
+        adapter.setDirectModSync(direct)
+        adapter.setRegistrationAdmission(sharedAdmission)
+        try {
+            assertEquals(OperationResult.Accepted, adapter.load())
+            assertEquals(listOf("direct", "slots", "start", "deferred"), events)
+            assertTrue(adapter.supportsDeferredRegistration())
+            assertThrows(IllegalStateException::class.java) { adapter.setDirectModSync(direct) }
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `extended hosting call retains capacity preflight and detailed API11 hosting result`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        val events = mutableListOf<String>()
+        val native = OperationResult.Rejected(RejectReason.INVALID_CONFIGURATION,
+            tserver.game.operationRejectionDetail(OperationFailureCode.ENGINE_START_REJECTED, "capacity",
+                mapOf("stage" to "verify-after-host", "requestedCapacity" to "16", "engineCapacity" to "10")))
+        val adapter = Official115Adapter(dir) { _, _ -> object : Official115Engine {
+            override fun start() { events += "start" }
+            override fun ensureRegistrationCapacity(): OperationResult {
+                events += "capacity"
+                return OperationResult.Accepted
+            }
+            override fun openLobby(): Boolean = error("Adapter must use the detailed API11 entry")
+            override fun openLobbyResult(): OperationResult {
+                events += "open-result"
+                return native
+            }
+            override fun close() {}
+        } }
+        try {
+            assertEquals(OperationResult.Accepted, adapter.load())
+            assertSame(native, adapter.openLobby())
+            assertEquals(listOf("start", "capacity", "open-result"), events)
+            assertEquals(EnginePhase.READY, adapter.report().phase)
+        } finally { adapter.destroy() }
     }
 
     @Test

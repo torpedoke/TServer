@@ -169,6 +169,7 @@ class Official115Adapter internal constructor(
     /** 默认 false：保留官方英文返厅通知，供提示插件启停失败时回退。 */
     @Volatile private var returnAnnouncementsManaged = false
     @Volatile private var checksumAdmission: Official115ChecksumAdmissionPolicy? = null
+    @Volatile private var directModSync: Official115DirectModSyncHandler? = null
     @Volatile private var registrationAdmission: tserver.game.RegistrationAdmission? = null
     private val admissionConnections = IdentityHashMap<Any, tserver.room.ConnectionId>()
     @Volatile private var matchStartEnabled = true
@@ -224,8 +225,16 @@ class Official115Adapter internal constructor(
         engine?.setChecksumAdmission(policy)
     }
 
+    /** Install before loading/opening the engine; the handler never runs on a game thread. */
+    fun setDirectModSync(handler: Official115DirectModSyncHandler) {
+        check(engine == null && !ready) { "Direct mod sync must be configured before engine startup" }
+        directModSync = handler
+    }
+
     /** 当前真实单位表校验和；只在开房成功后非空。 */
     fun unitsChecksum(): Int? = engine?.unitsChecksum()
+    /** Direct sync shares the nonblocking ordinary-slot sample used by API11 admission. */
+    fun admissionCapacity(): Int? = registrationCapacity()
 
     /** 接受开局后代次先推进、地图稍后加载；这个窗口也不能再接收预同步。 */
     fun acceptsPreJoinModSync(): Boolean = !pendingStart && !returning && report().phase == EnginePhase.LOBBY
@@ -400,6 +409,8 @@ class Official115Adapter internal constructor(
             engine = runtime
             runtime.setReturnAnnouncementsManaged(returnAnnouncementsManaged)
             runtime.setChecksumAdmission(checksumAdmission)
+            runtime.setDirectModSync(directModSync)
+            runtime.setSlotAdmission(registrationAdmission)
             if (registrationAdmission is tserver.game.DeferredRegistrationAdmission && !runtime.supportsDeferredRegistration()) {
                 releaseResources()
                 return OperationResult.Rejected(RejectReason.UNSUPPORTED)
@@ -653,7 +664,9 @@ class Official115Adapter internal constructor(
             if (capacity is OperationResult.Rejected) {
                 return capacity
             }
-            val opened = requireNotNull(initialization).call { runtime.openLobbyResult() }
+            val opened = requireNotNull(initialization).call(
+                timeoutMillis = Official115OperationTimeouts.OPEN_LOBBY_CALL_MILLIS,
+            ) { runtime.openLobbyResult() }
             if (opened == OperationResult.Accepted && runtime.lobbyOpen) OperationResult.Accepted
             else if (opened is OperationResult.Rejected) opened
             else OperationResult.Rejected(RejectReason.OPEN_FAILED)

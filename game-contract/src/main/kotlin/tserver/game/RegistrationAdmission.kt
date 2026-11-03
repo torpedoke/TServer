@@ -7,4 +7,6 @@ interface RegistrationAdmission {
     fun beforeRegister(connection: ConnectionId, query: String?): String?
     fun registered(connection: ConnectionId): Boolean
     fun closed(connection: ConnectionId)
+    /** Only called on the official game thread, atomically against all reservation/handshake claims. */
+    fun addExistingSlot(action: () -> Boolean): Boolean = action()
 }

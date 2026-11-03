@@ -14,6 +14,7 @@ internal fun unknownServerConfigurationKeys(properties: Properties): List<String
         "mods.sync.advertise_host",
         "mods.sync.bind",
         "mods.sync.enabled",
+        "mods.sync.http.enabled",
         "mods.sync.max_mod_bytes",
         "mods.sync.max_total_bytes",
         "mods.sync.port",

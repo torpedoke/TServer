@@ -10,12 +10,43 @@ data class AutomationPlayer(
     val spectator: Boolean?,
 )
 
+/**
+ * The API 6–11 primary constructor and generated component/copy JVM descriptors are frozen.
+ * [syncPending] is an observation-only fact outside the data-class value: equality, hashing,
+ * destructuring and copy still use scope/players/controller only. Copies reset syncPending to 0;
+ * neither a copy nor a caller-constructed snapshot grants the original observe callback authority.
+ */
 data class AutomationSnapshot(
     val scope: MessageScope,
     val players: List<AutomationPlayer>,
     /** 宿主快照中的当前房主；null 表示无房主。用于插件判断房主是否仍在场。 */
     val controller: String? = null,
-)
+) {
+    private var observedSyncPending: Int = 0
+
+    /** 尚未完成游戏注册的有效模组同步占位；不能作为已经参战的真人计数。 */
+    val syncPending: Int get() = observedSyncPending
+
+    /** Additive host entry point; never add this field to the primary constructor. */
+    constructor(scope: MessageScope, players: List<AutomationPlayer>, controller: String?, syncPending: Int) :
+        this(scope, players, controller) {
+        require(syncPending >= 0) { "syncPending must be non-negative" }
+        observedSyncPending = syncPending
+    }
+
+    /** Pre-controller JVM constructor retained for already-compiled two-field callers. */
+    constructor(scope: MessageScope, players: List<AutomationPlayer>) : this(scope, players, null)
+
+    /**
+     * Pre-controller copy and copy$default JVM bridges. A distinct Kotlin name keeps the
+     * API 6–11 generated copy overload/default masks unchanged for new source callers too.
+     */
+    @JvmName("copy")
+    fun legacyCopy(
+        scope: MessageScope = this.scope,
+        players: List<AutomationPlayer> = this.players,
+    ): AutomationSnapshot = AutomationSnapshot(scope, players, controller)
+}
 
 fun interface RoomAutomationListener { fun observe(snapshot: AutomationSnapshot) }
 
@@ -34,7 +65,7 @@ enum class LobbyAutomationResult {
 
 /**
  * 房间级自动化窄接口。每租约最多一个观察者，由宿主驱动，不创建插件线程。
- * 开局只允许在观察回调内使用该次快照；宿主重新核对名册、阶段、代次和租约。
+ * 开局只允许在观察回调内使用该次快照；宿主重新核对名册、阶段、代次、同步占位和租约。
  * ACCEPTED 仅代表进入本轮宿主执行队列，实际开局以执行回执及之后的阶段事实为准。
  * 对局内消息快照短暂不可用时，宿主可沿用同会话/代次/阶段已确认的实例标识继续回调；
  * players 仍来自本轮引擎快照，该回调不证明消息收件人可用。大厅开局不使用此降级路径。

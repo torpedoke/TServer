@@ -31,6 +31,7 @@ class StandaloneAdmissionController(
         owner()
         if (closed) return
         val began = nanoTime()
+        val occupancyRevision = ledger.existingOccupancyRevision()
         try {
             val report = session.report()
             val lobby = report.phase == EnginePhase.LOBBY
@@ -52,9 +53,9 @@ class StandaloneAdmissionController(
             // Only AI/local occupancy enters this term; remote admitted humans belong to ledger alone.
             val ai = snapshot.players.count { it.ai == true }
             ledger.updateCapacity(limit)
-            if (wasMatch && lobby) ledger.endStart()
-            wasMatch = report.phase == EnginePhase.IN_MATCH
-            ledger.publish(allowed, ai, Duration.ofNanos(remaining))
+            if (wasMatch && lobby) { ledger.endStart(); wasMatch = false }
+            if (report.phase == EnginePhase.IN_MATCH) wasMatch = true
+            ledger.publish(allowed, ai, Duration.ofNanos(remaining), occupancyRevision)
             ledger.maintain()
         } catch (error: Throwable) {
             ledger.invalidatePublication()

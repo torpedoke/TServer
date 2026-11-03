@@ -70,7 +70,7 @@ internal data class ServerConfiguration(
                     "# 请求级策略仅支持已安装异步注册桥接的后端；不是房间总门\n" +
                     "room.policies.connection_admission=\n" +
                     "# TXJS relaymod 兼容服务；HTTP 默认游戏端口+2（+1 保留给管理面）\n" +
-                    "mods.sync.enabled=true\nmods.sync.bind=0.0.0.0\n" +
+                    "mods.sync.enabled=true\nmods.sync.http.enabled=true\nmods.sync.bind=0.0.0.0\n" +
                     "# mods.sync.advertise_host=192.168.1.2\n" +
                     "# mods.sync.port=5125\n" +
                     "# mods.sync.server_id=\nmods.sync.public_list=true\n",

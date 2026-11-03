@@ -7,7 +7,9 @@ internal fun workerConfiguration(loaded: ServerConfiguration, environment: Map<S
     val syncPort = environment["TSERVER_ROOM_MOD_SYNC_PORT"]?.toIntOrNull()
     require(environment["TSERVER_ROOM_MOD_SYNC_PORT"] == null || syncPort != null && syncPort in 0..65535) { "Invalid TSERVER_ROOM_MOD_SYNC_PORT" }
     val sync = loaded.modSync.copy(
-        enabled = loaded.modSync.enabled && syncPort != null && syncPort != 0,
+        // The game-port Direct service needs no dedicated deployment port.
+        enabled = loaded.modSync.enabled,
+        httpEnabled = loaded.modSync.httpEnabled && syncPort != null && syncPort != 0,
         port = syncPort?.takeIf { it > 0 } ?: loaded.modSync.port,
         advertiseHost = loaded.modSync.advertiseHost.ifEmpty { environment["TSERVER_ROOM_PUBLIC_HOST"].orEmpty() },
         serverId = loaded.modSync.serverId.ifEmpty { environment["TSERVER_ROOM_SYNC_ID"].orEmpty() },
@@ -24,6 +26,7 @@ internal fun effectiveConfiguration(configuration: ServerConfiguration, root: ja
         " gamePort=" + configuration.listenPort + " autoOpen=" + configuration.autoOpen +
         " configuredCapacity=" + (capacity ?: "engine-default") +
         " hostPolicy=" + configuration.hostPolicy + " controllerReturn=" + configuration.allowControllerReturn +
-        " modSync=" + configuration.modSync.enabled + " modSyncPort=" + configuration.modSync.port +
+        " modSync=" + configuration.modSync.enabled + " modSyncHttp=" + configuration.modSync.httpEnabled +
+        " modSyncPort=" + configuration.modSync.port +
         " modSyncHost=" + configuration.modSync.advertiseHost + " enabledMods=" + configuration.enabledMods.sorted().joinToString(",") +
         " disabledPlugins=" + configuration.disabledPlugins.sorted().joinToString(",")

@@ -463,4 +463,55 @@ class ModSyncServiceTest {
             assertFalse(service.status().containsKey("error_code"))
         }
     }
+    @Test fun combinedAdmissionAndModSyncGuardDoesNotRelatchARejectedHandshake() {
+        service().use { sync ->
+            val room = tserver.room.RoomRef(tserver.room.ServerRef(tserver.room.ClusterId("c"), tserver.room.ServerId("s")),
+                tserver.room.RoomInstanceId("room"))
+            val ledger = tserver.runtime.room.RoomAdmissionLedger(room, tserver.room.CompatibilityKey("176", "test"),
+                tserver.room.RedirectEndpoint("127.0.0.1", 5123), 2, accepting = true, mode = tserver.room.AdmissionMode.OPEN)
+            fun connection(id: String) = tserver.room.ConnectionRef(room, tserver.room.ConnectionId(id))
+            sync.attachAdmission(ledger)
+            sync.observe("scope", true, emptyList(), 123)
+            val guard = tserver.runtime.room.StartAdmissionGuard(ledger)
+            for (admit in listOf(true, false)) {
+                val pending = connection("pending-" + admit)
+                assertEquals(tserver.room.RoomResult.Value(Unit), ledger.claimDirect(pending))
+                val rejection = guard.start { sync.guardStart { fail("Pending handshake must not start") } } as OperationResult.Rejected
+                assertEquals(tserver.game.OperationFailureCode.HANDSHAKES_PENDING, rejection.detail?.code)
+                assertFalse(ledger.startInProgress())
+                if (admit) assertEquals(tserver.room.RoomResult.Value(Unit), ledger.admit(pending)) else ledger.left(pending)
+                ledger.publish(true, 0)
+                val next = connection("next-" + admit)
+                assertEquals(tserver.room.RoomResult.Value(Unit), ledger.claimDirect(next))
+                ledger.left(next); ledger.left(pending)
+            }
+            // The accepted path calls beginStart only once. A nested ModSync gate must not
+            // misinterpret the outer gate as another start or release its ownership.
+            var calls = 0
+            assertEquals(OperationResult.Accepted, guard.start { sync.guardStart { calls++; OperationResult.Accepted } })
+            assertEquals(1, calls); assertTrue(ledger.startInProgress())
+            ledger.publish(true, 0)
+            assertEquals(tserver.room.RoomResult.Rejected(tserver.room.RoomFailure.NOT_READY), ledger.claimDirect(connection("late")))
+        }
+    }
+
+    @Test fun syncLeaseRejectsWithConcreteReasonAndDoesNotCloseOrdinaryAdmission() {
+        service().use { sync ->
+            val room = tserver.room.RoomRef(tserver.room.ServerRef(tserver.room.ClusterId("c"), tserver.room.ServerId("s")),
+                tserver.room.RoomInstanceId("room"))
+            val ledger = tserver.runtime.room.RoomAdmissionLedger(room, tserver.room.CompatibilityKey("176", "test"),
+                tserver.room.RedirectEndpoint("127.0.0.1", 5123), 2, accepting = true, mode = tserver.room.AdmissionMode.OPEN)
+            sync.attachAdmission(ledger); sync.observe("scope", true, emptyList(), 123)
+            val token = "a".repeat(64)
+            assertTrue(ledger.reserveSync("scope", token) is tserver.room.RoomResult.Value)
+            val guard = tserver.runtime.room.StartAdmissionGuard(ledger)
+            val rejection = guard.start { sync.guardStart { fail("Sync reservation must block start") } } as OperationResult.Rejected
+            assertEquals(tserver.game.OperationFailureCode.MOD_SYNC_PENDING, rejection.detail?.code)
+            assertEquals("1", rejection.detail?.context?.get("pending"))
+            assertFalse(ledger.startInProgress())
+            ledger.releaseSync("scope", token)
+            assertEquals(OperationResult.Accepted, guard.start { sync.guardStart { OperationResult.Accepted } })
+        }
+    }
+
 }

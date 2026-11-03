@@ -53,6 +53,130 @@ class PluginRoomAutomationAdapterTest {
     }
 
     @Test
+    fun `sync reservations are separate facts and block start until registration completes`() {
+        val game = game().apply { controller = PlayerId("one") }
+        var pending = 2
+        val session = GameSession(game.ports(), syncPendingProvider = { pending })
+        val adapter = PluginRoomAutomationAdapter(session) { true }
+        val counts = mutableListOf<Int>()
+        val results = mutableListOf<RoomStartResult>()
+        adapter.subscribe { snapshot ->
+            counts += snapshot.syncPending
+            assertEquals("one", snapshot.controller, "API11 controller must coexist with the additive sync fact")
+            assertEquals(1, snapshot.players.size, "同步占位不能伪造成已连接玩家")
+            assertEquals(0, game.startCalls, "request acceptance must not execute inside observe")
+            results += adapter.requestStart(snapshot)
+        }
+        adapter.observe(game.snapshot())
+        assertEquals(0, game.startCalls)
+        pending = 0
+        adapter.observe(game.snapshot())
+        assertEquals(listOf(2, 0), counts)
+        assertEquals(listOf(RoomStartResult.UNAVAILABLE, RoomStartResult.ACCEPTED), results)
+        assertEquals(1, game.startCalls)
+    }
+
+    @Test
+    fun `sync reservation arriving within callback invalidates earlier ready fact`() {
+        val game = game()
+        var pending = 0
+        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports(), syncPendingProvider = { pending })) { true }
+        var result: RoomStartResult? = null
+        adapter.subscribe { snapshot ->
+            assertEquals(0, snapshot.syncPending)
+            pending = 1
+            result = adapter.requestStart(snapshot)
+        }
+        adapter.observe(game.snapshot())
+        assertEquals(RoomStartResult.STALE, result)
+        assertEquals(0, game.startCalls)
+    }
+
+    @Test
+    fun `final session guard still arbitrates after automation fact is checked`() {
+        val game = game()
+        var guarded = false
+        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports(), startGuard = {
+            guarded = true
+            tserver.game.OperationResult.Rejected(tserver.game.RejectReason.INVALID_STATE)
+        })) { true }
+        var result: RoomStartResult? = null
+        adapter.subscribe { result = adapter.requestStart(it) }
+        adapter.observe(game.snapshot())
+        assertTrue(guarded)
+        assertEquals(RoomStartResult.ACCEPTED, result, "API10+ acceptance means queued, not executed")
+        val receipt = adapter.drainExecutions().results.single()
+        assertEquals(AutomationOperationKind.START, receipt.kind)
+        assertEquals(AutomationExecutionState.UNKNOWN, receipt.state)
+        assertEquals("INVALID_STATE", receipt.code)
+        assertEquals(0, game.startCalls)
+    }
+
+    @Test
+    fun `sync arriving after queued acceptance revokes execution and reports a receipt`() {
+        val game = game()
+        var pending = 0
+        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports(), syncPendingProvider = { pending })) { true }
+        var result: RoomStartResult? = null
+        adapter.subscribe { snapshot ->
+            result = adapter.requestStart(snapshot)
+            assertEquals(0, game.startCalls)
+            assertTrue(adapter.drainExecutions().results.isEmpty())
+            pending = 1
+        }
+        adapter.observe(game.snapshot())
+        assertEquals(RoomStartResult.ACCEPTED, result)
+        assertEquals(0, game.startCalls)
+        val receipt = adapter.drainExecutions().results.single()
+        assertEquals(AutomationOperationKind.START, receipt.kind)
+        assertEquals(AutomationExecutionState.REJECTED, receipt.state)
+        assertEquals("CONTEXT_REVOKED", receipt.code)
+    }
+
+    @Test
+    fun `sync arriving inside final start guard is rechecked before engine submission`() {
+        val game = game()
+        var pending = 0
+        var guarded = false
+        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports(),
+            syncPendingProvider = { pending }, startGuard = { start ->
+                guarded = true
+                pending = 1
+                start()
+            })) { true }
+        var result: RoomStartResult? = null
+        adapter.subscribe { result = adapter.requestStart(it) }
+        adapter.observe(game.snapshot())
+        assertEquals(RoomStartResult.ACCEPTED, result)
+        assertTrue(guarded)
+        assertEquals(0, game.startCalls)
+        val receipt = adapter.drainExecutions().results.single()
+        assertEquals(AutomationExecutionState.REJECTED, receipt.state)
+        assertEquals("STALE_FACTS", receipt.code)
+    }
+
+    @Test
+    fun `copy cannot erase pending sync authority and legacy lobby reads detect a changed count`() {
+        val game = game()
+        var pending = 1
+        val adapter = PluginRoomAutomationAdapter(GameSession(game.ports(), syncPendingProvider = { pending })) { true }
+        var copiedResult: RoomStartResult? = null
+        var readResult: LobbyPlayersResult? = null
+        adapter.subscribe { snapshot ->
+            val copied = snapshot.copy()
+            assertEquals(snapshot, copied, "data-class equality intentionally omits observation-only facts")
+            assertEquals(0, copied.syncPending)
+            copiedResult = adapter.requestStart(copied)
+            pending = 2
+            readResult = adapter.lobbyAutomation.players(snapshot)
+        }
+        adapter.observe(game.snapshot())
+        assertEquals(RoomStartResult.STALE, copiedResult)
+        assertEquals(LobbyAutomationResult.STALE, (readResult as LobbyPlayersResult.Rejected).reason)
+        assertEquals(0, game.startCalls)
+    }
+
+    @Test
     fun `phase generation and adapter instance changes invalidate the request`() {
         for (mutation in listOf<(FakeGame) -> Unit>(
             { it.phase = EnginePhase.IN_MATCH },

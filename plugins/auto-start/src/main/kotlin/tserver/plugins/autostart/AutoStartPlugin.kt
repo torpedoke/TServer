@@ -71,8 +71,10 @@ class AutoStartPlugin(private val clock: () -> Long = System::nanoTime) : Plugin
 
     private fun status(): String {
         val count = latest?.let(::eligible)?.size ?: 0
+        val syncing = latest?.syncPending ?: 0
         val state = when {
             !enabled -> "关闭"
+            syncing > 0 -> "等待模组同步（$syncing 人）"
             suppressed != null -> "本轮已暂停，等待参战名单变化或 autostart on"
             deadline != null -> "倒计时中"
             else -> "等待人数"
@@ -100,6 +102,12 @@ class AutoStartPlugin(private val clock: () -> Long = System::nanoTime) : Plugin
             announced = null
         }
         if (!enabled || snapshot.scope.phase != RoomPhase.LOBBY) return
+        if (snapshot.syncPending > 0) {
+            // 同步开始会使此前的倒计时和失败压制失效；归零后同一真人名单也重新完整计时。
+            suppressed = null
+            cancel(context, snapshot.scope, "仍有 ${snapshot.syncPending} 人正在同步模组，自动开局倒计时取消。")
+            return
+        }
         val players = eligible(snapshot)
         if (players.size < config.players) {
             suppressed = null

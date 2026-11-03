@@ -266,6 +266,7 @@ class ServerConfigurationTest {
     @Test
     fun modSyncDefaultsOnAndCanBeDisabled(@TempDir root: Path) {
         assertTrue(ServerConfiguration.load(null).modSync.enabled)
+        assertTrue(ServerConfiguration.load(null).modSync.httpEnabled)
         assertTrue(ServerConfiguration.load(root).modSync.enabled)
         assertTrue(Files.readString(root.resolve("config/server.properties")).contains("mods.sync.enabled=true"))
         write(root, "server.port=15330\n")
@@ -275,11 +276,16 @@ class ServerConfigurationTest {
         write(root, "mods.sync.enabled=false\nmods.sync.port=15335\n")
         assertFalse(ServerConfiguration.load(root).modSync.enabled)
         assertEquals(15335, ServerConfiguration.load(root).modSync.port)
+        write(root, "mods.sync.http.enabled=false\nmods.sync.port=5123\n")
+        val directOnly = ServerConfiguration.load(root).modSync
+        assertTrue(directOnly.enabled)
+        assertFalse(directOnly.httpEnabled)
+        assertEquals(5123, directOnly.port)
     }
 
     @Test
     fun modSyncRejectsInvalidConfig(@TempDir root: Path) {
-        for (text in listOf("mods.sync.enabled=yes", "mods.sync.port=0", "mods.sync.port=65536",
+        for (text in listOf("mods.sync.enabled=yes", "mods.sync.http.enabled=yes", "mods.sync.port=0", "mods.sync.port=65536",
             "mods.sync.port=5123", "mods.sync.bind=http://a/b", "mods.sync.max_mod_bytes=0",
             "mods.sync.max_mod_bytes=1000\nmods.sync.max_total_bytes=999",
             "mods.sync.advertise_host=http://a/b", "mods.sync.server_id=bad id")) {

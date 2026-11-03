@@ -82,7 +82,7 @@ private fun runServer(): Int {
         web = if (webConfiguration.enabled) {
             LauncherPortUse(LauncherService.WEB, webConfiguration.port, webConfiguration.bindAddress)
         } else null,
-        modSync = if (modSyncRoot != null) {
+        modSync = if (modSyncRoot != null && configuration.modSync.httpEnabled) {
             LauncherPortUse(
                 LauncherService.MOD_SYNC,
                 configuration.modSync.port,
@@ -164,6 +164,10 @@ private fun runServer(): Int {
                     spawnUnitTypes = configuration.allowedSpawnTypes, requestedCapacity = workerControl?.configuredCapacity)
                 activeAdapter = adapter
                 workerControl?.attachRegistrationCapacity(adapter::registrationCapacity)
+                modSync?.let { sync -> adapter.setDirectModSync(object : tserver.headless.official115.Official115DirectModSyncHandler {
+                    override fun handle(socket: java.net.Socket) = sync.serveDirect(socket)
+                    override fun handleV2(socket: java.net.Socket) = sync.serveDirectV2(socket)
+                }) }
                 if (workerControl?.entry == true) { adapter.disableMatchStart(); adapter.setEntryChat(workerControl::entryInput) }
                 val admissionRuntime = requireNotNull(composed.connectionAdmissionRuntime)
                 workerControl?.attachConnectionAdmission(admissionRuntime, advanceRuntime = false)
@@ -171,6 +175,7 @@ private fun runServer(): Int {
                     roomRef, tserver.room.CompatibilityKey("official-115", "local"),
                     tserver.room.RedirectEndpoint("127.0.0.1", configuration.listenPort), capacity = 0,
                     mode = tserver.room.AdmissionMode.OPEN)
+                modSync?.attachAdmission(ledger)
                 val registration = tserver.runtime.room.LedgerRegistrationAdmission(ledger, admissionRuntime)
                 adapter.setRegistrationAdmission(object : tserver.game.DeferredRegistrationAdmission {
                     override fun enqueue(attempt: tserver.game.RegistrationAttempt): tserver.game.DeferredRegistrationTicket {
@@ -188,6 +193,7 @@ private fun runServer(): Int {
                     override fun registered(connection: tserver.room.ConnectionId): Boolean =
                         composed.acceptsRegistration && registration.registered(connection)
                     override fun closed(connection: tserver.room.ConnectionId) { registration.closed(connection) }
+                    override fun addExistingSlot(action: () -> Boolean): Boolean = registration.addExistingSlot(action)
                 })
                 adapter.setChecksumAdmission(object : tserver.headless.official115.Official115ChecksumAdmissionPolicy {
                     override fun allows(connection: Any, name: String?, ip: String?): Boolean =
@@ -204,7 +210,7 @@ private fun runServer(): Int {
                         startGuard = { start ->
                             val guarded = { modSync?.guardStart(start) ?: start() }
                             workerControl?.guardStart(guarded) ?: localAdmission?.guardStart(guarded) ?: guarded()
-                        })
+                        }, syncPendingProvider = { ledger.syncPendingCount() })
                 if (workerControl == null) localAdmission = tserver.runtime.room.StandaloneAdmissionController(
                     ledger, session, adapter::registrationCapacity, { composed.acceptsRegistration })
                 HostedGameRoom(
@@ -249,6 +255,7 @@ private fun runServer(): Int {
         if (active && publishedUnitsChecksum == null) {
             publishedUnitsChecksum = adapter.unitsChecksum()?.toLong()
         }
+        // Capacity and publication belong to the shared worker/standalone admission controller.
         modSync?.observe(
             scope = scope,
             lobby = active && adapter.acceptsPreJoinModSync(),
@@ -315,6 +322,7 @@ private fun runServer(): Int {
             modSync?.start()?.let {
                 println("[ModSync] 默认开启：${modSync.endpoint()}，room=${modSync.roomKey()}，列表=${modSync.endpoint()}/servers")
             }
+            if (modSync != null) println("[ModSync] Direct v1/v2 已启用：游戏 TCP ${configuration.listenPort}，TXJSMD1/TXJSMD2 独立短连接（v2 支持真实槽位预约）")
         } catch (error: Exception) {
             System.err.println("ModSync 启动失败：${error.message}")
             return 1

@@ -106,10 +106,11 @@ internal class PluginRoomAutomationAdapter(
             return RoomStartResult.STALE
         }
         if (snapshot.scope.phase != RoomPhase.LOBBY) return RoomStartResult.WRONG_PHASE
+        if (snapshot.syncPending > 0) return RoomStartResult.UNAVAILABLE
         if (submitted == snapshot.scope) return RoomStartResult.STALE
         // 观察期间其他插件/官方请求可能修改名册；执行前重新采样，不能用旧人数开局。
         val fresh = sample(session.snapshot()) ?: return RoomStartResult.STALE
-        if (fresh != snapshot || !coordinator.originalFactsCurrent()) return RoomStartResult.STALE
+        if (!sameObservation(fresh, snapshot) || !coordinator.originalFactsCurrent()) return RoomStartResult.STALE
         val result = coordinator.submitStart(lease, snapshot.scope, executionGuard(snapshot))
         if (result == RoomStartResult.ACCEPTED) submitted = snapshot.scope
         return result
@@ -138,8 +139,15 @@ internal class PluginRoomAutomationAdapter(
         val report = session.report()
         if (report.sessionId.value != snapshot.scope.sessionId || report.generation.value != snapshot.scope.generation ||
             (if (report.phase == EnginePhase.LOBBY) RoomPhase.LOBBY else if (report.phase == EnginePhase.IN_MATCH) RoomPhase.IN_MATCH else null) != snapshot.scope.phase) return false
-        return sample(session.snapshot())?.scope == snapshot.scope
+        val fresh = sample(session.snapshot()) ?: return false
+        // API11 legitimately changes controller/teams after observation; the coordinator owns
+        // their execution checks. The additive sync fact is not part of data-class equality.
+        return fresh.scope == snapshot.scope &&
+            (snapshot.scope.phase != RoomPhase.LOBBY || fresh.syncPending == snapshot.syncPending)
     }
+
+    private fun sameObservation(actual: AutomationSnapshot, expected: AutomationSnapshot): Boolean =
+        actual == expected && actual.syncPending == expected.syncPending
 
     override val lobbyAutomation: PluginLobbyAutomation get() = lobby
 
@@ -293,7 +301,7 @@ internal class PluginRoomAutomationAdapter(
             val fresh = sample(raw) ?: return LobbyValidation.Rejected(LobbyAutomationResult.STALE)
             val expected = callbackOverlay ?: return LobbyValidation.Rejected(LobbyAutomationResult.STALE)
             val teams = fixedTeams(raw)
-            if (fresh != expected.snapshot || teams != expected.teams) {
+            if (!sameObservation(fresh, expected.snapshot) || teams != expected.teams) {
                 return LobbyValidation.Rejected(LobbyAutomationResult.STALE)
             }
             if (playerId != null) {
@@ -377,7 +385,8 @@ internal class PluginRoomAutomationAdapter(
         val players = snapshot.players.filter { it.generation == report.generation }.map {
             AutomationPlayer(it.id.value, it.slot, it.connected, it.remoteHuman, it.ai, it.spectator)
         }.sortedBy { it.id }
-        return AutomationSnapshot(scope, Collections.unmodifiableList(players), snapshot.controller?.value)
+        return AutomationSnapshot(scope, Collections.unmodifiableList(players),
+            controller = snapshot.controller?.value, syncPending = session.syncPending())
     }
 
     override fun close() {
