@@ -1,14 +1,17 @@
 package tserver.plugins.fixedteams
 
 import tserver.api.*
-import tserver.api.policy.GateDecision
-import tserver.api.policy.GateReason
+import tserver.api.policy.*
 import tserver.api.room.RoomViewSnapshot
 import kotlin.random.Random
 
 /** One rule owner, driven by fact/receipt changes. Commands store intent, never old write snapshots. */
 class FixedTeamsPlugin : Plugin {
     private val registrations = mutableListOf<Registration>()
+    private val bootstrap = FixedSlotAiBootstrap()
+    private var startGateRegistered = false
+    private var connectionGateRegistered = false
+    private var bootstrapAuthorityProblem: String? = null
     private var active = false
     private var config = FixedTeamsConfiguration()
     private var enabled = false
@@ -53,11 +56,12 @@ class FixedTeamsPlugin : Plugin {
         applied = false
         ready = false
         lastNotice = null
+        startGateRegistered = false
+        connectionGateRegistered = false
+        bootstrapAuthorityProblem = null
         try {
             registrations += context.roomAutomation.subscribeChanges { observe(context, it) }
-            if (context.supports(HostCapability.POLICIES)) {
-                registrations += context.policies.registerStartGate("fixed-teams") { facts -> gate(facts.view) }
-            }
+            registerGates(context)
             registrations += context.commands.register(PluginCommand(
                 name = "fixedteams", description = "查看编队模式、执行状态及无法开局的具体条件",
                 access = CommandAccess.EVERYONE, phases = RoomPhase.entries.toSet(), aliases = listOf("teamstatus"),
@@ -84,6 +88,7 @@ class FixedTeamsPlugin : Plugin {
 
     override fun onDisable() {
         active = false
+        bootstrap.disable()
         registrations.asReversed().forEach { it.close() }
         registrations.clear()
         requested = null
@@ -103,7 +108,10 @@ class FixedTeamsPlugin : Plugin {
         val snapshot = latest?.takeIf { it.scope.phase == RoomPhase.LOBBY }
             ?: return rejected("尚无可信大厅快照，不能提交编队。")
         if (!active || requested != null || inFlight != null) return rejected("已有编队操作待确认，请先用 fixedteams 查看状态。")
-        if (uncertain == snapshot.scope) return rejected("上次执行结果未知，禁止再次改队；请核验并重建房间。")
+        if (uncertain == snapshot.scope || bootstrapWanted() && bootstrap.uncertain(snapshot.scope))
+            return rejected("上次执行结果未知，禁止再次改队；请核验并重建房间。")
+        if (bootstrapWanted() && !bootstrap.complete(snapshot.scope))
+            return rejected("AI 初始化未完成；不能切换编队绕过保护。" + bootstrapStatus())
         val spec = parsed?.let { TeamLayoutSpec(it.kind, it.sizes, config.includeAi) }
         val next = LayoutRequest(spec, persistent, snapshot.scope, call.actor?.playerId, call.actor?.target)
         if (!context.roomAutomation.requestObservation()) return rejected("宿主当前不能调度编队操作。")
@@ -119,6 +127,7 @@ class FixedTeamsPlugin : Plugin {
         if (!active) return
         val previousScope = latest?.scope
         latest = snapshot
+        bootstrap.observeScope(snapshot.scope)
         if (previousScope != snapshot.scope) {
             applied = false
             ready = false
@@ -137,6 +146,8 @@ class FixedTeamsPlugin : Plugin {
             applied = false
             ready = false
             detail = "执行结果未知或回执有缺口；需人工核验，不自动重试"
+            if (bootstrapWanted()) bootstrap.fail(snapshot.scope, requireNotNull(config.bootstrapAiSlot),
+                "RECEIPT_GAP：" + detail, unknown = true)
         }
         if (snapshot.scope.phase != RoomPhase.LOBBY) {
             requested = null
@@ -157,6 +168,13 @@ class FixedTeamsPlugin : Plugin {
             }
         }
         lobby = state
+        if (bootstrapWanted() && !bootstrap.observe(context, snapshot, state, requireNotNull(config.bootstrapAiSlot), bootstrapAuthorityProblem)) {
+            requested = null
+            applied = false; ready = false
+            detail = bootstrap.reason(snapshot.scope)
+            report(context, snapshot.scope, bootstrapStatus())
+            return
+        }
         remember(state, assignments, rememberedJoins)
         val pending = inFlight
         if (pending != null) {
@@ -164,6 +182,7 @@ class FixedTeamsPlugin : Plugin {
                 is LobbyPlanLookup.Rejected -> {
                     uncertain = snapshot.scope
                     inFlight = null
+                    failBootstrap(snapshot.scope, "MAPPING_RECEIPT_UNAVAILABLE：" + lookup.reason, unknown = true)
                     detail = "无法查询已受理操作：" + lookup.reason + "；不能推断执行失败或重试"
                     report(context, snapshot.scope, detail, pending.request?.target)
                     return
@@ -190,6 +209,7 @@ class FixedTeamsPlugin : Plugin {
                     LobbyPlanStatus.UNKNOWN -> {
                         uncertain = snapshot.scope; inFlight = null; applied = false; ready = false
                         detail = "编队执行结果未知；停止自动重试，请人工核验"
+                        failBootstrap(snapshot.scope, "MAPPING_UNKNOWN：" + detail, unknown = true)
                         report(context, snapshot.scope, detail, pending.request?.target)
                         return
                     }
@@ -199,6 +219,7 @@ class FixedTeamsPlugin : Plugin {
                         val codes = lookup.operation.changes.filter { it.status != LobbyChangeStatus.CONFIRMED }
                             .joinToString { it.index.toString() + ":" + it.code }
                         detail = "编队未完整完成：" + lookup.operation.status + "；" + codes
+                        failBootstrap(snapshot.scope, "MAPPING_FAILED：" + detail)
                         report(context, snapshot.scope, detail, pending.request?.target)
                         return
                     }
@@ -232,9 +253,18 @@ class FixedTeamsPlugin : Plugin {
         if (decision.blocked) {
             applied = false; ready = false
             detail = decision.problems.joinToString("；")
+            failBootstrap(snapshot.scope, "MAPPING_BLOCKED：" + detail)
             return
         }
-        applyDecision(context, snapshot, state, decision, null)
+        val handled = applyDecision(context, snapshot, state, decision, null)
+        if (bootstrapWanted()) {
+            if (!handled) failBootstrap(snapshot.scope, "MAPPING_REJECTED：" + detail)
+            bootstrap.confirmMapping(snapshot.scope, state, config, applied && inFlight == null)
+            if (bootstrap.complete(snapshot.scope) && !bootstrap.hasTargetAi(state, requireNotNull(config.bootstrapAiSlot))) {
+                ready = false
+                detail += "；BOOTSTRAP_AI_MISSING：固定 AI 槽位缺少参战 AI；开局被阻止，本 host 不会自动补 AI"
+            }
+        }
     }
 
     private fun applyDecision(context: PluginContext, snapshot: AutomationSnapshot, state: LobbyState,
@@ -327,6 +357,16 @@ class FixedTeamsPlugin : Plugin {
         }
 
     private fun gate(view: RoomViewSnapshot): GateDecision {
+        if (bootstrapWanted()) {
+            if (bootstrapAuthorityProblem != null) return GateDecision.Deny(GateReason.POLICY)
+            if (bootstrap.uncertain(view.scope)) return GateDecision.Deny(GateReason.UNKNOWN)
+            if (!bootstrap.complete(view.scope)) return GateDecision.Deny(GateReason.NOT_READY)
+            val occupant = view.connections.singleOrNull { it.slot == config.bootstrapAiSlot }
+                ?: return GateDecision.Deny(GateReason.NOT_READY)
+            if (occupant.ai == null || occupant.spectator == null) return GateDecision.Deny(GateReason.FACTS_UNAVAILABLE)
+            if (occupant.remoteHuman || occupant.ai != true || occupant.spectator != false)
+                return GateDecision.Deny(GateReason.NOT_READY)
+        }
         if (uncertain == view.scope) return GateDecision.Deny(GateReason.UNKNOWN)
         if (requested != null || inFlight != null) return GateDecision.Deny(GateReason.NOT_READY)
         if (!enabled) return GateDecision.Allow
@@ -368,8 +408,65 @@ class FixedTeamsPlugin : Plugin {
     private fun status(): String = "固定分队：" + (if (enabled) "启用" else "关闭") +
         "；模式=" + (if (mode != null) label(mode) else "槽位映射") + "；锁队=" + config.lockTeams +
         "；规则=" + config.assignments.size + "；已应用=" + applied + "；满足开局编队条件=" + ready +
-        "；执行待人工核验=" + (latest?.scope != null && uncertain == latest?.scope) + "；" + detail +
+        "；执行待人工核验=" + (latest?.scope?.let { uncertain == it || bootstrapWanted() && bootstrap.uncertain(it) } == true) +
+        "；" + bootstrapStatus() + "；" + detail +
         "。严格开局须选择 room.spec.policies.start_gates=tserver-fixed-teams:fixed-teams。"
+
+    private fun bootstrapWanted() = config.enabled && enabled && mode == null && config.bootstrapAiSlot != null
+
+    private fun bootstrapStatus(): String = "AI初始化=" + (if (bootstrapWanted())
+        if (bootstrapAuthorityProblem != null) "BLOCKED" else bootstrap.status(latest?.scope) else "DISABLED") +
+        "；bootstrapAiSlot=" + (config.bootstrapAiSlot?.toString() ?: "未配置") +
+        "；AI初始化原因=" + (if (bootstrapWanted()) bootstrapAuthorityProblem ?: bootstrap.reason(latest?.scope) else "未启用一次性 AI 初始化")
+
+    private fun failBootstrap(scope: MessageScope, reason: String, unknown: Boolean = false) {
+        if (bootstrapWanted() && bootstrap.verifying(scope))
+            bootstrap.fail(scope, requireNotNull(config.bootstrapAiSlot), reason, unknown)
+    }
+
+    private fun registerGates(context: PluginContext) {
+        val errors = mutableListOf<String>()
+        // Registration is not selection. Missing bootstrap authority must not break non-bootstrap team modes.
+        if (context.supports(HostCapability.POLICIES)) {
+            try {
+                registrations += context.policies.registerStartGate("fixed-teams") { facts -> gate(facts.view) }
+                startGateRegistered = true
+            } catch (error: UnsupportedOperationException) {
+                errors += "START_GATE_UNAVAILABLE：${error.javaClass.simpleName}"
+            } catch (error: IllegalStateException) {
+                errors += "START_GATE_NOT_AUTHORIZED：${error.javaClass.simpleName}"
+            }
+        } else errors += "START_GATE_UNAVAILABLE：缺少 HostCapability.POLICIES"
+        if (context.supports(HostCapability.CONNECTION_ADMISSION) && context.connectionAdmission.supported) {
+            try {
+                registrations += context.connectionAdmission.register("bootstrap-ai") { facts, completion ->
+                    val decision = when {
+                        !bootstrapWanted() -> ConnectionAdmissionDecision.Allow
+                        !active || !connectionGateRegistered || bootstrapAuthorityProblem != null ->
+                            ConnectionAdmissionDecision.Deny(ConnectionAdmissionReason.PROVIDER_UNAVAILABLE)
+                        facts.sampleQuality != tserver.room.RoomSampleQuality.FRESH ->
+                            ConnectionAdmissionDecision.Deny(ConnectionAdmissionReason.FACTS_UNAVAILABLE)
+                        !bootstrap.complete(facts.scope) ->
+                            ConnectionAdmissionDecision.Deny(ConnectionAdmissionReason.NOT_READY)
+                        else -> ConnectionAdmissionDecision.Allow
+                    }
+                    // AI ledger occupancy never visits this applicant-only path. Do not close the room ledger.
+                    completion.complete(decision)
+                }
+                connectionGateRegistered = true
+            } catch (error: UnsupportedOperationException) {
+                errors += "CONNECTION_ADMISSION_UNAVAILABLE：${error.javaClass.simpleName}"
+            } catch (error: IllegalStateException) {
+                errors += "CONNECTION_ADMISSION_NOT_AUTHORIZED：${error.javaClass.simpleName}"
+            }
+        } else errors += "CONNECTION_ADMISSION_UNAVAILABLE：缺少已授权的 deferred-registration 申请者接口"
+        if (config.bootstrapAiSlot != null && (!startGateRegistered || !connectionGateRegistered)) {
+            bootstrapAuthorityProblem = errors.joinToString("；") +
+                "；需要 policies.start_gates=tserver-fixed-teams:fixed-teams、policies.connection_admission=tserver-fixed-teams:bootstrap-ai" +
+                " 及对应 policy_domains 授权；禁止用房间级 admission_gates 代替"
+            context.logger.warning(requireNotNull(bootstrapAuthorityProblem))
+        }
+    }
 
     private fun label(spec: TeamLayoutSpec?): String = when (spec?.kind) {
         TeamLayoutKind.TWO_SIDES -> "两队"
