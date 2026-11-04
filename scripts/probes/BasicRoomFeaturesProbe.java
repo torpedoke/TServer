@@ -164,7 +164,7 @@ public final class BasicRoomFeaturesProbe implements Plugin {
                             "Full typed map ID missing from real catalog: " + map);
                 }
                 submit(snapshot, state, "configure-lobby", List.of(new LobbyChange.SettingsPatch(
-                        null, null, null, null, null, null, null, null, false, false, true)), after -> {
+                        null, null, null, null, null, null, null, null, false, false, true, null, null, null)), after -> {
                     require(Boolean.FALSE.equals(after.getSettings().getTeamsLocked()), "Teams not unlocked");
                     require(Boolean.FALSE.equals(after.getSettings().getFixedTeams()), "Fixed teams still enabled");
                     require(Boolean.TRUE.equals(after.getSettings().getAllowSpectators()), "Spectator setting not read back");
@@ -267,7 +267,7 @@ public final class BasicRoomFeaturesProbe implements Plugin {
 
     private void select(AutomationSnapshot snapshot, LobbyState state, String key, LobbyMapSelection selection) {
         submit(snapshot, state, key, List.of(new LobbyChange.SettingsPatch(selection,
-                null, null, null, null, null, null, null, null, null, null)), after -> {
+                null, null, null, null, null, null, null, null, null, null, null, null, null)), after -> {
             mapEquals(after, selection);
             mapReadbacks.add(Map.of("key", key, "type", selection.getType().name(), "id", selection.getId(),
                                     "revision", after.getRevision(), "status", "CONFIRMED"));

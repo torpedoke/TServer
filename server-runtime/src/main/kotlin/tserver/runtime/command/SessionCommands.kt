@@ -11,6 +11,7 @@ import tserver.runtime.message.SessionMessageTransport
 import tserver.runtime.message.SessionMessages
 import java.util.logging.Logger
 import tserver.runtime.GameSession
+import tserver.runtime.toPublicStartAttempt
 import tserver.runtime.gameplay.PluginGameplayAdapter
 
 /** 每会话一个实例。submit/drain 由会话编排器调用，不从网络回调查询引擎。 */
@@ -85,12 +86,15 @@ class SessionCommands private constructor(
 
     internal fun supportsNativeLobbyGate(): Boolean = session.supportsNativeLobbyGate()
 
+    internal fun matchStartDiagnostic() = session.report().startAttempt?.toPublicStartAttempt()
+
     /** Owner-thread immutable metadata only; no engine sampling, plugin calls or receipt drains. */
     internal fun lobbyAutomationDiagnosticSnapshot() = session.automationCoordinator.diagnosticSnapshot()
 
     internal fun pluginRoomAutomation(owner: String, active: () -> Boolean): tserver.api.PluginRoomAutomation =
         tserver.runtime.room.PluginRoomAutomationAdapter(owner, session, active)
             .also { automation += it }
+    private val adminMessages: AdminMessageCommands
     private val pluginPermissions = mutableMapOf<String, tserver.api.CommandAccess>()
     private val permissions = CommandPermissionPolicy { invocation, permission ->
         when (val source = invocation.source) {
@@ -104,7 +108,9 @@ class SessionCommands private constructor(
                 online && when (permission) {
                     "tserver.command.help", "tserver.room.view", "tserver.room.map.list",
                     "tserver.room.players.view" -> true
-                    "tserver.room.map.set", "tserver.room.kick", "tserver.room.removeai" ->
+                    "tserver.room.map.set", "tserver.room.kick", "tserver.room.removeai",
+                    "tserver.room.settings", "tserver.room.player.manage", "tserver.room.ai.manage",
+                    "tserver.room.message" ->
                         snapshot.controller == source.id
                     else -> when (pluginPermissions[permission]) {
                         tserver.api.CommandAccess.EVERYONE -> true
@@ -235,12 +241,15 @@ class SessionCommands private constructor(
                 }
                 CommandMessage(CommandStatus.SUCCESS,
                     "阶段：$phase；人数：${snapshot.players.count { it.connected && it.remoteHuman }}；" +
-                        "代次：${report.generation.value}；tick：${report.tick ?: "-"}")
+                        "代次：${report.generation.value}；tick：${report.tick ?: "-"}" +
+                        startAttemptStatus(report.startAttempt))
             }
         })
         registerRoomStartCommands(registry, session)
         registerMapCommands(registry, session)
         registerPlayerModerationCommands(registry, session)
+        registerAdminLobbyCommands(registry, session)
+        adminMessages = AdminMessageCommands(registry, session, messages)
     }
 
     /** 归属由加载器绑定；插件无法选择其他插件或核心的命名空间。 */
@@ -389,8 +398,24 @@ class SessionCommands private constructor(
         registry.unregisterOwner("tserver")
         connectionReplies.values.filter { it !== replies }.distinct().forEach { it.close() }
         connectionReplies.clear()
+        adminMessages.close()
         replies.close()
         if (ownsMessages) messages.close()
+    }
+
+    private fun startAttemptStatus(attempt: tserver.game.MatchStartAttempt?): String {
+        if (attempt == null) return ""
+        val state = when (attempt.state) {
+            tserver.game.MatchStartState.LOADING -> "请求已受理/加载中，尚未确认开局完成"
+            tserver.game.MatchStartState.RUNNING -> "引擎已确认运行"
+            tserver.game.MatchStartState.FAILED -> "启动失败；START_FAILED_REBUILD_REQUIRED；需由控制台执行 room restart 受控重建，不能直接重试 start"
+        }
+        return "\n开局尝试 #" + attempt.attemptId + "（代次" + attempt.generation.value + "）" +
+            attempt.state.name + "：" + state +
+            (attempt.mapId?.let { "；地图=" + safeAdminText(it) } ?: "") +
+            (attempt.failureCode?.let { "；失败码=" + it.name } ?: "") +
+            (attempt.failureReason?.let { "；原因=" + safeAdminText(it) } ?: "") +
+            "；rebuildRequired=" + attempt.rebuildRequired
     }
 
     private companion object { val logger = Logger.getLogger(SessionCommands::class.java.name) }

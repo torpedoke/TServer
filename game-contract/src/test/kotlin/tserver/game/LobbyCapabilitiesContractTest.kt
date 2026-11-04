@@ -43,6 +43,11 @@ class LobbyCapabilitiesContractTest {
         assertEquals(second, LobbyAction.RemoveAi(second).target)
         assertEquals(first, LobbyAction.SwapPlayers(first, second).first)
         assertNull(LobbySettingsPatch().fixedTeams); assertNull(LobbySettingsPatch().allowSpectators)
+        assertNull(LobbySettingsPatch().revealedMap); assertNull(LobbySettingsPatch().roomLocked); assertNull(LobbySettingsPatch().unitCap)
+        assertNull(LobbyRulesObservation().revealedMap); assertNull(LobbyRulesObservation().roomLocked); assertNull(LobbyRulesObservation().unitCap)
+        assertNotEquals(LobbySettingsPatch(), LobbySettingsPatch(revealedMap = false))
+        assertNotEquals(LobbySettingsPatch(), LobbySettingsPatch(roomLocked = false))
+        assertNotEquals(LobbySettingsPatch(), LobbySettingsPatch(unitCap = 1))
         assertFalse(LobbyCatalog(MatchGeneration(1), emptyList(), emptyList()).startingUnitsAvailable)
     }
 }

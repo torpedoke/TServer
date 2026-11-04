@@ -36,6 +36,7 @@ import tserver.game.RejectReason
 import tserver.game.OperationFailureCode
 import tserver.game.EXECUTION_NOT_STARTED
 import tserver.game.Submission
+import tserver.game.toRoomRequestResult
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Instant
@@ -43,6 +44,98 @@ import java.util.jar.JarOutputStream
 import java.util.jar.JarEntry
 
 class Official115AdapterTest {
+    @Test fun `new native quick rules are queued with typed values and invalid input gets a concrete reply`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        try {
+            val cases = listOf("revealedmap true" to LobbySettingsPatch(revealedMap = true),
+                "roomlock false" to LobbySettingsPatch(roomLocked = false),
+                "unitcap 4321" to LobbySettingsPatch(unitCap = 4321),
+                "unit_cap 1" to LobbySettingsPatch(unitCap = 1))
+            for ((body, patch) in cases) {
+                assertFalse(engine.callbacks.chat(engine.host, "host", "-qc -" + body))
+                assertEquals(LobbyAction.UpdateSettings(patch), adapter.drainLobbyRequests().single().action)
+            }
+            val before = adapter.roomRequestReceiptStats().rejectionNoticeGaps
+            assertFalse(engine.callbacks.chat(engine.host, "host", "-qc -unitcap 0"))
+            assertTrue(adapter.drainLobbyRequests().isEmpty())
+            // The invalid parameter is not offered as a mutation; owner-loop notices can still report its cause.
+            adapter.dispatchRequestNotifications()
+            assertEquals(before, adapter.roomRequestReceiptStats().rejectionNoticeGaps)
+            assertSame(engine.host, engine.targetedMessages.single().first)
+            assertTrue(engine.targetedMessages.single().second.contains("unitcap"))
+            assertTrue(engine.targetedMessages.single().second.contains("1..1000000"))
+        } finally { adapter.destroy() }
+    }
+
+
+    @Test fun `uncertain accepted native start advances once and preserves the original dispatched receipt`(@TempDir dir: Path) {
+        val engine = KickEngine().apply { completeMatchOnStart = false }
+        val adapter = kickAdapter(dir, engine)
+        try {
+            val before = adapter.report().generation
+            engine.onStart = {
+                engine.startAttempt = tserver.game.MatchStartAttempt(1, MatchGeneration(before.value + 1),
+                    tserver.game.MatchStartState.FAILED, "map", OperationFailureCode.START_EXECUTION_UNCERTAIN,
+                    "native timeout after dispatch")
+            }
+            engine.detailedStartResult = OperationResult.Rejected(RejectReason.LOAD_FAILED,
+                tserver.game.OperationRejectionDetail(OperationFailureCode.START_EXECUTION_UNCERTAIN, "start-lifecycle"))
+            assertFalse(engine.callbacks.chat(engine.host, "host", "-start"))
+            val request = adapter.drainStartRequests().single()
+            val receipt = adapter.roomRequestReceipts().single { it.kind == tserver.game.RoomRequestKind.START }
+            assertEquals(tserver.game.RoomRequestState.DISPATCHED, receipt.state)
+            val result = adapter.startMatchAsController(request)
+            assertEquals(engine.detailedStartResult, result)
+            assertEquals(MatchGeneration(before.value + 1), adapter.report().generation)
+            adapter.completeStartRequest(request, result.toRoomRequestResult())
+            assertEquals(tserver.game.RoomRequestState.UNKNOWN, adapter.roomRequestReceipt(receipt.id)!!.state)
+            assertTrue(adapter.roomRequestReceipt(receipt.id)!!.history.none { it.state == tserver.game.RoomRequestState.REJECTED })
+            val next = adapter.startMatch() as OperationResult.Rejected
+            assertEquals(OperationFailureCode.START_FAILED_REBUILD_REQUIRED, next.detail?.code)
+            assertTrue(next.toRoomRequestResult() is tserver.game.RoomRequestResult.Rejected)
+            assertEquals(1, engine.trustedStartCalls)
+        } finally { adapter.destroy() }
+    }
+
+
+    @Test
+    fun `failed load stays diagnostic and rejects restart edits admission until a new adapter`(@TempDir dir: Path) {
+        val engine = KickEngine().apply { completeMatchOnStart = false }
+        val adapter = kickAdapter(dir, engine)
+        try {
+            assertEquals(OperationResult.Accepted, adapter.startMatch())
+            val generation = adapter.report().generation
+            engine.startAttempt = tserver.game.MatchStartAttempt(1, generation, tserver.game.MatchStartState.FAILED,
+                "bad-map.tmx", OperationFailureCode.START_LOAD_FAILED, "Only orthogonal maps supported")
+            engine.callbacks.startFailed(requireNotNull(engine.startAttempt))
+            assertEquals(EnginePhase.LOBBY, adapter.report().phase)
+            assertEquals(engine.startAttempt, adapter.report().startAttempt)
+            assertEquals(engine.startAttempt, adapter.snapshot().startAttempt)
+            assertNull(adapter.report().matchTimeOrigin)
+            repeat(3) {
+                val rejected = adapter.startMatch() as OperationResult.Rejected
+                assertEquals(OperationFailureCode.START_FAILED_REBUILD_REQUIRED, rejected.detail?.code)
+                assertTrue(rejected.detail!!.context.getValue("reason").contains("orthogonal"))
+                assertEquals(OperationFailureCode.START_FAILED_REBUILD_REQUIRED,
+                    (adapter.applyLobbyAction(LobbyRequest(RoomActor.Server, generation, LobbyAction.AddAi)) as OperationResult.Rejected).detail?.code)
+                adapter.pollLifecycle()
+                assertFalse(adapter.acceptsPreJoinModSync())
+                assertNotNull(engine.callbacks.beforeRegistration(Any(), null))
+            }
+            assertEquals(1, engine.trustedStartCalls)
+            assertEquals(generation, adapter.report().generation)
+            assertEquals(OperationResult.Accepted, adapter.destroy())
+            assertEquals(OperationResult.Rejected(RejectReason.DESTROYED), adapter.startMatch())
+        } finally { adapter.destroy() }
+        val replacement = kickAdapter(Files.createDirectory(dir.resolve("replacement")), KickEngine())
+        try {
+            assertNull(replacement.report().startAttempt)
+            assertEquals(OperationResult.Accepted, replacement.startMatch())
+        } finally { replacement.destroy() }
+    }
+
+
     @Test
     fun `configured map subcommands enter text queue with unchanged Chinese arguments`(@TempDir dir: Path) {
         for ((index, prefix) in listOf(".", "/", "!", "..").withIndex()) {
@@ -1336,6 +1429,16 @@ class Official115AdapterTest {
     }
 
     private class KickEngine : Official115Engine {
+        val targetedMessages = mutableListOf<Pair<Any, String>>()
+        override fun sendTargetedChat(connection: Any, text: String, sender: String?, colorIndex: Int): Boolean {
+            targetedMessages += connection to text
+            return true
+        }
+        var detailedStartResult: OperationResult? = null
+        override fun startMatchResult(): OperationResult = super<Official115Engine>.startMatchResult().let { detailedStartResult ?: it }
+        override fun startMatchAsControllerResult(connection: Any?): OperationResult =
+            super<Official115Engine>.startMatchAsControllerResult(connection).let { detailedStartResult ?: it }
+        override var startAttempt: tserver.game.MatchStartAttempt? = null
         var failSpawn = false
         var spawned = 0
         var capacity: Int? = null

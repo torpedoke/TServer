@@ -56,6 +56,9 @@ internal data class ServerConfiguration(
             if (!Files.exists(file)) Files.writeString(file,
                 "# UTF-8；修改后重启生效\nroom.allow_controller_return=true\nroom.auto_open=true\n" +
                     "plugins.disabled=\nplugins.required=\nserver.port=5123\n" +
+                    "# 内置编队 setteams/teammode：写者必须显式选择；严格人数还需开局 gate\n" +
+                    "# room.spec.writers.teams=tserver-fixed-teams\n" +
+                    "# room.spec.policies.start_gates=tserver-fixed-teams:fixed-teams\n" +
                     "maps.official_enabled=true\nmods.enabled=\ngameplay.unit_actions=\ndebug.allow_room_controller=false\n" +
                     "# 房主规则：none / first_player；specified_uid 尚未实现（TODO）\n" +
                     "room.host_policy=first_player\n" +

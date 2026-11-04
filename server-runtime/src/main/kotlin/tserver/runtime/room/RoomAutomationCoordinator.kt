@@ -32,6 +32,8 @@ internal class RoomAutomationCoordinator(
     private var boundaryCatalog: LobbyCatalog? = null
     private var boundarySupport: Set<LobbyOperationKind> = emptySet()
     private var boundaryFactsAvailable = true
+    private var boundarySupportAvailable = true
+    private var boundaryObservationFacts: ObservationFacts? = null
     private val requests = mutableListOf<Request>()
     private val blocked = mutableSetOf<Lease>()
     private var lobbyFailure = false
@@ -52,6 +54,7 @@ internal class RoomAutomationCoordinator(
     private enum class Phase { IDLE, OBSERVE, LOBBY, LIFECYCLE }
     val collecting: Boolean get() = phase == Phase.OBSERVE
     val idle: Boolean get() = phase == Phase.IDLE
+    internal val observationBoundary: Long get() = boundary
 
     init {
         require(maxRequests > 0 && perLeaseRequests > 0 && maxReceipts > 0 && executionBudgetNanos > 0)
@@ -66,6 +69,28 @@ internal class RoomAutomationCoordinator(
         requests.any { !it.done && it.plan != null && it.scope.sessionId == report.sessionId.value &&
             it.scope.generation == report.generation.value } -> "LOBBY_PLAN_PENDING"
         else -> null
+    }
+
+    /** Shared quarantine for host-command and plugin writes. No new ID may escape an uncertain scope. */
+    internal fun lobbyWriteBlock(report: EngineReport): String? = uncertainScope?.takeIf {
+        it.phase == RoomPhase.LOBBY && it.sessionId == report.sessionId.value && it.generation == report.generation.value
+    }?.let { "SCOPE_EXECUTION_UNCERTAIN" }
+
+    /** Called only by trusted owner-thread input handlers after crossing the write boundary. */
+    internal fun recordExternalLobbyUncertainty(scope: MessageScope, code: String) {
+        checkThread()
+        require(scope.phase == RoomPhase.LOBBY)
+        val liveReport = try { session.report() } catch (error: Throwable) { rethrowFatalPluginError(error); null }
+        // A failed readback can include an unreadable report; recording uncertainty must not depend on it.
+        // Old-scope late evidence cannot replace a known current scope's quarantine.
+        if (liveReport == null || lobbyWriteBlock(liveReport) == null || uncertainScope == scope) uncertainScope = scope
+        noteCode(code)
+        if (liveReport != null && (scope.sessionId != liveReport.sessionId.value || scope.generation != liveReport.generation.value)) return
+        blocked.addAll(leases)
+        lobbyFailure = true
+        leases.forEach { it.resultsChanged() }
+        requests.filter { !it.done && !it.started && it.scope.sessionId == scope.sessionId &&
+            it.scope.generation == scope.generation }.forEach { finish(it, AutomationExecutionState.REJECTED, "SCOPE_EXECUTION_UNCERTAIN") }
     }
 
     fun configure(selection: RoomWriteSelection) {
@@ -83,6 +108,10 @@ internal class RoomAutomationCoordinator(
         internal val keys = LinkedHashMap<ScopedKey, LobbyOperationId>()
         var lastStart: AutomationExecutionResult? = null
             private set
+        // Delivery tracks mutations, not whether a plugin happens to drain or query its results.
+        var resultRevision: Long = 0
+            private set
+        fun resultsChanged() { checkThread(); resultRevision++ }
         fun live(): Boolean = !revoked && try { active() } catch (error: Throwable) {
             rethrowFatalPluginError(error); false
         }
@@ -104,6 +133,7 @@ internal class RoomAutomationCoordinator(
                 droppedReceipts++
             }
             results.addLast(value)
+            resultsChanged() // Also covers any bounded-receipt loss reported by this record.
         }
         fun shouldLog(code: String): Boolean {
             val now = nanoTime()
@@ -133,16 +163,40 @@ internal class RoomAutomationCoordinator(
         blocked.clear(); lobbyFailure = false
         if (uncertainScope?.let { it.sessionId != snapshot.sessionId.value || it.generation != snapshot.generation.value } == true)
             uncertainScope = null
+        boundaryObservationFacts = null
+        boundarySupportAvailable = true
         boundaryFactsAvailable = snapshot.players.size <= LobbyState.MAX_MEMBERS
         boundaryCatalog = try { freezeCatalog(session.cachedLobbyCatalog()) } catch (error: Throwable) {
             rethrowFatalPluginError(error); boundaryFactsAvailable = false; null
         }
         boundarySupport = try { session.lobbyOperationSupport().toSet() } catch (error: Throwable) {
-            rethrowFatalPluginError(error); emptySet()
+            rethrowFatalPluginError(error); boundarySupportAvailable = false; emptySet()
         }
         reconcileContinuations(requireNotNull(base))
         requests.removeAll { it.done }
     }
+
+    /** Pure projection of the input cut already frozen by begin; never samples the engine or scans a directory. */
+    fun observationFacts(): ObservationFacts {
+        checkThread(); check(collecting)
+        return boundaryObservationFacts ?: requireNotNull(base).let { raw ->
+            ObservationFacts(raw.controller, members(raw), raw.lobbySettings, raw.teamsLocked, raw.lobbyRules,
+                boundaryCatalog, boundarySupport, boundaryFactsAvailable, boundarySupportAvailable, raw.startAttempt)
+        }.also { boundaryObservationFacts = it }
+    }
+
+    internal data class ObservationFacts(
+        val controller: PlayerId?,
+        val members: List<LobbyMemberPrecondition>,
+        val settings: LobbySettings?,
+        val teamsLocked: Boolean?,
+        val rules: LobbyRulesObservation?,
+        val catalog: LobbyCatalog?,
+        val support: Set<LobbyOperationKind>,
+        val factsAvailable: Boolean,
+        val supportAvailable: Boolean,
+        val startAttempt: MatchStartAttempt?,
+    )
 
     /** One scope sample for the retained FIFO, then bounded pure revalidation per plan. No effects are replayed. */
     private fun reconcileContinuations(raw: MatchSnapshot) {
@@ -236,10 +290,12 @@ internal class RoomAutomationCoordinator(
             val removable = operations.values.firstOrNull { it.terminal() && (it.scope.sessionId != scope.sessionId || it.scope.generation != scope.generation || !it.lease.live()) }
             if (removable == null) return refuse(LobbyPlanCode.HISTORY_FULL)
             operations.remove(removable.id)
+            removable.lease.resultsChanged()
         }
         val id = LobbyOperationId(operationEpoch + ":" + (++operationSequence))
         val record = PlanRecord(id, lease, scope, plan, raw)
         operations[id] = record; lease.keys[scopedKey] = id
+        lease.resultsChanged()
         plan.changes.forEachIndexed { index, _ ->
             requests += Request(++sequence, lease, scope, AutomationOperationKind.UPDATE_SETTINGS, null, null,
                 current, record, index)
@@ -268,7 +324,7 @@ internal class RoomAutomationCoordinator(
         val pending = requests.filter { it.plan === record && !it.done && !it.started }
         if (pending.isEmpty()) return LobbyCancelResult.Rejected(LobbyPlanCode.CONFLICT)
         pending.forEach {
-            it.done = true; record.steps[it.index] = Step(LobbyChangeStatus.CANCELLED, "PLAN_CANCELLED")
+            it.done = true; record.update(it.index, Step(LobbyChangeStatus.CANCELLED, "PLAN_CANCELLED"))
         }
         noteCode("PLAN_CANCELLED")
         return LobbyCancelResult.Cancelled(record.snapshot())
@@ -293,8 +349,11 @@ internal class RoomAutomationCoordinator(
         if (action is LobbyAction.SetTeam && (member?.spectator == true || raw.lobbyRules?.fixedTeams == true))
             return LobbyAutomationResult.CONFLICT
         if (action is LobbyAction.MovePlayer && !compatibleFixedTeam(raw, action)) return LobbyAutomationResult.CONFLICT
-        if (action is LobbyAction.UpdateSettings && ordinary(action.patch) && raw.lobbySettings == null)
-            return LobbyAutomationResult.UNAVAILABLE
+        if (action is LobbyAction.UpdateSettings) {
+            if (action.patch.unitCap?.let { it !in 1..1_000_000 } == true) return LobbyAutomationResult.INVALID_ARGUMENT
+            if (ordinary(action.patch) && raw.lobbySettings == null || missingNewRuleFacts(raw, action.patch))
+                return LobbyAutomationResult.UNAVAILABLE
+        }
         val guarded = when (action) {
             is LobbyAction.SetTeam -> action.copy(expectedSlot = action.expectedSlot ?: member?.slot,
                 expectedJoinSequence = action.expectedJoinSequence ?: member?.joinSequence)
@@ -350,7 +409,7 @@ internal class RoomAutomationCoordinator(
             if (pausedFifo || budgetSpent && (attempted || request.plan == null)) {
                 if (request.plan != null) {
                     pausedFifo = true
-                    request.plan.steps[request.index] = Step(LobbyChangeStatus.PENDING, "EXECUTION_BUDGET_PAUSED")
+                    request.plan.update(request.index, Step(LobbyChangeStatus.PENDING, "EXECUTION_BUDGET_PAUSED"))
                 } else {
                     // Legacy API10 remains single-boundary. Do not poison an earlier paused plan from this lease.
                     lobbyFailure = true
@@ -374,7 +433,7 @@ internal class RoomAutomationCoordinator(
             if (execution == null || !preconditionsHold(before, execution)) { reject(request, "REQUEST_PRECONDITION_CHANGED"); continue }
             attempted = true
             request.started = true
-            request.plan?.steps?.set(request.index, Step(LobbyChangeStatus.RUNNING, "EXECUTING"))
+            request.plan?.update(request.index, Step(LobbyChangeStatus.RUNNING, "EXECUTING"))
             val result = try {
                 val guard = LobbyFactsProjector.precondition(request.scope, before)
                 val authorized = { executionContextCurrent(request) }
@@ -450,6 +509,7 @@ internal class RoomAutomationCoordinator(
     private fun end() {
         requests.removeAll { it.done || it.plan == null }
         base = null; expected = null; boundaryCatalog = null; boundarySupport = emptySet()
+        boundaryObservationFacts = null
         blocked.clear(); phase = Phase.IDLE
     }
 
@@ -548,7 +608,7 @@ internal class RoomAutomationCoordinator(
                 AutomationExecutionState.REJECTED -> LobbyChangeStatus.REJECTED
                 AutomationExecutionState.UNKNOWN, AutomationExecutionState.SUBMITTED -> LobbyChangeStatus.UNKNOWN
             }
-            record.steps[request.index] = Step(status, safeCode, affected)
+            record.update(request.index, Step(status, safeCode, affected))
         }
         if ((state == AutomationExecutionState.UNKNOWN || state == AutomationExecutionState.REJECTED) && request.lease.shouldLog(safeCode))
             logger.warning("Plugin automation result: owner=${request.lease.owner} boundary=$boundary sequence=${request.sequence} state=$state code=$safeCode")
@@ -722,12 +782,14 @@ internal class RoomAutomationCoordinator(
 
     private fun validateSettings(raw: MatchSnapshot, patch: LobbySettingsPatch): LobbyPlanCode? {
         if (patch.map?.id?.value?.length?.let { it !in 1..1024 } == true ||
-            patch.startingUnits?.value?.length?.let { it !in 1..256 } == true) return LobbyPlanCode.INVALID_ARGUMENT
+            patch.startingUnits?.value?.length?.let { it !in 1..256 } == true ||
+            patch.unitCap?.let { it !in 1..1_000_000 } == true) return LobbyPlanCode.INVALID_ARGUMENT
         if (!session.validLobbyArguments(LobbyAction.UpdateSettings(patch))) return LobbyPlanCode.INVALID_ARGUMENT
         if (patch.map != null && patch.copy(map = null) != LobbySettingsPatch()) return LobbyPlanCode.UNSUPPORTED
         if (ordinary(patch) && raw.lobbySettings == null || patch.teamsLocked != null && raw.teamsLocked == null ||
             patch.fixedTeams != null && raw.lobbyRules?.fixedTeams == null ||
-            patch.allowSpectators != null && raw.lobbyRules?.allowSpectators == null) return LobbyPlanCode.FACTS_UNAVAILABLE
+            patch.allowSpectators != null && raw.lobbyRules?.allowSpectators == null ||
+            missingNewRuleFacts(raw, patch)) return LobbyPlanCode.FACTS_UNAVAILABLE
         val catalog = boundaryCatalog?.takeIf { it.generation == raw.generation }
         patch.map?.let {
             if (it.type == tserver.game.LobbyMapType.SAVED_GAME) return LobbyPlanCode.UNSUPPORTED
@@ -740,6 +802,12 @@ internal class RoomAutomationCoordinator(
         }
         return null
     }
+
+    /** Optional rules never invalidate an old snapshot globally, but an unobserved field cannot authorize a write. */
+    private fun missingNewRuleFacts(raw: MatchSnapshot, patch: LobbySettingsPatch): Boolean =
+        patch.revealedMap != null && raw.lobbyRules?.revealedMap == null ||
+            patch.roomLocked != null && raw.lobbyRules?.roomLocked == null ||
+            patch.unitCap != null && raw.lobbyRules?.unitCap?.let { it in 1..1_000_000 } != true
 
     private fun simulate(raw: MatchSnapshot, change: LobbyChange): MatchSnapshot = when (change) {
         is LobbyChange.SetTeam -> raw.copy(players = raw.players.map {
@@ -895,7 +963,9 @@ internal class RoomAutomationCoordinator(
             noNukes = patch.noNukes ?: old.noNukes, sharedControl = patch.sharedControl ?: old.sharedControl,
         ) }
         val rules = before.lobbyRules?.let { old -> old.copy(fixedTeams = patch.fixedTeams ?: old.fixedTeams,
-            allowSpectators = patch.allowSpectators ?: old.allowSpectators) }
+            allowSpectators = patch.allowSpectators ?: old.allowSpectators,
+            revealedMap = patch.revealedMap ?: old.revealedMap, roomLocked = patch.roomLocked ?: old.roomLocked,
+            unitCap = patch.unitCap ?: old.unitCap) }
         return before.copy(lobbySettings = settings, teamsLocked = patch.teamsLocked ?: before.teamsLocked, lobbyRules = rules)
     }
 
@@ -908,6 +978,7 @@ internal class RoomAutomationCoordinator(
         else -> AutomationOperationKind.UPDATE_SETTINGS
     }
 
+    // Keep the detached startAttempt: lifecycle fact transitions must wake changes-only observers.
     private fun freeze(snapshot: MatchSnapshot): MatchSnapshot = snapshot.copy(players = snapshot.players.toList(),
         participants = emptyList(), startParticipants = null)
     private fun freezeCatalog(catalog: LobbyCatalog?): LobbyCatalog? {
@@ -922,7 +993,7 @@ internal class RoomAutomationCoordinator(
     }
     private fun sameFacts(a: MatchSnapshot, b: MatchSnapshot): Boolean = a.sessionId == b.sessionId && a.generation == b.generation &&
         a.controller == b.controller && normalizedSettings(a.lobbySettings) == normalizedSettings(b.lobbySettings) &&
-        a.teamsLocked == b.teamsLocked && a.lobbyRules == b.lobbyRules && members(a) == members(b)
+        a.teamsLocked == b.teamsLocked && a.lobbyRules == b.lobbyRules && a.startAttempt == b.startAttempt && members(a) == members(b)
     private fun normalizedSettings(settings: LobbySettings?) = settings?.let {
         if (it.startingCredits == StartingCredits.Default) it.copy(startingCredits = StartingCredits.Preset(0)) else it
     }
@@ -940,6 +1011,11 @@ internal class RoomAutomationCoordinator(
         val plan: LobbyPlan, val baseline: MatchSnapshot) {
         var expected: MatchSnapshot = baseline
         val steps = plan.changes.map { Step(LobbyChangeStatus.PENDING, "QUEUED") }.toMutableList()
+        fun update(index: Int, step: Step) {
+            if (steps[index] == step) return
+            steps[index] = step
+            lease.resultsChanged()
+        }
         fun terminal(): Boolean = steps.none { it.status == LobbyChangeStatus.PENDING || it.status == LobbyChangeStatus.RUNNING }
         fun snapshot(): LobbyPlanResult {
             val status = when {

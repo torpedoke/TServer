@@ -1,70 +1,38 @@
-# Fixed Teams
+# Fixed Teams（API13）
 
-按真实大厅槽位固定队伍。当前插件使用 API 10（含执行回执），通过
-`context.roomAutomation.lobbyAutomation` 提交写入请求，不自行创建线程，也不直接操作引擎。
+内置事件驱动编队插件。默认不自动改队；无需为混战/自定义编队增加核心 loop 分支。
 
-## 配置
+- `setteams 2t / 3t / ffa / spectators / 2v2v2v2`：一次性分队。
+- `teammode ffa / 2t / 3t / 2v2v2v2`：会话内持续规则；新人补位，离开不全员重排。
+- `teammode off`：停止规则，保留现有队伍和锁。
+- `fixedteams` / `teamstatus`：查看确认状态与具体问题。
 
-首次启用时生成 `<插件数据目录>/fixed-teams.properties`。文件使用 UTF-8：
+真人聊天按部署使用命令前缀（默认 .）；写操作仅房主/控制台、仅大厅。**不是原版代理房主 Set Teams 按钮的远程协议实现**：原版按钮只在实际主机调用本机引擎。本插件保留参战出生位，只随机队伍；不复刻原版随机搬槽。
 
-```properties
-enabled=true
-lockTeams=true
-slot.0=0
-slot.1=0
-slot.2=1
-slot.3=1
-```
+## 必要授权
 
-- `enabled`：关闭时插件不写入任何队伍或锁。
-- `lockTeams`：分配完成后通过公开设置入口写入 `teamsLocked=true`。
-- `slot.<槽位>=<队伍>`：槽位和队伍均为非负整数，队伍范围为 `0..99`。未列出的槽位
-  保留官方自动队伍；配置槽位没有在线玩家时不伪造对应写入，也不宣称已锁定。
-
-配置在插件启用时读取，修改后需重建房间。非法键值会使插件在注册命令和观察者前失败。
-
-## 固定队伍与开局检查
-
-插件在每次现有 `RoomAutomationListener.observe` 回调内读取同一轮真实名册：
-
-1. 仅对当前在线、槽位匹配的配置玩家调用 `setTeam(snapshot, ..., expectedSlot)`。
-2. 全部队伍请求被受理后调用 `updateSettings(snapshot, teamsLocked = true)`；这把锁走
-   `LobbySettingsPatch.teamsLocked` 和内部 `LobbyAction.UpdateSettings` 路径。
-3. 只有后续观察到的名册与配置一致且真实锁状态符合要求后才标记该代次已应用。
-4. 插件注册 `tserver-fixed-teams:fixed-teams` StartGate，开局前检查最新后端名册中
-   配置槽位的队伍是否一致。
-
-每轮改回队伍不能替代入口锁。真正阻止玩家自行改队依赖官方适配器执行
-`LobbySettingsPatch.teamsLocked`；若该字段或官方执行路径不可用，写入会失败关闭，
-不会把“自动纠正成功”报告为锁定成功。
-
-## RoomSpec
-
-StartGate 只有被 RoomSpec 显式选择后才会参与开局门槛。插件描述符已经声明
-provider 与本地推荐，但推荐仍需显式导入或直接用下面的配置选择：
-
-```properties
+~~~properties
 room.spec.writers.teams=tserver-fixed-teams
 room.spec.policies.start_gates=tserver-fixed-teams:fixed-teams
-```
+~~~
 
-若使用推荐导入，固定引用插件版本与摘要：
+未选 writer 的改队请求明确拒绝。未选 start gate 不承诺严格人数开局门禁。保留原有其他 gate，不能覆盖其列表。团队写者只能选一个。
 
-```properties
-room.spec.recommendations.import=tserver-fixed-teams:fixed-teams@0.1.0#<插件JAR摘要>
-```
+插件数据目录 fixed-teams.properties：
 
-没有选择 StartGate 时，队伍写入和 `teamsLocked` 仍会执行，但其他玩家触发开局时不会
-经过本插件的名册一致性 gate。该限制必须在部署配置中显式处理。
+~~~properties
+enabled=true
+mode=2v2v2v2
+includeAi=true
+lockTeams=true
+~~~
 
-## API10调度与执行结果
+默认 enabled=false；mode 留空可继续使用 slot.0=0 等 0-based 映射；mode 与 slot.* 互斥。GROUPS 严格人数、观战不计、默认 AI 计入；includeAi=false 时必须先移除或转观战已有 AI。旧槽位映射仍只是对应关系，不保证指定槽位满员。
 
-ACCEPTED只证明进入本轮队列，所有自动化观察完成后才执行。插件通过下次观察的真实名册/锁状态确认已应用，并消费drainExecutions回执。UNKNOWN或回执丢失时停止当前scope自动重试，管理员核验后重建房间；不能靠停用再启用清除宿主保护。
+房间必须提供完整权威名册/设置。原生 fixedTeams=true 会先通过同一队伍 writer 的计划关闭；自定义锁用 teamsLocked。多余参战者只在允许且支持观战时转观战，不会踢人；现有观战不会自动上场。
 
-writers.teams同时覆盖改队、换位、队伍锁，未配置时拒绝插件写入。StartGate推荐导入不会自动授权writer，仍需显式补上该配置。writer选择来自server.properties：部署OFFICIAL须重建worker JVM重读房间文件；单进程Main须重启宿主进程，单纯room restart不重读。这里与本插件自身配置在onEnable重读是两种边界。旧宿主不认识新回执，不能只降描述符后继续使用此版插件。
+subscribeChanges 仅在事实/回执变化或显式请求时调用业务；宿主集中采样和游戏循环仍存在。ACCEPTED 仅为队列受理，随后查询 LobbyPlan 结果并用权威事实确认。UNKNOWN/回执缺口不自动重试，也不能靠停启插件清除宿主不确定性保护。计划有界非事务，不宣称所有客户端已收到显示。
 
-## 验证范围
+命令模式只在会话保存，跨进程持久化用配置。server.properties 要按部署边界重建 worker/重启；插件配置在 onEnable 重读。
 
-单元测试覆盖配置解析、真实槽位映射、顺序写入、锁失败后的“未应用”状态、缺席槽位、
-禁用模式和 StartGate 名册不一致拒绝。端到端入口锁需要官方适配器实际执行
-`teamsLocked`，并由主代理统一编译与集成验证。
+完整设计、协议证据和验证边界见 [编队模式与事件驱动](../../docs/2026-11-04-编队模式与事件驱动.md)。

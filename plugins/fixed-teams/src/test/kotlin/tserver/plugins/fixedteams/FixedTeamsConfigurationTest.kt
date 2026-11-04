@@ -30,6 +30,15 @@ class FixedTeamsConfigurationTest {
     }
 
     @Test
+    fun `persistent custom modes and AI policy parse explicitly`(@TempDir dir: Path) {
+        Files.writeString(dir.resolve("fixed-teams.properties"), "enabled=true\nmode=2v2v2v2\nincludeAi=false\n")
+        val config = FixedTeamsConfiguration.load(dir)
+        assertEquals(tserver.api.TeamLayoutKind.GROUPS, config.mode!!.kind)
+        assertEquals(listOf(2, 2, 2, 2), config.mode.sizes)
+        assertFalse(config.mode.includeAi)
+    }
+
+    @Test
     fun `invalid booleans slots and teams fail before registration`(@TempDir dir: Path) {
         for (config in listOf(
             "enabled=yes\n",
@@ -38,6 +47,10 @@ class FixedTeamsConfigurationTest {
             "slot.-1=1\n",
             "slot.0=x\n",
             "slot.0=100\n",
+            "mode=unknown\n",
+            "mode=2v2v2v2\nslot.0=0\n",
+            "includeAi=yes\n",
+            "enable=true\n",
         )) {
             Files.writeString(dir.resolve("fixed-teams.properties"), config)
             assertThrows(RuntimeException::class.java) {

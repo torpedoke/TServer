@@ -30,6 +30,11 @@ data class LobbySettingsState(
     val fixedTeams: Boolean? = null,
     val allowSpectators: Boolean? = null,
     val capacity: Int? = null,
+    val revealedMap: Boolean? = null,
+    /** Room admission lock, independent of teamsLocked. */
+    val roomLocked: Boolean? = null,
+    /** Actual per-team unit limit, not the member/slot capacity; null means unobserved. */
+    val unitCap: Int? = null,
 )
 
 data class LobbyMapOptionState(val selection: LobbyMapSelection, val title: String)
@@ -104,6 +109,10 @@ sealed interface LobbyChange {
         val teamsLocked: Boolean? = null,
         val fixedTeams: Boolean? = null,
         val allowSpectators: Boolean? = null,
+        val revealedMap: Boolean? = null,
+        val roomLocked: Boolean? = null,
+        /** Valid range 1..1_000_000. Uses the ordinary settings writer. */
+        val unitCap: Int? = null,
     ) : LobbyChange
     data object AddAi : LobbyChange
     /** Must still be an AI. Never falls back to kicking a human. */

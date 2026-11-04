@@ -203,7 +203,8 @@ class RoomCompositionPluginHost(
             policyRuntime?.diagnosticDecisions().orEmpty() + connectionAdmission?.diagnosticDecisions().orEmpty(),
             policyRuntime?.diagnosticProtections().orEmpty(), policyRuntime?.diagnosticIntents().orEmpty(),
             connectionAdmission?.diagnosticStates().orEmpty(), presentations,
-            RoomWriterDiagnostic(lobbyWriters.teams, lobbyWriters.settings, lobbyWriters.members, lobbyWriters.moderation), automation)
+            RoomWriterDiagnostic(lobbyWriters.teams, lobbyWriters.settings, lobbyWriters.members, lobbyWriters.moderation), automation,
+            resolvedSession?.commands?.matchStartDiagnostic())
     }
 
     private fun captureAutomationDiagnostic(): RoomAutomationDiagnostic? {
@@ -577,6 +578,11 @@ class RoomCompositionPluginHost(
             }
             override val roomAutomation: PluginRoomAutomation = if (base.roomAutomation === PluginRoomAutomation.Unsupported) base.roomAutomation else object : PluginRoomAutomation by base.roomAutomation {
                 override fun subscribe(listener: RoomAutomationListener): Registration = own(lease) { base.roomAutomation.subscribe(listener) }
+                override fun subscribeChanges(listener: RoomAutomationListener): Registration = own(lease) { base.roomAutomation.subscribeChanges(listener) }
+                override fun requestObservation(): Boolean {
+                    checkActive(lease)
+                    return base.roomAutomation.requestObservation()
+                }
                 override val lobbyAutomation: PluginLobbyAutomation
                     get() = if (base.roomAutomation.lobbyAutomation === PluginLobbyAutomation.Unsupported) {
                         PluginLobbyAutomation.Unsupported

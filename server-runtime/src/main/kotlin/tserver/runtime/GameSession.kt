@@ -1,5 +1,7 @@
 package tserver.runtime
 
+import tserver.game.rebuildRejection
+
 import tserver.game.EnginePhase
 import tserver.game.EngineReport
 import tserver.game.GamePorts
@@ -130,10 +132,14 @@ class GameSession(
         return status
     }
 
-    fun requestEnd(request: SessionEndRequest): OperationResult =
-        if (lobbyPolicyReadOnly()) lobbyReadOnlyRejection() else lifecycle.request(request)
+    fun requestEnd(request: SessionEndRequest): OperationResult {
+        if (request.target != SessionEndTarget.CLOSE) failedStart()?.let { return it }
+        return if (lobbyPolicyReadOnly()) lobbyReadOnlyRejection() else lifecycle.request(request)
+    }
 
     fun report(): EngineReport = ports.lifecycle.report()
+
+    private fun failedStart(): OperationResult.Rejected? = report().startAttempt?.takeIf { it.rebuildRequired }?.rebuildRejection()
 
     fun observePolicyScope(scope: MessageScope) {
         val report = report()
@@ -168,7 +174,8 @@ class GameSession(
 
     /** Total room gate. Applicant-specific facts exist only in ConnectionAdmissionRuntime. */
     fun admissionPolicyAllows(): Boolean {
-        if (lobbyPolicyReadOnly()) return false
+        if (lobbyPolicyReadOnly() || report().startAttempt?.rebuildRequired == true ||
+            automationCoordinator.lobbyWriteBlock(report()) != null) return false
         val runtime = policyRuntime ?: return true
         if (runtime.selection().admissionGates.isEmpty()) return true
         val sample = sampleGateFacts() ?: return false
@@ -548,6 +555,14 @@ class GameSession(
     internal fun applyTrustedLobbyAction(request: LobbyRequest): OperationResult =
         applyLobbyAction(request, RoomRequestSubmission(), trustedLobbyCaller(request.actor))
 
+    /** Host input proved execution may have occurred, but could not confirm its effect. */
+    internal fun recordTrustedLobbyUncertainty(snapshot: MatchSnapshot, instanceId: String) {
+        automationCoordinator.recordExternalLobbyUncertainty(
+            MessageScope(snapshot.sessionId.value, instanceId, snapshot.generation.value, RoomPhase.LOBBY),
+            "HOST_LOBBY_EXECUTION_UNCERTAIN")
+    }
+
+
     internal fun applyPluginLobbyAction(owner: String, request: LobbyRequest, expected: LobbyWritePrecondition,
                                         authorized: () -> Boolean = { true }): OperationResult {
         if (request.actor != RoomActor.Server) return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
@@ -585,6 +600,9 @@ class GameSession(
 
     private fun applyLobbyAction(request: LobbyRequest, submission: RoomRequestSubmission, caller: LobbyCaller,
                                  expected: LobbyWritePrecondition? = null, authorized: () -> Boolean = { true }): OperationResult {
+        failedStart()?.let { return it }
+        automationCoordinator.lobbyWriteBlock(report())?.let { return startRejected(
+            OperationFailureCode.POLICY_DENIED, mapOf("coordination" to it)) }
         if (lobbyPolicyReadOnly()) return lobbyReadOnlyRejection()
         if (automationCoordinator.collecting) return startRejected(OperationFailureCode.POLICY_DENIED,
             mapOf("coordination" to "OBSERVATION_READ_ONLY"))
@@ -631,6 +649,14 @@ class GameSession(
             if (snapshot.controller != actor.id && !own) return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
         }
         if (!validLobbyArguments(request.action)) return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+        (request.action as? LobbyAction.UpdateSettings)?.patch?.let { patch ->
+            val rules = snapshot.lobbyRules
+            if (patch.revealedMap != null && rules?.revealedMap == null ||
+                patch.roomLocked != null && rules?.roomLocked == null ||
+                patch.unitCap != null && rules?.unitCap?.let { it in 1..1_000_000 } != true) {
+                return lobbyRejected(OperationFailureCode.FACTS_UNAVAILABLE, "REQUESTED_RULE_NOT_OBSERVED")
+            }
+        }
         val target = when (val action = request.action) {
             is LobbyAction.RemovePlayer -> action.player
             is LobbyAction.MovePlayer -> action.player
@@ -653,7 +679,7 @@ class GameSession(
         }
         if (expectedSlot != null && snapshot.players.none { it.id == target && it.slot == expectedSlot } ||
             expectedJoin != null && snapshot.players.none { it.id == target && it.joinSequence == expectedJoin }) {
-            return OperationResult.Rejected(RejectReason.INVALID_STATE)
+            return lobbyRejected(OperationFailureCode.STALE_FACTS, "STALE_MEMBER_REFERENCE")
         }
         fun exact(ref: LobbyMemberReference) = snapshot.players.singleOrNull { it.id == ref.player &&
             it.joinSequence == ref.joinSequence && it.slot == ref.slot && it.connected && it.generation == request.generation }
@@ -747,7 +773,8 @@ class GameSession(
             LobbyActionSettings(settings.map.publicMap(), tserver.api.LobbyAiDifficulty.valueOf(settings.aiDifficulty.name),
                 settings.startingUnits.value, tserver.api.LobbyFogMode.valueOf(settings.fog.name),
                 settings.startingCredits.publicCredits(), settings.incomeMultiplier, settings.noNukes, settings.sharedControl),
-            LobbyActionRules(teamsLocked, fixedTeams, allowSpectators, capacity))
+            LobbyActionRules(teamsLocked, fixedTeams, allowSpectators, capacity,
+                rules.revealedMap, rules.roomLocked, rules.unitCap))
     }
 
     private fun LobbyMemberPrecondition.publicRef() = LobbyActionMemberRef(player.value, joinSequence, slot)
@@ -785,7 +812,7 @@ class GameSession(
             is LobbyAction.UpdateSettings -> with(action.patch) { LobbyActionIntent.UpdateSettings(LobbyActionSettingsPatch(
                 map?.publicMap(), aiDifficulty?.let { tserver.api.LobbyAiDifficulty.valueOf(it.name) }, startingUnits?.value,
                 fog?.let { tserver.api.LobbyFogMode.valueOf(it.name) }, startingCredits?.publicCredits(), incomeMultiplier,
-                noNukes, sharedControl, teamsLocked, fixedTeams, allowSpectators)) }
+                noNukes, sharedControl, teamsLocked, fixedTeams, allowSpectators, revealedMap, roomLocked, unitCap)) }
         }
     }
 
@@ -799,7 +826,8 @@ class GameSession(
                 (selectedMap == null || selectedMap.id.value.isNotBlank()) &&
                 (units == null || units.value.isNotBlank()) &&
                 (credits !is StartingCredits.Preset || credits.index in 0..8) &&
-                (income == null || income.isFinite() && income > 0f)
+                (income == null || income.isFinite() && income > 0f) &&
+                (unitCap?.let { it in 1..1_000_000 } ?: true)
         }
         is LobbyAction.MovePlayer -> (action.expectedSlot?.let { it >= 0 } ?: true) &&
             (action.expectedJoinSequence?.let { it >= 0 } ?: true) &&
@@ -954,6 +982,7 @@ class GameSession(
 
     private fun requestStartMatch(actor: PlayerId, generation: MatchGeneration,
                                   submission: RoomRequestSubmission): OperationResult {
+        failedStart()?.let { return it }
         if (lobbyPolicyReadOnly()) return lobbyReadOnlyRejection()
         automationCoordinator.startBlock(report())?.let {
             return startRejected(OperationFailureCode.POLICY_DENIED, mapOf("coordination" to it))
@@ -979,6 +1008,7 @@ class GameSession(
 
 
     fun openLobby(): OperationResult {
+        failedStart()?.let { return it }
         if (lobbyPolicyReadOnly()) return lobbyReadOnlyRejection()
         if (lifecycle.blocksMutations()) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         if (report().phase == EnginePhase.DESTROYED) {
@@ -994,6 +1024,7 @@ class GameSession(
 
     /** Revalidate the initiating plugin after StartGate callbacks, immediately before engine submission. */
     internal fun startMatch(authorized: () -> Boolean): OperationResult {
+        failedStart()?.let { return it }
         if (lobbyPolicyReadOnly()) return lobbyReadOnlyRejection()
         automationCoordinator.startBlock(report())?.let {
             return startRejected(OperationFailureCode.POLICY_DENIED, mapOf("coordination" to it))

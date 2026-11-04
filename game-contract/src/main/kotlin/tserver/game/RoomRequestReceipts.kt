@@ -40,12 +40,16 @@ sealed interface RoomRequestResult {
 /**
  * Legacy INVALID_STATE/OPEN_FAILED/RELEASE_FAILED can hide partial mutation or game-thread timeout.
  * Without trustworthy no-execution evidence it must remain UNKNOWN, never a disposable terminal.
+ * START_EXECUTION_UNCERTAIN is an explicit post-dispatch outcome even when the legacy reason is LOAD_FAILED.
  * Other rejection reasons are preflight outcomes in the legacy room handlers. A handler that
  * knows an INVALID_STATE was preflight-only may explicitly supply RoomRequestResult.Rejected.
  */
 fun OperationResult.toRoomRequestResult(): RoomRequestResult = when (this) {
     OperationResult.Accepted -> RoomRequestResult.Accepted
     is OperationResult.Rejected -> when {
+        // A stable uncertainty code must not be weakened by the legacy LOAD_FAILED enum (or a contradictory marker).
+        detail?.code == OperationFailureCode.START_EXECUTION_UNCERTAIN ->
+            RoomRequestResult.Unknown(RoomRequestUnknownReason.EXECUTION_UNCERTAIN, detail)
         reason !in setOf(RejectReason.INVALID_STATE, RejectReason.OPEN_FAILED, RejectReason.RELEASE_FAILED) ->
             RoomRequestResult.Rejected(reason, detail)
         detail?.context?.get(EXECUTION_NOT_STARTED) == "true" ->

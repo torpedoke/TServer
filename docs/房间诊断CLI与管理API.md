@@ -31,7 +31,7 @@ GET /plugins/tserver-admin/api/v1/room/diagnostics
 | isolatedWorkerAvailability | UNSUPPORTED；部署 supervisor 尚不聚合独立官方 worker 的诊断 |
 | rooms | 当前范围内已经发布的房间诊断快照，包括保留的关闭终态 |
 
-房间数据包括实例 RoomRef、状态、采集顺序、配置 desired/applied/digest，以及插件授权、策略注册与选择、最近决策、保护、意图操作、准入计数、呈现槽位等元数据。可空字段显式为 JSON `null`，例如未应用的 `appliedRevision` 或没有被选中的 `provider`。错误使用稳定代码，不返回异常消息或堆栈。
+房间数据包括实例 RoomRef、状态、采集顺序、配置 desired/applied/digest，以及插件授权、策略注册与选择、最近决策、保护、意图操作、准入计数、呈现槽位等元数据。可空字段显式为 JSON `null`，例如未应用的 `appliedRevision` 或没有被选中的 `provider`。策略错误使用稳定代码；API14新增 startAttempt，包含有界的原始加载错误摘要和重建要求，不返回异常对象/堆栈。
 
 这一路由不返回 token、问题或回答正文、玩家标识，也不借用 status/units 路由进行二次采样。现有前端页面暂未增加诊断卡片；可直接调用该 API。
 
@@ -48,11 +48,13 @@ GET /plugins/tserver-admin/api/v1/room/diagnostics
 }
 ```
 
-`spec` 可省略，省略时返回本地可用的 PROTOCOL 诊断。鉴权使用既有管理员控制凭据；coordinator 回调凭据没有该诊断操作权限。读取直接使用应用缓存，不进入 owner 命令队列。成功响应沿用 `version/status/value` 信封，`value` 与 Web API 的诊断 JSON 字段一致。
+`spec` 可省略，省略时在管理wire聚合本地 PROTOCOL 与独立官方 worker 的已发布诊断。鉴权使用既有管理员控制凭据；coordinator 回调凭据没有该诊断操作权限。读取直接使用应用缓存，不进入 owner 命令队列。成功响应沿用 `version/status/value` 信封，`value` 与 Web API 的诊断 JSON 字段一致。
 
-指定已配置的独立官方 worker，返回 `status=UNSUPPORTED`；不存在的本地 spec 返回 `status=NOT_FOUND`。该接口不接受远端寻址，也不返回假造的远端空诊断。
+API14起，指定独立官方 worker 可查询其有新鲜度证明的诊断，也可用固定 `target`（RoomRef）查询；不存在的 spec 返回 NOT_FOUND，旧实例返回 STALE_ROOM。缺失/过期不报AVAILABLE，不跨supervisor自动寻址。管理wire与上面的Web插件typed API范围不同，后者尚未聚合独立worker。完整命令与回执见[后台房间管理员CLI](2026-11-04-后台房间管理员CLI.md)。
 
 ## 可用性、终态与重建
+
+以下本地限制特指Web插件typed API；部署管理wire已增加独立worker聚合，并用PARTIAL/UNAVAILABLE明确标记不足。
 
 - 单进程宿主只读取当前 `ApplicationHostedRoom` 的缓存；实现未提供诊断时返回 UNSUPPORTED。
 - 部署中没有配置 PROTOCOL 能力时，整个诊断报告为 UNSUPPORTED；支持 PROTOCOL 但尚无已发布实例时，AVAILABLE 与空列表是有效结果。

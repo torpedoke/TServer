@@ -16,6 +16,8 @@ internal class Official115LobbyObservation(roomType: Class<*>) {
     private val shared = field(roomType, "l", Boolean::class.javaPrimitiveType!!)
     private val fixedTeams = runCatching { field(roomType, "n", Boolean::class.javaPrimitiveType!!) }.getOrNull()
     private val allowSpectators = runCatching { field(roomType, "o", Boolean::class.javaPrimitiveType!!) }.getOrNull()
+    private val revealedMap = runCatching { field(roomType, "e", Boolean::class.javaPrimitiveType!!) }.getOrNull()
+    private val roomLocked = runCatching { field(roomType, "p", Boolean::class.javaPrimitiveType!!) }.getOrNull()
     private val skirmish = kind.type.getField("a").get(null)
     private val custom = kind.type.getField("b").get(null)
     private val saved = kind.type.getField("c").get(null)
@@ -39,10 +41,14 @@ internal class Official115LobbyObservation(roomType: Class<*>) {
             fogMode, StartingCredits.Preset(creditIndex), multiplier, noNukes.getBoolean(room), shared.getBoolean(room))
     }
 
-    fun rules(room: Any, capacity: Int?): LobbyRulesObservation = LobbyRulesObservation(
+    /** Unit cap is sampled by the engine from all authoritative network/host fields, never inferred from slots. */
+    fun rules(room: Any, capacity: Int?, unitCap: Int? = null): LobbyRulesObservation = LobbyRulesObservation(
         fixedTeams = fixedTeams?.let { runCatching { it.getBoolean(room) }.getOrNull() },
         allowSpectators = allowSpectators?.let { runCatching { it.getBoolean(room) }.getOrNull() },
         capacity = capacity?.takeIf { it > 0 },
+        revealedMap = revealedMap?.let { runCatching { it.getBoolean(room) }.getOrNull() },
+        roomLocked = roomLocked?.let { runCatching { it.getBoolean(room) }.getOrNull() },
+        unitCap = unitCap?.takeIf { it in 1..1_000_000 },
     )
 
     private fun field(type: Class<*>, name: String, expected: Class<*>) = type.getField(name).also {

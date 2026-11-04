@@ -11,6 +11,8 @@ internal interface Official115CallbackSink {
     fun controller(connection: Any?): Boolean
     fun chat(connection: Any?, first: String?, second: String?): Boolean
     fun startSucceeded()
+    /** Dedicated map load failed after native acceptance; this never means safe in-place recovery. */
+    fun startFailed(attempt: tserver.game.MatchStartAttempt) {}
     /** 官方注册完成；previousName 只用于提示，不能据此认领旧连接。 */
     fun playerRegistered(connection: Any?, name: String?, previousName: String?) {}
     /** 官方连接已关闭；名字可能已经不存在，身份必须由连接对象解析。 */

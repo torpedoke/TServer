@@ -136,6 +136,22 @@ class GamePortModSyncIngressTest {
         }
     }
 
+    @Test fun `closing races with classifier removal without collection-size snapshot failures`() {
+        repeat(40) {
+            ServerSocket(0, 16, InetAddress.getLoopbackAddress()).use { server ->
+                val ingress = GamePortModSyncIngress(server, { fail("incomplete prefix must not dispatch") })
+                val client = Socket(InetAddress.getLoopbackAddress(), server.localPort)
+                client.getOutputStream().write('T'.code)
+                val closer = Thread { client.close() }
+                try {
+                    closer.start()
+                    assertDoesNotThrow { ingress.close() }
+                    closer.join(1000)
+                } finally { client.close(); ingress.close() }
+            }
+        }
+    }
+
     @Test
     fun `accept patch loads verified official class without changing original jar`() {
         val home = listOfNotNull(System.getenv("TSERVER_GAME_DIR")?.let(Path::of),

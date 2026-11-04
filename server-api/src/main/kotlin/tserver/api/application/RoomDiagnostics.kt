@@ -17,7 +17,7 @@ class RoomDiagnosticsReport(
     }
 }
 
-/** Bounded, redacted metadata. No chat, credentials, answers, player IDs or plugin payloads. */
+/** Bounded metadata. Start failures contain only a one-line engine error, never a stack trace. */
 class RoomDiagnosticsSnapshot(
     val room: RoomRef,
     val state: String,
@@ -31,6 +31,9 @@ class RoomDiagnosticsSnapshot(
     operations: List<IntentDiagnostic>,
     admission: List<AdmissionDiagnostic>,
     presentations: List<PresentationDiagnostic> = emptyList(),
+    val writers: RoomWriterDiagnostic? = null,
+    val automation: RoomAutomationDiagnostic? = null,
+    val startAttempt: tserver.api.RoomStartAttempt? = null,
 ) {
     val plugins: List<PluginRuntimeDiagnostic> = frozen(plugins)
     val providers: List<PolicyProviderDiagnostic> = frozen(providers)
@@ -39,34 +42,6 @@ class RoomDiagnosticsSnapshot(
     val operations: List<IntentDiagnostic> = frozen(operations)
     val admission: List<AdmissionDiagnostic> = frozen(admission)
     val presentations: List<PresentationDiagnostic> = frozen(presentations)
-
-    // Keep the original constructor, including its Kotlin default-argument ABI, unchanged.
-    // These references are assigned only by the additive constructor before publication.
-    private var writerSnapshot: RoomWriterDiagnostic? = null
-    private var automationSnapshot: RoomAutomationDiagnostic? = null
-    val writers: RoomWriterDiagnostic? get() = writerSnapshot
-    val automation: RoomAutomationDiagnostic? get() = automationSnapshot
-
-    constructor(
-        room: RoomRef,
-        state: String,
-        sampledAt: Instant,
-        sequence: Long,
-        configuration: RoomConfigurationDiagnostic?,
-        plugins: List<PluginRuntimeDiagnostic>,
-        providers: List<PolicyProviderDiagnostic>,
-        decisions: List<PolicyDecisionDiagnostic>,
-        protections: List<ProtectionDiagnostic>,
-        operations: List<IntentDiagnostic>,
-        admission: List<AdmissionDiagnostic>,
-        presentations: List<PresentationDiagnostic>,
-        writers: RoomWriterDiagnostic?,
-        automation: RoomAutomationDiagnostic?,
-    ) : this(room, state, sampledAt, sequence, configuration, plugins, providers, decisions,
-        protections, operations, admission, presentations) {
-        writerSnapshot = writers
-        automationSnapshot = automation
-    }
 }
 
 /** Explicit single owners. Null in a domain means none; a null snapshot means not published. */

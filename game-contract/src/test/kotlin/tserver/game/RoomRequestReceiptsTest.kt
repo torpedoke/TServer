@@ -4,6 +4,19 @@ import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 
 class RoomRequestReceiptsTest {
+    @Test fun uncertainStartNeverBecomesPreflightRejectionButAFailedRoomsNewRequestIsDefinite() {
+        for (context in listOf(emptyMap(), mapOf(EXECUTION_NOT_STARTED to "true"))) {
+            val detail = OperationRejectionDetail(OperationFailureCode.START_EXECUTION_UNCERTAIN, "start-lifecycle", context)
+            assertEquals(RoomRequestResult.Unknown(RoomRequestUnknownReason.EXECUTION_UNCERTAIN, detail),
+                OperationResult.Rejected(RejectReason.LOAD_FAILED, detail).toRoomRequestResult())
+        }
+        assertEquals(RoomRequestResult.Rejected(RejectReason.LOAD_FAILED),
+            OperationResult.Rejected(RejectReason.LOAD_FAILED).toRoomRequestResult())
+        val failed = MatchStartAttempt(1, MatchGeneration(1), MatchStartState.FAILED, "map",
+            OperationFailureCode.START_LOAD_FAILED, "invalid map")
+        assertTrue(failed.rebuildRejection().toRoomRequestResult() is RoomRequestResult.Rejected)
+    }
+
     @Test
     fun `legacy RoomControl implementations need no new overrides`() {
         val control = object : RoomControl {

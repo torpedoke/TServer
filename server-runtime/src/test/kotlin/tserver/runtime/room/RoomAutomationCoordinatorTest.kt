@@ -64,6 +64,19 @@ class RoomAutomationCoordinatorTest {
         }
     }
 
+    @Test fun uncertainNativeStartProducesUnknownAutomationReceiptNotRejected() {
+        val f = Fixture()
+        f.game.startResult = OperationResult.Rejected(RejectReason.LOAD_FAILED, OperationRejectionDetail(
+            OperationFailureCode.START_EXECUTION_UNCERTAIN, "start-lifecycle"))
+        val starter = f.adapter("starter")
+        starter.subscribe { snapshot -> assertEquals(RoomStartResult.ACCEPTED, starter.requestStart(snapshot)) }
+        f.run(starter)
+        val result = starter.drainExecutions().results.single()
+        assertEquals(AutomationExecutionState.UNKNOWN, result.state)
+        assertEquals("START_EXECUTION_UNCERTAIN", result.code)
+        assertEquals(1, f.game.startCalls)
+    }
+
     @Test fun observersReadSameFactsAndCannotMutateEngineUntilExecution() {
         val f = Fixture()
         val writer = f.adapter("writer")

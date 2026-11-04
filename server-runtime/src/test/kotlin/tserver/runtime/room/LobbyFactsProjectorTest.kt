@@ -20,8 +20,46 @@ class LobbyFactsProjectorTest {
         assertEquals(listOf("first", "second"), facts.members.map { it.id })
         assertNull(facts.settings.map); assertNull(facts.settings.fixedTeams); assertNull(facts.settings.allowSpectators)
         assertNull(facts.settings.capacity); assertNull(facts.settings.teamsLocked); assertNull(facts.catalog)
+        assertNull(facts.settings.revealedMap); assertNull(facts.settings.roomLocked); assertNull(facts.settings.unitCap)
         assertNull(facts.members.first().ai); assertNull(facts.members.first().spectator); assertNull(facts.members.first().team)
         assertEquals(listOf(LobbyOperation.SET_TEAM, LobbyOperation.ADD_AI, LobbyOperation.REMOVE_AI), facts.supportedOperations)
+    }
+
+    @Test fun extendedRulesProjectAndTranslateWithoutAliasingSlotCapacityOrTeamLock() {
+        val observed = raw().copy(teamsLocked = false,
+            lobbyRules = LobbyRulesObservation(false, true, 8, true, true, 500))
+        val state = LobbyFactsProjector.project(scope, observed, null, setOf(LobbyOperationKind.UPDATE_SETTINGS), 1)
+        assertEquals(true, state.settings.revealedMap); assertEquals(true, state.settings.roomLocked)
+        assertEquals(false, state.settings.teamsLocked)
+        assertEquals(500, state.settings.unitCap); assertEquals(8, state.settings.capacity)
+        assertEquals(LobbySettingsPatch(sharedControl = true, revealedMap = false, roomLocked = false, unitCap = 1_000_000),
+            LobbyFactsProjector.settingsPatch(LobbyChange.SettingsPatch(sharedControl = true,
+                revealedMap = false, roomLocked = false, unitCap = 1_000_000)))
+        assertEquals(LobbySettingsPatch(), LobbyFactsProjector.settingsPatch(LobbyChange.SettingsPatch()))
+    }
+
+    @Test fun missingOrInvalidOptionalCapLeavesTheRemainingPublicSnapshotAvailable() {
+        for (cap in listOf(null, 0, -1, 1_000_001)) {
+            val observed = raw().copy(lobbyRules = LobbyRulesObservation(false, true, 8, false, false, cap))
+            val settings = LobbyFactsProjector.project(scope, observed, null, emptySet(), 1).settings
+            assertNull(settings.unitCap); assertEquals(8, settings.capacity)
+            assertEquals(false, settings.revealedMap); assertEquals(false, settings.roomLocked)
+        }
+        val old = LobbyFactsProjector.project(scope, raw().copy(lobbyRules = LobbyRulesObservation(false, true, 8)),
+            null, emptySet(), 1)
+        assertNull(old.settings.revealedMap); assertNull(old.settings.roomLocked); assertNull(old.settings.unitCap)
+        assertEquals(false, old.settings.fixedTeams); assertEquals(true, old.settings.allowSpectators)
+    }
+
+    @Test fun finalGuardIncludesEveryOptionalRuleIncludingKnownToUnknownChanges() {
+        val rules = LobbyRulesObservation(false, true, 8, false, false, 500)
+        val original = raw().copy(lobbyRules = rules)
+        val baseline = LobbyFactsProjector.precondition(scope, original)
+        assertEquals(baseline, LobbyFactsProjector.precondition(scope, original.copy(lobbyRules = rules.copy())))
+        for (changed in listOf(rules.copy(revealedMap = true), rules.copy(roomLocked = true), rules.copy(unitCap = 600),
+            rules.copy(revealedMap = null), rules.copy(roomLocked = null), rules.copy(unitCap = null))) {
+            assertNotEquals(baseline, LobbyFactsProjector.precondition(scope, original.copy(lobbyRules = changed)))
+        }
     }
 
     @Test fun catalogueMustBeRealGenerationMatchingDetachedAndNotInventStartingUnits() {

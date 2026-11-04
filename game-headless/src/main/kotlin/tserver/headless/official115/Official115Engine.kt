@@ -19,6 +19,7 @@ import tserver.game.OperationResult
 import tserver.game.RejectReason
 import tserver.game.EXECUTION_NOT_STARTED
 import tserver.game.operationRejectionDetail
+import tserver.game.rebuildRejection
 import java.lang.reflect.Proxy
 
 /** 一个适配器私有的一颗引擎。不是全局服务，也不向上层返回官方对象。 */
@@ -126,7 +127,7 @@ internal interface Official115Engine : AutoCloseable {
         observeResyncCount(true) { resync = it; resyncObserver(it) }
         return Official115Observation(records, inMatch, lobbyOpen, tick, resync,
             registrationCapacity = registrationCapacity(), teamsLocked = teamsLocked,
-            lobbySettings = lobbySettings, matchRules = matchRules)
+            lobbySettings = lobbySettings, matchRules = matchRules, startAttempt = startAttempt)
     }
     val lobbyOpen: Boolean get() = false
     val inMatch: Boolean get() = false
@@ -136,6 +137,8 @@ internal interface Official115Engine : AutoCloseable {
     val lobbySettings: tserver.game.LobbySettings? get() = null
     /** 当前真实模拟实例的开始原点；未知时保持 null，与适配器代次无关。 */
     val matchTimeOrigin: MatchTimeOrigin? get() = null
+    /** Cached terminal/start state: reading never waits for the game thread. */
+    val startAttempt: tserver.game.MatchStartAttempt? get() = null
     val tick: Long? get() = null
     /** 本机官方网络存档重载次数；只在游戏线程读取。 */
     fun observeResyncCount(await: Boolean, observer: (Int) -> Unit) { observer(0) }
@@ -203,6 +206,7 @@ internal class Official115EngineRuntime(
 ) : Official115Engine {
     init {
         Official115ListenPorts.requireValid(listenPort)
+        Official115MapLoadFailurePatch.requireSupported(loader)
         require(requestedCapacity == null || requestedCapacity > 0) { "requestedCapacity 必须为正数" }
     }
     @Volatile override var modExports: List<Official115ModExport>? = null
@@ -400,6 +404,8 @@ internal class Official115EngineRuntime(
     override val lobbySettings: tserver.game.LobbySettings? get() = lobbySettingsSample
     private val allowJoinInProgressField = networkType.getField("s")
     private val unitCapField = networkType.getField("ax")
+    private val unitCapBindings = Official115UnitCap(networkType, settingsField.type)
+    private fun readUnitCap(net: Any): Int? = runCatching { unitCapBindings.read(net, requireNotNull(settings)) }.getOrNull()
     private val lastRuleSignature = java.util.concurrent.atomic.AtomicReference("")
     // 房间规则键名 → 官方字段。room 上的规则由 NetworkEngine.ay 指向；两项直接挂在 NetworkEngine。
     private val roomRuleFields = mapOf(
@@ -432,6 +438,8 @@ internal class Official115EngineRuntime(
     @Volatile private var simulationLoaded = false
     @Volatile private var matchStart: Official115MatchStart? = null
     @Volatile private var preparedStart: Official115StartContext? = null
+    private val startAttempts = Official115StartAttempts()
+    override val startAttempt: tserver.game.MatchStartAttempt? get() = startAttempts.current
     private var spawnParticipants: Official115SpawnParticipants? = null
     override val matchTimeOrigin: MatchTimeOrigin? get() = matchStart?.origin
 
@@ -483,7 +491,7 @@ internal class Official115EngineRuntime(
         onGameThread {
             if (returnRequested) return@onGameThread delaySeconds == returnDelaySeconds
             val net = network ?: return@onGameThread false
-            if (!inMatch || startPending || !serverFlagField.getBoolean(net)) return@onGameThread false
+            if (!inMatch || startPending || startAttempts.current?.rebuildRequired == true || !serverFlagField.getBoolean(net)) return@onGameThread false
             returnRequested = true
             returnDelaySeconds = delaySeconds
             returnCompleted = false
@@ -514,6 +522,7 @@ internal class Official115EngineRuntime(
             stoppedField.setBoolean(engine, true)
             simulationLoaded = false
             clearMatchFacts()
+            startAttempts.returned()
             startPending = false
             matchRosterCache = emptyList()
             matchRulesCache = null
@@ -648,16 +657,31 @@ internal class Official115EngineRuntime(
             }
             override fun connectionClosed(connection: Any?, name: String?) = sink.connectionClosed(connection, name)
             override fun startSucceeded() {
+                // Capture the active attempt now, not when a delayed task eventually executes.
+                val attempt = startAttempts.current?.takeIf { it.state == tserver.game.MatchStartState.LOADING } ?: return
                 val load = Runnable {
+                    if (startAttempts.current?.let { it.attemptId == attempt.attemptId &&
+                            it.state == tserver.game.MatchStartState.LOADING } != true) return@Runnable
                     try {
                         if (!loadSimulationOnGameThread()) error("官方地图未成功加载")
-                        sink.startSucceeded()
+                        if (startAttempts.running(attempt.attemptId)) sink.startSucceeded()
+                        else if (startAttempts.current?.rebuildRequired == true) {
+                            simulationLoaded = false
+                            clearMatchFacts()
+                            stoppedField.setBoolean(engine, true)
+                        }
                     } catch (error: Throwable) {
-                        simulationLoaded = false
-                        clearMatchFacts()
-                        System.err.println("官方地图与模拟加载失败：${error.message}")
+                        if (startAttempts.fail(attempt.attemptId, error, OperationFailureCode.START_LOAD_FAILED)) {
+                            simulationLoaded = false
+                            clearMatchFacts()
+                            runCatching { stoppedField.setBoolean(engine, true) }
+                            // Native cleanup may fail too. Never erase the first error or claim recovery.
+                            runCatching { startFailedMethod.invoke(requireNotNull(network)) }
+                                .exceptionOrNull()?.let { if (it !== error) error.addSuppressed(it) }
+                            sink.startFailed(requireNotNull(startAttempts.current))
+                        }
+                        System.err.println("官方地图与模拟加载失败，房间必须重建：" + error.message)
                         error.printStackTrace()
-                        startFailedMethod.invoke(requireNotNull(network))
                     } finally {
                         startPending = false
                     }
@@ -714,7 +738,8 @@ internal class Official115EngineRuntime(
                     resyncCount = resync, start = matchStart,
                     registrationCapacity = registrationCapacitySample,
                     teamsLocked = teamsLockedSample, lobbySettings = lobbySettingsSample,
-                    lobbyRules = roomField.get(net)?.let { lobbyObservation.rules(it, registrationCapacitySample) },
+                    lobbyRules = roomField.get(net)?.let { lobbyObservation.rules(it, registrationCapacitySample, readUnitCap(net)) },
+                    startAttempt = startAttempts.current,
                     matchRules = matchRulesCache,
                 )
             } }
@@ -889,15 +914,37 @@ internal class Official115EngineRuntime(
     override fun startMatchAsController(connection: Any?): Boolean =
         startMatchAsControllerResult(connection) == OperationResult.Accepted
 
-    override fun startMatchResult(): OperationResult = withLoader {
-        onGameThread { startMatchOnGameThread(null, asController = false) }
-    }
+    override fun startMatchResult(): OperationResult = invokeStart(null, asController = false)
 
-    override fun startMatchAsControllerResult(connection: Any?): OperationResult = withLoader {
-        onGameThread { startMatchOnGameThread(connection, asController = true) }
+    override fun startMatchAsControllerResult(connection: Any?): OperationResult = invokeStart(connection, asController = true)
+
+    private fun invokeStart(connection: Any?, asController: Boolean): OperationResult = withLoader {
+        val generation = preparedStart?.generation ?: return@withLoader rejection(RejectReason.INVALID_STATE,
+            OperationFailureCode.FACTS_UNAVAILABLE, "start-lifecycle", mapOf("reason" to "missing-start-context"))
+        try { onGameThread { startMatchOnGameThread(connection, asController) } }
+        catch (error: Throwable) {
+            if (error is InterruptedException) Thread.currentThread().interrupt()
+            val failed = startAttempts.uncertain(generation, error)
+            // Best-effort stop on the official thread; FAILED already gates every read/write/admission path.
+            runCatching { gameQueue().add(Runnable {
+                if (startAttempts.current?.attemptId == failed.attemptId && startAttempts.current?.rebuildRequired == true) {
+                    simulationLoaded = false
+                    clearMatchFacts()
+                    runCatching { stoppedField.setBoolean(engine, true) }
+                }
+            }) }
+            if (error is VirtualMachineError || error is ThreadDeath) throw error
+            System.err.println("开局线程结果未确认，必须重建房间：" + failed.failureReason)
+            error.printStackTrace()
+            OperationResult.Rejected(RejectReason.LOAD_FAILED, operationRejectionDetail(
+                OperationFailureCode.START_EXECUTION_UNCERTAIN, "start-lifecycle", mapOf(
+                    "attemptId" to failed.attemptId.toString(), "rebuildRequired" to "true",
+                    "reason" to (failed.failureReason ?: "start invocation failed"))))
+        }
     }
 
     private fun startMatchOnGameThread(connection: Any?, asController: Boolean): OperationResult {
+        startAttempts.current?.takeIf { it.rebuildRequired }?.let { return it.rebuildRejection() }
         val net = network ?: return rejection(RejectReason.INVALID_STATE, OperationFailureCode.WRONG_PHASE,
             "engine", mapOf("reason" to "network_unavailable"))
         if (!lobbyOpen) {
@@ -962,18 +1009,38 @@ internal class Official115EngineRuntime(
 
         networkMapPathField.set(net, if (mapKind == tserver.game.LobbyMapType.SKIRMISH) selected.enginePath
             else Official115MapPaths.customFile(source))
+        val context = preparedStart ?: return rejection(RejectReason.INVALID_STATE, OperationFailureCode.FACTS_UNAVAILABLE,
+            "start-lifecycle", mapOf("reason" to "missing-start-context"))
+        val attempt = startAttempts.begin(context.generation, selected.enginePath)
         startPending = true
         return try {
             if (networkType.getMethod("ae").invoke(net) == true) OperationResult.Accepted
             else {
                 startPending = false
-                rejection(RejectReason.INVALID_STATE, OperationFailureCode.ENGINE_START_REJECTED,
-                    "engine", mapOf("operation" to "start", "mapType" to mapKind.name.lowercase(),
-                        "mapId" to selected.enginePath))
+                val after = startAttempts.current
+                // A callback may already have loaded/failed after sending start packets.
+                if (after?.state in setOf(tserver.game.MatchStartState.RUNNING, tserver.game.MatchStartState.FAILED)) OperationResult.Accepted
+                else {
+                    startAttempts.rejectedWithoutStart(attempt.attemptId)
+                    rejection(RejectReason.INVALID_STATE, OperationFailureCode.ENGINE_START_REJECTED,
+                        "engine", mapOf("operation" to "start", "mapType" to mapKind.name.lowercase(),
+                            "mapId" to selected.enginePath))
+                }
             }
         } catch (error: Throwable) {
             startPending = false
-            throw error
+            // Native post-callback work may throw after RUNNING was published; the caller still has no outcome.
+            startAttempts.uncertain(context.generation, error)
+            simulationLoaded = false
+            clearMatchFacts()
+            runCatching { stoppedField.setBoolean(engine, true) }
+            if (error is VirtualMachineError || error is ThreadDeath) throw error
+            System.err.println("开局调用异常，执行结果不明，房间必须重建：" + error.message)
+            error.printStackTrace()
+            OperationResult.Rejected(RejectReason.LOAD_FAILED, operationRejectionDetail(
+                OperationFailureCode.START_EXECUTION_UNCERTAIN, "start-lifecycle", mapOf(
+                    "attemptId" to attempt.attemptId.toString(), "rebuildRequired" to "true",
+                    "reason" to (startAttempts.current?.failureReason ?: "start invocation failed"))))
         }
     }
 
@@ -1050,6 +1117,7 @@ internal class Official115EngineRuntime(
 
     override fun guardedLobbyOperation(expected: Official115LobbyGuard, op: () -> OperationResult): OperationResult = withLoader {
         onGameThread {
+            startAttempts.current?.takeIf { it.rebuildRequired }?.let { return@onGameThread it.rebuildRejection() }
             val net = network ?: return@onGameThread staleLobbyFacts()
             connectionRetirements?.drainReady()
             if (!guardedLobbySupported) return@onGameThread staleLobbyFacts()
@@ -1084,7 +1152,7 @@ internal class Official115EngineRuntime(
         val room = roomField.get(net) ?: return false
         val capacity = readOrdinaryRegistrationCapacity(playerType)
         if (lobbyObservation.read(room) != expected.settings || teamsLockedField.getBoolean(room) != expected.teamsLocked ||
-            lobbyObservation.rules(room, capacity) != expected.rules || assignedController !== expected.controller) return false
+            lobbyObservation.rules(room, capacity, readUnitCap(net)) != expected.rules || assignedController !== expected.controller) return false
         val live = readConnectionsOnGameThread(net)
         appendAiSlots(live)
         val current = live.filter { it.player != null && (it.remoteHuman || it.ai) }
@@ -1123,6 +1191,7 @@ internal class Official115EngineRuntime(
 
     override fun addAiResult(): OperationResult = withLoader {
         onGameThread {
+            startAttempts.current?.takeIf { it.rebuildRequired }?.let { return@onGameThread it.rebuildRejection() }
             if (!lobbyOpen || startPending) {
                 return@onGameThread rejection(RejectReason.INVALID_STATE, OperationFailureCode.WRONG_PHASE,
                     "engine", mapOf("lobbyOpen" to lobbyOpen.toString(), "startPending" to startPending.toString()))
@@ -1163,7 +1232,7 @@ internal class Official115EngineRuntime(
 
     override fun removeAi(target: Official115Connection, actor: Any?): tserver.game.OperationResult = withLoader {
         onGameThread {
-            if (!lobbyOpen || startPending || simulationLoaded) {
+            if (!lobbyOpen || startPending || simulationLoaded || startAttempts.current?.rebuildRequired == true) {
                 return@onGameThread tserver.game.OperationResult.Rejected(tserver.game.RejectReason.INVALID_STATE)
             }
             if (guardedLobbyDepth == 0) aiRemoval.apply(requireNotNull(network), target, actor, assignedController)
@@ -1187,7 +1256,7 @@ internal class Official115EngineRuntime(
     /** 批量写房间规则：逐项写 + 回读确认，全部成功后按 SERVER_INFO → TEAM_LIST 回播一次。 */
     override fun applyRoomRules(rules: Map<String, String>): Boolean = withLoader {
         onGameThread {
-            if (rules.isEmpty() || !lobbyOpen || startPending) return@onGameThread false
+            if (rules.isEmpty() || !lobbyOpen || startPending || startAttempts.current?.rebuildRequired == true) return@onGameThread false
             val net = requireNotNull(network)
             if (!serverFlagField.getBoolean(net)) return@onGameThread false
             val room = runCatching { roomField.get(net) }.getOrNull()
@@ -1203,7 +1272,7 @@ internal class Official115EngineRuntime(
     override fun updateMember(target: Official115Connection, actor: Any?, position: tserver.game.LobbyPosition?,
         team: tserver.game.LobbyTeam?, allowSwap: Boolean): tserver.game.OperationResult = withLoader {
         onGameThread {
-            if (!lobbyOpen || startPending || simulationLoaded) {
+            if (!lobbyOpen || startPending || simulationLoaded || startAttempts.current?.rebuildRequired == true) {
                 return@onGameThread tserver.game.OperationResult.Rejected(tserver.game.RejectReason.INVALID_STATE)
             }
             lobbyMembers.apply(requireNotNull(network), target, actor, assignedController, position, team, allowSwap,
@@ -1215,7 +1284,7 @@ internal class Official115EngineRuntime(
 
     override fun updateSelfMember(target: Official115Connection, actor: Any, position: tserver.game.LobbyPosition?,
         team: tserver.game.LobbyTeam?, allowSwap: Boolean): OperationResult = withLoader { onGameThread {
-        if (!lobbyOpen || startPending || simulationLoaded) return@onGameThread staleLobbyFacts()
+        if (!lobbyOpen || startPending || simulationLoaded || startAttempts.current?.rebuildRequired == true) return@onGameThread staleLobbyFacts()
         lobbyMembers.apply(requireNotNull(network), target, actor, assignedController, position, team, allowSwap,
             selfService = true, broadcastChanges = guardedLobbyDepth == 0).also {
             if (guardedLobbyDepth > 0 && it == OperationResult.Accepted) publishLobbyChanges(requireNotNull(network))
@@ -1224,7 +1293,7 @@ internal class Official115EngineRuntime(
 
     override fun swapMembers(first: Official115Connection, second: Official115Connection, actor: Any?): OperationResult =
         withLoader { onGameThread {
-            if (!lobbyOpen || startPending || simulationLoaded) return@onGameThread staleLobbyFacts()
+            if (!lobbyOpen || startPending || simulationLoaded || startAttempts.current?.rebuildRequired == true) return@onGameThread staleLobbyFacts()
             lobbyMembers.swap(requireNotNull(network), first, second, actor, assignedController,
                 broadcastChanges = guardedLobbyDepth == 0).also {
                 if (guardedLobbyDepth > 0 && it == OperationResult.Accepted) publishLobbyChanges(requireNotNull(network))
@@ -1282,7 +1351,7 @@ internal class Official115EngineRuntime(
     override fun selectMapResult(entry: Official115MapEntry, connection: Any?): OperationResult = withLoader {
         onGameThread {
             // null 仅供适配器验证过的 RoomActor.Server；玩家请求必须携带有效房主连接。
-            if (!lobbyOpen || startPending || simulationLoaded) {
+            if (!lobbyOpen || startPending || simulationLoaded || startAttempts.current?.rebuildRequired == true) {
                 return@onGameThread rejection(RejectReason.INVALID_STATE, OperationFailureCode.WRONG_PHASE,
                     "engine", mapOf("lobbyOpen" to lobbyOpen.toString(), "startPending" to startPending.toString()))
             }
@@ -1351,6 +1420,7 @@ internal class Official115EngineRuntime(
 
     /** Validate the entire batch before the first field mutation. */
     private fun validRoomRule(room: Any?, net: Any, key: String, value: String): Boolean {
+        if (key == "unit_cap") return settings != null && value.toIntOrNull()?.let { it in 1..1_000_000 } == true
         val target = if (roomRuleFields.containsKey(key)) room ?: return false else net
         val name = roomRuleFields[key] ?: networkRuleFields[key] ?: return false
         return try {
@@ -1364,6 +1434,10 @@ internal class Official115EngineRuntime(
     }
 
     private fun writeRoomRule(room: Any?, net: Any, key: String, value: String): Boolean {
+        if (key == "unit_cap") {
+            val parsed = value.toIntOrNull()?.takeIf { it in 1..1_000_000 } ?: return false
+            return runCatching { unitCapBindings.write(net, requireNotNull(settings), parsed) }.getOrDefault(false)
+        }
         val roomFieldName = roomRuleFields[key]
         val netFieldName = networkRuleFields[key]
         val target: Any
@@ -1417,7 +1491,7 @@ internal class Official115EngineRuntime(
 
     override val inMatch: Boolean
         get() {
-            if (!simulationLoaded) return false
+            if (!simulationLoaded || startAttempts.current?.rebuildRequired == true) return false
             val net = network ?: return false
             if (networkType.getMethod("n").invoke(net) != true) return false
             val map = mapField.get(engine) ?: return false
@@ -1675,8 +1749,10 @@ internal class Official115EngineRuntime(
         currentMapPathField.set(instance, networkMapPathField.get(net))
         val modeType = Class.forName("com.corrodinggames.rts.gameFramework.s", false, loader)
         val multiplayer = modeType.getField("b").get(null)
-        bindings.engineClass.getMethod("a", Boolean::class.javaPrimitiveType, modeType)
-            .invoke(instance, true, multiplayer)
+        Official115MapLoadErrors.capture {
+            bindings.engineClass.getMethod("a", Boolean::class.javaPrimitiveType, modeType)
+                .invoke(instance, true, multiplayer)
+        }
         val map = mapField.get(instance) ?: return@onGameThread false
         val cursor = map.javaClass.getField("W")
         require(cursor.type == Boolean::class.javaPrimitiveType)
@@ -1685,6 +1761,7 @@ internal class Official115EngineRuntime(
         // The game thread excludes start/resync interleaving; official network/member locks exclude
         // concurrent registration/member writes. Copy-only preparation avoids adapter lock inversion.
         synchronized(net) { synchronized(memberLock.get(net)) {
+            check(startAttempts.current?.state == tserver.game.MatchStartState.LOADING) { "Start attempt no longer active" }
             val origin = MatchTimeOrigin(UUID.randomUUID().toString(), Instant.now(), System.nanoTime())
             val context = preparedStart
             val facts = context?.let { tserver.game.MatchStartFacts(origin,

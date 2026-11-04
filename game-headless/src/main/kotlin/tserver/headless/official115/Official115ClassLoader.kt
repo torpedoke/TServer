@@ -25,7 +25,7 @@ internal class Official115ClassLoader private constructor(
 ) : URLClassLoader(urls, parent) {
 
     override fun findClass(name: String): Class<*> {
-        if (name != Official115NetworkEnginePatch.TARGET &&
+        if (name != Official115MapLoadFailurePatch.TARGET && name != Official115NetworkEnginePatch.TARGET &&
             name != Official115ChecksumAdmissionPatch.TARGET &&
             name != Official115DirectModSyncPatch.TARGET &&
             !(retirementSerializationEnabled && name in setOf(Official115ConnectionRetirementPatch.TARGET, Official115ConnectionRetirementPatch.SEND_WORKER))
@@ -35,6 +35,7 @@ internal class Official115ClassLoader private constructor(
         val connection = resource.openConnection().apply { useCaches = false }
         val original = connection.getInputStream().use { it.readBytes() }
         var patched = original
+        if (name == Official115MapLoadFailurePatch.TARGET) patched = Official115MapLoadFailurePatch.patch(patched)
         if (name == Official115NetworkEnginePatch.TARGET) {
             patched = Official115NetworkEnginePatch.patch(patched)
             requestedCapacity?.let { patched = Official115HostingCapacityPatch.patch(patched, it) }

@@ -21,6 +21,8 @@ data class AutomationSnapshot(
     val controller: String? = null,
     /** 尚未完成游戏注册的有效模组同步占位；不能作为已经参战的真人计数。 */
     val syncPending: Int = 0,
+    /** Current correlated attempt; FAILED requires explicit room reconstruction, never automatic retry. */
+    val startAttempt: RoomStartAttempt? = null,
 ) {
     init {
         require(syncPending >= 0) { "syncPending must be non-negative" }
@@ -57,7 +59,24 @@ interface PluginRoomAutomation {
      */
     fun drainExecutions(): AutomationExecutionBatch = AutomationExecutionBatch(supported = false)
 
+    /** 每个可用的宿主观察边界都回调；需要时间推进的自动化继续使用此入口。 */
     fun subscribe(listener: RoomAutomationListener): Registration
+
+    /**
+     * 首个可用观察边界及后续有效事实、作用域或本租约执行结果变化时回调，不因 tick/ping 唤醒。
+     * 事实包括完整名册（含 AI、观战、连接、槽位、队伍）、房主、同步占位、大厅设置/规则及能力/目录。
+     * 采样不可用时不伪造空名册，恢复后重新回调。与 [subscribe] 共用每租约一个观察者的限制。
+     * 每次仍只借出当前观察回调的原始快照，不授予事件或命令回调使用旧快照的权限。
+     */
+    fun subscribeChanges(listener: RoomAutomationListener): Registration =
+        throw UnsupportedCapabilityException(HostCapability.ROOM_AUTOMATION)
+
+    /**
+     * 在下一可用的宿主观察边界唤醒现有观察者，不立即采样或重入回调。
+     * 仅宿主线程上的有效租约且已有订阅时返回 true；多次请求合并，回调中的请求留待下一边界。
+     */
+    fun requestObservation(): Boolean = false
+
     fun requestStart(snapshot: AutomationSnapshot): RoomStartResult
 
     object Unsupported : PluginRoomAutomation {

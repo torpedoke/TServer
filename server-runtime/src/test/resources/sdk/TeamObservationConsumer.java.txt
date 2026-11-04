@@ -1,0 +1,22 @@
+package example.sdk;
+import tserver.api.*;
+import java.util.List;
+import java.util.Map;
+public final class TeamObservationConsumer implements Plugin {
+  private int observations;
+  @Override public void onEnable(PluginContext c) {
+    TeamLayoutSpec mode = TeamLayouts.INSTANCE.parse("2v2v2v2");
+    if (mode == null || mode.getKind() != TeamLayoutKind.GROUPS || !mode.getSizes().equals(List.of(2,2,2,2)))
+      throw new IllegalStateException("No public team layout contract");
+    PluginRoomAutomation a = c.getRoomAutomation();
+    a.subscribeChanges(s -> {
+      observations++;
+      if (observations == 1 && (!a.requestObservation() || !a.requestObservation()))
+        throw new IllegalStateException("Cannot request the next safe observation");
+      a.drainExecutions();
+      try {
+        java.nio.file.Files.writeString(c.getDataDirectory().resolve("observations.txt"), Integer.toString(observations), java.nio.charset.StandardCharsets.UTF_8);
+      } catch (java.io.IOException e) { throw new RuntimeException(e); }
+    });
+  }
+}

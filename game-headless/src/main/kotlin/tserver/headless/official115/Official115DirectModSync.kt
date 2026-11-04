@@ -182,7 +182,10 @@ internal class GamePortModSyncIngress(
     override fun close() {
         if (closed.compareAndSet(false, true)) {
             try {
-                pending.toList().forEach(::discard)
+                // Kotlin toList() specializes size==1 then calls iterator.next(); this concurrent set may shrink between them.
+                // The weakly consistent iterator supports concurrent removals and discard closes every observed socket.
+                val sockets = pending.iterator()
+                while (sockets.hasNext()) discard(sockets.next())
                 games.clear()
                 classifiers.shutdownNow()
                 controls.shutdownNow()

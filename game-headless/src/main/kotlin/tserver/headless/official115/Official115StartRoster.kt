@@ -34,6 +34,7 @@ internal data class Official115Observation(
     val lobbySettings: LobbySettings? = null,
     val lobbyRules: LobbyRulesObservation? = null,
     val matchRules: MatchRules? = null,
+    val startAttempt: MatchStartAttempt? = null,
 )
 
 /**

@@ -9,7 +9,7 @@ import java.nio.file.Path
 
 class Official115LobbyObservationTest {
     enum class Kind { a, b, c }
-    class Rules {
+    open class Rules {
         @JvmField var a = Kind.a
         @JvmField var b: String? = "[p10]Crossing.tmx"
         @JvmField var c = 0
@@ -21,6 +21,41 @@ class Official115LobbyObservationTest {
         @JvmField var l = false
         @JvmField var n = true
         @JvmField var o = false
+    }
+    class ExtendedRules : Rules() {
+        @JvmField var e = false
+        @JvmField var p = false
+    }
+    class MalformedOptionalRules : Rules() {
+        @JvmField var e = 1
+        @JvmField var p: String? = "false"
+    }
+    @Test fun newRulesAreReadIndependentlyAndUnitCapMustComeFromNetworkHostSampling() {
+        val room = ExtendedRules()
+        val reader = Official115LobbyObservation(ExtendedRules::class.java)
+        assertEquals(LobbyRulesObservation(true, false, 16, false, false, null), reader.rules(room, 16))
+        room.e = true; room.p = true
+        assertEquals(LobbyRulesObservation(true, false, 16, true, true, 500), reader.rules(room, 16, 500))
+        for (valid in listOf(1, 1_000_000)) assertEquals(valid, reader.rules(room, 16, valid).unitCap)
+        for (invalid in listOf(Int.MIN_VALUE, 0, 1_000_001, Int.MAX_VALUE)) {
+            val sample = reader.rules(room, 16, invalid)
+            assertNull(sample.unitCap)
+            assertEquals(16, sample.capacity)
+            assertTrue(requireNotNull(sample.revealedMap))
+            assertTrue(requireNotNull(sample.roomLocked))
+        }
+        val detached = reader.rules(room, 16, 500)
+        room.e = false; room.p = false
+        assertTrue(requireNotNull(detached.revealedMap)); assertTrue(requireNotNull(detached.roomLocked))
+    }
+    @Test fun missingOrMalformedOptionalRuleFieldsDoNotInvalidateOldBackendSettings() {
+        for (room in listOf(Rules(), MalformedOptionalRules())) {
+            val reader = Official115LobbyObservation(room.javaClass)
+            assertNotNull(reader.read(room))
+            val observed = reader.rules(room, 8)
+            assertEquals(LobbyRulesObservation(true, false, 8), observed)
+            assertNull(observed.revealedMap); assertNull(observed.roomLocked); assertNull(observed.unitCap)
+        }
     }
     @Test fun mapsEveryExistingRuleAndNormalizesSkirmishPathWithoutFilesystemScan() {
         val rules = Rules()
@@ -76,7 +111,10 @@ class Official115LobbyObservationTest {
             roomType.getField("l").setBoolean(room, true)
             roomType.getField("n").setBoolean(room, true)
             roomType.getField("o").setBoolean(room, false)
-            assertEquals(LobbyRulesObservation(true, false, 16), reader.rules(room, 16))
+            roomType.getField("e").setBoolean(room, true)
+            roomType.getField("p").setBoolean(room, false)
+            assertEquals(LobbyRulesObservation(true, false, 16, true, false, 500), reader.rules(room, 16, 500))
+            assertNull(reader.rules(room, 16).unitCap, "the room object does not supply the network unit cap")
             val observed = requireNotNull(reader.read(room))
             assertEquals(AiDifficulty.VERY_EASY, observed.aiDifficulty)
             assertEquals(StartingCredits.Preset(8), observed.startingCredits)

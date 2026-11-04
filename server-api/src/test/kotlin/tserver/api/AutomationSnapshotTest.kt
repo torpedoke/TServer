@@ -18,13 +18,15 @@ class AutomationSnapshotTest {
     }
 
     @Test
-    fun `copy and destructuring preserve all four snapshot facts`() {
-        val snapshot = AutomationSnapshot(scope, players, controller = "host", syncPending = 2)
+    fun `copy and destructuring preserve all five snapshot facts`() {
+        val start = RoomStartAttempt(1, 1, RoomStartState.LOADING)
+        val snapshot = AutomationSnapshot(scope, players, controller = "host", syncPending = 2, startAttempt = start)
         val copied = snapshot.copy()
         assertNotSame(snapshot, copied)
         assertEquals(snapshot, copied)
         assertEquals(snapshot.hashCode(), copied.hashCode())
-        val (actualScope, actualPlayers, controller, syncPending) = copied
+        val (actualScope, actualPlayers, controller, syncPending, startAttempt) = copied
+        assertEquals(start, startAttempt)
         assertEquals(scope, actualScope)
         assertEquals(players, actualPlayers)
         assertEquals("host", controller)

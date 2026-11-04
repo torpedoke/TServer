@@ -286,6 +286,13 @@ private fun runServer(): Int {
         roomConfiguration = { host.room?.configurationReport() ?:
             "RoomSpec ${resolvedRoomSpec.specId} desired=${resolvedRoomSpec.desiredRevision} applied=none state=ROOM_CLOSED digest=${resolvedRoomSpec.effectiveDigest}" },
     ) { currentScope.get() }
+    val consoleRouter = RemoteConsoleRouter(controls, { currentScope.get() }) {
+        if (host.state != HostState.OPEN) null else {
+            val room = requireNotNull(host.room?.hosted)
+            val report = room.session.report()
+            room.commands.dispatcher to tserver.runtime.command.CommandScope(report.sessionId, report.generation)
+        }
+    }
     val console = ConsoleCommandInput(System.`in`.reader(Charsets.UTF_8), { currentScope.get() })
     // 退出/Hook：先关 HTTP 并撤销插件与队列，再回收房间；Hook 只记录，不改变退出码。
     val stopRequested = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -364,23 +371,14 @@ private fun runServer(): Int {
                 acceptInput = {
                     repeat(8) {
                         val line = console.poll() ?: return@repeat
-                        if (line.scope != currentScope.get()) {
-                            println("[命令] 房间或对局已改变，请重新输入命令")
-                            return@repeat
-                        }
-                        val text = consoleCommandText(line.text)
-                        val reply = tserver.runtime.command.CommandReply { println("[命令] ${it.text}") }
-                        val normalized = controls.normalize(text)
-                        if (controls.handles(normalized) || host.state != HostState.OPEN) {
-                            controls.dispatcher.submit(normalized, tserver.runtime.command.CommandInvocation(
-                                tserver.runtime.command.CommandSource.Console, line.scope, reply))
-                        } else {
-                            val room = requireNotNull(host.room?.hosted)
-                            val report = room.session.report()
-                            room.commands.dispatcher.submit(text, tserver.runtime.command.CommandInvocation(
-                                tserver.runtime.command.CommandSource.Console,
-                                tserver.runtime.command.CommandScope(report.sessionId, report.generation), reply))
-                        }
+                        consoleRouter.submit(line.text, line.scope, tserver.runtime.command.CommandReply { println("[命令] ${it.text}") })
+                    }
+                    // Authenticated remote commands use the exact same owner-boundary route as stdin.
+                    // Submitting does not execute a plugin; the existing dispatchers retain their guards.
+                    workerControl?.drainCommands { command, receipt ->
+                        if (command.target != workerControl.ref || command.scope != currentScope.get())
+                            receipt.reject(tserver.room.RoomFailure.STALE_ROOM)
+                        else receipt.dispatchStatus(consoleRouter.submit(command.text, command.scope, receipt.reply))
                     }
                 },
                 drainControls = { controls.dispatcher.drain(1) },
@@ -435,6 +433,11 @@ private fun runServer(): Int {
                     } catch (error: Exception) {
                         java.util.logging.Logger.getLogger("tserver.launcher")
                             .log(java.util.logging.Level.WARNING, "应用状态发布失败", error)
+                    } finally {
+                        updateScope()
+                        // Publish once per completed owner cycle, not on every scope refresh boundary.
+                        workerControl?.publishManagement(currentScope.get(), host.state.name,
+                            roomDiagnosticsJson(web.publishedView.roomDiagnostics()))
                     }
                 },
             )

@@ -99,14 +99,14 @@ public final class PublicLobbyProbe implements Plugin {
         require(ai.size()==1,"first AI absent");pending=submit(s,state,"add-two",List.of(LobbyChange.AddAi.INSTANCE));break;
       case 2:
         require(ai.size()==2,"second AI absent");
-        pending=submit(s,state,"rules",List.of(new LobbyChange.SettingsPatch(null,null,null,null,null,null,null,null,Boolean.FALSE,Boolean.FALSE,Boolean.TRUE)));break;
+        pending=submit(s,state,"rules",List.of(new LobbyChange.SettingsPatch(null,null,null,null,null,null,null,null,Boolean.FALSE,Boolean.FALSE,Boolean.TRUE, null, null, null)));break;
       case 3:
         pending=submit(s,state,"swap",List.of(new LobbyChange.SwapPlayers(ai.get(0).getRef(),ai.get(1).getRef())));break;
       case 4:
         pending=submit(s,state,"remove-one",List.of(new LobbyChange.RemoveAi(ai.get(0).getRef())));break;
       case 5:
         require(ai.size()==1,"AI removal absent");
-        pending=submit(s,state,"denied-rule",List.of(new LobbyChange.SettingsPatch(null,null,null,null,null,null,Boolean.TRUE,null,null,null,null)));break;
+        pending=submit(s,state,"denied-rule",List.of(new LobbyChange.SettingsPatch(null,null,null,null,null,null,Boolean.TRUE,null,null,null,null, null, null, null)));break;
       case 6:
         require(!Boolean.TRUE.equals(state.getSettings().getNoNukes()),"denied rule applied");
         pending=submit(s,state,"replacement",List.of(LobbyChange.AddAi.INSTANCE));break;
@@ -116,7 +116,7 @@ public final class PublicLobbyProbe implements Plugin {
         var maps=state.getCatalog().getMaps();
         var selected=maps.stream().filter(m->m.getSelection().getType()==LobbyMapType.SKIRMISH && m.getSelection().getId().contains("[p2]")).findFirst().orElseThrow();
         record("MAP="+selected.getSelection().getId());
-        pending=submit(s,state,"map",List.of(new LobbyChange.SettingsPatch(selected.getSelection(),null,null,null,null,null,null,null,null,null,null)));break;
+        pending=submit(s,state,"map",List.of(new LobbyChange.SettingsPatch(selected.getSelection(),null,null,null,null,null,null,null,null,null,null,null,null,null)));break;
       case 9:
         if(!startSent){ var result=automation.requestStart(s);require(result==RoomStartResult.ACCEPTED,"start rejected "+result);startSent=true;record("START_QUEUED"); }break;
     }

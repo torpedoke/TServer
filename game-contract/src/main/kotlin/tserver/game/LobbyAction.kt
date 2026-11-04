@@ -50,6 +50,11 @@ data class LobbySettingsPatch(
     val teamsLocked: Boolean? = null,
     val fixedTeams: Boolean? = null,
     val allowSpectators: Boolean? = null,
+    val revealedMap: Boolean? = null,
+    /** Room admission lock, not the separate team lock. */
+    val roomLocked: Boolean? = null,
+    /** Requested per-team unit limit, in 1..1_000_000; null leaves the current limit unchanged. */
+    val unitCap: Int? = null,
 )
 
 sealed interface LobbyAction {

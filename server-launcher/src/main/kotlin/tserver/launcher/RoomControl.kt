@@ -77,6 +77,7 @@ internal class RoomControlServer(bind: InetSocketAddress, token: String,
     val address: InetSocketAddress get() = server.address
     init {
         require(token.length >= 24)
+        require("admin" !in credentials) { "Admin is reserved for the primary credential" }
         require(credentials.values.all { it.length >= 24 } && (credentials.values + token).distinct().size == credentials.size + 1)
         server.executor = executor
         server.createContext("/v1/rooms") { exchange ->
@@ -98,7 +99,9 @@ internal class RoomControlServer(bind: InetSocketAddress, token: String,
                     require(request.str("requestId").matches(Regex("[A-Za-z0-9_.-]{1,128}")))
                     request.addProperty("_principal", principal)
                     preserveNulls = preserveResponseNulls(request)
-                    handler(request)
+                    if (request.str("op") in setOf("command", "command-result", "command-context") && principal != "admin")
+                        RoomWire.reject(RoomFailure.NOT_AUTHORIZED)
+                    else handler(request)
                 } catch (_: Exception) { RoomWire.reject(RoomFailure.INVALID_ARGUMENT) }
                 // New response contracts can opt in without changing legacy optional-field encoding.
                 val output = (if (preserveNulls) result.toString() else RoomWire.gson.toJson(result)).toByteArray(UTF_8)

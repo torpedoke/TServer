@@ -58,6 +58,10 @@ data class LobbyActionRules(
     val fixedTeams: Boolean,
     val allowSpectators: Boolean,
     val capacity: Int,
+    /** Optional, independently sampled rules. Missing facts must not be fabricated for older backends. */
+    val revealedMap: Boolean? = null,
+    val roomLocked: Boolean? = null,
+    val unitCap: Int? = null,
 )
 
 /** null means unchanged, including for boolean rules; this is a typed patch, not an arbitrary map. */
@@ -73,6 +77,10 @@ data class LobbyActionSettingsPatch(
     val teamsLocked: Boolean? = null,
     val fixedTeams: Boolean? = null,
     val allowSpectators: Boolean? = null,
+    val revealedMap: Boolean? = null,
+    val roomLocked: Boolean? = null,
+    /** Requested per-team unit limit, in 1..1_000_000; not the member capacity. */
+    val unitCap: Int? = null,
 )
 
 /** Every operation is an intent, not a statement that it has executed or passed engine hard rules. */

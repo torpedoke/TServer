@@ -32,4 +32,8 @@ data class LobbyRulesObservation(
     val fixedTeams: Boolean? = null,
     val allowSpectators: Boolean? = null,
     val capacity: Int? = null,
+    val revealedMap: Boolean? = null,
+    val roomLocked: Boolean? = null,
+    /** Actual network/host unit limit; null if absent, inconsistent or not sampled. Not the lobby capacity. */
+    val unitCap: Int? = null,
 )

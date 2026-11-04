@@ -1,5 +1,7 @@
 package tserver.plugins.fixedteams
 
+import tserver.api.TeamLayoutSpec
+import tserver.api.TeamLayouts
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
 import java.nio.file.Path
@@ -9,10 +11,13 @@ internal data class FixedTeamsConfiguration(
     val enabled: Boolean = false,
     val lockTeams: Boolean = true,
     val assignments: Map<Int, Int> = emptyMap(),
+    val mode: TeamLayoutSpec? = null,
+    val includeAi: Boolean = true,
 ) {
     init {
         require(assignments.keys.all { it >= 0 }) { "槽位必须是非负整数" }
         require(assignments.values.all { it in 0..99 }) { "队伍必须是 0 到 99 的整数" }
+        require(mode == null || assignments.isEmpty()) { "mode 与 slot.* 不能同时配置" }
     }
 
     fun assignmentFor(slot: Int): Int? = assignments[slot]
@@ -23,14 +28,23 @@ internal data class FixedTeamsConfiguration(
             val file = directory.resolve("fixed-teams.properties")
             if (!Files.exists(file)) {
                 Files.writeString(file,
-                    "# 固定分队：使用 slot.<槽位>=<队伍>；未列出的槽位保留官方自动队伍。\n" +
-                        "enabled=false\nlockTeams=true\n" +
-                        "# slot.0=0\n# slot.1=1\n",
-                    UTF_8)
+                    "# 固定分队：mode=ffa / 2t / 3t / 2v2v2v2；只在名册等事实变化时调整。\n" +
+                        "# mode 留空时使用 slot.<槽位>=<队伍>；不要同时配置两种规则。\n" +
+                        "enabled=false\nlockTeams=true\nmode=\nincludeAi=true\n" +
+                        "# slot.0=0\n# slot.1=1\n", UTF_8)
             }
             val values = Properties().apply { Files.newBufferedReader(file, UTF_8).use(::load) }
+            require(values.stringPropertyNames().all { it in setOf("enabled", "lockTeams", "mode", "includeAi") || it.startsWith(SLOT_PREFIX) }) {
+                "fixed-teams 配置含未知键；支持 enabled、lockTeams、mode、includeAi、slot.*"
+            }
             val enabled = boolean(values, "enabled", false)
             val lockTeams = boolean(values, "lockTeams", true)
+            val includeAi = boolean(values, "includeAi", true)
+            val rawMode = values.getProperty("mode", "").trim()
+            val mode = rawMode.takeIf { it.isNotEmpty() }?.let { text ->
+                val parsed = TeamLayouts.parse(text) ?: error("fixed-teams.mode 无效：使用 2t、3t、ffa、spectators 或 2v2v2v2")
+                TeamLayoutSpec(parsed.kind, parsed.sizes, includeAi)
+            }
             val assignments = values.stringPropertyNames()
                 .filter { it.startsWith(SLOT_PREFIX) }
                 .associate { key ->
@@ -45,7 +59,7 @@ internal data class FixedTeamsConfiguration(
             require(assignments.size == values.stringPropertyNames().count { it.startsWith(SLOT_PREFIX) }) {
                 "fixed-teams 存在重复槽位"
             }
-            return FixedTeamsConfiguration(enabled, lockTeams, assignments)
+            return FixedTeamsConfiguration(enabled, lockTeams, assignments, mode, includeAi)
         }
 
         private fun boolean(values: Properties, key: String, default: Boolean): Boolean =

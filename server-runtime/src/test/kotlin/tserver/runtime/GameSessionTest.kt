@@ -133,8 +133,9 @@ class GameSessionTest {
             LobbyAction.MovePlayer(guest, LobbyPosition.Slot(2), LobbyTeam.Auto, 1))))
         assertEquals(OperationResult.Rejected(RejectReason.NOT_AUTHORIZED), session.applyLobbyAction(request(guest,
             LobbyAction.SetTeam(host, LobbyTeam.Auto))))
-        assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), session.applyLobbyAction(request(host,
-            LobbyAction.SetTeam(guest, LobbyTeam.Auto, expectedSlot = 0))))
+        val stale = session.applyLobbyAction(request(host, LobbyAction.SetTeam(guest, LobbyTeam.Auto, expectedSlot = 0))) as OperationResult.Rejected
+        assertEquals(tserver.game.OperationFailureCode.STALE_FACTS, stale.detail?.code)
+        assertEquals("true", stale.detail?.context?.get(tserver.game.EXECUTION_NOT_STARTED))
         assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT), session.applyLobbyAction(request(host,
             LobbyAction.MovePlayer(guest, LobbyPosition.Slot(2), LobbyTeam.Fixed(100)))))
         fake.players = fake.players.map { if (it.id == guest) it.copy(connected = false) else it }

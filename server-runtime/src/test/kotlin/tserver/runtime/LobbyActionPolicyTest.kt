@@ -551,6 +551,125 @@ class LobbyActionPolicyTest {
         assertEquals("true", result.detail?.context?.get(EXECUTION_NOT_STARTED))
     }
 
+    @Test fun newRuleFactsAndIntentsReachBothHostAndPluginPoliciesWithoutLoss() {
+        val f = Fixture()
+        f.rules = LobbyRulesObservation(false, true, 10, true, true, 500)
+        val observed = mutableListOf<LobbyActionFacts>()
+        f.select { observed += it; GateDecision.Allow }
+        val patch = LobbySettingsPatch(noNukes = true, revealedMap = false, roomLocked = false, unitCap = 600)
+        val request = f.request(action = LobbyAction.UpdateSettings(patch))
+        assertEquals(OperationResult.Accepted, f.session.applyTrustedLobbyAction(request))
+        assertEquals(OperationResult.Accepted, f.session.applyPluginLobbyAction("writer", request, f.expected()))
+        assertEquals(listOf(LobbyActionSource.TRUSTED_HOST, LobbyActionSource.PLUGIN), observed.map { it.source })
+        observed.forEach { facts ->
+            assertEquals(LobbyActionRules(false, false, true, 10, true, true, 500), facts.rules)
+            val intent = facts.request as LobbyActionIntent.UpdateSettings
+            assertEquals(LobbyActionSettingsPatch(noNukes = true, revealedMap = false, roomLocked = false, unitCap = 600), intent.patch)
+        }
+        assertEquals(2, f.guardedAttempts)
+        assertEquals(2, f.fake.lobbyActions.size)
+        assertEquals(f.rules, f.lastExpected?.rules)
+    }
+
+    @Test fun newRulePolicyDenyPreventsAnEntireMixedPatchFromBeingWritten() {
+        val f = Fixture()
+        f.rules = LobbyRulesObservation(false, true, 10, false, false, 500)
+        var observed: LobbyActionFacts? = null
+        f.select { facts ->
+            observed = facts
+            val patch = (facts.request as LobbyActionIntent.UpdateSettings).patch
+            if (patch.roomLocked == true && patch.unitCap == 600 && patch.revealedMap == true)
+                GateDecision.Deny(GateReason.POLICY) else GateDecision.Allow
+        }
+        val patch = LobbySettingsPatch(noNukes = true, revealedMap = true, roomLocked = true, unitCap = 600)
+        assertRejected(f.session.applyPluginLobbyAction("writer", f.request(action = LobbyAction.UpdateSettings(patch)), f.expected()),
+            OperationFailureCode.POLICY_DENIED)
+        assertNotNull(observed)
+        assertEquals(0, f.guardedAttempts); assertTrue(f.fake.lobbyActions.isEmpty())
+    }
+
+    @Test fun optionalRuleMutationsAfterAnAllowInvalidateThePolicyProofBeforeWrite() {
+        for (change in listOf<(LobbyRulesObservation) -> LobbyRulesObservation>(
+            { it.copy(revealedMap = true) }, { it.copy(roomLocked = true) }, { it.copy(unitCap = 600) },
+            { it.copy(revealedMap = null) }, { it.copy(roomLocked = null) }, { it.copy(unitCap = null) })) {
+            val f = Fixture(); f.rules = LobbyRulesObservation(false, true, 10, false, false, 500)
+            var calls = 0
+            f.select { calls++; f.rules = f.rules?.let(change); GateDecision.Allow }
+            assertRejected(f.session.applyTrustedLobbyAction(f.request(action = LobbyAction.UpdateSettings(
+                LobbySettingsPatch(noNukes = true)))), OperationFailureCode.STALE_FACTS)
+            assertEquals(1, calls); assertTrue(f.fake.lobbyActions.isEmpty()); assertEquals(0, f.guardedAttempts)
+        }
+    }
+
+    @Test fun oldBackendUnknownNewRulesStillParticipateInExistingRulePolicies() {
+        val f = Fixture(); var calls = 0
+        f.select { facts ->
+            calls++
+            assertNull(facts.rules.revealedMap); assertNull(facts.rules.roomLocked); assertNull(facts.rules.unitCap)
+            val patch = (facts.request as LobbyActionIntent.UpdateSettings).patch
+            assertNull(patch.revealedMap); assertNull(patch.roomLocked); assertNull(patch.unitCap)
+            assertEquals(true, patch.noNukes)
+            GateDecision.Allow
+        }
+        assertEquals(OperationResult.Accepted, f.session.applyTrustedLobbyAction(f.request(action =
+            LobbyAction.UpdateSettings(LobbySettingsPatch(noNukes = true)))))
+        assertEquals(1, calls); assertEquals(1, f.guardedAttempts)
+    }
+
+    @Test fun invalidUnitCapsCannotReachPoliciesThroughDirectHostOrPluginEntries() {
+        for (cap in listOf(0, -1, 1_000_001, Int.MIN_VALUE, Int.MAX_VALUE)) {
+            val f = Fixture(); f.rules = LobbyRulesObservation(false, true, 10, false, false, 500)
+            var calls = 0; f.select { calls++; GateDecision.Allow }
+            val request = f.request(action = LobbyAction.UpdateSettings(LobbySettingsPatch(revealedMap = true, unitCap = cap)))
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT), f.session.applyTrustedLobbyAction(request))
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT),
+                f.session.applyPluginLobbyAction("writer", request, f.expected()))
+            assertEquals(0, calls); assertEquals(0, f.guardedAttempts); assertTrue(f.fake.lobbyActions.isEmpty())
+        }
+    }
+
+    @Test fun requestedUnknownNewRulesRejectBeforePolicyOrDirectBackendWhileOldRulesRemainUsable() {
+        for (withPolicy in listOf(false, true)) {
+            for (patch in listOf(LobbySettingsPatch(revealedMap = true), LobbySettingsPatch(roomLocked = false),
+                LobbySettingsPatch(unitCap = 500), LobbySettingsPatch(noNukes = true, roomLocked = true))) {
+                val f = Fixture(); var calls = 0
+                if (withPolicy) f.select { calls++; GateDecision.Allow }
+                val request = f.request(action = LobbyAction.UpdateSettings(patch))
+                assertRejected(f.session.applyTrustedLobbyAction(request), OperationFailureCode.FACTS_UNAVAILABLE)
+                assertRejected(f.session.applyPluginLobbyAction("writer", request, f.expected()), OperationFailureCode.FACTS_UNAVAILABLE)
+                assertEquals(0, calls); assertEquals(0, f.guardedAttempts); assertTrue(f.fake.lobbyActions.isEmpty())
+                assertEquals(OperationResult.Accepted, f.session.applyTrustedLobbyAction(f.request(action =
+                    LobbyAction.UpdateSettings(LobbySettingsPatch(noNukes = true)))))
+                assertEquals(if (withPolicy) 1 else 0, calls)
+                assertEquals(1, f.fake.lobbyActions.size)
+            }
+        }
+    }
+
+    @Test fun knownNewFieldsCanBeWrittenWhenOtherOptionalFieldsAreUnknown() {
+        val f = Fixture(); f.rules = LobbyRulesObservation(false, true, 10, false, null, null)
+        var calls = 0
+        f.select { facts ->
+            calls++
+            assertEquals(false, facts.rules.revealedMap)
+            assertNull(facts.rules.roomLocked); assertNull(facts.rules.unitCap)
+            GateDecision.Allow
+        }
+        assertEquals(OperationResult.Accepted, f.session.applyTrustedLobbyAction(f.request(action =
+            LobbyAction.UpdateSettings(LobbySettingsPatch(revealedMap = true)))))
+        assertEquals(1, calls); assertEquals(1, f.guardedAttempts)
+    }
+
+    @Test fun invalidObservedCapCannotServeAsEvidenceForAValidRequestedCap() {
+        for (observed in listOf(0, -1, 1_000_001)) {
+            val f = Fixture(); f.rules = LobbyRulesObservation(false, true, 10, false, false, observed)
+            var calls = 0; f.select { calls++; GateDecision.Allow }
+            assertRejected(f.session.applyTrustedLobbyAction(f.request(action = LobbyAction.UpdateSettings(
+                LobbySettingsPatch(unitCap = 500)))), OperationFailureCode.FACTS_UNAVAILABLE)
+            assertEquals(0, calls); assertEquals(0, f.guardedAttempts); assertTrue(f.fake.lobbyActions.isEmpty())
+        }
+    }
+
     private class Fixture {
         val roomThread: Thread = Thread.currentThread()
         val host = PlayerId("secret-host")

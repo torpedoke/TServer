@@ -207,6 +207,9 @@ internal fun roomDiagnosticsJson(report: tserver.api.application.RoomDiagnostics
     fun room(s: tserver.api.application.RoomDiagnosticsSnapshot): Map<String, Any?> = linkedMapOf(
         "room" to mapOf("cluster" to s.room.server.cluster.value, "server" to s.room.server.server.value, "instance" to s.room.instance.value),
         "state" to s.state, "sampledAt" to s.sampledAt.toString(), "sequence" to s.sequence,
+        "startAttempt" to s.startAttempt?.let { mapOf("attemptId" to it.attemptId, "generation" to it.generation,
+            "state" to it.state.name, "mapId" to it.mapId, "failureCode" to it.failureCode,
+            "failureReason" to it.failureReason, "rebuildRequired" to it.rebuildRequired) },
         "configuration" to s.configuration?.let { mapOf("specId" to it.specId, "desiredRevision" to it.desiredRevision, "appliedRevision" to it.appliedRevision, "digest" to it.digest, "state" to it.state) },
         "writers" to s.writers?.let { mapOf("teams" to it.teams, "settings" to it.settings, "members" to it.members, "moderation" to it.moderation) },
         "automation" to s.automation?.let { mapOf("boundary" to it.boundary, "pending" to it.pending, "unknownScope" to it.unknownScope,

@@ -34,10 +34,13 @@ fun operationRejectionText(result: OperationResult.Rejected): String {
         OperationFailureCode.FACTS_UNAVAILABLE -> "房间状态尚未确认，请稍后重试"
         OperationFailureCode.STALE_FACTS -> "房间状态已变化，请重新操作"
         OperationFailureCode.WRONG_PHASE -> "当前房间阶段不支持该操作"
+        OperationFailureCode.START_LOAD_FAILED -> "地图或模拟加载失败；本房间不可继续使用，请管理员执行 room restart 重建"
+        OperationFailureCode.START_EXECUTION_UNCERTAIN -> "开局调用异常，可能已经发送开始包；禁止重试，请管理员执行 room restart 重建"
+        OperationFailureCode.START_FAILED_REBUILD_REQUIRED -> "上次开局已失败，房间处于保护状态；请管理员执行 room restart 重建"
         OperationFailureCode.ENGINE_START_REJECTED -> "官方引擎拒绝开局，未返回进一步原因"
         OperationFailureCode.ENGINE_OPERATION_UNCONFIRMED -> "官方引擎操作结果未确认，请查看房间状态，勿自动重试"
     }
-    val relevant = listOf("pending", "occupied", "limit", "capacity", "requiredSlots", "requiredPlayerSlot", "engineCapacity", "map", "mapId", "reason")
+    val relevant = listOf("pending", "occupied", "limit", "capacity", "requiredSlots", "requiredPlayerSlot", "engineCapacity", "map", "mapId", "attemptId", "reason")
         .mapNotNull { key -> detail.context[key]?.let { key + "=" + cleanDiagnosticValue(it) } }
     return message + if (relevant.isEmpty()) "" else "（" + relevant.joinToString("，") + "）"
 }

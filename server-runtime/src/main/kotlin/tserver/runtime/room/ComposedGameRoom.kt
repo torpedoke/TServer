@@ -1,5 +1,7 @@
 package tserver.runtime.room
 
+import tserver.runtime.toPublicStartAttempt
+
 import tserver.api.application.RoomSnapshot
 import tserver.api.application.RoomDiagnosticsSnapshot
 import tserver.api.application.RoomConfigurationDiagnostic
@@ -202,7 +204,8 @@ class ComposedGameRoom(
             policyRuntime?.diagnosticDecisions().orEmpty() + requestAdmission?.diagnosticDecisions().orEmpty(),
             policyRuntime?.diagnosticProtections().orEmpty(), policyRuntime?.diagnosticIntents().orEmpty(),
             requestAdmission?.diagnosticStates().orEmpty(), emptyList(),
-            RoomWriterDiagnostic(writers.teams, writers.settings, writers.members, writers.moderation), automation)
+            RoomWriterDiagnostic(writers.teams, writers.settings, writers.members, writers.moderation), automation,
+            hosted?.session?.report()?.startAttempt?.toPublicStartAttempt())
     }
 
     override fun roomSnapshot(): RoomSnapshot? = hosted?.roomSnapshot()?.also { cached = it } ?: cached

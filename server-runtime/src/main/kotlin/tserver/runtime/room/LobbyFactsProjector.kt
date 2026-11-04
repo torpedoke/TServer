@@ -54,6 +54,9 @@ internal object LobbyFactsProjector {
             fixedTeams = raw.lobbyRules?.fixedTeams,
             allowSpectators = raw.lobbyRules?.allowSpectators,
             capacity = raw.lobbyRules?.capacity,
+            revealedMap = raw.lobbyRules?.revealedMap,
+            roomLocked = raw.lobbyRules?.roomLocked,
+            unitCap = raw.lobbyRules?.unitCap?.takeIf { it in 1..1_000_000 },
         )
         val members = raw.players.map {
             LobbyMemberState(it.id.value, it.joinSequence, it.slot, it.connected, it.remoteHuman,
@@ -97,5 +100,6 @@ internal object LobbyFactsProjector {
         incomeMultiplier = change.incomeMultiplier, noNukes = change.noNukes,
         sharedControl = change.sharedControl, teamsLocked = change.teamsLocked,
         fixedTeams = change.fixedTeams, allowSpectators = change.allowSpectators,
+        revealedMap = change.revealedMap, roomLocked = change.roomLocked, unitCap = change.unitCap,
     )
 }

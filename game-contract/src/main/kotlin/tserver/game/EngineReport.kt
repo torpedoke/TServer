@@ -35,4 +35,6 @@ data class EngineReport(
     val tick: Long?,
     val epoch: SimulationEpoch = SimulationEpoch(0),
     val matchTimeOrigin: MatchTimeOrigin? = null,
+    /** Null means no observed attempt / unsupported, never a successful start. */
+    val startAttempt: MatchStartAttempt? = null,
 )

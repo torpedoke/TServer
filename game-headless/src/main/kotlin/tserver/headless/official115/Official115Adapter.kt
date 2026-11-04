@@ -28,6 +28,7 @@ import tserver.game.OperationResult
 import tserver.game.OperationFailureCode
 import tserver.game.EXECUTION_NOT_STARTED
 import tserver.game.operationRejectionDetail
+import tserver.game.rebuildRejection
 import tserver.game.PlayerId
 import tserver.game.PlayerKickRequest
 import tserver.game.validKickReason
@@ -121,7 +122,7 @@ class Official115Adapter internal constructor(
         requestReceipts, { it.generation }, { RoomActor.Player(it.player) }, perActorCapacity = 8)
     // Callback rejection notices are bounded and delivered on the orchestration thread, never
     // by waiting for the game thread while an official network/identity lock is held.
-    private data class RequestRejectionNotice(val target: MessageConnectionRef, val code: String? = null)
+    private data class RequestRejectionNotice(val target: MessageConnectionRef, val code: String? = null, val explanation: String? = null)
     private val requestRejectionNotices = ArrayBlockingQueue<RequestRejectionNotice>(64)
     private val droppedRequestRejectionNotices = java.util.concurrent.atomic.AtomicLong()
     private data class PendingConnectionEvent(
@@ -237,7 +238,10 @@ class Official115Adapter internal constructor(
     fun admissionCapacity(): Int? = registrationCapacity()
 
     /** 接受开局后代次先推进、地图稍后加载；这个窗口也不能再接收预同步。 */
-    fun acceptsPreJoinModSync(): Boolean = !pendingStart && !returning && report().phase == EnginePhase.LOBBY
+    fun acceptsPreJoinModSync(): Boolean = engine?.startAttempt?.rebuildRequired != true && !pendingStart && !returning && report().phase == EnginePhase.LOBBY
+
+    private fun failedStart(): OperationResult.Rejected? = if (destroyed) null else
+        engine?.startAttempt?.takeIf { it.rebuildRequired }?.rebuildRejection()
 
     // 报告
     override fun report(): EngineReport {
@@ -260,6 +264,7 @@ class Official115Adapter internal constructor(
             epoch = epoch,
             // 原点由真实模拟实例持有，不按 generation/epoch 缓存；受理开局不能开时钟。
             matchTimeOrigin = if (phase == EnginePhase.IN_MATCH) runtime?.matchTimeOrigin else null,
+            startAttempt = runtime?.startAttempt,
         )
     }
 
@@ -368,6 +373,7 @@ class Official115Adapter internal constructor(
             teamsLocked = observation?.teamsLocked,
             lobbySettings = observation?.lobbySettings,
             lobbyRules = observation?.lobbyRules,
+            startAttempt = observation?.startAttempt,
             matchRules = observation?.matchRules,
             startFacts = start?.facts,
             startParticipants = start?.participants,
@@ -580,7 +586,19 @@ class Official115Adapter internal constructor(
                         command in Official115LobbySettings.RULE_COMMANDS -> {
                             val patch = Official115LobbySettings.patch(command, argument)
                             if (patch == null) {
-                                LOG.info("房间规则参数无效，已忽略：[$second]")
+                                val expected = when (command) {
+                                    "unitcap", "unit_cap" -> "1..1000000 的整数"
+                                    "income" -> "大于0的有限数值"
+                                    "credits" -> "原版资金档位或支持的金额"
+                                    "fog" -> "off/basic/los"
+                                    "ai" -> "-2..3"
+                                    "startingunits" -> "0..255 的目录ID"
+                                    else -> "true/false 或 on/off"
+                                }
+                                val explanation = "INVALID_ARGUMENT：" + command + " 需要" + expected + "；未执行。"
+                                LOG.info(explanation)
+                                offerLobby(connection) { identity -> queueRequestRejection(
+                                    MessageConnectionRef(sessionId, instanceId, identity.id), "INVALID_ARGUMENT", explanation) }
                                 return false
                             }
                             offerLobby(connection) { identity ->
@@ -598,13 +616,19 @@ class Official115Adapter internal constructor(
                     }
                 }
                 override fun beforeRegistration(connection: Any?, query: String?): String? {
+                    if (runtime.startAttempt?.rebuildRequired == true) return "Map loading failed; administrator must rebuild this room"
                     val policy = registrationAdmission ?: return null
                     if (connection == null) return "Admission unavailable"
                     if (!runtime.validateDeferredRegistration(connection)) return "Admission no longer valid"
                     val id = registrationConnectionId(connection) ?: return "Admission busy"
                     return try { policy.beforeRegister(id, query) } catch (_: Exception) { "Admission unavailable" }
                 }
-                override fun startSucceeded() { pendingStart = true }
+                override fun startSucceeded() { if (runtime.startAttempt?.rebuildRequired != true) pendingStart = true }
+                override fun startFailed(attempt: tserver.game.MatchStartAttempt) {
+                    // Cached fact is owned by the engine; never acquire adapter/identity locks here.
+                    LOG.warning("Start attempt failed: attempt=" + attempt.attemptId + " generation=" + attempt.generation.value +
+                        " code=" + attempt.failureCode + " rebuildRequired=true reason=" + attempt.failureReason)
+                }
                 override fun playerRegistered(connection: Any?, name: String?, previousName: String?) {
                     if (connection != null && !runtime.validateDeferredRegistration(connection)) {
                         runtime.rejectRegistration(connection); return
@@ -656,6 +680,7 @@ class Official115Adapter internal constructor(
     /** 实际开房在官方游戏线程执行；返回成功且 socket 已监听后才报告 LOBBY。 */
     @Synchronized
     override fun openLobby(): OperationResult {
+        failedStart()?.let { return it }
         if (destroyed) return OperationResult.Rejected(RejectReason.DESTROYED)
         if (!ready) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         return try {
@@ -685,6 +710,7 @@ class Official115Adapter internal constructor(
     /** 可信服务端入口；玩家必须使用带身份与代次的 startMatchAsController。 */
     @Synchronized
     override fun startMatch(): OperationResult {
+        failedStart()?.let { return it }
         if (destroyed) return OperationResult.Rejected(RejectReason.DESTROYED)
         if (report().phase != EnginePhase.LOBBY) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         val controllerSlot = synchronized(identities) {
@@ -708,6 +734,7 @@ class Official115Adapter internal constructor(
     /** 只请求官方返厅；完成由 pollLifecycle 核对并推进代次。 */
     @Synchronized
     override fun returnToLobby(delaySeconds: Int): OperationResult {
+        failedStart()?.let { return it }
         if (destroyed) return OperationResult.Rejected(RejectReason.DESTROYED)
         if (delaySeconds !in 0..3600) return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
         if (returning) return if (delaySeconds == returnDelaySeconds) OperationResult.Accepted
@@ -1099,6 +1126,7 @@ class Official115Adapter internal constructor(
 
     @Synchronized
     override fun startMatchAsController(request: ControllerStartRequest): OperationResult {
+        failedStart()?.let { return it }
         if (destroyed) return OperationResult.Rejected(RejectReason.DESTROYED)
         if (report().phase != EnginePhase.LOBBY || request.generation != generation || request.actor != controller) {
             val code = if (report().phase != EnginePhase.LOBBY) OperationFailureCode.WRONG_PHASE
@@ -1113,6 +1141,7 @@ class Official115Adapter internal constructor(
 
     /** 两种入口共用代次推进和上局身份清理，不将请求受理当作地图加载完成。 */
     private fun beginMatch(controllerSlot: Int?, asController: Boolean = false): OperationResult {
+        failedStart()?.let { return it }
         if (!matchStartEnabled) return startRejection(OperationFailureCode.POLICY_DENIED,
             mapOf("reason" to "match_start_disabled"))
         if (pendingStart || returning) return startRejection(OperationFailureCode.ALREADY_STARTING,
@@ -1136,7 +1165,7 @@ class Official115Adapter internal constructor(
             runtime.prepareMatchStart(null)
             throw error
         } finally { startTransition = false }
-        if (started is OperationResult.Rejected) {
+        if (started is OperationResult.Rejected && runtime.startAttempt?.rebuildRequired != true) {
             runtime.prepareMatchStart(null)
             return started
         }
@@ -1152,7 +1181,7 @@ class Official115Adapter internal constructor(
             identities.replaceAll { _, identity -> identity.copy(generation = generation) }
         }
         pendingStart = true
-        return OperationResult.Accepted
+        return started
     }
 
     override fun disconnect(player: PlayerId, generation: MatchGeneration): OperationResult = unavailable()
@@ -1258,6 +1287,7 @@ class Official115Adapter internal constructor(
 
     @Synchronized
     override fun applyGuardedLobbyAction(request: LobbyRequest, expected: tserver.game.LobbyWritePrecondition): OperationResult {
+        failedStart()?.let { return it }
         val runtime = engine ?: return guardedRejection()
         if (!runtime.guardedLobbySupported) return OperationResult.Rejected(RejectReason.UNSUPPORTED)
         if (request.generation != generation) return guardedRejection()
@@ -1339,7 +1369,8 @@ class Official115Adapter internal constructor(
         val income = patch.incomeMultiplier
         return (credits !is tserver.game.StartingCredits.Preset || credits.index in 0..8) &&
             (units == null || units.value.toIntOrNull()?.let { it in 0..255 } == true) &&
-            (income == null || income.isFinite() && income > 0f)
+            (income == null || income.isFinite() && income > 0f) &&
+            (patch.unitCap?.let { it in 1..1_000_000 } ?: true)
     }
 
     private fun executeGuarded(runtime: Official115Engine, guard: Official115LobbyGuard,
@@ -1374,6 +1405,7 @@ class Official115Adapter internal constructor(
     /** 房主房间操作：先查阶段、代次与身份，再交给引擎；引擎失败不得伪装成功。 */
     @Synchronized
     override fun applyLobbyAction(request: LobbyRequest): OperationResult {
+        failedStart()?.let { return it }
         if (destroyed) return OperationResult.Rejected(RejectReason.DESTROYED)
         if (report().phase != EnginePhase.LOBBY) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         if (request.generation != generation) return OperationResult.Rejected(RejectReason.STALE_GENERATION)
@@ -1508,8 +1540,8 @@ class Official115Adapter internal constructor(
         return offered
     }
 
-    private fun queueRequestRejection(target: MessageConnectionRef, code: String? = null) {
-        if (!requestRejectionNotices.offer(RequestRejectionNotice(target, code))) {
+    private fun queueRequestRejection(target: MessageConnectionRef, code: String? = null, explanation: String? = null) {
+        if (!requestRejectionNotices.offer(RequestRejectionNotice(target, code, explanation))) {
             val dropped = droppedRequestRejectionNotices.updateAndGet { if (it == Long.MAX_VALUE) it else it + 1 }
             if (dropped == 1L) LOG.warning("Room request rejection notice queue full; receipts/counters remain queryable")
         }
@@ -1522,7 +1554,7 @@ class Official115Adapter internal constructor(
         repeat(16) {
             val notice = requestRejectionNotices.poll() ?: return
             try {
-                val text = notice.code?.let { "Request rejected: $it" }
+                val text = notice.explanation ?: notice.code?.let { "Request rejected: $it" }
                     ?: "Request rejected: room request capacity is unavailable. Please retry later."
                 val sent = sendMessage(notice.target, ChatFrame(text))
                 if (sent is ChatSendResult.Rejected) {

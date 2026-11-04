@@ -11,6 +11,21 @@ class StartAdmissionGuardTest {
     private fun ledger() = RoomAdmissionLedger(room, CompatibilityKey("p", "c"), RedirectEndpoint("localhost", 5123),
         16, accepting = true, mode = AdmissionMode.OPEN)
 
+    @Test fun uncertainNativeStartKeepsTheBarrierButExplicitNoEffectFailureRejectsNormally() {
+        val protected = ledger()
+        val original = OperationResult.Rejected(RejectReason.LOAD_FAILED, OperationRejectionDetail(
+            OperationFailureCode.START_EXECUTION_UNCERTAIN, "start-lifecycle"))
+        assertSame(original, StartAdmissionGuard(protected).start { original })
+        assertTrue(protected.startInProgress())
+        protected.publish(true, 0)
+        assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), protected.claimDirect(connection("late")))
+        val fresh = ledger()
+        val next = MatchStartAttempt(1, MatchGeneration(1), MatchStartState.FAILED, "map",
+            OperationFailureCode.START_LOAD_FAILED, "invalid map").rebuildRejection()
+        assertSame(next, StartAdmissionGuard(fresh).start { next })
+        assertFalse(fresh.startInProgress(), "this new invocation never entered the engine")
+    }
+
     @Test fun pendingHandshakeRejectsWithoutLeavingHiddenBarrier() {
         val ledger = ledger()
         ledger.claimDirect(connection("one"))

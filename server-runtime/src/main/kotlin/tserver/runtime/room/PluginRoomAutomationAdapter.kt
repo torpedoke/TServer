@@ -1,5 +1,7 @@
 package tserver.runtime.room
 
+import tserver.runtime.toPublicStartAttempt
+
 import tserver.api.*
 import tserver.game.EnginePhase
 import tserver.game.MatchSnapshot
@@ -29,6 +31,14 @@ internal class PluginRoomAutomationAdapter(
     private val ownerThread = Thread.currentThread()
     private var listener: RoomAutomationListener? = null
     private var subscriptionRevision = 0L
+    private var changesOnly = false
+    private var observationRequested = false
+    private var sampleUnavailable = false
+    private var capturedAwaitingObservation = false
+    private var observing = false
+    private var lastChanges: ChangeFacts? = null
+    private var lastResultRevision = -1L
+    private var lastObservationBoundary = -1L
     private var current: AutomationSnapshot? = null
     private var callbackOverlay: ExpectedLobbyState? = null
     private var submitted: MessageScope? = null
@@ -40,26 +50,45 @@ internal class PluginRoomAutomationAdapter(
     private val lobby = LobbyAutomation()
     private val callbackTiming = tserver.runtime.CallbackTiming(logger)
 
-    override fun subscribe(listener: RoomAutomationListener): Registration {
-        check(Thread.currentThread() === ownerThread && active() && !closed) { "房间自动化租约无效" }
+    override fun subscribe(listener: RoomAutomationListener): Registration = subscribe(listener, changesOnly = false)
+
+    override fun subscribeChanges(listener: RoomAutomationListener): Registration = subscribe(listener, changesOnly = true)
+
+    private fun subscribe(listener: RoomAutomationListener, changesOnly: Boolean): Registration {
+        check(Thread.currentThread() === ownerThread && !closed && lease.live()) { "房间自动化租约无效" }
         check(this.listener == null) { "每个插件最多一个房间观察者" }
+        clearObservationState()
         this.listener = listener
-        subscriptionRevision++
+        this.changesOnly = changesOnly
+        val revision = ++subscriptionRevision
         var registrationClosed = false
         return Registration {
             check(Thread.currentThread() === ownerThread) { "必须在宿主线程撤销观察" }
-            if (!registrationClosed && this.listener === listener) {
+            if (!registrationClosed && subscriptionRevision == revision) {
                 this.listener = null
                 subscriptionRevision++
-                current = null
+                clearObservationState()
             }
             registrationClosed = true
         }
     }
 
+    override fun requestObservation(): Boolean {
+        if (Thread.currentThread() !== ownerThread || closed || listener == null || !lease.live()) return false
+        observationRequested = true
+        return true
+    }
+
     override fun drainExecutions(): AutomationExecutionBatch = lease.drain()
 
-    internal fun captureObserver(): Long? = subscriptionRevision.takeIf { !closed && listener != null && lease.live() }
+    internal fun captureObserver(): Long? {
+        if (closed || listener == null || !lease.live()) return null
+        // A captured input cut may fail before observe (for example session.snapshot throws).
+        // Preserve revision-based capture, but wake on recovery even if the facts are identical.
+        if (capturedAwaitingObservation) sampleUnavailable = true
+        capturedAwaitingObservation = true
+        return subscriptionRevision
+    }
 
     internal fun observeCaptured(snapshot: MatchSnapshot, confirmedScope: MessageScope?, revision: Long) {
         if (subscriptionRevision == revision) observe(snapshot, confirmedScope)
@@ -67,20 +96,59 @@ internal class PluginRoomAutomationAdapter(
 
     fun observe(snapshot: MatchSnapshot, confirmedScope: MessageScope? = null) {
         check(Thread.currentThread() === ownerThread)
-        if (closed || !active()) return
+        if (closed || !lease.live() || observing) return
         val callback = listener ?: return
+        val revision = subscriptionRevision
+        val ownBoundary = coordinator.idle
+        if (!ownBoundary && !coordinator.collecting) return
+        if (ownBoundary) coordinator.begin(snapshot)
+        observing = true
+        capturedAwaitingObservation = false
+        try {
+            observeInBoundary(snapshot, confirmedScope, callback, revision)
+        } finally {
+            current = null
+            callbackRaw = null
+            callbackOverlay = null
+            try {
+                // Even a sleeping changes observer must let admitted continuations make progress.
+                if (ownBoundary) try {
+                    coordinator.executeLobby()
+                    coordinator.executeLifecycle()
+                } finally { if (!coordinator.idle) coordinator.abort() }
+            } finally { observing = false }
+        }
+    }
+
+    private fun observeInBoundary(snapshot: MatchSnapshot, confirmedScope: MessageScope?,
+                                  callback: RoomAutomationListener, revision: Long) {
         val fact = try {
             sample(snapshot, confirmedScope)
         } catch (error: Exception) {
             // 生命周期报告不可读时不借出操作能力，也不影响其他插件的房间回调。
             logger.log(Level.WARNING, "房间自动化采样失败", error)
             null
-        } ?: return
+        }
+        if (subscriptionRevision != revision || closed || !lease.live()) return
+        if (fact == null) {
+            sampleUnavailable = true
+            return
+        }
+        val changes = if (changesOnly) ChangeFacts(fact.scope, fact.syncPending, coordinator.observationFacts()) else null
+        val resultRevision = lease.resultRevision
+        if (changesOnly && (lastObservationBoundary == coordinator.observationBoundary ||
+                !observationRequested && !sampleUnavailable && lastChanges == changes && lastResultRevision == resultRevision)) return
+
+        // Consume only work known before entering user code. Requests/results produced in observe
+        // (or the later execution phase) remain dirty for the next legal observation boundary.
+        lastChanges = changes
+        lastResultRevision = resultRevision
+        lastObservationBoundary = coordinator.observationBoundary
+        observationRequested = false
+        sampleUnavailable = false
         if (submitted != fact.scope || lease.lastStart?.let {
                 it.scope == fact.scope && it.state == AutomationExecutionState.REJECTED
             } == true) submitted = null
-        val ownBoundary = coordinator.idle
-        if (ownBoundary) coordinator.begin(snapshot)
         current = fact
         callbackRaw = snapshot
         callbackOverlay = ExpectedLobbyState(fact, fixedTeams(snapshot))
@@ -90,15 +158,27 @@ internal class PluginRoomAutomationAdapter(
             coordinator.discard(lease)
             rethrowFatalPluginError(error)
             logger.log(Level.WARNING, "房间自动化观察失败", error)
-        } finally {
-            current = null
-            callbackRaw = null
-            callbackOverlay = null
-            if (ownBoundary) try {
-                coordinator.executeLobby()
-                coordinator.executeLifecycle()
-            } finally { if (!coordinator.idle) coordinator.abort() }
         }
+    }
+
+    private data class ChangeFacts(
+        val scope: MessageScope,
+        val syncPending: Int,
+        val room: RoomAutomationCoordinator.ObservationFacts,
+    )
+
+    private fun clearObservationState() {
+        lastChanges = null
+        lastResultRevision = -1L
+        lastObservationBoundary = -1L
+        observationRequested = false
+        sampleUnavailable = false
+        capturedAwaitingObservation = false
+        current = null
+        callbackRaw = null
+        callbackOverlay = null
+        confirmedMatchScope = null
+        messageFailureReported = false
     }
 
     override fun requestStart(snapshot: AutomationSnapshot): RoomStartResult {
@@ -383,7 +463,8 @@ internal class PluginRoomAutomationAdapter(
             AutomationPlayer(it.id.value, it.slot, it.connected, it.remoteHuman, it.ai, it.spectator)
         }.sortedBy { it.id }
         return AutomationSnapshot(scope, Collections.unmodifiableList(players),
-            controller = snapshot.controller?.value, syncPending = session.syncPending())
+            controller = snapshot.controller?.value, syncPending = session.syncPending(),
+            startAttempt = snapshot.startAttempt?.toPublicStartAttempt())
     }
 
     override fun close() {
@@ -391,7 +472,7 @@ internal class PluginRoomAutomationAdapter(
         lease.revoke()
         closed = true
         listener = null
-        current = null
-        confirmedMatchScope = null
+        subscriptionRevision++
+        clearObservationState()
     }
 }

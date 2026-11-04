@@ -5,7 +5,7 @@ import org.junit.jupiter.api.Test
 import tserver.room.*
 import java.time.Instant
 
-/** API 10 ordinary and Kotlin default-argument constructor descriptors must both survive API 11. */
+/** API14 current-only immutable constructor; historical descriptors are deliberately not bridged. */
 class RoomDiagnosticsCompatibilityTest {
     private val room = RoomRef(ServerRef(ClusterId("test"), ServerId("diagnostics")), RoomInstanceId("room"))
     private val originalTypes: Array<Class<*>> = arrayOf(
@@ -13,45 +13,44 @@ class RoomDiagnosticsCompatibilityTest {
         RoomConfigurationDiagnostic::class.java, List::class.java, List::class.java, List::class.java,
         List::class.java, List::class.java, List::class.java, List::class.java,
     )
-    private fun originalArguments(): Array<Any?> = arrayOf(
-        room, "RUNNING", Instant.EPOCH, 1L, null,
-        emptyList<PluginRuntimeDiagnostic>(), emptyList<PolicyProviderDiagnostic>(), emptyList<PolicyDecisionDiagnostic>(),
-        emptyList<ProtectionDiagnostic>(), emptyList<IntentDiagnostic>(), emptyList<AdmissionDiagnostic>(), emptyList<PresentationDiagnostic>(),
-    )
-
-    @Test fun oldOrdinaryConstructorAndReadOnlyCollectionsRemainAvailable() {
-        val snapshot = RoomDiagnosticsSnapshot::class.java.getConstructor(*originalTypes)
-            .newInstance(*originalArguments())
+    @Test fun currentConstructorCarriesAllFactsAndHistoricalDescriptorIsAbsent() {
+        val constructors = RoomDiagnosticsSnapshot::class.java.declaredConstructors.filterNot { it.isSynthetic }
+        assertEquals(1, constructors.size)
+        assertEquals(15, constructors.single().parameterCount)
+        assertThrows(NoSuchMethodException::class.java) { RoomDiagnosticsSnapshot::class.java.getConstructor(*originalTypes) }
+        val snapshot = RoomDiagnosticsSnapshot(room, "RUNNING", Instant.EPOCH, 1L, null,
+            emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), emptyList())
         assertNull(snapshot.writers)
         assertNull(snapshot.automation)
+        assertNull(snapshot.startAttempt)
         assertEquals(room, snapshot.room)
         assertThrows(UnsupportedOperationException::class.java) { (snapshot.presentations as MutableList<*>).clear() }
     }
 
-    @Test fun oldKotlinSyntheticDefaultConstructorStillDefaultsPresentations() {
-        val marker = Class.forName("kotlin.jvm.internal.DefaultConstructorMarker")
-        val constructor = RoomDiagnosticsSnapshot::class.java.getConstructor(*originalTypes, java.lang.Integer.TYPE, marker)
-        assertTrue(constructor.isSynthetic)
-        val arguments = originalArguments().apply { this[11] = null }
-        val snapshot = constructor.newInstance(*arguments, 1 shl 11, null)
+    @Test fun currentKotlinDefaultsDoNotFabricateStartFacts() {
+        val snapshot = RoomDiagnosticsSnapshot(room, "RUNNING", Instant.EPOCH, 1L, null,
+            emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), emptyList())
         assertTrue(snapshot.presentations.isEmpty())
         assertNull(snapshot.writers)
         assertNull(snapshot.automation)
+        assertNull(snapshot.startAttempt)
     }
 
-    @Test fun additionalDiagnosticsUseAnAdditiveConstructorWithOnlyReadOnlyGetters() {
+    @Test fun currentDiagnosticsUseOnlyReadOnlyGettersAndDetachedCollections() {
         val plugins = mutableListOf<PluginRuntimeDiagnostic>()
         val writers = RoomWriterDiagnostic("teams", "settings", "members", "moderator")
         val automation = RoomAutomationDiagnostic(17, 2, true, 3, 4, 5, "SCOPE_EXECUTION_UNCERTAIN")
+        val start = tserver.api.RoomStartAttempt(1, 1, tserver.api.RoomStartState.FAILED, "map", "START_LOAD_FAILED", "invalid map")
         val snapshot = RoomDiagnosticsSnapshot(room, "RUNNING", Instant.EPOCH, 1, null, plugins, emptyList(),
-            emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), writers, automation)
+            emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), writers, automation, start)
+        assertSame(start, snapshot.startAttempt)
         assertSame(writers, snapshot.writers)
         assertSame(automation, snapshot.automation)
         assertEquals(17L, snapshot.automation!!.boundary)
         assertEquals("moderator", snapshot.writers!!.moderation)
         plugins += PluginRuntimeDiagnostic("later", true, true, false, "ACTIVE", emptyList(), emptyList(), emptyList())
         assertTrue(snapshot.plugins.isEmpty())
-        assertTrue(RoomDiagnosticsSnapshot::class.java.methods.none { it.name == "setWriters" || it.name == "setAutomation" })
+        assertTrue(RoomDiagnosticsSnapshot::class.java.methods.none { it.name == "setWriters" || it.name == "setAutomation" || it.name == "setStartAttempt" })
         assertThrows(UnsupportedOperationException::class.java) { (snapshot.plugins as MutableList<*>).clear() }
     }
 

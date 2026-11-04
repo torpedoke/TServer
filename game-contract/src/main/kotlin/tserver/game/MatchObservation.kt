@@ -82,6 +82,8 @@ data class MatchSnapshot(
     val startFacts: MatchStartFacts? = null,
     /** 与成员同一游戏线程边界的大厅限制；未知不等于 false/无限容量。 */
     val lobbyRules: LobbyRulesObservation? = null,
+    /** Same observation boundary as the roster; failure stays visible until engine replacement. */
+    val startAttempt: MatchStartAttempt? = null,
 )
 
 interface MatchObservation {
