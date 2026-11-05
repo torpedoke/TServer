@@ -455,6 +455,120 @@ class AdminPanelPluginTest {
     }
 
     @Test
+    fun `open rejects non string specId without submitting`() {
+        assertOptionalFieldTypesRejected("/room/open", "specId", listOf(
+            WebJson.Number(BigDecimal.ONE),
+            WebJson.Boolean(true),
+            WebJson.Array(emptyList()),
+            WebJson.Object(emptyMap()),
+        ))
+    }
+
+    @Test
+    fun `close rejects non boolean drain without submitting`() {
+        assertOptionalFieldTypesRejected("/room/close", "drain", listOf(
+            WebJson.String("true"),
+            WebJson.Number(BigDecimal.ONE),
+            WebJson.Array(emptyList()),
+            WebJson.Object(emptyMap()),
+        ))
+    }
+
+    @Test
+    fun `close rejects non object target without submitting`() {
+        assertOptionalFieldTypesRejected("/room/close", "target", listOf(
+            WebJson.String("room-2"),
+            WebJson.Number(BigDecimal.ONE),
+            WebJson.Boolean(true),
+            WebJson.Array(emptyList()),
+        ))
+    }
+
+    @Test
+    fun `restart rejects non object target without submitting`() {
+        assertOptionalFieldTypesRejected("/room/restart", "target", listOf(
+            WebJson.String("room-2"),
+            WebJson.Number(BigDecimal.ONE),
+            WebJson.Boolean(true),
+            WebJson.Array(emptyList()),
+        ))
+    }
+
+    @Test
+    fun `optional action fields preserve omitted and null defaults`() {
+        val host = HostContext("app-1", 4)
+        val cases = listOf(
+            Triple("/room/open", mapOf("specId" to WebJson.Null), ServerAction.OpenRoom(host)),
+            Triple("/room/close", mapOf("target" to WebJson.Null, "drain" to WebJson.Null), ServerAction.CloseRoom(host)),
+            Triple("/room/restart", mapOf("target" to WebJson.Null), ServerAction.RestartRoom(host)),
+        )
+        for ((path, nullFields, expected) in cases) {
+            assertOptionalActionSubmitted(path, emptyMap(), expected)
+            assertOptionalActionSubmitted(path, nullFields, expected)
+        }
+    }
+
+    @Test
+    fun `optional action fields preserve valid values including empty specId`() {
+        val host = HostContext("app-1", 4)
+        // 空字符串及空白字符串仍交给既有后端判断，不在这次类型校验中重新定义。
+        for (specId in listOf("games-0", "", " ")) {
+            assertOptionalActionSubmitted("/room/open", mapOf("specId" to WebJson.String(specId)),
+                ServerAction.OpenRoom(host, specId))
+        }
+        val target = RoomRef(ServerRef(ClusterId("test"), ServerId("a")), RoomInstanceId("room-2"))
+        val targetJson = WebJson.Object(mapOf(
+            "cluster" to WebJson.String("test"),
+            "server" to WebJson.String("a"),
+            "instance" to WebJson.String("room-2"),
+        ))
+        for (drain in listOf(false, true)) {
+            assertOptionalActionSubmitted("/room/close",
+                mapOf("target" to targetJson, "drain" to WebJson.Boolean(drain)),
+                ServerAction.CloseRoom(host, target, drain))
+        }
+        assertOptionalActionSubmitted("/room/restart", mapOf("target" to targetJson),
+            ServerAction.RestartRoom(host, target))
+    }
+
+    private fun assertOptionalFieldTypesRejected(path: String, field: String, values: List<WebJson>) {
+        val server = FakeServer()
+        val harness = enable(server)
+        try {
+            val handler = harness.web.route(WebMethod.POST, path).handler
+            for (value in values) {
+                val failure = runCatching {
+                    handler.respond(call(server, WebMethod.POST, path,
+                        mapOf("idempotency-key" to listOf("invalid-optional-field")),
+                        WebJson.Object(openBody().asObject().fields + (field to value))))
+                }.exceptionOrNull()
+                assertTrue(server.submitted.isEmpty(), "$path 的 $field=$value 不得提交任何操作")
+                assertTrue(failure is ExecutionException, "错误字段应通过现有输入异常拒绝：$failure")
+                val cause = failure?.cause
+                assertTrue(cause is WebInputException, "实际异常：$cause")
+                assertEquals(WebInputFailure.INVALID_ARGUMENT, (cause as WebInputException).reason)
+            }
+        } finally {
+            harness.plugin.onDisable()
+        }
+    }
+
+    private fun assertOptionalActionSubmitted(path: String, fields: Map<String, WebJson>, expected: ServerAction) {
+        val server = FakeServer()
+        val harness = enable(server)
+        try {
+            val response = harness.web.route(WebMethod.POST, path).handler.respond(
+                call(server, WebMethod.POST, path,
+                    mapOf("idempotency-key" to listOf("compatible-optional-field")),
+                    WebJson.Object(openBody().asObject().fields + fields)))
+            assertEquals(202, response.status)
+            assertEquals(expected, server.submitted.single().action)
+        } finally {
+            harness.plugin.onDisable()
+        }
+    }
+
+    @Test
     fun `accepted submission returns 202 with operation id only`() {
         val server = FakeServer(submitResult = OperationSubmission.Accepted(OperationId("app-1", 7)))
         val harness = enable(server)

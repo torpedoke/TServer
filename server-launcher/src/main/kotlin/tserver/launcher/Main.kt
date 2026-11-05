@@ -61,16 +61,14 @@ private fun runServer(): Int {
     }
     val serverDir = ServerDirectory.resolve()
     serverDir?.let { ServerDirectory.prepare(it) }
-    val configuration = try { ServerConfiguration.load(serverDir).let { loaded ->
-        System.getenv("TSERVER_ROOM_PORT")?.let { port -> loaded.copy(listenPort = port.toInt(), autoOpen = true,
-            modSync = loaded.modSync.copy(enabled = false), hostPolicy = if (System.getenv("TSERVER_ROOM_WORKER")?.contains("ENTRY") == true)
-                tserver.runtime.RoomHostPolicyMode.NONE else loaded.hostPolicy) } ?: loaded
-    } } catch (error: Exception) {
+    val configuration = try { workerConfiguration(ServerConfiguration.load(serverDir), System.getenv())
+    } catch (error: Exception) {
         System.err.println("服务器配置无效：${error.message}"); return 1
     }
     try { configuration.validateConnectionAdmissionBackend("OFFICIAL", deferredBackendSupported = true) }
     catch (error: IllegalArgumentException) { System.err.println("准入配置无效：" + error.message); return 1 }
     val workerControl = WorkerControl.fromEnvironment()
+    println(effectiveConfiguration(configuration, serverDir, workerControl?.configuredCapacity))
     val sharedDir = System.getenv("TSERVER_SHARED_HOME")?.let(java.nio.file.Path::of) ?: serverDir
     // Web 配置独立于官方引擎配置；非法值在启动前明确失败，且不回显 token。
     val webConfiguration = try { WebConfiguration.load(if (System.getenv("TSERVER_ROOM_WORKER") != null) null else serverDir) } catch (error: Exception) {
@@ -84,7 +82,7 @@ private fun runServer(): Int {
         web = if (webConfiguration.enabled) {
             LauncherPortUse(LauncherService.WEB, webConfiguration.port, webConfiguration.bindAddress)
         } else null,
-        modSync = if (modSyncRoot != null) {
+        modSync = if (modSyncRoot != null && configuration.modSync.httpEnabled) {
             LauncherPortUse(
                 LauncherService.MOD_SYNC,
                 configuration.modSync.port,
@@ -152,6 +150,7 @@ private fun runServer(): Int {
     val hostId = java.util.UUID.randomUUID().toString()
     val localServer = workerControl?.ref?.server ?: tserver.room.ServerRef(tserver.room.ClusterId("local"), tserver.room.ServerId(hostId))
     val host = RoomHost {
+        workerControl?.prepareNewRoomSession()
         lateinit var composed: tserver.runtime.room.ComposedGameRoom
         composed = tserver.runtime.room.ComposedGameRoom(localServer,
             { workerControl?.ref ?: tserver.room.RoomRef(localServer, tserver.room.RoomInstanceId(java.util.UUID.randomUUID().toString())) },
@@ -162,8 +161,13 @@ private fun runServer(): Int {
                     commandPrefixes, listenPort = configuration.listenPort,
                     modsDir = sharedDir?.resolve("mods"), enabledMods = configuration.enabledMods,
                     allowedUnitActions = configuration.allowedUnitActions, serverOnlyActions = configuration.serverOnlyUnitActions,
-                    spawnUnitTypes = configuration.allowedSpawnTypes)
+                    spawnUnitTypes = configuration.allowedSpawnTypes, requestedCapacity = workerControl?.configuredCapacity)
                 activeAdapter = adapter
+                workerControl?.attachRegistrationCapacity(adapter::registrationCapacity)
+                modSync?.let { sync -> adapter.setDirectModSync(object : tserver.headless.official115.Official115DirectModSyncHandler {
+                    override fun handle(socket: java.net.Socket) = sync.serveDirect(socket)
+                    override fun handleV2(socket: java.net.Socket) = sync.serveDirectV2(socket)
+                }) }
                 if (workerControl?.entry == true) { adapter.disableMatchStart(); adapter.setEntryChat(workerControl::entryInput) }
                 val admissionRuntime = requireNotNull(composed.connectionAdmissionRuntime)
                 workerControl?.attachConnectionAdmission(admissionRuntime, advanceRuntime = false)
@@ -171,6 +175,7 @@ private fun runServer(): Int {
                     roomRef, tserver.room.CompatibilityKey("official-115", "local"),
                     tserver.room.RedirectEndpoint("127.0.0.1", configuration.listenPort), capacity = 0,
                     mode = tserver.room.AdmissionMode.OPEN)
+                modSync?.attachAdmission(ledger)
                 val registration = tserver.runtime.room.LedgerRegistrationAdmission(ledger, admissionRuntime)
                 adapter.setRegistrationAdmission(object : tserver.game.DeferredRegistrationAdmission {
                     override fun enqueue(attempt: tserver.game.RegistrationAttempt): tserver.game.DeferredRegistrationTicket {
@@ -188,6 +193,7 @@ private fun runServer(): Int {
                     override fun registered(connection: tserver.room.ConnectionId): Boolean =
                         composed.acceptsRegistration && registration.registered(connection)
                     override fun closed(connection: tserver.room.ConnectionId) { registration.closed(connection) }
+                    override fun addExistingSlot(action: () -> Boolean): Boolean = registration.addExistingSlot(action)
                 })
                 adapter.setChecksumAdmission(object : tserver.headless.official115.Official115ChecksumAdmissionPolicy {
                     override fun allows(connection: Any, name: String?, ip: String?): Boolean =
@@ -204,7 +210,7 @@ private fun runServer(): Int {
                         startGuard = { start ->
                             val guarded = { modSync?.guardStart(start) ?: start() }
                             workerControl?.guardStart(guarded) ?: localAdmission?.guardStart(guarded) ?: guarded()
-                        })
+                        }, syncPendingProvider = { ledger.syncPendingCount() })
                 if (workerControl == null) localAdmission = tserver.runtime.room.StandaloneAdmissionController(
                     ledger, session, adapter::registrationCapacity, { composed.acceptsRegistration })
                 HostedGameRoom(
@@ -249,6 +255,7 @@ private fun runServer(): Int {
         if (active && publishedUnitsChecksum == null) {
             publishedUnitsChecksum = adapter.unitsChecksum()?.toLong()
         }
+        // Capacity and publication belong to the shared worker/standalone admission controller.
         modSync?.observe(
             scope = scope,
             lobby = active && adapter.acceptsPreJoinModSync(),
@@ -279,6 +286,13 @@ private fun runServer(): Int {
         roomConfiguration = { host.room?.configurationReport() ?:
             "RoomSpec ${resolvedRoomSpec.specId} desired=${resolvedRoomSpec.desiredRevision} applied=none state=ROOM_CLOSED digest=${resolvedRoomSpec.effectiveDigest}" },
     ) { currentScope.get() }
+    val consoleRouter = RemoteConsoleRouter(controls, { currentScope.get() }) {
+        if (host.state != HostState.OPEN) null else {
+            val room = requireNotNull(host.room?.hosted)
+            val report = room.session.report()
+            room.commands.dispatcher to tserver.runtime.command.CommandScope(report.sessionId, report.generation)
+        }
+    }
     val console = ConsoleCommandInput(System.`in`.reader(Charsets.UTF_8), { currentScope.get() })
     // 退出/Hook：先关 HTTP 并撤销插件与队列，再回收房间；Hook 只记录，不改变退出码。
     val stopRequested = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -315,6 +329,7 @@ private fun runServer(): Int {
             modSync?.start()?.let {
                 println("[ModSync] 默认开启：${modSync.endpoint()}，room=${modSync.roomKey()}，列表=${modSync.endpoint()}/servers")
             }
+            if (modSync != null) println("[ModSync] Direct v1/v2 已启用：游戏 TCP ${configuration.listenPort}，TXJSMD1/TXJSMD2 独立短连接（v2 支持真实槽位预约）")
         } catch (error: Exception) {
             System.err.println("ModSync 启动失败：${error.message}")
             return 1
@@ -356,23 +371,14 @@ private fun runServer(): Int {
                 acceptInput = {
                     repeat(8) {
                         val line = console.poll() ?: return@repeat
-                        if (line.scope != currentScope.get()) {
-                            println("[命令] 房间或对局已改变，请重新输入命令")
-                            return@repeat
-                        }
-                        val text = consoleCommandText(line.text)
-                        val reply = tserver.runtime.command.CommandReply { println("[命令] ${it.text}") }
-                        val normalized = controls.normalize(text)
-                        if (controls.handles(normalized) || host.state != HostState.OPEN) {
-                            controls.dispatcher.submit(normalized, tserver.runtime.command.CommandInvocation(
-                                tserver.runtime.command.CommandSource.Console, line.scope, reply))
-                        } else {
-                            val room = requireNotNull(host.room?.hosted)
-                            val report = room.session.report()
-                            room.commands.dispatcher.submit(text, tserver.runtime.command.CommandInvocation(
-                                tserver.runtime.command.CommandSource.Console,
-                                tserver.runtime.command.CommandScope(report.sessionId, report.generation), reply))
-                        }
+                        consoleRouter.submit(line.text, line.scope, tserver.runtime.command.CommandReply { println("[命令] ${it.text}") })
+                    }
+                    // Authenticated remote commands use the exact same owner-boundary route as stdin.
+                    // Submitting does not execute a plugin; the existing dispatchers retain their guards.
+                    workerControl?.drainCommands { command, receipt ->
+                        if (command.target != workerControl.ref || command.scope != currentScope.get())
+                            receipt.reject(tserver.room.RoomFailure.STALE_ROOM)
+                        else receipt.dispatchStatus(consoleRouter.submit(command.text, command.scope, receipt.reply))
                     }
                 },
                 drainControls = { controls.dispatcher.drain(1) },
@@ -427,6 +433,11 @@ private fun runServer(): Int {
                     } catch (error: Exception) {
                         java.util.logging.Logger.getLogger("tserver.launcher")
                             .log(java.util.logging.Level.WARNING, "应用状态发布失败", error)
+                    } finally {
+                        updateScope()
+                        // Publish once per completed owner cycle, not on every scope refresh boundary.
+                        workerControl?.publishManagement(currentScope.get(), host.state.name,
+                            roomDiagnosticsJson(web.publishedView.roomDiagnostics()))
                     }
                 },
             )
@@ -489,12 +500,12 @@ private fun closeWeb(web: WebApplicationRuntime): Boolean =
 
 private fun OperationResult.toChinese(): String = when (this) {
     Accepted -> "成功"
-    is Rejected -> "拒绝（${reason.toChinese()}）"
+    is Rejected -> "拒绝（${tserver.runtime.operationRejectionText(this)}）"
 }
 
 private fun tserver.game.RejectReason.toChinese(): String = when (this) {
     tserver.game.RejectReason.UNSUPPORTED -> "暂不支持"
-    tserver.game.RejectReason.INVALID_STATE -> "当前阶段不允许此操作"
+    tserver.game.RejectReason.INVALID_STATE -> "操作条件不满足，服务端未提供细化原因"
     tserver.game.RejectReason.STALE_GENERATION -> "对局代次已过期"
     tserver.game.RejectReason.DESTROYED -> "服务器已关闭"
     tserver.game.RejectReason.INVALID_CONFIGURATION -> "运行配置无效"

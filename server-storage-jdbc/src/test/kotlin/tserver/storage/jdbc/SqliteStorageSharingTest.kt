@@ -8,7 +8,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import tserver.api.io.CallbackTargetResult
 import tserver.api.io.IoSubmission
-import tserver.api.io.TaskExecution
+import tserver.api.io.TaskDelivery
 import tserver.api.storage.QuerySpec
 import tserver.api.storage.SqlValue
 import tserver.api.storage.StorageWriteResult
@@ -45,8 +45,9 @@ class SqliteStorageSharingTest {
                 listOf(SqliteStorageBackendTest.insert(1, 7)),
                 roomTarget.sink { roomResult = it },
             ) as IoSubmission.Accepted
-            await { roomWrite.ticket.snapshot().execution == TaskExecution.FINISHED }
-            native.drain()
+            // Worker completion is not callback delivery. A budgeted drain may yield before
+            // dispatch on a busy host, so pump host boundaries until the callback actually runs.
+            await { native.drain(); roomWrite.ticket.snapshot().delivery == TaskDelivery.EXECUTED }
             assertTrue(roomResult?.state == tserver.api.storage.StorageWriteState.COMMITTED)
             roomOwner.close()
 
@@ -57,8 +58,7 @@ class SqliteStorageSharingTest {
                 QuerySpec("SELECT coins FROM wallet WHERE id = ?", listOf(SqlValue.Integer(1))),
                 webTarget.sink { result -> row = result.rows?.rows?.single()?.single() },
             ) as IoSubmission.Accepted
-            await { webRead.ticket.snapshot().execution == TaskExecution.FINISHED }
-            native.drain()
+            await { native.drain(); webRead.ticket.snapshot().delivery == TaskDelivery.EXECUTED }
             assertEquals(SqlValue.Integer(7), row)
         } finally {
             assertTrue(native.finishClose(1000))

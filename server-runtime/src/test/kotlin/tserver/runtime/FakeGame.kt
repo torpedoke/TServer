@@ -37,6 +37,7 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
     var epoch = tserver.game.SimulationEpoch(0)
     var lastReturnDelay: Int? = null
     var rejectOpen: Boolean = false
+    var startResult: OperationResult? = null
     var startCalls: Int = 0
     var submitCalls: Int = 0
     var players: List<PlayerView> = emptyList()
@@ -148,6 +149,7 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
 
     override fun startMatch(): OperationResult {
         startCalls += 1
+        startResult?.let { return it }
         if (phase != EnginePhase.LOBBY) {
             return OperationResult.Rejected(RejectReason.INVALID_STATE)
         }

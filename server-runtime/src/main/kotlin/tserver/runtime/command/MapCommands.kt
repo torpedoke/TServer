@@ -80,16 +80,11 @@ internal fun registerMapCommands(registry: CommandRegistry, session: GameSession
                             CommandSource.Console -> RoomActor.Server
                             is CommandSource.Player -> RoomActor.Player(source.id)
                         }
-                        when (val result = session.applyLobbyAction(LobbyRequest(actor, scope.generation,
+                        when (val result = session.applyTrustedLobbyAction(LobbyRequest(actor, scope.generation,
                             LobbyAction.UpdateSettings(LobbySettingsPatch(map = selected.selection))))) {
                             OperationResult.Accepted -> CommandMessage(CommandStatus.SUCCESS, "已选择地图：${selected.selection.id.value}")
-                            is OperationResult.Rejected -> CommandMessage(CommandStatus.FAILED, when (result.reason) {
-                                RejectReason.NOT_AUTHORIZED -> "选图失败：房间控制权已失效"
-                                RejectReason.STALE_GENERATION -> "选图失败：对局代次已过期"
-                                RejectReason.INVALID_STATE -> "选图失败：当前阶段不允许，或地图文件已失效"
-                                RejectReason.INVALID_ARGUMENT -> "选图失败：地图目录或参数已失效"
-                                else -> "选图失败：操作被拒绝（${result.reason}）"
-                            })
+                            is OperationResult.Rejected -> CommandMessage(CommandStatus.FAILED,
+                                "选图失败：${tserver.runtime.operationRejectionText(result)}")
                         }
                     }
                     else -> CommandMessage(CommandStatus.INVALID_ARGUMENT,

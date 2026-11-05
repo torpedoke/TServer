@@ -99,20 +99,43 @@ class PluginServiceBroker(
     /**
      * 宿主线程调用。先投递已完成的响应，再从请求队列调用 handler；两者均受数量与时间预算限制。
      */
+    internal class DrainBoundary internal constructor(
+        internal val broker: PluginServiceBroker,
+        internal val readyIds: Set<Long>,
+        internal val handlerIds: Set<Long>,
+    ) { internal var consumed = false }
+
+    internal fun captureBoundary(): DrainBoundary {
+        check(Thread.currentThread() === hostThread && !draining)
+        expire(nanoTime())
+        return synchronized(lock) { DrainBoundary(this,
+            ready.filter { it.state == State.READY }.mapTo(linkedSetOf()) { it.id },
+            handlers.filter { it.state == State.QUEUED }.mapTo(linkedSetOf()) { it.id }) }
+    }
+
     fun drain(
         maxHandlers: Int = maxHandlersPerDrain,
         maxCompletions: Int = maxCompletionsPerDrain,
         maxNanos: Long = drainBudgetNanos,
+    ): PluginServiceDrainResult = drain(captureBoundary(), maxHandlers, maxCompletions, maxNanos)
+
+    internal fun drain(
+        boundary: DrainBoundary,
+        maxHandlers: Int = maxHandlersPerDrain,
+        maxCompletions: Int = maxCompletionsPerDrain,
+        maxNanos: Long = drainBudgetNanos,
     ): PluginServiceDrainResult {
+        check(boundary.broker === this && !boundary.consumed) { "Service boundary must belong to this broker and be single use" }
+        boundary.consumed = true
         check(Thread.currentThread() === hostThread) { "插件服务只能在宿主线程 drain" }
         check(!draining) { "插件服务 drain 不可重入" }
-        require(maxHandlers > 0 && maxCompletions > 0 && maxNanos > 0)
+        require(maxHandlers > 0 && maxCompletions > 0 && maxNanos >= 0)
         draining = true
         val started = nanoTime()
         try {
             expire(nanoTime())
-            val delivered = deliverReady(maxCompletions, started + maxNanos)
-            val handled = invokeHandlers(maxHandlers, started + maxNanos)
+            val delivered = deliverReady(maxCompletions, started + maxNanos, boundary.readyIds)
+            val handled = invokeHandlers(maxHandlers, started + maxNanos, boundary.handlerIds)
             return PluginServiceDrainResult(handled, delivered)
         } finally {
             draining = false
@@ -427,13 +450,12 @@ class PluginServiceBroker(
         }
     }
 
-    private fun deliverReady(maxCompletions: Int, deadline: Long): Int {
+    private fun deliverReady(maxCompletions: Int, deadline: Long, eligible: Set<Long>): Int {
         var delivered = 0
         while (delivered < maxCompletions && nanoTime() < deadline) {
             val request = synchronized(lock) {
-                var selected = ready.poll()
-                while (selected != null && selected.state != State.READY) selected = ready.poll()
-                selected
+                ready.removeIf { it.state != State.READY }
+                ready.firstOrNull { it.id in eligible }?.also { ready.remove(it) }
             } ?: break
             val outcome = request.outcome
             if (outcome == null) {
@@ -480,10 +502,13 @@ class PluginServiceBroker(
         synchronized(lock) { finalizeLocked(request, delivery) }
     }
 
-    private fun invokeHandlers(maxHandlers: Int, deadline: Long): Int {
+    private fun invokeHandlers(maxHandlers: Int, deadline: Long, eligible: Set<Long>): Int {
         var handled = 0
         while (handled < maxHandlers && nanoTime() < deadline) {
-            val request = synchronized(lock) { handlers.poll() } ?: break
+            val request = synchronized(lock) {
+                handlers.removeIf { it.state != State.QUEUED }
+                handlers.firstOrNull { it.id in eligible }?.also { handlers.remove(it) }
+            } ?: break
             if (synchronized(lock) { request.state != State.QUEUED }) continue
             val consumerActive = request.consumerActive
             if (consumerActive == null || !activeSafely(consumerActive)) {

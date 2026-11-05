@@ -20,6 +20,69 @@ import tserver.game.Submission
 
 class GameSessionTest {
     @Test
+    fun `guarded spawn refuses ambiguous frozen slots and blank logical match before backend`() {
+        val game = FakeGame().apply { phase = EnginePhase.IN_MATCH }
+        val participant = tserver.game.MatchParticipantId("participant")
+        val validOrigin = tserver.game.MatchTimeOrigin("match", java.time.Instant.EPOCH, 0)
+        var origin = validOrigin
+        val player = PlayerView(PlayerId("p"), game.generation, 0, true, true, 1,
+            ai = false, spectator = false, participantId = participant)
+        var starters = listOf(player)
+        var entered = 0
+        val host = object : tserver.game.HostLifecycle by game {
+            override fun report() = game.report().copy(matchTimeOrigin = origin)
+        }
+        val observation = object : tserver.game.MatchObservation {
+            override fun snapshot() = game.snapshot().copy(players = listOf(player), participants = listOf(player),
+                startParticipants = starters, startFacts = tserver.game.MatchStartFacts(origin, game.generation, 0))
+        }
+        val gameplay = object : tserver.game.UnitGameplay {
+            override fun supportsTrackedSpawns() = true
+            override fun spawnGuardedUnit(request: tserver.game.GuardedUnitSpawnRequest): tserver.game.UnitSpawnSubmission {
+                entered++
+                return tserver.game.UnitSpawnSubmission.Queued(request.expectedContext, 5)
+            }
+        }
+        val session = GameSession(game.ports().copy(lifecycle = host, observation = observation, gameplay = gameplay))
+        val request = tserver.game.GuardedUnitSpawnRequest(
+            tserver.game.GameplayContext(game.report().sessionId, game.generation, game.epoch), participant, 0, "tank", 1.0, 2.0)
+        assertEquals(tserver.game.UnitSpawnSubmission.Queued(request.expectedContext, 5), session.spawnGuardedUnit(request))
+        starters = listOf(player, player.copy(id = PlayerId("other"), participantId = tserver.game.MatchParticipantId("other")))
+        assertEquals(tserver.game.UnitSpawnSubmission.Rejected(tserver.game.UnitGameplayFailure.NOT_READY), session.spawnGuardedUnit(request))
+        starters = listOf(player)
+        origin = validOrigin.copy(matchId = " ")
+        assertEquals(tserver.game.UnitSpawnSubmission.Rejected(tserver.game.UnitGameplayFailure.NOT_READY), session.spawnGuardedUnit(request))
+        assertEquals(1, entered)
+    }
+
+    @Test
+    fun `optional catalogue warmup does not escape a report failure or erase previously sampled catalogue`() {
+        val game = FakeGame()
+        val selection = tserver.game.LobbyMapSelection(tserver.game.LobbyMapType.SKIRMISH, tserver.game.LobbyMapId("map"))
+        game.catalog = tserver.game.LobbyCatalog(game.generation, listOf(tserver.game.LobbyMapOption(selection, "Map")), emptyList())
+        var failReport = false
+        var reads = 0
+        val host = object : tserver.game.HostLifecycle by game {
+            override fun report(): tserver.game.EngineReport {
+                if (failReport) error("optional observation unavailable")
+                return game.report()
+            }
+        }
+        val observation = object : tserver.game.MatchObservation by game {
+            override fun lobbyCatalog(): tserver.game.LobbyCatalog? { reads++; return game.catalog }
+        }
+        val session = GameSession(game.ports().copy(lifecycle = host, observation = observation))
+        assertEquals(OperationResult.Accepted, session.openLobby())
+        assertEquals(1, reads)
+        failReport = true
+        assertEquals(null, session.pollLifecycle())
+        failReport = false
+        assertEquals(selection, session.cachedLobbyCatalog()!!.maps.single().selection)
+        session.captureRoomInput(pollEndLifecycle = false)
+        assertEquals(1, reads)
+    }
+
+    @Test
     fun allStartPathsRespectTheSameGuard() {
         val actor = PlayerId("host")
         val fake = FakeGame().apply {
@@ -70,8 +133,9 @@ class GameSessionTest {
             LobbyAction.MovePlayer(guest, LobbyPosition.Slot(2), LobbyTeam.Auto, 1))))
         assertEquals(OperationResult.Rejected(RejectReason.NOT_AUTHORIZED), session.applyLobbyAction(request(guest,
             LobbyAction.SetTeam(host, LobbyTeam.Auto))))
-        assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), session.applyLobbyAction(request(host,
-            LobbyAction.SetTeam(guest, LobbyTeam.Auto, expectedSlot = 0))))
+        val stale = session.applyLobbyAction(request(host, LobbyAction.SetTeam(guest, LobbyTeam.Auto, expectedSlot = 0))) as OperationResult.Rejected
+        assertEquals(tserver.game.OperationFailureCode.STALE_FACTS, stale.detail?.code)
+        assertEquals("true", stale.detail?.context?.get(tserver.game.EXECUTION_NOT_STARTED))
         assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT), session.applyLobbyAction(request(host,
             LobbyAction.MovePlayer(guest, LobbyPosition.Slot(2), LobbyTeam.Fixed(100)))))
         fake.players = fake.players.map { if (it.id == guest) it.copy(connected = false) else it }

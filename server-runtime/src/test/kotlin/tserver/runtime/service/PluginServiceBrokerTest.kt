@@ -41,6 +41,30 @@ import java.util.jar.JarOutputStream
 class PluginServiceBrokerTest {
     @TempDir lateinit var root: Path
 
+    @Test fun nestedServiceRequestsWaitForTheNextBoundary() {
+        val broker = PluginServiceBroker(nanoTime = { 0L })
+        val runtime = runtime()
+        try {
+            val owner = appOwner(runtime)
+            val publisher = broker.registry("application-owner", owner) { true }
+            val consumer = roomOwner(runtime)
+            val registry = broker.registry("room-consumer", consumer) { true }
+            var handled = 0
+            publisher.publish(id, PluginServiceHandler { call, context ->
+                handled++
+                if (handled == 1) requireNotNull(registry.find(id)).request(
+                    PluginServiceCall(id, "nested", IoValue.Text("inner")), roomSink(consumer).sink { })
+                context.complete(call.payload)
+            })
+            requireNotNull(registry.find(id)).request(PluginServiceCall(id, "outer", IoValue.Text("outer")), roomSink(consumer).sink { })
+            assertEquals(1, broker.drain().handled)
+            assertEquals(1, handled)
+            assertEquals(1, broker.drain().handled)
+            assertEquals(2, handled)
+        } finally { broker.close(); runtime.close(); runtime.awaitTermination(2000) }
+    }
+
+
     private val id = PluginServiceId("application-owner.ledger", apiVersion = 1)
     private val consumerId = PluginServiceId("room-consumer.lookup", apiVersion = 1)
 

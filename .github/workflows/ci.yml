@@ -31,11 +31,19 @@ jobs:
           distribution: temurin
           java-version: "21"
 
+      - name: Set up Python for release-script tests
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run tests, ABI checks, and build distribution
-        run: .\gradlew.bat checkKotlinAbi test distZip pluginSdk --console=plain --stacktrace
+      - name: Run tests, release-script checks, ABI checks, and build distribution
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: utf-8
+        run: .\gradlew.bat checkKotlinAbi test testReleaseScripts distZip pluginSdk --console=plain --stacktrace
 
       - name: Upload test reports
         if: failure()

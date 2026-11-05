@@ -30,7 +30,7 @@ internal object ExtensionCompositionSdkPlugins {
                 listOf("-encoding", "UTF-8", "-proc:none", "-classpath", classpath, "-d", classes.toString()),
                 null, manager.getJavaFileObjects(source.toFile())).call()) { diagnostics.diagnostics.joinToString("\n") }
         }
-        val apiVersion = if (presentation) 8 else PluginApiLevel.CURRENT
+        val apiVersion = PluginApiLevel.CURRENT
         val requiredCapabilities = if (presentation) "core.room.presentation" else "core.room.policies,core.io,core.services"
         for (id in listOf("alpha", "beta")) {
             JarOutputStream(Files.newOutputStream(directory.resolve("$id.jar"))).use { jar ->
@@ -57,7 +57,7 @@ internal object ExtensionCompositionSdkPlugins {
         }
     }
 
-    /** API 8 consumer compiled against the same public-only classpath as the C/E service fixture. */
+    /** Current-SDK consumer compiled against the same public-only classpath as the C/E service fixture. */
     private val PRESENTATION_SOURCE = """
         package independent;
         import java.nio.file.*;

@@ -1,9 +1,12 @@
 package tserver.runtime.room
 
+import tserver.runtime.toPublicStartAttempt
+
 import tserver.api.*
 import tserver.game.EnginePhase
 import tserver.game.MatchSnapshot
 import tserver.game.OperationResult
+import tserver.game.PlayerId
 import tserver.game.RejectReason
 import tserver.runtime.GameSession
 import tserver.runtime.plugin.rethrowFatalPluginError
@@ -16,56 +19,166 @@ internal class PluginRoomAutomationAdapter(
     private val owner: String,
     private val session: GameSession,
     private val active: () -> Boolean,
+    private val coordinator: RoomAutomationCoordinator,
 ) : PluginRoomAutomation, AutoCloseable {
+    constructor(owner: String, session: GameSession, active: () -> Boolean) :
+        this(owner, session, active, session.automationCoordinator)
     constructor(session: GameSession, active: () -> Boolean) :
         this("test-plugin", session, active)
 
+    private val lease = coordinator.lease(owner, active)
+    private var callbackRaw: MatchSnapshot? = null
     private val ownerThread = Thread.currentThread()
     private var listener: RoomAutomationListener? = null
+    private var subscriptionRevision = 0L
+    private var changesOnly = false
+    private var observationRequested = false
+    private var sampleUnavailable = false
+    private var capturedAwaitingObservation = false
+    private var observing = false
+    private var lastChanges: ChangeFacts? = null
+    private var lastResultRevision = -1L
+    private var lastObservationBoundary = -1L
     private var current: AutomationSnapshot? = null
+    private var callbackOverlay: ExpectedLobbyState? = null
     private var submitted: MessageScope? = null
     private var closed = false
     // 仅保存已经在当前对局确认过的实例标识；不缓存名册或消息收件人。
     private var confirmedMatchScope: MessageScope? = null
     private var messageFailureReported = false
     private val logger = Logger.getLogger(javaClass.name)
+    private val lobby = LobbyAutomation()
+    private val callbackTiming = tserver.runtime.CallbackTiming(logger)
 
-    override fun subscribe(listener: RoomAutomationListener): Registration {
-        check(Thread.currentThread() === ownerThread && active() && !closed) { "房间自动化租约无效" }
+    override fun subscribe(listener: RoomAutomationListener): Registration = subscribe(listener, changesOnly = false)
+
+    override fun subscribeChanges(listener: RoomAutomationListener): Registration = subscribe(listener, changesOnly = true)
+
+    private fun subscribe(listener: RoomAutomationListener, changesOnly: Boolean): Registration {
+        check(Thread.currentThread() === ownerThread && !closed && lease.live()) { "房间自动化租约无效" }
         check(this.listener == null) { "每个插件最多一个房间观察者" }
+        clearObservationState()
         this.listener = listener
+        this.changesOnly = changesOnly
+        val revision = ++subscriptionRevision
         var registrationClosed = false
         return Registration {
             check(Thread.currentThread() === ownerThread) { "必须在宿主线程撤销观察" }
-            if (!registrationClosed && this.listener === listener) {
+            if (!registrationClosed && subscriptionRevision == revision) {
                 this.listener = null
-                current = null
+                subscriptionRevision++
+                clearObservationState()
             }
             registrationClosed = true
         }
     }
 
+    override fun requestObservation(): Boolean {
+        if (Thread.currentThread() !== ownerThread || closed || listener == null || !lease.live()) return false
+        observationRequested = true
+        return true
+    }
+
+    override fun drainExecutions(): AutomationExecutionBatch = lease.drain()
+
+    internal fun captureObserver(): Long? {
+        if (closed || listener == null || !lease.live()) return null
+        // A captured input cut may fail before observe (for example session.snapshot throws).
+        // Preserve revision-based capture, but wake on recovery even if the facts are identical.
+        if (capturedAwaitingObservation) sampleUnavailable = true
+        capturedAwaitingObservation = true
+        return subscriptionRevision
+    }
+
+    internal fun observeCaptured(snapshot: MatchSnapshot, confirmedScope: MessageScope?, revision: Long) {
+        if (subscriptionRevision == revision) observe(snapshot, confirmedScope)
+    }
+
     fun observe(snapshot: MatchSnapshot, confirmedScope: MessageScope? = null) {
         check(Thread.currentThread() === ownerThread)
-        if (closed || !active()) return
+        if (closed || !lease.live() || observing) return
         val callback = listener ?: return
+        val revision = subscriptionRevision
+        val ownBoundary = coordinator.idle
+        if (!ownBoundary && !coordinator.collecting) return
+        if (ownBoundary) coordinator.begin(snapshot)
+        observing = true
+        capturedAwaitingObservation = false
+        try {
+            observeInBoundary(snapshot, confirmedScope, callback, revision)
+        } finally {
+            current = null
+            callbackRaw = null
+            callbackOverlay = null
+            try {
+                // Even a sleeping changes observer must let admitted continuations make progress.
+                if (ownBoundary) try {
+                    coordinator.executeLobby()
+                    coordinator.executeLifecycle()
+                } finally { if (!coordinator.idle) coordinator.abort() }
+            } finally { observing = false }
+        }
+    }
+
+    private fun observeInBoundary(snapshot: MatchSnapshot, confirmedScope: MessageScope?,
+                                  callback: RoomAutomationListener, revision: Long) {
         val fact = try {
             sample(snapshot, confirmedScope)
         } catch (error: Exception) {
             // 生命周期报告不可读时不借出操作能力，也不影响其他插件的房间回调。
             logger.log(Level.WARNING, "房间自动化采样失败", error)
             null
-        } ?: return
-        if (submitted != fact.scope) submitted = null
+        }
+        if (subscriptionRevision != revision || closed || !lease.live()) return
+        if (fact == null) {
+            sampleUnavailable = true
+            return
+        }
+        val changes = if (changesOnly) ChangeFacts(fact.scope, fact.syncPending, coordinator.observationFacts()) else null
+        val resultRevision = lease.resultRevision
+        if (changesOnly && (lastObservationBoundary == coordinator.observationBoundary ||
+                !observationRequested && !sampleUnavailable && lastChanges == changes && lastResultRevision == resultRevision)) return
+
+        // Consume only work known before entering user code. Requests/results produced in observe
+        // (or the later execution phase) remain dirty for the next legal observation boundary.
+        lastChanges = changes
+        lastResultRevision = resultRevision
+        lastObservationBoundary = coordinator.observationBoundary
+        observationRequested = false
+        sampleUnavailable = false
+        if (submitted != fact.scope || lease.lastStart?.let {
+                it.scope == fact.scope && it.state == AutomationExecutionState.REJECTED
+            } == true) submitted = null
         current = fact
+        callbackRaw = snapshot
+        callbackOverlay = ExpectedLobbyState(fact, fixedTeams(snapshot))
         try {
-            callback.observe(fact)
+            callbackTiming.measure("plugin $owner automation observe") { callback.observe(fact) }
         } catch (error: Throwable) {
+            coordinator.discard(lease)
             rethrowFatalPluginError(error)
             logger.log(Level.WARNING, "房间自动化观察失败", error)
-        } finally {
-            current = null
         }
+    }
+
+    private data class ChangeFacts(
+        val scope: MessageScope,
+        val syncPending: Int,
+        val room: RoomAutomationCoordinator.ObservationFacts,
+    )
+
+    private fun clearObservationState() {
+        lastChanges = null
+        lastResultRevision = -1L
+        lastObservationBoundary = -1L
+        observationRequested = false
+        sampleUnavailable = false
+        capturedAwaitingObservation = false
+        current = null
+        callbackRaw = null
+        callbackOverlay = null
+        confirmedMatchScope = null
+        messageFailureReported = false
     }
 
     override fun requestStart(snapshot: AutomationSnapshot): RoomStartResult {
@@ -73,43 +186,234 @@ internal class PluginRoomAutomationAdapter(
             return RoomStartResult.STALE
         }
         if (snapshot.scope.phase != RoomPhase.LOBBY) return RoomStartResult.WRONG_PHASE
+        if (snapshot.syncPending > 0) return RoomStartResult.UNAVAILABLE
         if (submitted == snapshot.scope) return RoomStartResult.STALE
         // 观察期间其他插件/官方请求可能修改名册；执行前重新采样，不能用旧人数开局。
         val fresh = sample(session.snapshot()) ?: return RoomStartResult.STALE
-        if (fresh != snapshot) return RoomStartResult.STALE
-        return when (val result = session.startMatch()) {
-            OperationResult.Accepted -> {
-                submitted = snapshot.scope
-                RoomStartResult.ACCEPTED
-            }
-            is OperationResult.Rejected -> when (result.reason) {
-                RejectReason.STALE_GENERATION, RejectReason.DESTROYED -> RoomStartResult.STALE
-                RejectReason.INVALID_STATE -> RoomStartResult.WRONG_PHASE
-                RejectReason.UNSUPPORTED -> RoomStartResult.UNAVAILABLE
-                else -> RoomStartResult.FAILED
-            }
-        }
+        if (fresh != snapshot || !coordinator.originalFactsCurrent()) return RoomStartResult.STALE
+        val result = coordinator.submitStart(lease, snapshot.scope, executionGuard(snapshot))
+        if (result == RoomStartResult.ACCEPTED) submitted = snapshot.scope
+        return result
     }
 
     override fun requestReturnToLobby(snapshot: AutomationSnapshot, delaySeconds: Int): RoomReturnResult {
-        if (Thread.currentThread() !== ownerThread || closed || !active() || current !== snapshot) {
-            return RoomReturnResult.STALE
-        }
+        if (Thread.currentThread() !== ownerThread || closed || !active() || current !== snapshot) return RoomReturnResult.STALE
         if (snapshot.scope.phase != RoomPhase.IN_MATCH) return RoomReturnResult.WRONG_PHASE
-        // Legacy automation cannot claim Server authority. It shares the automatic plan/protection ledger.
-        return when (val result = session.requestAutomaticReturn(owner, snapshot.scope, delaySeconds) { active() && !closed }) {
-            OperationResult.Accepted -> RoomReturnResult.ACCEPTED
-            is OperationResult.Rejected -> when (result.reason) {
-                // 与 RoomActions 的映射保持一致：INVALID_STATE 也可能表示已有结束操作在忙。
-                RejectReason.STALE_GENERATION -> RoomReturnResult.STALE
-                RejectReason.INVALID_STATE, RejectReason.DESTROYED -> RoomReturnResult.WRONG_PHASE
-                RejectReason.UNSUPPORTED -> RoomReturnResult.UNAVAILABLE
-                RejectReason.INVALID_ARGUMENT -> RoomReturnResult.INVALID_ARGUMENT
-                RejectReason.NOT_AUTHORIZED -> RoomReturnResult.NOT_ALLOWED
-                else -> RoomReturnResult.FAILED
+        if (!coordinator.originalFactsCurrent()) return RoomReturnResult.STALE
+        return coordinator.submitReturn(lease, snapshot.scope, delaySeconds, executionGuard(snapshot))
+    }
+
+    private fun executionGuard(snapshot: AutomationSnapshot): () -> Boolean {
+        val capturedRevision = subscriptionRevision
+        return { capturedRevision == subscriptionRevision && executionCurrent(snapshot) }
+    }
+
+    /** A retained plan does not borrow the next callback. Same subscription/lease, fresh coordinator-owned scope/facts. */
+    private fun continuationGuard(): () -> Boolean {
+        val capturedRevision = subscriptionRevision
+        return { capturedRevision == subscriptionRevision && !closed && lease.live() && listener != null }
+    }
+
+    private fun executionCurrent(snapshot: AutomationSnapshot): Boolean {
+        if (closed || !active() || listener == null) return false
+        val report = session.report()
+        if (report.sessionId.value != snapshot.scope.sessionId || report.generation.value != snapshot.scope.generation ||
+            (if (report.phase == EnginePhase.LOBBY) RoomPhase.LOBBY else if (report.phase == EnginePhase.IN_MATCH) RoomPhase.IN_MATCH else null) != snapshot.scope.phase) return false
+        val fresh = sample(session.snapshot()) ?: return false
+        // Controller/teams may legitimately change after observation; the coordinator owns
+        // their execution checks. Recheck sync independently at the execution boundary.
+        return fresh.scope == snapshot.scope &&
+            (snapshot.scope.phase != RoomPhase.LOBBY || fresh.syncPending == snapshot.syncPending)
+    }
+
+    override val lobbyAutomation: PluginLobbyAutomation get() = lobby
+
+    private inner class LobbyAutomation : PluginLobbyAutomation {
+        override fun snapshot(snapshot: AutomationSnapshot): LobbyStateResult {
+            callbackFailure(snapshot)?.let { return LobbyStateResult.Rejected(it) }
+            return coordinator.snapshot(lease, snapshot.scope)
+        }
+
+        override fun submit(snapshot: AutomationSnapshot, operationKey: String, plan: LobbyPlan): LobbyPlanSubmission {
+            callbackFailure(snapshot)?.let { return LobbyPlanSubmission.Rejected(it) }
+            return coordinator.submitPlan(lease, snapshot.scope, operationKey, plan, continuationGuard())
+        }
+
+        override fun operation(id: LobbyOperationId): LobbyPlanLookup {
+            if (Thread.currentThread() !== ownerThread) return LobbyPlanLookup.Rejected(LobbyPlanCode.STALE)
+            if (closed || !lease.live()) return LobbyPlanLookup.Rejected(LobbyPlanCode.OWNER_CLOSED)
+            return coordinator.operation(lease, id)
+        }
+
+        override fun cancel(id: LobbyOperationId): LobbyCancelResult {
+            if (Thread.currentThread() !== ownerThread) return LobbyCancelResult.Rejected(LobbyPlanCode.STALE)
+            if (closed || !lease.live()) return LobbyCancelResult.Rejected(LobbyPlanCode.OWNER_CLOSED)
+            return coordinator.cancel(lease, id)
+        }
+
+        private fun callbackFailure(snapshot: AutomationSnapshot): LobbyPlanCode? = when {
+            Thread.currentThread() !== ownerThread || closed || !lease.live() || current !== snapshot -> LobbyPlanCode.STALE
+            snapshot.scope.phase != RoomPhase.LOBBY -> LobbyPlanCode.WRONG_PHASE
+            else -> null
+        }
+
+        override fun players(snapshot: AutomationSnapshot): LobbyPlayersResult {
+            val context = validate(snapshot, null, null)
+            if (context is LobbyValidation.Rejected) return LobbyPlayersResult.Rejected(context.result)
+            context as LobbyValidation.Ready
+            val teamsLocked = context.raw.teamsLocked
+            return LobbyPlayersResult.Available(context.raw.players
+                .filter { it.generation == context.raw.generation }
+                .map { player ->
+                    LobbyPlayerState(
+                        player.id.value,
+                        player.slot,
+                        context.teams[player.slot],
+                        player.connected,
+                        player.ai,
+                        player.spectator,
+                    )
+                }
+                .sortedBy { it.playerId }, teamsLocked)
+        }
+
+        override fun setTeam(snapshot: AutomationSnapshot, playerId: String, team: Int,
+                             expectedSlot: Int?): LobbyAutomationResult =
+            execute(snapshot, playerId, expectedSlot) { id ->
+                tserver.game.LobbyAction.SetTeam(PlayerId(id), tserver.game.LobbyTeam.Fixed(team), expectedSlot)
+            }
+
+        override fun movePlayer(snapshot: AutomationSnapshot, playerId: String, slot: Int?,
+                                team: Int?, expectedSlot: Int?): LobbyAutomationResult {
+            return execute(snapshot, playerId, expectedSlot) { id ->
+                tserver.game.LobbyAction.MovePlayer(
+                    PlayerId(id),
+                    slot?.let { tserver.game.LobbyPosition.Slot(it) } ?: tserver.game.LobbyPosition.Spectator,
+                    team?.let { tserver.game.LobbyTeam.Fixed(it) },
+                    expectedSlot,
+                )
             }
         }
+
+        override fun updateSettings(
+            snapshot: AutomationSnapshot,
+            map: LobbyMapSelection?,
+            aiDifficulty: LobbyAiDifficulty?,
+            startingUnits: String?,
+            fog: LobbyFogMode?,
+            startingCredits: LobbyStartingCredits?,
+            incomeMultiplier: Float?,
+            noNukes: Boolean?,
+            sharedControl: Boolean?,
+            teamsLocked: Boolean?,
+        ): LobbyAutomationResult {
+            if (map == null && aiDifficulty == null && startingUnits == null && fog == null &&
+                startingCredits == null && incomeMultiplier == null && noNukes == null &&
+                sharedControl == null && teamsLocked == null
+            ) return LobbyAutomationResult.INVALID_ARGUMENT
+            val context = validate(snapshot, null, null)
+            if (context is LobbyValidation.Rejected) return context.result
+            context as LobbyValidation.Ready
+            val patch = tserver.game.LobbySettingsPatch(
+                map = map?.let {
+                    tserver.game.LobbyMapSelection(
+                        tserver.game.LobbyMapType.valueOf(it.type.name),
+                        tserver.game.LobbyMapId(it.id),
+                    )
+                },
+                aiDifficulty = aiDifficulty?.let {
+                    tserver.game.AiDifficulty.valueOf(it.name)
+                },
+                startingUnits = startingUnits?.let { tserver.game.StartingUnitsId(it) },
+                fog = fog?.let { tserver.game.FogMode.valueOf(it.name) },
+                startingCredits = startingCredits?.let {
+                    when (it) {
+                        LobbyStartingCredits.Default -> tserver.game.StartingCredits.Default
+                        is LobbyStartingCredits.Preset -> tserver.game.StartingCredits.Preset(it.index)
+                    }
+                },
+                incomeMultiplier = incomeMultiplier,
+                noNukes = noNukes,
+                sharedControl = sharedControl,
+                teamsLocked = teamsLocked,
+            )
+            if (patch == tserver.game.LobbySettingsPatch()) {
+                // 编译期仍消费 teamsLocked 契约；若上游暂未保存该字段，不能让空 patch 伪装成功。
+                return LobbyAutomationResult.UNAVAILABLE
+            }
+            val request = tserver.game.LobbyRequest(
+                tserver.game.RoomActor.Server,
+                tserver.game.MatchGeneration(context.scope.generation),
+                tserver.game.LobbyAction.UpdateSettings(patch),
+            )
+            return coordinator.submitLobby(lease, snapshot.scope, request.action, executionGuard(snapshot))
+        }
+
+        private fun execute(
+            snapshot: AutomationSnapshot,
+            playerId: String,
+            expectedSlot: Int?,
+            action: (String) -> tserver.game.LobbyAction,
+        ): LobbyAutomationResult {
+            val context = validate(snapshot, playerId, expectedSlot)
+            if (context is LobbyValidation.Rejected) return context.result
+            context as LobbyValidation.Ready
+            val request = tserver.game.LobbyRequest(
+                tserver.game.RoomActor.Server,
+                tserver.game.MatchGeneration(context.scope.generation),
+                action(playerId),
+            )
+            return coordinator.submitLobby(lease, snapshot.scope, request.action, executionGuard(snapshot))
+        }
+
+        private fun validate(snapshot: AutomationSnapshot, playerId: String?, expectedSlot: Int?): LobbyValidation {
+            if (Thread.currentThread() !== ownerThread || closed || !active() || current !== snapshot) {
+                return LobbyValidation.Rejected(LobbyAutomationResult.STALE)
+            }
+            if (snapshot.scope.phase != RoomPhase.LOBBY) {
+                return LobbyValidation.Rejected(LobbyAutomationResult.WRONG_PHASE)
+            }
+            if (!coordinator.originalFactsCurrent()) return LobbyValidation.Rejected(LobbyAutomationResult.STALE)
+            val raw = callbackRaw ?: return LobbyValidation.Rejected(LobbyAutomationResult.STALE)
+            val fresh = sample(raw) ?: return LobbyValidation.Rejected(LobbyAutomationResult.STALE)
+            val expected = callbackOverlay ?: return LobbyValidation.Rejected(LobbyAutomationResult.STALE)
+            val teams = fixedTeams(raw)
+            if (fresh != expected.snapshot || teams != expected.teams) {
+                return LobbyValidation.Rejected(LobbyAutomationResult.STALE)
+            }
+            if (playerId != null) {
+                val player = fresh.players.singleOrNull { it.id == playerId }
+                    ?: return LobbyValidation.Rejected(LobbyAutomationResult.INVALID_ARGUMENT)
+                if (!player.connected) return LobbyValidation.Rejected(LobbyAutomationResult.CONFLICT)
+                if (expectedSlot != null && player.slot != expectedSlot) {
+                    return LobbyValidation.Rejected(LobbyAutomationResult.CONFLICT)
+                }
+            }
+            return LobbyValidation.Ready(fresh.scope, raw, teams)
+        }
+
     }
+
+    private sealed interface LobbyValidation {
+        data class Ready(
+            val scope: MessageScope,
+            val raw: MatchSnapshot,
+            val teams: Map<Int, Int>,
+        ) : LobbyValidation
+        data class Rejected(val result: LobbyAutomationResult) : LobbyValidation
+    }
+
+    private data class ExpectedLobbyState(
+        val snapshot: AutomationSnapshot,
+        val teams: Map<Int, Int>,
+    )
+
+    private fun fixedTeams(snapshot: MatchSnapshot): Map<Int, Int> = snapshot.players
+        .filter { it.generation == snapshot.generation }
+        .mapNotNull { player ->
+            (player.team as? tserver.game.LobbyTeam.Fixed)?.let { player.slot to it.index }
+        }
+        .toMap()
 
     private fun sample(snapshot: MatchSnapshot, observedScope: MessageScope? = null): AutomationSnapshot? {
         val report = session.report()
@@ -158,13 +462,17 @@ internal class PluginRoomAutomationAdapter(
         val players = snapshot.players.filter { it.generation == report.generation }.map {
             AutomationPlayer(it.id.value, it.slot, it.connected, it.remoteHuman, it.ai, it.spectator)
         }.sortedBy { it.id }
-        return AutomationSnapshot(scope, Collections.unmodifiableList(players), snapshot.controller?.value)
+        return AutomationSnapshot(scope, Collections.unmodifiableList(players),
+            controller = snapshot.controller?.value, syncPending = session.syncPending(),
+            startAttempt = snapshot.startAttempt?.toPublicStartAttempt())
     }
 
     override fun close() {
+        check(Thread.currentThread() === ownerThread)
+        lease.revoke()
         closed = true
         listener = null
-        current = null
-        confirmedMatchScope = null
+        subscriptionRevision++
+        clearObservationState()
     }
 }

@@ -8,8 +8,8 @@ import java.util.jar.JarFile
 
 /**
  * 官方 PC 1.15 的类加载器。官方类和 Android 兼容类由本加载器定义，
- * 其余类沿用父加载器优先的规则。加载时仅对已验证的返厅通知和包 110 校验和
- * 分支做内存字节码适配，不初始化引擎、不改磁盘 JAR。
+ * 其余类沿用父加载器优先的规则。加载时对已验证的网络通知、准入、容量、动作及
+ * 可选连接退役、同端口 Direct 入口做内存字节码适配；签名不匹配即拒绝，不初始化引擎、不改磁盘 JAR。
  *
  * 使用方负责 close() 释放 JAR 文件句柄；关闭加载器不等于停止引擎线程或卸载类。
  */
@@ -17,21 +17,29 @@ internal class Official115ClassLoader private constructor(
     urls: Array<URL>,
     parent: ClassLoader,
     private val patchRegistrationChecksum: Boolean,
+    private val patchQueryLogs: Boolean,
     private val serverOnlyActions: Set<String>,
     val registrationSuspensionEnabled: Boolean,
+    private val requestedCapacity: Int?,
+    val retirementSerializationEnabled: Boolean,
 ) : URLClassLoader(urls, parent) {
 
     override fun findClass(name: String): Class<*> {
-        if (name != Official115NetworkEnginePatch.TARGET &&
-            name != Official115ChecksumAdmissionPatch.TARGET
+        if (name != Official115MapLoadFailurePatch.TARGET && name != Official115NetworkEnginePatch.TARGET &&
+            name != Official115ChecksumAdmissionPatch.TARGET &&
+            name != Official115DirectModSyncPatch.TARGET &&
+            !(retirementSerializationEnabled && name in setOf(Official115ConnectionRetirementPatch.TARGET, Official115ConnectionRetirementPatch.SEND_WORKER))
         ) return super.findClass(name)
         val resource = findResource(name.replace('.', '/') + ".class") ?: throw ClassNotFoundException(name)
         // jar: URL 默认缓存的 JarFile 不归 URLClassLoader.close 管理，Windows 会因此无法替换 JAR。
         val connection = resource.openConnection().apply { useCaches = false }
         val original = connection.getInputStream().use { it.readBytes() }
         var patched = original
+        if (name == Official115MapLoadFailurePatch.TARGET) patched = Official115MapLoadFailurePatch.patch(patched)
         if (name == Official115NetworkEnginePatch.TARGET) {
             patched = Official115NetworkEnginePatch.patch(patched)
+            requestedCapacity?.let { patched = Official115HostingCapacityPatch.patch(patched, it) }
+            if (patchQueryLogs) patched = Official115QueryLogPatch.patch(patched)
             patched = Official115ClientActionPatch.patch(patched, required = serverOnlyActions.isNotEmpty())
         }
         if (patchRegistrationChecksum && name == Official115ChecksumAdmissionPatch.TARGET) {
@@ -40,6 +48,13 @@ internal class Official115ClassLoader private constructor(
         if (registrationSuspensionEnabled && name == Official115RegistrationPatch.TARGET) {
             patched = Official115RegistrationPatch.patch(patched)
         }
+        if (retirementSerializationEnabled && name == Official115ConnectionRetirementPatch.TARGET) {
+            patched = Official115ConnectionRetirementPatch.patch(patched)
+        }
+        if (retirementSerializationEnabled && name == Official115ConnectionRetirementPatch.SEND_WORKER) {
+            patched = Official115ConnectionRetirementPatch.patchSendWorker(patched)
+        }
+        if (name == Official115DirectModSyncPatch.TARGET) patched = Official115DirectModSyncPatch.patch(patched)
         return defineClass(name, patched, 0, patched.size)
     }
 
@@ -64,7 +79,11 @@ internal class Official115ClassLoader private constructor(
             patchRegistrationChecksum: Boolean = true,
             serverOnlyActions: Set<String> = emptySet(),
             registrationSuspensionEnabled: Boolean = false,
+            requestedCapacity: Int? = null,
+            retirementSerializationEnabled: Boolean = false,
+            patchQueryLogs: Boolean = true,
         ): Official115ClassLoader {
+            require(requestedCapacity == null || requestedCapacity in 1..100) { "Official capacity must be in 1..100" }
             val directory = gameDir.toAbsolutePath().normalize()
             val gameJar = directory.resolve("game-lib.jar")
             val libs = directory.resolve("libs")
@@ -83,8 +102,11 @@ internal class Official115ClassLoader private constructor(
                 jars.map { it.toUri().toURL() }.toTypedArray(),
                 parent,
                 patchRegistrationChecksum,
+                patchQueryLogs,
                 serverOnlyActions.toSet(),
                 registrationSuspensionEnabled,
+                requestedCapacity,
+                retirementSerializationEnabled,
             ).also {
                 Official115ClientActions.register(it, serverOnlyActions)
             }

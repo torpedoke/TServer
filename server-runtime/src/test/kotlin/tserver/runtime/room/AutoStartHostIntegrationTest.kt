@@ -35,7 +35,47 @@ class AutoStartHostIntegrationTest {
         try {
             assertEquals(tserver.game.OperationResult.Accepted, room.open())
             assertEquals(0, game.startCalls)
+            assertNull(game.controller, "native controller election happens during the first production boundary")
+            assertNull(game.snapshot().lobbySettings, "legacy start must not require new lobby write facts")
+            assertTrue(game.players.all { it.team == null })
             room.step()
+            assertEquals(1, game.startCalls)
+            assertEquals(PlayerId("host"), game.controller)
+            assertEquals(EnginePhase.IN_MATCH, game.phase)
+        } finally {
+            room.close()
+        }
+        assertTrue(room.isCloseConfirmed())
+    }
+
+    @Test
+    fun `bundled plugin observes host sync reservations and resumes without manual command`(@TempDir root: Path) {
+        val plugins = Files.createDirectories(root.resolve("plugins"))
+        val pluginJar = Path.of(AutoStartPlugin::class.java.protectionDomain.codeSource.location.toURI())
+        Files.copy(pluginJar, plugins.resolve("tserver-auto-start.jar"))
+        val data = Files.createDirectories(plugins.resolve("tserver-auto-start"))
+        Files.writeString(data.resolve("auto-start.properties"), "enabled=true\nplayers=2\ncountdownSeconds=0\n")
+        val game = FakeGame().apply {
+            players = listOf("host", "guest").mapIndexed { slot, id ->
+                PlayerView(PlayerId(id), generation, slot, true, true, slot.toLong(), ai = false, spectator = false)
+            }
+        }
+        var pending = 1
+        var guarded = 0
+        val room = tserver.runtime.application.HostedGameRoom(GameSession(game.ports(),
+            syncPendingProvider = { pending },
+            startGuard = { start ->
+                guarded++
+                if (pending == 0) start() else tserver.game.OperationResult.Rejected(tserver.game.RejectReason.INVALID_STATE)
+            }), root, null)
+        try {
+            assertEquals(tserver.game.OperationResult.Accepted, room.open())
+            repeat(3) { room.step() }
+            assertEquals(0, game.startCalls)
+            assertEquals(0, guarded, "同步尚未完成时插件不应提交开局")
+            pending = 0
+            room.step()
+            assertEquals(1, guarded)
             assertEquals(1, game.startCalls)
             assertEquals(EnginePhase.IN_MATCH, game.phase)
         } finally {

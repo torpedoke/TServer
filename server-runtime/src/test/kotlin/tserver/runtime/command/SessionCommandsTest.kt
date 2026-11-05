@@ -3,6 +3,8 @@ package tserver.runtime.command
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import tserver.game.*
+import tserver.game.LobbyMapSelection
+import tserver.game.LobbyMapType
 import tserver.runtime.FakeGame
 import tserver.runtime.GameSession
 import tserver.runtime.message.MessageGrants
@@ -12,6 +14,60 @@ import tserver.runtime.message.SessionMessages
 import tserver.api.*
 
 class SessionCommandsTest {
+    @Test
+    fun c2CommandDefaultsSurviveCallerArgumentReplacement() {
+        assertC2DefaultSnapshot { arguments ->
+            arguments[0] = arguments[0].copy(defaultValue = "3601s")
+        }
+    }
+
+    @Test
+    fun c2CommandDefaultsSurviveCallerArgumentListClear() {
+        assertC2DefaultSnapshot { it.clear() }
+    }
+
+    private fun assertC2DefaultSnapshot(mutate: (MutableList<TextArgument>) -> Unit) {
+        val game = FakeGame().apply { phase = EnginePhase.LOBBY }
+        val arguments = mutableListOf(TextArgument("delay", optional = true, defaultValue = "5s",
+            type = TextArgumentType.INTEGER_SECONDS))
+        SessionCommands(GameSession(game.ports())).use { commands ->
+            val received = mutableListOf<String?>()
+            commands.pluginCommands("default-snapshot") { true }.register(PluginCommand(
+                name = "snapshot-delay",
+                description = "Default argument snapshot probe",
+                access = CommandAccess.CONSOLE,
+                phases = setOf(RoomPhase.LOBBY),
+                arguments = arguments,
+            ), PluginCommandHandler { call ->
+                received += call.argument("delay")
+                CommandResponse(ReplyStatus.SUCCESS, "ok")
+            }).use {
+                val replies = mutableListOf<CommandMessage>()
+                val invocation = CommandInvocation(CommandSource.Console,
+                    CommandScope(game.report().sessionId, game.generation), CommandReply { replies += it })
+                fun execute(text: String): CommandMessage {
+                    replies.clear()
+                    commands.dispatcher.submit(text, invocation)
+                    commands.dispatcher.drain()
+                    return replies.single()
+                }
+
+                assertEquals(CommandStatus.SUCCESS, execute("snapshot-delay").status)
+                assertEquals(listOf("5s"), received)
+
+                mutate(arguments)
+                assertEquals(CommandStatus.SUCCESS, execute("snapshot-delay 9S").status)
+                assertEquals(listOf("5s", "9S"), received)
+                assertEquals(CommandStatus.INVALID_ARGUMENT, execute("snapshot-delay 3601s").status)
+                assertEquals(2, received.size, "Invalid explicit input must not reach the handler")
+
+                assertEquals(CommandStatus.SUCCESS, execute("snapshot-delay").status)
+                assertEquals(listOf("5s", "9S", "5s"), received,
+                    "Omitted input must use the default validated at registration")
+            }
+        }
+    }
+
     @Test
     fun `plugin command room actions only return the match for the controller`() {
         val host = PlayerId("host")

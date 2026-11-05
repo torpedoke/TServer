@@ -30,6 +30,7 @@ internal class SessionRoomView(
     private var revision = 0L
     private var rosterRevision = 0L
     private var match: MatchRef? = null
+    private var trustedMatchId: String? = null
     private var matchStartedAt = 0L
     private var frozen: List<MatchRosterEntry>? = null
     private val observed = LinkedHashMap<String, MatchRosterEntry>()
@@ -47,6 +48,7 @@ internal class SessionRoomView(
         val state: RosterState?,
         val entries: List<MatchRosterEntry>,
         val problems: List<RosterProblem>,
+        val teamsLocked: Boolean?,
     )
 
     internal inner class Lease(private val active: () -> Boolean) : PluginRoomView, AutoCloseable {
@@ -90,11 +92,16 @@ internal class SessionRoomView(
         check(Thread.currentThread() === ownerThread)
         current = null
         summary = null
+        resetMatch()
     }
 
     fun observe(snapshot: MatchSnapshot, scope: MessageScope, recipients: List<MessageConnectionRef>) {
         check(Thread.currentThread() === ownerThread)
         if (closed) return
+        if (scope.sessionId != snapshot.sessionId.value || scope.generation != snapshot.generation.value) {
+            clear()
+            return
+        }
         val refs = recipients.filter { it.sessionId == snapshot.sessionId && it.instanceId == scope.instanceId }
             .associateBy { it.player }
         val connections = snapshot.players.asSequence()
@@ -105,14 +112,24 @@ internal class SessionRoomView(
             }.sortedBy { it.playerId }.toList()
 
         if (scope.phase == RoomPhase.IN_MATCH) {
-            if (match?.sessionId != scope.sessionId || match?.generation != scope.generation) {
-                match = MatchRef(MatchId(id()), scope.sessionId, scope.generation)
-                matchStartedAt = clock()
-                rosterRevision = 0
-                observed.clear()
-                frozen = null
-                conflict = null
+            val facts = snapshot.startFacts
+            val validFacts = facts?.takeIf {
+                it.generation == snapshot.generation && it.origin.matchId.isNotBlank()
             }
+            val logicalId = validFacts?.origin?.matchId
+            val sameLogicalMatch = logicalId != null && logicalId == trustedMatchId && match?.sessionId == scope.sessionId
+            if (match == null || (!sameLogicalMatch &&
+                    (match?.sessionId != scope.sessionId || match?.generation != scope.generation ||
+                        (logicalId != null && logicalId != trustedMatchId)))) {
+                resetMatch()
+                trustedMatchId = logicalId
+                match = MatchRef(MatchId(logicalId ?: id()), scope.sessionId, scope.generation)
+                matchStartedAt = clock()
+            } else if (sameLogicalMatch && match?.generation != scope.generation) {
+                // Technical context changed with explicit same-match evidence, not a new roster.
+                match = MatchRef(MatchId(logicalId!!), scope.sessionId, scope.generation)
+            }
+            if (facts != null && validFacts == null) conflict = RosterProblem.INVALID_PARTICIPANT
             val seenParticipants = HashSet<String>()
             val seenSlots = HashSet<Int>()
             snapshot.participants.filter { it.generation == snapshot.generation }.forEach { player ->
@@ -124,7 +141,7 @@ internal class SessionRoomView(
                 if (previous == null) observed[entry.participantId] = entry
                 else if (previous.slotAtStart != entry.slotAtStart && conflict == null) conflict = RosterProblem.ROSTER_CHANGED
             }
-            snapshot.startParticipants?.let { start ->
+            snapshot.startParticipants?.takeIf { facts == null || validFacts != null }?.let { start ->
                 val entries = start.mapNotNull { entry(it, refs[it.id]) }
                 val valid = start.isNotEmpty() && entries.size == start.size &&
                     start.all { it.generation == snapshot.generation && it.slot >= 0 &&
@@ -151,10 +168,7 @@ internal class SessionRoomView(
                     }) conflict = RosterProblem.ROSTER_CHANGED
             }
         } else {
-            match = null
-            frozen = null
-            observed.clear()
-            conflict = null
+            resetMatch()
         }
 
         val state = if (match == null) null else when {
@@ -169,7 +183,8 @@ internal class SessionRoomView(
             RosterState.CONFLICT -> listOf(requireNotNull(conflict))
             else -> emptyList()
         }
-        val next = Summary(scope, connections, match, state, entries, problems)
+        val teamsLocked = snapshot.teamsLocked
+        val next = Summary(scope, connections, match, state, entries, problems, teamsLocked)
         val previous = summary
         val changed = previous != next
         if (changed) {
@@ -179,7 +194,7 @@ internal class SessionRoomView(
             summary = next
         }
         val roster = match?.let { MatchRoster(it, requireNotNull(state), rosterRevision, entries, problems) }
-        val view = RoomViewSnapshot(scope, revision, snapshot.tick, connections, match, roster)
+        val view = RoomViewSnapshot(scope, revision, snapshot.tick, connections, match, roster, teamsLocked)
         current = view
         if (changed) listeners.toList().forEach { listener ->
             if (!listener.closed && isActive(listener)) try {
@@ -191,6 +206,15 @@ internal class SessionRoomView(
         }
     }
 
+    private fun resetMatch() {
+        match = null
+        trustedMatchId = null
+        rosterRevision = 0
+        frozen = null
+        observed.clear()
+        conflict = null
+    }
+
     private fun entry(player: PlayerView, ref: MessageConnectionRef?): MatchRosterEntry? =
         player.participantId?.value?.takeIf { it.isNotBlank() }?.let {
             MatchRosterEntry(it, player.name, player.slot, team(player), player.remoteHuman, player.ai, player.spectator,
@@ -200,7 +224,7 @@ internal class SessionRoomView(
     private fun target(ref: MessageConnectionRef) = MessageTarget(ref.sessionId.value, ref.instanceId, ref.player.value)
     private fun team(player: PlayerView) = (player.team as? LobbyTeam.Fixed)?.index
     private fun identityFields(entry: MatchRosterEntry) =
-        listOf(entry.participantId, entry.slotAtStart, entry.teamAtStart, entry.ai, entry.spectator)
+        listOf(entry.participantId, entry.slotAtStart, entry.teamAtStart, entry.remoteHuman, entry.ai, entry.spectator)
     private fun isActive(listener: Listener): Boolean = try { listener.active() } catch (_: Exception) { false }
 
     override fun close() {
@@ -209,6 +233,7 @@ internal class SessionRoomView(
         listeners.clear()
         current = null
         summary = null
+        resetMatch()
     }
 
     private companion object { const val MAX_LISTENERS = 64 }

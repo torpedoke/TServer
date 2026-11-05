@@ -251,7 +251,23 @@ class HostedGameRoom(
         session.lifecycleStatus()?.let { it.request.target == tserver.runtime.SessionEndTarget.CLOSE &&
             it.state == tserver.runtime.SessionEndState.COMPLETED } == true
 
+    private val phaseTimings = mutableMapOf<String, tserver.runtime.CallbackTiming>()
+    private var stepping = false
+    private val ownerThread = Thread.currentThread()
+    private fun <T> stage(name: String, action: () -> T): T = phaseTimings.getOrPut(name) {
+        tserver.runtime.CallbackTiming(java.util.logging.Logger.getLogger(HostedGameRoom::class.java.name))
+    }.measure("room phase: $name", action)
+
     fun step() {
+        check(Thread.currentThread() === ownerThread && !stepping) { "Room step must be non-reentrant on its owner thread" }
+        stepping = true
+        try { stepBoundary() } finally {
+            if (!session.automationCoordinator.idle) session.automationCoordinator.abort()
+            stepping = false
+        }
+    }
+
+    private fun stepBoundary() {
         // 到点后交给 RoomHost 开始关闭；此前保持房间循环和消息服务可用。
         if (roomTransitionRequested != null && session.lifecycleStatus()?.let {
                 val report = session.report()
@@ -267,8 +283,9 @@ class HostedGameRoom(
         } == true
         // Reconcile and freeze one input cut before any room business callback.
         notifications.beginPresentationBoundary()
-        val inputs = session.captureRoomInput(pollEndLifecycle = !waitingForTransition)
+        val inputs = stage("capture") { session.captureRoomInput(pollEndLifecycle = !waitingForTransition) }
         val commandBoundary = commands.dispatcher.captureBoundary()
+        val automationBoundary = commands.captureAutomationBoundary()
         val snapshot = try { session.snapshot() } catch (error: Exception) {
             autoReturn.observationUnavailable()
             throw error
@@ -277,8 +294,10 @@ class HostedGameRoom(
         matchEvents.forEach(::printMatchEvent)
         // Publish intent scope before room-view and event callbacks; decisions run after those facts.
         autoReturn.observeScope(session)
-        notifications.observe(snapshot, matchEvents)
-        commands.observePlugins(snapshot, notifications.observedMessageScope())
+        session.automationCoordinator.begin(snapshot)
+        stage("facts") { notifications.observe(snapshot, matchEvents) }
+        stage("automation-observe") { commands.observePlugins(snapshot, notifications.observedMessageScope(), automationBoundary) }
+        stage("automation-lobby-execute") { session.automationCoordinator.executeLobby() }
         outcomes.observe(snapshot)
         roster.observe(snapshot)
         if (snapshot.controller != lastController) {
@@ -286,19 +305,21 @@ class HostedGameRoom(
             lastController = snapshot.controller
         }
         // Controller/start/UI processing reads plugin state updated by this boundary’s fact callbacks.
-        val processed = session.processCapturedRoomRequests(inputs)
+        val inputPhase = session.phase()
+        val processed = stage("native-requests") { session.processCapturedRoomRequests(inputs) }
         // Parse/authorize captured text against the refreshed controller; callback submissions stay outside this cut.
         inputs.text.forEach { commands.submitPlayer(it, commandBoundary) }
-        commands.dispatcher.drain(commandBoundary)
+        stage("commands") { commands.dispatcher.drain(commandBoundary) }
+        stage("automation-lifecycle-execute") { session.automationCoordinator.executeLifecycle() }
         val failure = processed.controllerUpdate?.takeIf { it is Rejected }
         if (failure != null && failure != lastControllerFailure) println("房间控制权更新：${failure.toChinese()}")
         lastControllerFailure = failure
         processed.startRequests.forEach { outcome ->
-            println("玩家 ${outcome.request.actor.value} 请求开局：${outcome.result.toChinese()}")
+            println("玩家 ${outcome.request.actor.value} 请求开局：${outcome.result.toChinese()}；${tserver.runtime.operationDiagnostic(outcome.result)}；phase=$inputPhase generation=${snapshot.generation.value}")
             reportRejection(session, replies, outcome.request.actor, "开局请求", outcome.result)
         }
         processed.lobbyActions.forEach { outcome ->
-            println("房间操作 ${outcome.request.action}：${outcome.result.toChinese()}")
+            println("房间操作 ${outcome.request.action}：${outcome.result.toChinese()}；${tserver.runtime.operationDiagnostic(outcome.result)}")
             val actor = (outcome.request.actor as? RoomActor.Player)?.id
             if (actor != null) reportRejection(session, replies, actor, "房间操作", outcome.result)
         }
@@ -311,7 +332,7 @@ class HostedGameRoom(
         messages.drain()
         // Commands/UI may mutate the roster or scope; automatic decisions must use fresh facts.
         val decisionSnapshot = session.snapshot()
-        autoReturn.observe(session, decisionSnapshot)
+        stage("automatic-end") { autoReturn.observe(session, decisionSnapshot) }
         autoReturn.consumeRoomTransition()?.let { transition ->
             roomTransitionRequested = transition
             roomTransitionOperationId = session.lifecycleStatus()?.id
@@ -534,7 +555,7 @@ private fun Boolean?.orFalse(): Boolean = this == true
 
 private fun OperationResult.toChinese(): String = when (this) {
     Accepted -> "成功"
-    is Rejected -> "拒绝（${reason.toChinese()}）"
+    is Rejected -> "拒绝（${tserver.runtime.operationRejectionText(this)}）"
 }
 
 private fun tserver.game.EnginePhase.toChinese(): String = when (this) {
@@ -547,7 +568,7 @@ private fun tserver.game.EnginePhase.toChinese(): String = when (this) {
 
 private fun tserver.game.RejectReason.toChinese(): String = when (this) {
     tserver.game.RejectReason.UNSUPPORTED -> "暂不支持"
-    tserver.game.RejectReason.INVALID_STATE -> "当前阶段不允许此操作"
+    tserver.game.RejectReason.INVALID_STATE -> "操作条件不满足，服务端未提供细化原因"
     tserver.game.RejectReason.STALE_GENERATION -> "对局代次已过期"
     tserver.game.RejectReason.DESTROYED -> "服务器已关闭"
     tserver.game.RejectReason.INVALID_CONFIGURATION -> "运行配置无效"
@@ -636,7 +657,7 @@ private fun reportRejection(session: GameSession, replies: MessageSender, actor:
     val target = session.messageSnapshot()?.recipients?.firstOrNull { it.player == actor } ?: return
     submitCoreMessage(replies, broadcast = false,
         target = target,
-        text = "你的$what 被拒绝：${result.reason.toChinese()}",
+        text = "你的$what 被拒绝：${tserver.runtime.operationRejectionText(result)}",
         appearance = MessageAppearance.ServerLabel(ChatColor.YELLOW))
 }
 

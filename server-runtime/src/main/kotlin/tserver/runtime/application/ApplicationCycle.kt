@@ -20,6 +20,12 @@ class ApplicationCycle(
 ) {
     private val ownerThread = Thread.currentThread()
     private var stepping = false
+    private val stageTimings = mutableMapOf<String, CallbackTiming>()
+
+    private fun stage(name: String, action: () -> Unit) {
+        stageTimings.getOrPut(name) { CallbackTiming(Logger.getLogger(ApplicationCycle::class.java.name + ".phase")) }
+            .measure("application phase: $name", action)
+    }
 
     fun step() {
         check(Thread.currentThread() === ownerThread) { "应用循环只能在创建它的编排线程执行" }
@@ -27,18 +33,18 @@ class ApplicationCycle(
         stepping = true
         try {
             timing.measure("application cycle") {
-                updateScope()
-                drainOperations()
-                updateScope()
-                acceptInput()
-                drainControls()
-                updateScope()
-                advanceRuntimeLifecycle()
-                updateScope()
-                drainIoCallbacks()
-                updateScope()
-                stepRoom()
-                publish()
+                stage("updateScope") { updateScope() }
+                stage("drainOperations") { drainOperations() }
+                stage("updateScope") { updateScope() }
+                stage("acceptInput") { acceptInput() }
+                stage("drainControls") { drainControls() }
+                stage("updateScope") { updateScope() }
+                stage("advanceRuntimeLifecycle") { advanceRuntimeLifecycle() }
+                stage("updateScope") { updateScope() }
+                stage("drainIoCallbacks") { drainIoCallbacks() }
+                stage("updateScope") { updateScope() }
+                stage("stepRoom") { stepRoom() }
+                stage("publish") { publish() }
             }
         } finally {
             stepping = false

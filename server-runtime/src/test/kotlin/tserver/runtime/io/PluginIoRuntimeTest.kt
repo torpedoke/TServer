@@ -10,6 +10,27 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 class PluginIoRuntimeTest {
+    @Test fun newlyCompletedIoDoesNotEnterAnAlreadyCapturedDrain() {
+        val runtime = PluginIoRuntime(workers = 1, nanoTime = { 0L })
+        val release = CountDownLatch(1)
+        try {
+            val owner = runtime.owner(true, { true })
+            val entered = CountDownLatch(1)
+            var delivered = 0
+            val accepted = owner.submit(sink = target(owner).sink<IoResult> { delivered++ }, work = IoWork {
+                entered.countDown(); check(release.await(3, TimeUnit.SECONDS)); IoValue.Null
+            }) as IoSubmission.Accepted
+            assertTrue(entered.await(1, TimeUnit.SECONDS))
+            val boundary = runtime.captureBoundary()
+            release.countDown()
+            until { accepted.ticket.snapshot().execution == TaskExecution.FINISHED }
+            assertEquals(0, runtime.drain(boundary))
+            assertEquals(0, delivered)
+            assertEquals(1, runtime.drain())
+            assertEquals(1, delivered)
+        } finally { release.countDown(); runtime.close(); runtime.awaitTermination(1000) }
+    }
+
     private fun target(owner: PluginIoRuntime.Owner) =
         (owner.targets.application() as CallbackTargetResult.Captured).target
     private fun until(predicate: () -> Boolean) {

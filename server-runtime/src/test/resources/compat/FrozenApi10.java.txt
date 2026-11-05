@@ -1,0 +1,18 @@
+package example.compat;
+import tserver.api.*;
+public final class FrozenApi10 implements Plugin {
+  public void onEnable(PluginContext c) {
+    c.getRoomAutomation().subscribe(s -> {
+      AutomationExecutionBatch b = c.getRoomAutomation().drainExecutions();
+      boolean bounded = b.getSupported() && b.getDroppedThroughSequence() == null;
+      if (!bounded) throw new IllegalStateException("API10 execution contract unavailable");
+      if (s.getScope().getPhase() == RoomPhase.LOBBY) {
+        LobbyPlayersResult p = c.getRoomAutomation().getLobbyAutomation().players(s);
+        if (!(p instanceof LobbyPlayersResult.Available)) throw new IllegalStateException("No lobby facts");
+      }
+      try {
+        java.nio.file.Files.writeString(c.getDataDirectory().resolve("api10-ok.txt"),"api10-binary-ok",java.nio.charset.StandardCharsets.UTF_8);
+      } catch (java.io.IOException e) { throw new RuntimeException(e); }
+    });
+  }
+}

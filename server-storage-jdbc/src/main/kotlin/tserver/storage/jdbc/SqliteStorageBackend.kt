@@ -241,6 +241,7 @@ class SqliteStorageBackend(
                     val columns = (1..rs.metaData.columnCount).map { rs.metaData.getColumnLabel(it) }
                     require(columns.size <= 128)
                     var bytes = columns.sumOf { it.toByteArray(UTF_8).size.toLong() }
+                    if (bytes > query.maxBytes) return StorageReadResult(failure = StorageFailure.LIMIT_EXCEEDED)
                     val rows = mutableListOf<List<SqlValue>>()
                     while (rs.next()) {
                         if (rows.size >= query.maxRows) return StorageReadResult(failure = StorageFailure.LIMIT_EXCEEDED)
@@ -263,7 +264,7 @@ class SqliteStorageBackend(
             }
         } catch (_: IllegalArgumentException) { StorageReadResult(failure = StorageFailure.INVALID_ARGUMENT) }
         catch (_: SQLException) { StorageReadResult(failure = if (signal.isCancellationRequested()) StorageFailure.CANCELLED else StorageFailure.EXECUTION_FAILED) }
-        finally { ProgressHandler.clearHandler(connection) }
+        finally { if (!connection.isClosed) ProgressHandler.clearHandler(connection) }
 
         private fun lookup(key: MutationKey): CommitReceipt? {
             require(key.value.matches(Regex("[A-Za-z0-9_.:-]{1,256}")))

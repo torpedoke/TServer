@@ -11,15 +11,49 @@ import java.util.concurrent.*
 import java.util.concurrent.atomic.AtomicReference
 
 /** Worker HTTP only accesses atomic admission metadata or posts bounded work to the room loop. */
-internal class WorkerControl private constructor(val ref: RoomRef, private val spec: RoomSpec,
+internal class WorkerControl internal constructor(val ref: RoomRef, private val spec: RoomSpec,
     private val endpoint: RedirectEndpoint, private val pools: Set<PoolId>, capacity: Int,
     private val token: String, port: Int, private val joinInMatch: Boolean = false,
     connectionAdmissionRequired: Boolean = false,
+    archivePath: java.nio.file.Path? = null,
 ) : AutoCloseable {
+    val configuredCapacity = capacity
     val ledger = RoomAdmissionLedger(ref, spec.compatibility, endpoint, capacity, mode = AdmissionMode.OPEN)
+    private val startAdmissionGuard = StartAdmissionGuard(ledger)
+    private var registrationCapacity: (() -> Int?)? = null
+    fun attachRegistrationCapacity(source: () -> Int?) { registrationCapacity = source }
+    private var actualCapacity: Int? = null
+    private var lastStartResult: OperationResult? = null
     private val reserves = DeferredReservationQueue(ledger, connectionAdmissionRequired)
     private var connectionAdmission: ConnectionAdmissionRuntime? = null
     private var advanceConnectionAdmission = true
+    fun prepareNewRoomSession() {
+        ledger.resetAfterConfirmedRoomRelease()
+        reserves.resetAfterConfirmedRoomRelease()
+        connectionAdmission = null
+        advanceConnectionAdmission = true
+        lastStartResult = null
+        wasMatch = false
+        sawMatch = false
+        samplingFailed = false
+        actualCapacity = null
+        snapshot.set(null)
+        synchronized(results) {
+            drainQueue(RoomFailure.STALE_ROOM)
+        }
+        selections.clear()
+        greeted.clear()
+        input.clear()
+        activeSession = null
+        activeTransport = null
+        draining = false
+    }
+    private fun drainQueue(failure: RoomFailure) {
+        repeat(queue.size) {
+            val request = queue.poll() ?: return@repeat
+            results.computeIfPresent(request.str("requestId")) { _, old -> old.first to RoomWire.reject(failure) }
+        }
+    }
     fun attachConnectionAdmission(runtime: ConnectionAdmissionRuntime, advanceRuntime: Boolean = true) {
         require(runtime.room == ref)
         reserves.attach(runtime)
@@ -34,8 +68,14 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
         is RoomResult.Rejected -> RoomWire.reject(result.reason)
         else -> RoomWire.reject(RoomFailure.OUTCOME_UNKNOWN)
     }
-    private val archiveStore = DurableControlStore(requireNotNull(ServerDirectory.resolve()).resolve("data/admission.sqlite"))
+    private val archiveStore = DurableControlStore(archivePath ?: requireNotNull(ServerDirectory.resolve()).resolve("data/admission.sqlite"))
     private val archive = AdmissionArchive(archiveStore)
+    val management = RemoteRoomManagement(ref, spec.id.value)
+    private val commands = RemoteRoomCommands(DurableRemoteCommandJournal(archiveStore, "worker-command-intents"))
+    /** Called only at the application's console-input boundary, including while the room is closed. */
+    fun drainCommands(dispatch: (RemoteRoomCommand, RemoteRoomCommands.Receipt) -> Unit) = commands.drain(4, dispatch)
+    fun publishManagement(scope: tserver.runtime.command.CommandScope?, hostState: String, diagnostics: JsonObject?) =
+        management.publish(scope, hostState, diagnostics)
     private data class Sample(val value: JsonObject, val sequence: Long, val at: Long)
     private val snapshot = AtomicReference<Sample?>(null)
     private var sampleSequence = 0L
@@ -47,26 +87,37 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
     fun entryInput(player: PlayerId, text: String) { input.offer(player to text) }
     private val results = ConcurrentHashMap<String, Pair<String, JsonObject>>()
     @Volatile private var draining = false
-    private val server = RoomControlServer(InetSocketAddress("127.0.0.1", port), token, handler = ::handle)
+    private val server = RoomControlServer(InetSocketAddress("127.0.0.1", port), token,
+        preserveResponseNulls = { it.str("op") in setOf("snapshot", "room-diagnostics", "command-context", "command", "command-result") }, handler = ::handle)
     val specId: String get() = spec.id.value
     val entry get() = spec.role == RoomRole.ENTRY
     fun start() = server.start()
+    internal val controlAddress: InetSocketAddress get() = server.address
     private fun handle(o: JsonObject): JsonObject {
         if (RoomWire.ref(o.getAsJsonObject("target")) != ref) return RoomWire.reject(RoomFailure.STALE_ROOM)
+        if (o.str("op") in setOf("command", "command-result", "command-context", "room-diagnostics") && o.str("_principal") != "admin")
+            return RoomWire.reject(RoomFailure.NOT_AUTHORIZED)
+        if (o.str("op") !in setOf("command", "command-result", "operation") && o.str("requestId").startsWith("cmd."))
+            return RoomWire.reject(RoomFailure.KEY_CONFLICT)
         return when (o.str("op")) {
+            "command" -> commands.submit(o, management::validate)
+            "command-result" -> commands.result(o.str("operationId"), ref)
+            "command-context" -> management.context()
+            "room-diagnostics" -> RoomWire.ok(management.diagnostics())
             "snapshot" -> snapshot.get()?.let { sample ->
                 RoomWire.ok(sample.value.deepCopy().apply {
+                    management.wire()?.let { add("management", it) }
                     addProperty("sampleSequence", sample.sequence)
                     addProperty("sampleRemainingNanos", (freshness.toNanos() - (System.nanoTime() - sample.at)).coerceAtLeast(0))
                 })
-            } ?: RoomWire.ok(RoomWire.obj("ready" to false))
+            } ?: RoomWire.ok(RoomWire.obj("ready" to false).apply { management.wire()?.let { add("management", it) } })
             "reserve" -> {
                 if (entry) return RoomWire.reject(RoomFailure.INVALID_STATE)
                 val r = ReservationRequest(TransferId(o.str("transfer")), RoomWire.connection(o.getAsJsonObject("source")), ref,
                     CompatibilityKey(o.str("protocol"), o.str("content")), RequestBudget(Duration.ofMillis(o.get("budgetMs").asLong)))
                 val id = o.str("requestId")
                 synchronized(results) {
-                    if (results.containsKey(id)) return RoomWire.reject(RoomFailure.KEY_CONFLICT)
+                    if (id.startsWith("cmd.") || results.containsKey(id)) return RoomWire.reject(RoomFailure.KEY_CONFLICT)
                     reserveReply(reserves.submit(id, r))
                 }
             }
@@ -85,7 +136,7 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
                 val id = o.str("requestId")
                 val fingerprint = RoomWire.gson.toJson(o)
                 synchronized(results) {
-                    if (reserves.contains(id)) return RoomWire.reject(RoomFailure.KEY_CONFLICT)
+                    if (id.startsWith("cmd.") || reserves.contains(id)) return RoomWire.reject(RoomFailure.KEY_CONFLICT)
                     results[id]?.let { return if (it.first == fingerprint) it.second else RoomWire.reject(RoomFailure.KEY_CONFLICT) }
                     if (results.size >= 4096) return RoomWire.reject(RoomFailure.LIMIT_REACHED)
                     val pending = RoomWire.reject(RoomFailure.OUTCOME_UNKNOWN)
@@ -96,19 +147,23 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
             }
             "operation" -> {
                 val id = o.str("operationId")
-                if (reserves.contains(id)) reserveReply(reserves.status(id))
+                if (id.startsWith("cmd.")) commands.result(id, ref)
+                else if (reserves.contains(id)) reserveReply(reserves.status(id))
                 else results[id]?.second ?: RoomWire.reject(RoomFailure.NOT_FOUND)
             }
             else -> RoomWire.reject(RoomFailure.UNSUPPORTED)
         }
     }
     fun guardStart(start: () -> OperationResult): OperationResult {
-        if (entry || ledger.beginStart() !is RoomResult.Value) return OperationResult.Rejected(RejectReason.INVALID_STATE)
-        val result = start()
-        if (result is OperationResult.Rejected) ledger.endStart()
+        val result = if (entry) OperationResult.Rejected(RejectReason.INVALID_STATE,
+            OperationRejectionDetail(OperationFailureCode.WRONG_PHASE, "admission", mapOf(EXECUTION_NOT_STARTED to "true", "role" to "ENTRY")))
+            else startAdmissionGuard.start(start)
+        lastStartResult = result
+        println("[StartAttempt] room=${ref.instance.value} result=${tserver.runtime.operationDiagnostic(result)}")
         return result
     }
     private var wasMatch = false
+    private var sawMatch = false
     private var samplingFailed = false
 
     fun sampleFailure(error: Exception) {
@@ -139,12 +194,21 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
             return
         }
         val sampleStarted = System.nanoTime()
+        val occupancyRevision = ledger.existingOccupancyRevision()
+        val confirmedCapacity = requireNotNull(registrationCapacity?.invoke()) { "Registration capacity unavailable" }
+        require(confirmedCapacity >= configuredCapacity) {
+            "Engine capacity $confirmedCapacity is below configured capacity $configuredCapacity"
+        }
+        actualCapacity = confirmedCapacity
+        ledger.updateCapacity(minOf(configuredCapacity, confirmedCapacity))
         val report = session.report()
-        val lobby = report.phase == EnginePhase.LOBBY
-        if (wasMatch && lobby) ledger.endStart()
+        val startFailed = report.startAttempt?.rebuildRequired == true
+        val lobby = !startFailed && report.phase == EnginePhase.LOBBY
+        if (sawMatch && lobby) { ledger.endStart(); sawMatch = false }
+        if (!startFailed && report.phase == EnginePhase.IN_MATCH) sawMatch = true
         // joinInMatch：开局门控只保护开局过渡本身；对局中要解除，否则原玩家重连会被 NOT_READY 拒绝。
-        if (report.phase == EnginePhase.IN_MATCH && joinInMatch) ledger.endStart()
-        wasMatch = report.phase == EnginePhase.IN_MATCH
+        if (!startFailed && report.phase == EnginePhase.IN_MATCH && joinInMatch) ledger.endStart()
+        wasMatch = !startFailed && report.phase == EnginePhase.IN_MATCH
         val transport = SessionConnectionTransport(ref, session)
         // Stable transport identity is retained separately below.
         val current = activeTransport?.takeIf { activeSession === session } ?: transport.also { activeSession = session; activeTransport = it }
@@ -168,8 +232,8 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
         require(gameSnapshot.sessionId == report.sessionId && gameSnapshot.generation == report.generation) { "Stale game snapshot" }
         val remaining = freshness.toNanos() - (System.nanoTime() - sampleStarted)
         // joinInMatch：对局中也开放准入，由引擎决定是否为原玩家重连；默认仍只在大厅接纳。
-        val admitting = (lobby || joinInMatch && !entry) && !draining && admissionOpen && session.admissionPolicyAllows()
-        if (remaining > 0) ledger.publish(admitting, gameSnapshot.players.count { it.ai == true }, Duration.ofNanos(remaining))
+        val admitting = !startFailed && (lobby || joinInMatch && !entry) && !draining && admissionOpen && session.admissionPolicyAllows()
+        if (remaining > 0) ledger.publish(admitting, gameSnapshot.players.count { it.ai == true }, Duration.ofNanos(remaining), occupancyRevision)
         else ledger.invalidatePublication()
         if (advanceConnectionAdmission) connectionAdmission?.step()
         reserves.step()
@@ -195,12 +259,19 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
             } catch (_: Exception) { RoomWire.reject(RoomFailure.OUTCOME_UNKNOWN) }
             results.computeIfPresent(request.str("requestId")) { _, old -> old.first to result }
         }
-        val phase = if (entry) null else if (lobby) GamePhase.LOBBY else if (wasMatch) GamePhase.IN_MATCH else null
-        val descriptor = RoomDescriptor(ref, spec, if (draining) RoomLifecycle.DRAINING else RoomLifecycle.READY, phase,
+        val phase = if (entry || startFailed) null else if (lobby) GamePhase.LOBBY else if (wasMatch) GamePhase.IN_MATCH else null
+        val descriptor = RoomDescriptor(ref, spec, if (startFailed) RoomLifecycle.FAILED else if (draining) RoomLifecycle.DRAINING else RoomLifecycle.READY, phase,
             if (admitting) AdmissionMode.OPEN else AdmissionMode.CLOSED, ledger.capacitySnapshot(), endpoint,
             current.capabilities + RoomCapability.BATTLEROOM + if (entry) emptySet() else setOf(RoomCapability.AUTHORITATIVE_GAME), pools)
         val value = RoomWire.descriptor(descriptor).apply {
-            addProperty("ready", lobby || wasMatch)
+            // ready denotes a complete publication, not a joinable or healthy gameplay state.
+            addProperty("ready", startFailed || lobby || wasMatch)
+            addProperty("rebuildRequired", startFailed)
+            add("startAttempt", report.startAttempt?.let(::workerStartAttemptJson) ?: JsonNull.INSTANCE)
+            addProperty("configuredCapacity", configuredCapacity)
+            addProperty("engineCapacity", actualCapacity)
+            addProperty("starting", ledger.startInProgress())
+            lastStartResult?.let { addProperty("lastStart", tserver.runtime.operationDiagnostic(it)) }
             add("connections", JsonArray().apply { connections.forEach { state ->
                 add(RoomWire.connection(state.ref).apply { selections[state.ref]?.let { addProperty("selection", it) } })
             } })
@@ -230,3 +301,10 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
         }
     }
 }
+
+/** Stable detached start facts for supervisor state inspection; never serializes an engine or Throwable. */
+internal fun workerStartAttemptJson(attempt: MatchStartAttempt): JsonObject = RoomWire.obj(
+    "attemptId" to attempt.attemptId, "generation" to attempt.generation.value,
+    "state" to attempt.state.name, "mapId" to attempt.mapId, "failureCode" to attempt.failureCode?.name,
+    "failureReason" to attempt.failureReason, "rebuildRequired" to attempt.rebuildRequired,
+)

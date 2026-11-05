@@ -24,7 +24,7 @@ fun ResolvedRoomSpec.createPluginHost(
         connectionAdmissionAvailable = connectionAdmission?.supported == true),
 ): RoomCompositionPluginHost {
     val hasPolicies = policySelection.controller != null || policySelection.automaticEnd != null ||
-        policySelection.startGates.isNotEmpty() || policySelection.admissionGates.isNotEmpty()
+        policySelection.startGates.isNotEmpty() || policySelection.admissionGates.isNotEmpty() || lobbyActionGates.isNotEmpty()
     require(!hasPolicies || policyRuntime != null) { "Selected room policies require a real policy runtime" }
     require(policyRuntime == null || policyRuntime.belongsTo(roomRef) && policyRuntime.selection() == policySelection) {
         "Policy runtime does not match the resolved room/selection"
@@ -48,5 +48,6 @@ fun ResolvedRoomSpec.createPluginHost(
         availableHostCapabilities = availableHostCapabilities, policyGrants = policyGrants,
         connectionAdmissionGrants = connectionAdmissionGrants, pluginBudgets = budgets,
         presentationSelection = presentationSelection, presentationGrants = presentationGrants,
+        lobbyWriters = lobbyWriters, lobbyActionGates = lobbyActionGates,
     )
 }

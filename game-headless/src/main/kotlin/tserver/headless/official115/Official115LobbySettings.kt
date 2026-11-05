@@ -40,6 +40,12 @@ internal object Official115LobbySettings {
             // 客户端发的是“核弹是否允许”，契约存的是 noNukes，必须取反。
             "nukes" -> booleanValue(value)?.let { allowed -> LobbySettingsPatch(noNukes = !allowed) }
             "sharedcontrol" -> booleanValue(value)?.let { LobbySettingsPatch(sharedControl = it) }
+            "teamlock" -> booleanValue(value)?.let { LobbySettingsPatch(teamsLocked = it) }
+            "spectators" -> booleanValue(value)?.let { LobbySettingsPatch(allowSpectators = it) }
+            "revealedmap" -> booleanValue(value)?.let { LobbySettingsPatch(revealedMap = it) }
+            "roomlock" -> booleanValue(value)?.let { LobbySettingsPatch(roomLocked = it) }
+            "unitcap", "unit_cap" -> value.toIntOrNull()?.takeIf { it in 1..1_000_000 }
+                ?.let { LobbySettingsPatch(unitCap = it) }
             else -> null
         }
     }
@@ -104,6 +110,12 @@ internal object Official115LobbySettings {
         patch.incomeMultiplier?.let { rules["income_multiplier"] = it.toString() }
         patch.noNukes?.let { rules["no_nukes"] = it.toString() }
         patch.sharedControl?.let { rules["shared_control"] = it.toString() }
+        patch.teamsLocked?.let { rules["team_lock"] = it.toString() }
+        patch.fixedTeams?.let { rules["fixed_ally_teams"] = it.toString() }
+        patch.allowSpectators?.let { rules["allow_spectators"] = it.toString() }
+        patch.revealedMap?.let { rules["revealed_map"] = it.toString() }
+        patch.roomLocked?.let { rules["room_lock"] = it.toString() }
+        patch.unitCap?.let { rules["unit_cap"] = it.toString() }
         return rules
     }
 

@@ -24,7 +24,7 @@ data class StorageImportGrant(
  * 一次插件目录扫描的不可变结果，由房间宿主与应用宿主共享，避免同一目录被扫描出两套结论。
  *
  * - 每个 jar 的 `lifecycle` 缺省为 `room`，新增 `application`；其他值拒绝整个插件；
- * - `api-version` 必须落在公共 PluginApiLevel 的支持区间，旧等级在加载入口前拒绝；
+ * - `api-version` 必须等于公共 PluginApiLevel.CURRENT，其他开发基线在加载入口前拒绝；
  * - 全目录按 ID 去重：同一 ID 出现在多个 jar（包括 room/application 交叉）时全部拒绝，
  *   不允许同一插件分别进入两个宿主；
  * - `web-path` 可选，缺省为插件 ID；显式值必须是单个安全路径段且全目录唯一；
@@ -179,7 +179,7 @@ internal object PluginDescriptorReader {
             "缺少 $key"
         }
         val api = value("api-version").toIntOrNull()
-        if (api == null || api !in tserver.api.PluginApiLevel.MINIMUM..tserver.api.PluginApiLevel.CURRENT) {
+        if (api != tserver.api.PluginApiLevel.CURRENT) {
             throw PluginApiMismatch(api)
         }
         val id = value("id")
@@ -387,5 +387,5 @@ internal fun isFatalPluginError(error: Throwable): Boolean =
 
 /** A bounded compatibility diagnostic, safe to expose without echoing arbitrary descriptor text. */
 internal class PluginApiMismatch(version: Int?) : IllegalArgumentException(
-    "插件 API ${version ?: "invalid"} 不受支持；宿主支持 ${tserver.api.PluginApiLevel.MINIMUM}..${tserver.api.PluginApiLevel.CURRENT}，请按迁移说明使用匹配 SDK 重新编译",
+    "插件 API ${version ?: "invalid"} 不受支持；宿主仅支持当前开发基线 ${tserver.api.PluginApiLevel.CURRENT}，请使用匹配 SDK 重新编译插件；仅修改 api-version 不能完成升级",
 )

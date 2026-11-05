@@ -42,7 +42,7 @@ class StandaloneAdmissionControllerTest {
         val game = FakeGame().apply { phase = EnginePhase.LOBBY }; val l = ledger()
         val controller = StandaloneAdmissionController(l, GameSession(game.ports()), { 2 }, { true })
         controller.step(); l.claimDirect(conn("one")); var calls = 0
-        assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), controller.guardStart { calls++; OperationResult.Accepted })
+        assertEquals(OperationFailureCode.HANDSHAKES_PENDING, (controller.guardStart { calls++; OperationResult.Accepted } as OperationResult.Rejected).detail?.code)
         assertEquals(0, calls)
         assertEquals(RoomResult.Value(Unit), l.admit(conn("one")))
         assertEquals(OperationResult.Accepted, controller.guardStart { calls++; game.phase = EnginePhase.IN_MATCH; OperationResult.Accepted })
@@ -56,7 +56,7 @@ class StandaloneAdmissionControllerTest {
             if (slow) now += Duration.ofSeconds(5).toNanos(); 2
         }, { if (changed) game.phase = EnginePhase.IN_MATCH; true }, nanoTime = { now })
         controller.step()
-        assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), controller.guardStart { OperationResult.Rejected(RejectReason.INVALID_STATE) })
+        assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT), controller.guardStart { OperationResult.Rejected(RejectReason.INVALID_ARGUMENT) })
         controller.step(); assertEquals(RoomResult.Value(Unit), l.claimDirect(conn("one"))); l.left(conn("one"))
         slow = true; controller.step(); assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), l.claimDirect(conn("two")))
         slow = false; changed = true; controller.step(); assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), l.claimDirect(conn("three")))
@@ -76,4 +76,61 @@ class StandaloneAdmissionControllerTest {
         assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), l.claimDirect(conn("late")))
         limit = 1; controller.step(); assertEquals(RoomResult.Value(Unit), l.claimDirect(conn("after")))
     }
+    @Test fun syncReservationWaitsThroughStartAndTransitionalReturnUsesTheRealPublisher() {
+        val game = FakeGame().apply { phase = EnginePhase.LOBBY }; val l = ledger()
+        val controller = StandaloneAdmissionController(l, GameSession(game.ports()), { 1 }, { true })
+        l.publishSyncScope("scope"); controller.step()
+        val token = "a".repeat(64)
+        assertTrue(l.reserveSync("scope", token) is RoomResult.Value)
+        val pending = controller.guardStart { fail("Sync lease must block start") } as OperationResult.Rejected
+        assertEquals(OperationFailureCode.MOD_SYNC_PENDING, pending.detail?.code)
+        assertFalse(l.startInProgress())
+        l.releaseSync("scope", token)
+        assertEquals(OperationResult.Accepted, controller.guardStart { OperationResult.Accepted })
+        controller.step()
+        assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), l.reserveSync("scope", "b".repeat(64)))
+        game.phase = EnginePhase.IN_MATCH; controller.step()
+        game.phase = EnginePhase.READY; controller.step()
+        game.phase = EnginePhase.LOBBY; controller.step()
+        assertTrue(l.reserveSync("scope", "c".repeat(64)) is RoomResult.Value)
+    }
+
+    @Test fun publisherMaintainsExpiredSyncLeaseHistoryWithoutASecondLedger() {
+        var now = 0L
+        val game = FakeGame().apply { phase = EnginePhase.LOBBY }
+        val l = RoomAdmissionLedger(room, CompatibilityKey("p", "c"), RedirectEndpoint("localhost", 5123),
+            capacity = 1, mode = AdmissionMode.OPEN, maxRecords = 2, nanoTime = { now })
+        val controller = StandaloneAdmissionController(l, GameSession(game.ports()), { 1 }, { true }, nanoTime = { now })
+        controller.step(); l.publishSyncScope("scope")
+        for (token in listOf("a".repeat(64), "b".repeat(64))) {
+            assertTrue(l.reserveSync("scope", token) is RoomResult.Value)
+            l.releaseSync("scope", token)
+        }
+        assertEquals(RoomResult.Rejected(RoomFailure.LIMIT_REACHED), l.reserveSync("scope", "c".repeat(64)))
+        now = Duration.ofMinutes(11).toNanos(); controller.step()
+        assertTrue(l.reserveSync("scope", "c".repeat(64)) is RoomResult.Value)
+    }
+
+    @Test fun aiAddedWhileSamplingCannotBeOverwrittenByAnEarlierRosterCount() {
+        val game = FakeGame().apply { phase = EnginePhase.LOBBY }; val l = ledger()
+        var addDuringSample = false
+        val controller = StandaloneAdmissionController(l, GameSession(game.ports()), {
+            if (addDuringSample) {
+                addDuringSample = false
+                assertTrue(l.addExistingSlot { true })
+            }
+            1
+        }, { true })
+        controller.step(); l.publishSyncScope("scope")
+        addDuringSample = true
+        controller.step()
+        // The sampled roster still has zero AI; the revision must retain the committed add.
+        assertEquals(RoomCapacity(1, 1, 0), l.capacitySnapshot())
+        assertEquals(tserver.room.RoomResult.Rejected(RoomFailure.FULL), l.reserveSync("scope", "a".repeat(64)))
+        game.players = listOf(PlayerView(PlayerId("ai"), game.generation, 0, true, false, 1, ai = true))
+        controller.step(); assertEquals(RoomCapacity(1, 1, 0), l.capacitySnapshot())
+        game.players = emptyList(); controller.step()
+        assertTrue(l.reserveSync("scope", "b".repeat(64)) is RoomResult.Value)
+    }
+
 }

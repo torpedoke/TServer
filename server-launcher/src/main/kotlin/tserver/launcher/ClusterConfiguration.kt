@@ -19,7 +19,7 @@ internal class ClusterConfiguration(val id: String, val cluster: ClusterId, val 
             .also { require(it.length >= 24) { "Control credential too short" } }
         fun uri(text: String): URI = URI(text).also {
             require(it.userInfo == null && it.query == null && it.fragment == null && it.path in listOf("", "/"))
-            require(it.scheme == "https" || it.scheme == "http" && it.host in setOf("127.0.0.1", "localhost", "::1"))
+            require(it.scheme == "https" || it.scheme == "http" && it.hasControlLoopbackHost())
         }
         fun load(path: Path): ClusterConfiguration {
             val o = Files.newBufferedReader(path, Charsets.UTF_8).use { JsonParser.parseReader(it).asJsonObject }

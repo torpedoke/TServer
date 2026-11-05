@@ -1,0 +1,33 @@
+package example.compat;
+import tserver.api.*;
+import java.nio.file.*;
+public final class LegacyLobbyWriter implements Plugin {
+    private Registration observation;
+    private static void append(Path p, String text) {
+        try { Files.writeString(p, text+"\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND); }
+        catch (Exception e) { throw new RuntimeException(e); }
+    }
+    public void onEnable(PluginContext context) {
+        PluginRoomAutomation automation = context.getRoomAutomation();
+        Path log = context.getDataDirectory().resolve("results.txt");
+        observation = automation.subscribe(snapshot -> {
+            LobbyPlayersResult before = automation.getLobbyAutomation().players(snapshot);
+            int target = 1;
+            try { target = Integer.parseInt(Files.readString(context.getDataDirectory().resolve("team.txt")).trim()); } catch (Exception ignored) {}
+            LobbyAutomationResult submitted = automation.getLobbyAutomation().setTeam(snapshot,"one",target,Integer.valueOf(0));
+            int oldTeam = -1;
+            if (before instanceof LobbyPlayersResult.Available) {
+                Integer team = ((LobbyPlayersResult.Available) before).getPlayers().get(0).getTeam();
+                oldTeam = team == null ? -1 : team.intValue();
+            }
+            LobbyPlayersResult after = automation.getLobbyAutomation().players(snapshot);
+            int observedAfter = -1;
+            if (after instanceof LobbyPlayersResult.Available) {
+                Integer team = ((LobbyPlayersResult.Available) after).getPlayers().get(0).getTeam();
+                observedAfter = team == null ? -1 : team.intValue();
+            }
+            append(log, submitted.name()+":"+oldTeam+":"+observedAfter);
+        });
+    }
+    public void onDisable() { if(observation!=null) observation.close(); }
+}

@@ -72,7 +72,7 @@ class LedgerRegistrationAdmission(
         override fun cancel() = synchronized(lock) {
             if (!registered) {
                 cancelled = true; runtime?.cancel(first.requestId); finalRequest?.let { runtime?.cancel(it.requestId) }
-                if (entered) ledger.left(connection)
+                if (entered) ledger.revokeRegistration(connection)
             }
         }
     }
@@ -98,13 +98,17 @@ class LedgerRegistrationAdmission(
     }
     override fun beforeRegister(connection: ConnectionId, query: String?): String? = synchronized(lock) {
         val ticket = tickets[connection]
-        if (runtime != null && (ticket == null || ticket.attempt.query != query || !ticket.validateAllow()))
-            return@synchronized "Request admission not authorized"
-        if (ticket != null && !ticket.validateAllow()) return@synchronized "Request admission expired"
+        if (runtime != null && ticket == null) return@synchronized "Request admission not authorized"
+        if (ticket != null && (ticket.attempt.query != query || !ticket.validateAllow()))
+            return@synchronized "Request admission expired or changed"
         if (runtime != null && ticket != null && !ticket.entered && !runtime.consume(ticket.finalRequest!!))
             return@synchronized "Request admission stale"
         val ref = ConnectionRef(ledger.room, connection)
-        val result = if (query == null) ledger.claimDirect(ref) else {
+        val result = if (query == null) ledger.claimDirect(ref) else if (query.startsWith(RoomAdmissionLedger.SYNC_QUERY_PREFIX)) {
+            val token = query.removePrefix(RoomAdmissionLedger.SYNC_QUERY_PREFIX)
+            if (!token.matches(Regex("[0-9a-f]{64}"))) return@synchronized "Invalid sync lease"
+            ledger.claimSync(token, ref)
+        } else {
             val token = try { HandoffToken(query) } catch (_: IllegalArgumentException) { return@synchronized "Invalid handoff token" }
             ledger.claim(token, ref)
         }
@@ -117,12 +121,17 @@ class LedgerRegistrationAdmission(
     override fun registered(connection: ConnectionId): Boolean = synchronized(lock) {
         if (connection in admittedConnections) return@synchronized true
         val ticket = tickets[connection]
-        if (runtime != null && (ticket == null || !ticket.entered || !ticket.validateAllow())) {
-            ledger.left(ConnectionRef(ledger.room, connection)); return@synchronized false
+        if ((runtime != null && ticket == null) || (ticket != null && (!ticket.entered || !ticket.validateAllow()))) {
+            ticket?.cancel()
+            ledger.revokeRegistration(ConnectionRef(ledger.room, connection))
+            return@synchronized false
         }
         val success = ledger.admit(ConnectionRef(ledger.room, connection)) is RoomResult.Value
         if (success) { ticket?.registered = true; tickets.remove(connection); admittedConnections += connection }
-        else ticket?.cancel()
+        else {
+            ticket?.cancel()
+            ledger.revokeRegistration(ConnectionRef(ledger.room, connection))
+        }
         success
     }
     override fun closed(connection: ConnectionId) = synchronized(lock) {
@@ -131,4 +140,5 @@ class LedgerRegistrationAdmission(
         runtime?.disconnected(ConnectionRef(ledger.room, connection))
         ledger.left(ConnectionRef(ledger.room, connection))
     }
+    override fun addExistingSlot(action: () -> Boolean): Boolean = ledger.addExistingSlot(action)
 }

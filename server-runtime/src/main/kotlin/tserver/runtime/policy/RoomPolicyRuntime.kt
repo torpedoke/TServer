@@ -18,7 +18,7 @@ import java.util.LinkedHashMap
 import java.util.logging.Level
 import java.util.logging.Logger
 
-/** Room-local registry and fixed-rule arbiter for the four policy domains. */
+/** Room-local registry and fixed-rule arbiter, including explicitly selected lobby write gates. */
 class RoomPolicyRuntime(
     private val room: RoomRef,
     selection: PolicySelection = PolicySelection(),
@@ -29,6 +29,9 @@ class RoomPolicyRuntime(
 ) : AutomaticEndProtectionRegistry {
     private val ownerThread = Thread.currentThread()
     private val registry = PolicyRegistry(ownerThread)
+    private val policyNanoTime = nanoTime
+    @Volatile private var lobbyCallbacksActive = false
+    @Volatile private var selectedLobbyActions: Set<PolicyId> = emptySet()
     private val lastDecisions = linkedMapOf<PolicyDomain, PolicyDecisionDiagnostic>()
     private val protections = ProtectionRegistry(clock, nanoTime, protectionLimit)
     internal val intents = AutomaticEndIntentLedger(room, nanoTime, clock::instant)
@@ -41,9 +44,23 @@ class RoomPolicyRuntime(
     fun now(): Instant = clock.instant()
 
     internal fun belongsTo(ref: RoomRef): Boolean = room == ref
+    internal fun roomRef(): RoomRef = room
     fun selection(): PolicySelection = currentSelection
     fun select(selection: PolicySelection) { checkThread(); currentSelection = selection; revision++ }
     fun revision(): Long = revision
+
+    /** Separate from PolicySelection to retain its existing constructor/copy/component ABI. */
+    fun lobbyActionSelection(): Set<PolicyId> = selectedLobbyActions
+
+    fun selectLobbyActions(selection: Set<PolicyId>) {
+        checkThread()
+        require(selection.size <= 64) { "Too many lobby action policy selections" }
+        selectedLobbyActions = Collections.unmodifiableSet(LinkedHashSet(selection.sortedBy(PolicyId::toString)))
+        revision++
+    }
+
+    /** The session checks this on ALL side-effect entries, including reentrant lifecycle/moderation. */
+    internal fun lobbyActionCallbackActive(): Boolean = lobbyCallbacksActive
 
     fun observeScope(scope: MessageScope, logicalMatchId: String? = null) {
         checkThread()
@@ -85,6 +102,7 @@ class RoomPolicyRuntime(
         currentSelection.automaticEnd?.let { if (!registry.contains(PolicyDomain.AUTOMATIC_END, it)) add(it) }
         currentSelection.startGates.forEach { if (!registry.contains(PolicyDomain.START_GATE, it)) add(it) }
         currentSelection.admissionGates.forEach { if (!registry.contains(PolicyDomain.ADMISSION_GATE, it)) add(it) }
+        selectedLobbyActions.forEach { if (!registry.contains(PolicyDomain.LOBBY_ACTION_GATE, it)) add(it) }
     }
 
     fun requireValidSelection() {
@@ -141,6 +159,66 @@ class RoomPolicyRuntime(
         return recordGate(PolicyDomain.ADMISSION_GATE, null, GateEvaluation(GateDecision.Allow, configured, registryRevision = registered))
     }
 
+    /**
+     * Conjunction of a finite, explicit selection. No locks or game-thread work surround callbacks.
+     * The 100 ms budget is cooperative: a slow callback is denied AFTER returning, not preempted.
+     * No provider is retried if facts/selection/leases change. The session then sends ONLY detached
+     * expected facts to the final-lock engine writer, never the policy callback itself.
+     */
+    fun evaluateLobbyAction(facts: LobbyActionFacts): LobbyActionEvaluation {
+        checkThread()
+        val configured = revision
+        val registered = registry.revision
+        val selected = selectedLobbyActions
+        val scope = currentScope
+        fun deny(failure: LobbyActionPolicyFailure, provider: PolicyId? = null): LobbyActionEvaluation =
+            recordLobbyAction(provider, LobbyActionEvaluation(GateDecision.Deny(GateReason.FACTS_UNAVAILABLE),
+                configured, failure, registered, selected, scope))
+        if (lobbyCallbacksActive) return deny(LobbyActionPolicyFailure.REENTRANT)
+        if (facts.room != room || facts.configurationRevision != configured ||
+            facts.scope.phase != tserver.api.RoomPhase.LOBBY || currentScope?.let { it != facts.scope } == true) {
+            return deny(LobbyActionPolicyFailure.STALE_FACTS)
+        }
+        val started = policyNanoTime()
+        fun overBudget(): Boolean = (policyNanoTime() - started).let { it < 0 || it >= LOBBY_GATE_BUDGET_NANOS }
+        fun stillCurrent(): Boolean = configured == revision && registered == registry.revision &&
+            selected == selectedLobbyActions && currentScope == scope && selected.all { registry.contains(PolicyDomain.LOBBY_ACTION_GATE, it) }
+        lobbyCallbacksActive = true
+        try {
+            for (id in selected) {
+                if (overBudget()) return deny(LobbyActionPolicyFailure.OVER_BUDGET, id)
+                val entry = registry.selected<LobbyActionGatePolicy>(PolicyDomain.LOBBY_ACTION_GATE, id)
+                    ?: return deny(LobbyActionPolicyFailure.NOT_SELECTED, id)
+                val decision = registry.lobbyAction(entry, facts)
+                // Check ALL selected leases, not only the last provider; another callback can revoke one.
+                if (!stillCurrent()) return deny(LobbyActionPolicyFailure.STALE_FACTS, id)
+                if (overBudget()) return deny(LobbyActionPolicyFailure.OVER_BUDGET, id)
+                val failure = when (registry.failure(id)) {
+                    "OWNER_INACTIVE" -> LobbyActionPolicyFailure.OWNER_INACTIVE
+                    "INVALID_RESULT" -> LobbyActionPolicyFailure.INVALID_RESULT
+                    "CALLBACK_FAILED" -> LobbyActionPolicyFailure.CALLBACK_FAILED
+                    else -> null
+                }
+                if (failure != null) return deny(failure, id)
+                if (decision is GateDecision.Deny) return recordLobbyAction(id,
+                    LobbyActionEvaluation(decision, configured, registryRevision = registered, providers = selected, scope = scope))
+            }
+            if (!stillCurrent()) return deny(LobbyActionPolicyFailure.STALE_FACTS)
+            return recordLobbyAction(null, LobbyActionEvaluation(GateDecision.Allow, configured,
+                registryRevision = registered, providers = selected, scope = scope))
+        } finally {
+            lobbyCallbacksActive = false
+        }
+    }
+
+    /** Also checks inactive leases which did not change the registry revision. */
+    fun isCurrent(evaluation: LobbyActionEvaluation): Boolean {
+        checkThread()
+        return evaluation.revision == revision && evaluation.registryRevision == registry.revision &&
+            evaluation.providers == selectedLobbyActions && evaluation.scope == currentScope &&
+            evaluation.providers.all { registry.contains(PolicyDomain.LOBBY_ACTION_GATE, it) }
+    }
+
     fun isCurrent(evaluation: GateEvaluation): Boolean {
         checkThread()
         return evaluation.revision == revision && evaluation.registryRevision == registry.revision
@@ -193,6 +271,7 @@ class RoomPolicyRuntime(
         override fun registerStartGate(name: String, policy: StartGatePolicy) = registry.register(owner, active, PolicyDomain.START_GATE, name, policy)
         override fun registerAdmissionGate(name: String, policy: AdmissionGatePolicy) = registry.register(owner, active, PolicyDomain.ADMISSION_GATE, name, policy)
         override fun registerAutomaticEnd(name: String, policy: AutomaticEndPolicy) = registry.register(owner, active, PolicyDomain.AUTOMATIC_END, name, policy)
+        override fun registerLobbyActionGate(name: String, policy: LobbyActionGatePolicy) = registry.register(owner, active, PolicyDomain.LOBBY_ACTION_GATE, name, policy)
     }
 
     fun forOwnerProtection(owner: String, active: () -> Boolean): AutomaticEndProtectionRegistry = object : AutomaticEndProtectionRegistry {
@@ -218,6 +297,7 @@ class RoomPolicyRuntime(
             PolicyDomain.START_GATE to currentSelection.startGates,
             PolicyDomain.ADMISSION_GATE to currentSelection.admissionGates,
             PolicyDomain.AUTOMATIC_END to setOfNotNull(currentSelection.automaticEnd),
+            PolicyDomain.LOBBY_ACTION_GATE to selectedLobbyActions,
         )
         return selected.flatMap { (domain, ids) ->
             (registry.ids(domain) + ids).distinct().sortedBy(PolicyId::toString).map { id ->
@@ -239,6 +319,14 @@ class RoomPolicyRuntime(
         val denied = evaluation.decision as? GateDecision.Deny
         recordDecision(domain, provider, if (denied == null) "ALLOW" else "DENY",
             evaluation.failure?.name ?: provider?.let(registry::failure) ?: denied?.reason?.name, evaluation.revision)
+        return evaluation
+    }
+
+    private fun recordLobbyAction(provider: PolicyId?, evaluation: LobbyActionEvaluation): LobbyActionEvaluation {
+        recordDecision(PolicyDomain.LOBBY_ACTION_GATE, provider,
+            if (evaluation.decision == GateDecision.Allow) "ALLOW" else "DENY",
+            evaluation.failure?.name ?: (evaluation.decision as? GateDecision.Deny)?.reason?.name,
+            evaluation.revision)
         return evaluation
     }
 
@@ -303,6 +391,7 @@ class RoomPolicyRuntime(
         fun start(e: Entry<StartGatePolicy>, f: StartFacts) = call(e, GateDecision.Deny(GateReason.UNKNOWN)) { e.policy.decide(f) }
         fun admission(e: Entry<AdmissionGatePolicy>, f: AdmissionFacts) = call(e, GateDecision.Deny(GateReason.UNKNOWN)) { e.policy.decide(f) }
         fun automaticEnd(e: Entry<AutomaticEndPolicy>, f: AutomaticEndFacts) = call(e, AutomaticEndDecision.Wait) { e.policy.decide(f) }
+        fun lobbyAction(e: Entry<LobbyActionGatePolicy>, f: LobbyActionFacts) = call(e, GateDecision.Deny(GateReason.UNKNOWN)) { e.policy.decide(f) }
         private inline fun <T : Any> call(entry: Entry<*>, fallback: T, block: () -> T?): T = try {
             if (!safeActive(entry.active)) {
                 failures[entry.domain] = entry.id to "OWNER_INACTIVE"
@@ -334,13 +423,30 @@ class RoomPolicyRuntime(
                 is StartGatePolicy -> PolicyDomain.START_GATE
                 is AdmissionGatePolicy -> PolicyDomain.ADMISSION_GATE
                 is AutomaticEndPolicy -> PolicyDomain.AUTOMATIC_END
+                is LobbyActionGatePolicy -> PolicyDomain.LOBBY_ACTION_GATE
                 else -> error("Unknown policy type")
             }
         }
     }
 
     private data class Entry<P : Any>(val domain: PolicyDomain, val id: PolicyId, val policy: P, val active: () -> Boolean)
+
+    private companion object { const val LOBBY_GATE_BUDGET_NANOS = 100_000_000L }
 }
+
+enum class LobbyActionPolicyFailure {
+    NOT_SELECTED, OWNER_INACTIVE, CALLBACK_FAILED, INVALID_RESULT, OVER_BUDGET, STALE_FACTS, REENTRANT,
+}
+
+/** Internal currentness proof; no changes to the existing GateEvaluation/PolicySelection ABI. */
+data class LobbyActionEvaluation internal constructor(
+    val decision: GateDecision,
+    val revision: Long,
+    val failure: LobbyActionPolicyFailure? = null,
+    internal val registryRevision: Long = 0,
+    internal val providers: Set<PolicyId> = emptySet(),
+    internal val scope: MessageScope? = null,
+)
 
 enum class PolicyFailure { NOT_SELECTED }
 data class ControllerEvaluation(val decision: ControllerDecision, val revision: Long, val failure: PolicyFailure? = null)

@@ -13,6 +13,10 @@ internal fun ServerConfiguration.resolveRoomSpec(
     builtinComponents: Set<RoomComponentId> = setOf(StandardRoomComponents.OFFICIAL_GAME),
     supportedTypes: Set<RoomTypeId> = setOf(StandardRoomTypes.GAME, StandardRoomTypes.ROOM),
     connectionAdmissionSupported: Boolean = true,
+    // Protocol placements cannot promise an official native request guard. This is not runtime proof.
+    nativeLobbyGateSupported: Boolean = builtinComponents.any {
+        it == StandardRoomComponents.OFFICIAL_GAME || it == StandardRoomComponents.OFFICIAL_LOBBY
+    },
 ): ResolvedRoomSpec {
     val available = catalog.descriptors.mapTo(linkedSetOf()) { it.id }
     require((requiredPlugins - available).isEmpty()) {
@@ -30,6 +34,7 @@ internal fun ServerConfiguration.resolveRoomSpec(
         policySelection = policySelection, connectionAdmissionSelection = connectionAdmissionSelection,
         builtinComponents = builtinComponents, supportedTypes = supportedTypes,
         connectionAdmissionSupported = connectionAdmissionSupported,
+        nativeLobbyGateSupported = nativeLobbyGateSupported,
     )
     return RoomSpecConfiguration.resolve(roomSpecInput, catalog, defaults)
 }

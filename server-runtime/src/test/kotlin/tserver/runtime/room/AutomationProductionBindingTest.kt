@@ -1,0 +1,96 @@
+package tserver.runtime.room
+
+import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import tserver.api.PluginApiLevel
+import tserver.api.policy.ConnectionAdmissionSelection
+import tserver.api.policy.PolicySelection
+import tserver.game.*
+import tserver.room.*
+import tserver.runtime.CurrentSdkPluginJar
+import tserver.runtime.FakeGame
+import tserver.runtime.GameSession
+import tserver.runtime.application.HostedGameRoom
+import tserver.runtime.plugin.PluginCatalog
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.UUID
+
+class AutomationProductionBindingTest {
+    @TempDir lateinit var root: Path
+    private fun install(directory: Path): PluginCatalog {
+        for (id in listOf("sdk-writer", "rival")) {
+            CurrentSdkPluginJar.compile(directory, "/sdk/LobbyWriter.java.txt", id, "example.sdk.LobbyWriter",
+                requiredHostCapabilities = setOf("core.room.automation"))
+        }
+        return PluginCatalog.scan(directory).also { catalog ->
+            assertEquals(setOf("sdk-writer", "rival"), catalog.descriptors.map { it.id }.toSet())
+            assertEquals(listOf(PluginApiLevel.CURRENT, PluginApiLevel.CURRENT), catalog.descriptors.map { it.apiVersion })
+        }
+    }
+
+    @Test fun currentSdkPluginsUseProductionSelectionAndShareReadOnlyObservationBoundary() {
+        for (selected in listOf<String?>(null, "sdk-writer", "rival")) {
+            val directory = root.resolve(selected ?: "none").resolve("plugins")
+            val catalog = install(directory)
+            for ((id, team) in listOf("sdk-writer" to "1", "rival" to "2")) {
+                Files.createDirectories(directory.resolve(id))
+                Files.writeString(directory.resolve("$id/team.txt"), team)
+            }
+            val writers = RoomWriteSelection(teams = selected)
+            val spec = ResolvedRoomSpec(
+                specId = "writer-test", schema = 1, desiredRevision = 1, roomType = StandardRoomTypes.GAME,
+                components = emptySet(), includeDefaults = true, excludedDefaults = emptySet(),
+                enabledPlugins = setOf("sdk-writer", "rival"), disabledPlugins = emptySet(), requiredPlugins = writers.owners,
+                authorizations = emptyMap(), policySelection = PolicySelection(), connectionAdmissionSelection = ConnectionAdmissionSelection(),
+                selectedPolicyProviders = emptySet(), plugins = catalog.descriptors.associate { it.id to ResolvedRoomPlugin(it.id, it.version, it.apiVersion) },
+                recommendationImports = emptyList(), fieldSources = emptyMap(), effectiveValues = emptyMap(), effectiveDigest = "0".repeat(64),
+                lobbyWriters = writers)
+            val server = ServerRef(ClusterId("test"), ServerId("writers"))
+            val game = FakeGame().apply { players = listOf(PlayerView(PlayerId("one"), generation, 0, true, true, 1,
+                team = LobbyTeam.Fixed(0), ai = false, spectator = false)) }
+            val applied = mutableListOf<LobbyAction>()
+            val control = object : RoomControl by game {
+                // This fixture implements the team writer contract, not every optional backend feature.
+                override fun lobbyOperationSupport(): Set<LobbyOperationKind> = setOf(
+                    LobbyOperationKind.SET_TEAM, LobbyOperationKind.MOVE_PLAYER, LobbyOperationKind.SET_TEAMS_LOCKED)
+                override fun applyGuardedLobbyAction(request: LobbyRequest, expected: LobbyWritePrecondition): OperationResult {
+                    val scope = tserver.api.MessageScope(expected.sessionId.value, expected.instanceId,
+                        expected.generation.value, tserver.api.RoomPhase.LOBBY)
+                    assertEquals(LobbyFactsProjector.precondition(scope, game.snapshot()), expected,
+                        "The production path must supply the full final write precondition")
+                    return applyLobbyAction(request)
+                }
+                override fun applyLobbyAction(request: LobbyRequest): OperationResult {
+                    applied += request.action
+                    if (request.action is LobbyAction.SetTeam) {
+                        val action = request.action as LobbyAction.SetTeam
+                        game.players = game.players.map { if (it.id == action.player) it.copy(team = action.team) else it }
+                    }
+                    return OperationResult.Accepted
+                }
+            }
+            lateinit var room: ComposedGameRoom
+            room = ComposedGameRoom(server, { RoomRef(server, RoomInstanceId(UUID.randomUUID().toString())) },
+                OfficialRoomMode.GAME, OfficialRoomFactory { ref, _ ->
+                    val policies = requireNotNull(room.roomPolicyRuntime)
+                    HostedGameRoom(GameSession(game.ports().copy(room = control), policyRuntime = policies), directory.parent,
+                        catalog, roomRef = ref, policyRuntime = policies)
+                }, ComposedRoomPlugins(directory, catalog, required = writers.owners, resolvedSpec = spec))
+            try {
+                assertEquals(OperationResult.Accepted, room.open())
+                assertTrue(room.admissionOpen())
+                room.step()
+                for (id in listOf("sdk-writer", "rival")) {
+                    val actual = Files.readAllLines(directory.resolve("$id/results.txt")).single()
+                    assertEquals((if (id == selected) "ACCEPTED" else "NOT_ALLOWED") + ":0:0", actual)
+                }
+                assertEquals(if (selected == null) 0 else 1, applied.size)
+                assertEquals(LobbyTeam.Fixed(when(selected) { "sdk-writer" -> 1; "rival" -> 2; else -> 0 }), game.players.single().team)
+                room.step()
+                assertEquals(if (selected == null) 0 else 2, applied.size)
+            } finally { assertEquals(OperationResult.Accepted, room.close()) }
+        }
+    }
+}

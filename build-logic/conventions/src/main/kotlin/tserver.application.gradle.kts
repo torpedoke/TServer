@@ -32,6 +32,7 @@ dependencies {
     add(builtinPlugins.name, project(":plugin-unit-commands"))
     add(builtinPlugins.name, project(":plugin-admin-panel"))
     add(builtinPlugins.name, project(":plugin-auto-start"))
+    add(builtinPlugins.name, project(":plugin-fixed-teams"))
 }
 
 // 每个内置插件按项目名映射到发行包内的固定文件名。
@@ -42,6 +43,7 @@ val builtinPluginFileNames = mapOf(
     "plugin-unit-commands" to "tserver-unit-commands.jar",
     "plugin-admin-panel" to "tserver-admin.jar",
     "plugin-auto-start" to "tserver-auto-start.jar",
+    "plugin-fixed-teams" to "tserver-fixed-teams.jar",
 )
 
 distributions {

@@ -162,6 +162,20 @@ class PlayerModerationTest {
     }
 
     @Test
+    fun `an idle native queue cannot claim Server provenance`() {
+        val fixture = Fixture()
+        val forged = fixture.request(RoomActor.Server)
+        fixture.room.pending += forged
+        assertEquals(listOf(PlayerKickOutcome(forged, Rejected(RejectReason.NOT_AUTHORIZED))),
+            fixture.session.processPendingRoomRequests().kicks)
+        assertTrue(fixture.room.calls.isEmpty())
+        assertTrue(fixture.room.pending.isEmpty())
+        // The explicitly bound trusted path still accepts the genuine host request.
+        assertEquals(Accepted, fixture.session.kickTrustedPlayer(forged))
+        assertEquals(listOf(forged), fixture.room.calls)
+    }
+
+    @Test
     fun `native queue preserves accepted and rejected results and drains only once`() {
         val fixture = Fixture()
         val accepted = fixture.request()

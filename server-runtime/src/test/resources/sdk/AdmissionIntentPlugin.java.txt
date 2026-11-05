@@ -1,0 +1,24 @@
+package example.sdk;
+import java.time.Duration;
+import tserver.api.Plugin;
+import tserver.api.PluginContext;
+import tserver.api.policy.*;
+
+/** Compiled ONLY against the current public SDK. Names here are test inputs, not authentication. */
+public final class AdmissionIntentPlugin implements Plugin {
+  @Override public void onEnable(PluginContext context) {
+    context.getConnectionAdmission().register("name-rule", (facts, completion) -> {
+      if (facts.getIdentity().getVerifiedSubject() != null) throw new AssertionError("invented authentication");
+      completion.complete("allowed".equals(facts.getIdentity().getDeclaredName())
+        ? ConnectionAdmissionDecision.Allow.INSTANCE
+        : new ConnectionAdmissionDecision.Deny(ConnectionAdmissionReason.POLICY));
+    });
+    context.getAutomaticEndIntents().subscribe(receipt -> {
+      if (receipt.getState() == AutomaticEndIntentState.PLANNED) {
+        context.getAutomaticEndIntents().cancel(receipt.getIdentity().getScope(), receipt.getIdentity().getOperationKey());
+      }
+    });
+    context.getPolicies().registerAutomaticEnd("cancel-plan", facts -> new AutomaticEndDecision.Propose(
+      AutomaticEndAction.RETURN_TO_LOBBY, Duration.ofSeconds(30), "sdk-plan"));
+  }
+}

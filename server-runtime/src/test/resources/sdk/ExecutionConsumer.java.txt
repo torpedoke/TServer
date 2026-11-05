@@ -1,0 +1,18 @@
+package example.sdk;
+import tserver.api.*;
+public final class ExecutionConsumer implements Plugin {
+  @Override public void onEnable(PluginContext c) {
+    c.getRoomAutomation().subscribe(s -> {
+      AutomationExecutionBatch b = c.getRoomAutomation().drainExecutions();
+      boolean bounded = b.getSupported() && b.getDroppedThroughSequence() == null;
+      if (!bounded) throw new IllegalStateException("Current SDK execution contract unavailable");
+      if (s.getScope().getPhase() == RoomPhase.LOBBY) {
+        LobbyPlayersResult p = c.getRoomAutomation().getLobbyAutomation().players(s);
+        if (!(p instanceof LobbyPlayersResult.Available)) throw new IllegalStateException("No lobby facts");
+      }
+      try {
+        java.nio.file.Files.writeString(c.getDataDirectory().resolve("execution-ok.txt"),"current-sdk-execution-ok",java.nio.charset.StandardCharsets.UTF_8);
+      } catch (java.io.IOException e) { throw new RuntimeException(e); }
+    });
+  }
+}

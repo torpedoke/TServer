@@ -1,13 +1,19 @@
 package tserver.runtime.plugin
 
+import tserver.api.HostCapability
 import tserver.api.application.ApplicationPlugin
 import tserver.api.application.ApplicationPluginContext
 import tserver.api.application.PluginResources
 import tserver.api.application.PluginState
 import tserver.api.application.ServerView
 import tserver.api.Registration
+import tserver.api.io.PluginIo
+import tserver.api.schedule.PluginScheduler
+import tserver.api.service.PluginServiceRegistry
+import tserver.api.storage.PluginStorage
 import tserver.api.web.PluginWeb
 import tserver.runtime.application.PluginResourceScope
+import tserver.runtime.io.PluginIoRuntime
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -35,6 +41,7 @@ class ApplicationPluginHost(
     private val callbackTiming = tserver.runtime.CallbackTiming(logger)
     private val leases = mutableListOf<Lease>()
     private var started = false
+    private var closeRequested = false
 
     /**
      * 只报告启用成功且租约仍活跃的插件 ID。
@@ -47,20 +54,15 @@ class ApplicationPluginHost(
     @Synchronized
     fun start() {
         check(!started) { "应用插件宿主已经启动" }
+        check(!closeRequested) { "应用插件宿主已关闭" }
         started = true
         Files.createDirectories(directory)
         catalog.forLifecycle(PluginLifecycle.APPLICATION)
             .sortedBy { if (it.storageNamespace != null) 0 else 1 }
-            .forEach { if (nativeServices?.ready(it) != false) enable(it) }
+            .forEach { if (!closeRequested && nativeServices?.ready(it) != false) enable(it) }
     }
 
     private fun enable(descriptor: PluginDescriptor) {
-        val missing = descriptor.requiredHostCapabilities - applicationHostCapabilities(nativeServices != null)
-        if (missing.isNotEmpty()) {
-            catalog.diagnostics.record(descriptor, PluginState.FAILED, "CAPABILITY_MISSING",
-                "应用宿主缺少必需能力：${missing.joinToString { it.id }}")
-            return
-        }
         nativeServices?.beginEnable(descriptor)
         val loader = URLClassLoader(
             arrayOf(descriptor.file.toUri().toURL()),
@@ -68,16 +70,21 @@ class ApplicationPluginHost(
         )
         var lease: Lease? = null
         try {
-            val entry = Class.forName(descriptor.main, true, loader)
+            // 先验证入口类型，但不初始化插件；必需能力须以实际装配的上下文校验。
+            val entry = Class.forName(descriptor.main, false, loader)
             require(entry.classLoader === loader && ApplicationPlugin::class.java.isAssignableFrom(entry)) {
                 "入口必须是本 jar 的 ApplicationPlugin 实现"
             }
-            val plugin = entry.getConstructor().newInstance() as ApplicationPlugin
-            val owned = Lease(descriptor, plugin, loader)
+            val constructor = entry.getConstructor()
+            val owned = Lease(descriptor, loader)
             lease = owned
             leases += owned
-            owned.attachServices(serviceFactory.create(descriptor, owned.assets) { owned.isActive })
-            owned.markEnableStarted()
+            // 先保留租约再逐项装配；任一适配器创建/读取失败都能回收已取得的资源。
+            owned.assembleServices()
+            val missing = descriptor.requiredHostCapabilities.filterNot(owned.context::supports)
+            if (missing.isNotEmpty()) throw MissingApplicationCapabilities(missing)
+            val plugin = constructor.newInstance() as ApplicationPlugin
+            owned.markEnableStarted(plugin)
             callbackTiming.measure("application plugin ${descriptor.id} onEnable") { plugin.onEnable(owned.context) }
             owned.markEnableSucceeded()
             nativeServices?.enableSucceeded(descriptor)
@@ -87,7 +94,11 @@ class ApplicationPluginHost(
             // 反射构造与静态初始化可能包装插件抛出的错误，先解包再判定 JVM 致命错误。
             val cause = pluginFailureCause(error)
             nativeServices?.enableFailed(descriptor)
-            catalog.diagnostics.failed(descriptor, error)
+            if (cause is MissingApplicationCapabilities) {
+                catalog.diagnostics.record(descriptor, PluginState.FAILED, "CAPABILITY_MISSING", cause.message.orEmpty())
+            } else {
+                catalog.diagnostics.failed(descriptor, error)
+            }
             val fatal = cause.takeIf { isFatalPluginError(it) }
             val failed = lease
             try {
@@ -115,6 +126,7 @@ class ApplicationPluginHost(
      */
     @Synchronized
     override fun close() {
+        closeRequested = true
         val failures = ArrayList<Throwable>()
         for (index in leases.indices.reversed()) {
             val lease = leases[index]
@@ -140,7 +152,6 @@ class ApplicationPluginHost(
      */
     private inner class Lease(
         val descriptor: PluginDescriptor,
-        private val plugin: ApplicationPlugin,
         private val loader: URLClassLoader,
     ) : AutoCloseable {
         @Volatile
@@ -149,15 +160,20 @@ class ApplicationPluginHost(
         @Volatile
         private var fullyClosed = false
 
-        private var enableStarted = false
+        /** 只有即将进入 onEnable 时才接管入口；预检失败不调用 onDisable。 */
+        private var plugin: ApplicationPlugin? = null
         @Volatile
         private var enableSucceeded = false
         private var disableCalled = false
         private var services: ApplicationPluginServices? = null
+        /** 工厂/getter 尚在栈上时，close 只能撤销租约，不能回收未返回的服务或关闭 loader。 */
+        private var assemblyInFlight = false
         private val scope = PluginResourceScope()
-        private val ioOwner = nativeServices?.owner(true, { active })
-        private val serviceRegistry = ioOwner?.let { nativeServices?.services(descriptor, it) { active } }
-            ?: tserver.api.service.PluginServiceRegistry.Unsupported
+        private var ioOwner: PluginIoRuntime.Owner? = null
+        private var serviceRegistry: PluginServiceRegistry = PluginServiceRegistry.Unsupported
+        private var pluginStorage: PluginStorage = PluginStorage.Unsupported
+        private var pluginWeb: PluginWeb? = null
+        private var serverView: ServerView? = null
 
         /**
          * 租约内的资源入口：撤销后（含 onDisable 与启用失败回滚）拒绝接管新资源，
@@ -180,51 +196,99 @@ class ApplicationPluginHost(
 
         val isFullyClosed: Boolean get() = fullyClosed
 
-        fun markEnableStarted() {
-            enableStarted = true
+        fun markEnableStarted(instance: ApplicationPlugin) {
+            plugin = instance
         }
 
         fun markEnableSucceeded() {
             enableSucceeded = true
         }
 
-        fun attachServices(created: ApplicationPluginServices) {
-            services = created
+        private fun attachNativeServices() {
+            val native = nativeServices ?: return
+            val owner = native.owner(true, { active })
+            ioOwner = owner
+            serviceRegistry = native.services(descriptor, owner) { active }
+            // storage() 可登记 importer/撤销 IO owner；只在装配时调用，探测不能触发这些副作用。
+            pluginStorage = native.storage(descriptor, owner)
+        }
+
+        fun assembleServices() {
+            check(active && !fullyClosed && !assemblyInFlight) { "插件租约不可装配服务" }
+            assemblyInFlight = true
+            try {
+                attachNativeServices()
+                check(active) { "插件租约在服务装配期间已撤销" }
+                val created = serviceFactory.create(descriptor, assets) { isActive }
+                // 即使工厂重入 close 撤销了租约，也必须先接管正常返回的对象，保留清理失败的重试引用。
+                services = created
+                check(active) { "插件租约在服务装配期间已撤销" }
+                // getter 也可能重入 close；仍在装配屏障内，每次返回后复查，不能继续下一 getter/初始化插件。
+                pluginWeb = created.web
+                check(active) { "插件租约在服务装配期间已撤销" }
+                serverView = created.server
+                check(active) { "插件租约在服务装配期间已撤销" }
+            } finally {
+                assemblyInFlight = false
+            }
         }
 
         val context: ApplicationPluginContext = object : ApplicationPluginContext {
-            override val io get() = ioOwner ?: tserver.api.io.PluginIo.Unsupported
-            override val storage get() = ioOwner?.let { nativeServices!!.storage(descriptor, it) } ?: tserver.api.storage.PluginStorage.Unsupported
-            override val scheduler get() = ioOwner?.scheduler ?: tserver.api.schedule.PluginScheduler.Unsupported
-            override fun supports(capability: tserver.api.HostCapability): Boolean = when (capability) {
-                tserver.api.HostCapability.APPLICATION_CONTEXT,
-                tserver.api.HostCapability.SERVICES -> true
-                else -> false
+            override val io get() = ioOwner ?: PluginIo.Unsupported
+            override val storage get() = pluginStorage
+            override val scheduler get() = ioOwner?.scheduler ?: PluginScheduler.Unsupported
+
+            override fun supports(capability: HostCapability): Boolean {
+                // onEnable 内租约已有效，不依赖 enableSucceeded；撤销后连清理重试期也不再宣称可用。
+                if (!active) return false
+                // 此 owner 的 active 回调仅读取本租约标记；查询也覆盖 native 单独撤销/关闭。
+                val nativeActive = ioOwner?.activeSafely() == true
+                // 仅报告借出的接口，不探测权限、监听/快照就绪、数据库内容或服务 provider。
+                return when (capability) {
+                    HostCapability.APPLICATION_CONTEXT, HostCapability.RESOURCES -> true
+                    HostCapability.IO -> nativeActive
+                    HostCapability.STORAGE -> nativeActive && pluginStorage !== PluginStorage.Unsupported
+                    HostCapability.SCHEDULER -> nativeActive && scheduler !== PluginScheduler.Unsupported
+                    HostCapability.SERVICES -> nativeActive && serviceRegistry !== PluginServiceRegistry.Unsupported
+                    HostCapability.WEB -> pluginWeb != null && pluginWeb !== PluginWeb.Unsupported
+                    HostCapability.SERVER -> serverView != null && serverView !== ServerView.Unsupported
+                    HostCapability.ROOM_CONTEXT, HostCapability.ROOM_CAPABILITIES,
+                    HostCapability.ROOM_VIEW, HostCapability.ROOM_AUTOMATION,
+                    HostCapability.POLICIES, HostCapability.AUTOMATIC_END_PROTECTION,
+                    HostCapability.COMMANDS, HostCapability.MESSAGES, HostCapability.EVENTS,
+                    HostCapability.ANNOUNCEMENTS, HostCapability.GAMEPLAY, HostCapability.UNIT_OPERATIONS,
+                    HostCapability.AUTOMATIC_END_INTENTS, HostCapability.CONNECTION_ADMISSION,
+                    HostCapability.PRESENTATION -> false
+                }
             }
-            override val services: tserver.api.service.PluginServiceRegistry get() = serviceRegistry
+            override val services: PluginServiceRegistry get() = serviceRegistry
             override val pluginId: String get() = descriptor.id
             override val dataDirectory: Path by lazy {
                 directory.resolve(descriptor.id).also { Files.createDirectories(it) }
             }
             override val logger: Logger get() = Logger.getLogger("tserver.plugin.${descriptor.id}")
-            override val web: PluginWeb get() = requireNotNull(this@Lease.services) { "应用插件服务尚未创建" }.web
-            override val server: ServerView get() = requireNotNull(this@Lease.services) { "应用插件服务尚未创建" }.server
+            override val web: PluginWeb get() = requireNotNull(pluginWeb) { "应用插件服务尚未创建" }
+            override val server: ServerView get() = requireNotNull(serverView) { "应用插件服务尚未创建" }
             override val resources: PluginResources get() = leaseResources
         }
 
         @Synchronized
         override fun close() {
             if (fullyClosed) return
+            // 先撤销租约，防止 onDisable、服务撤销与资源清理期间产生新登记。
+            active = false
             catalog.diagnostics.closing(descriptor)
             nativeServices?.beginClose(descriptor)
             (serviceRegistry as? AutoCloseable)?.close()
-            // 先撤销租约，防止 onDisable 与清理期间产生新的路由、操作或资源登记。
-            active = false
             ioOwner?.close()
-            if (enableStarted && !disableCalled) {
+            // 不能在 create/getter 的重入调用栈内把 services == null 当成装配完成。
+            // 留在 DRAINING 并保留租约；工厂正常返回后由启用回滚回收服务，失败仍可重试。
+            if (assemblyInFlight) throw ApplicationPluginAssemblyDrainingException()
+            val disabling = plugin
+            if (disabling != null && !disableCalled) {
                 disableCalled = true
                 try {
-                    callbackTiming.measure("application plugin ${descriptor.id} onDisable") { plugin.onDisable() }
+                    callbackTiming.measure("application plugin ${descriptor.id} onDisable") { disabling.onDisable() }
                 } catch (error: Throwable) {
                     rethrowFatalPluginError(pluginFailureCause(error))
                     logger.log(Level.WARNING, "应用插件停用异常：${descriptor.id}", error)
@@ -238,6 +302,8 @@ class ApplicationPluginHost(
                     // 先撤路由与操作能力，失败时保留引用供再次 close。
                     current.close()
                     services = null
+                    pluginWeb = null
+                    serverView = null
                 } catch (error: Throwable) {
                     rethrowFatalPluginError(pluginFailureCause(error))
                     logger.log(Level.WARNING, "应用插件服务清理失败：${descriptor.id}", error)
@@ -278,18 +344,13 @@ class ApplicationPluginHost(
     }
 }
 
-private fun applicationHostCapabilities(nativeServicesAvailable: Boolean): Set<tserver.api.HostCapability> = buildSet {
-    add(tserver.api.HostCapability.APPLICATION_CONTEXT)
-    add(tserver.api.HostCapability.RESOURCES)
-    add(tserver.api.HostCapability.WEB)
-    add(tserver.api.HostCapability.SERVER)
-    if (nativeServicesAvailable) {
-        add(tserver.api.HostCapability.IO)
-        add(tserver.api.HostCapability.STORAGE)
-        add(tserver.api.HostCapability.SCHEDULER)
-        add(tserver.api.HostCapability.SERVICES)
-    }
-}
+private class ApplicationPluginAssemblyDrainingException : IllegalStateException(
+    "应用插件服务仍在装配；租约已撤销，等待装配返回后清理",
+)
+
+private class MissingApplicationCapabilities(missing: List<HostCapability>) : IllegalStateException(
+    "应用宿主缺少必需能力：${missing.joinToString { it.id }}",
+)
 
 /**
  * 应用插件静态资源读取：每次只打开当前描述符指向的 jar，按精确条目名查找。

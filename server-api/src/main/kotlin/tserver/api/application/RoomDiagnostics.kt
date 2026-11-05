@@ -17,7 +17,7 @@ class RoomDiagnosticsReport(
     }
 }
 
-/** Bounded, redacted metadata. No chat, credentials, answers, player IDs or plugin payloads. */
+/** Bounded metadata. Start failures contain only a one-line engine error, never a stack trace. */
 class RoomDiagnosticsSnapshot(
     val room: RoomRef,
     val state: String,
@@ -31,6 +31,9 @@ class RoomDiagnosticsSnapshot(
     operations: List<IntentDiagnostic>,
     admission: List<AdmissionDiagnostic>,
     presentations: List<PresentationDiagnostic> = emptyList(),
+    val writers: RoomWriterDiagnostic? = null,
+    val automation: RoomAutomationDiagnostic? = null,
+    val startAttempt: tserver.api.RoomStartAttempt? = null,
 ) {
     val plugins: List<PluginRuntimeDiagnostic> = frozen(plugins)
     val providers: List<PolicyProviderDiagnostic> = frozen(providers)
@@ -39,6 +42,37 @@ class RoomDiagnosticsSnapshot(
     val operations: List<IntentDiagnostic> = frozen(operations)
     val admission: List<AdmissionDiagnostic> = frozen(admission)
     val presentations: List<PresentationDiagnostic> = frozen(presentations)
+}
+
+/** Explicit single owners. Null in a domain means none; a null snapshot means not published. */
+data class RoomWriterDiagnostic(
+    val teams: String?, val settings: String?, val members: String?, val moderation: String?,
+) {
+    init {
+        require(listOfNotNull(teams, settings, members, moderation).all {
+            it.matches(Regex("[a-z][a-z0-9_-]{0,63}"))
+        }) { "Invalid diagnostic writer ID" }
+    }
+}
+
+/** Constant-size owner-thread projection. No scope identities, player IDs, payloads or exceptions. */
+data class RoomAutomationDiagnostic(
+    val boundary: Long,
+    val pending: Int,
+    val unknownScope: Boolean,
+    val rejectedAdmissions: Long,
+    val rejectedExecutions: Long,
+    val droppedReceipts: Long,
+    val lastCode: String?,
+) {
+    init {
+        require(boundary >= 0 && pending >= 0 && rejectedAdmissions >= 0 && rejectedExecutions >= 0 && droppedReceipts >= 0) {
+            "Diagnostic counters must be nonnegative"
+        }
+        require(lastCode == null || lastCode.matches(Regex("[A-Z][A-Z0-9_]{0,63}"))) {
+            "Diagnostic code must be a bounded host code"
+        }
+    }
 }
 
 data class RoomConfigurationDiagnostic(

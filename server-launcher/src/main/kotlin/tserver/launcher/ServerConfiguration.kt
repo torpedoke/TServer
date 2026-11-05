@@ -56,6 +56,9 @@ internal data class ServerConfiguration(
             if (!Files.exists(file)) Files.writeString(file,
                 "# UTF-8；修改后重启生效\nroom.allow_controller_return=true\nroom.auto_open=true\n" +
                     "plugins.disabled=\nplugins.required=\nserver.port=5123\n" +
+                    "# 内置编队 setteams/teammode：写者必须显式选择；严格人数还需开局 gate\n" +
+                    "# room.spec.writers.teams=tserver-fixed-teams\n" +
+                    "# room.spec.policies.start_gates=tserver-fixed-teams:fixed-teams\n" +
                     "maps.official_enabled=true\nmods.enabled=\ngameplay.unit_actions=\ndebug.allow_room_controller=false\n" +
                     "# 房主规则：none / first_player；specified_uid 尚未实现（TODO）\n" +
                     "room.host_policy=first_player\n" +
@@ -70,12 +73,15 @@ internal data class ServerConfiguration(
                     "# 请求级策略仅支持已安装异步注册桥接的后端；不是房间总门\n" +
                     "room.policies.connection_admission=\n" +
                     "# TXJS relaymod 兼容服务；HTTP 默认游戏端口+2（+1 保留给管理面）\n" +
-                    "mods.sync.enabled=true\nmods.sync.bind=0.0.0.0\n" +
+                    "mods.sync.enabled=true\nmods.sync.http.enabled=true\nmods.sync.bind=0.0.0.0\n" +
                     "# mods.sync.advertise_host=192.168.1.2\n" +
                     "# mods.sync.port=5125\n" +
                     "# mods.sync.server_id=\nmods.sync.public_list=true\n",
                 Charsets.UTF_8, StandardOpenOption.CREATE_NEW)
             val properties = Properties().apply { Files.newBufferedReader(file, Charsets.UTF_8).use(::load) }
+            unknownServerConfigurationKeys(properties).forEach { key ->
+                System.err.println("[WARN] 未识别的 server.properties 配置键：$key（不会生效）")
+            }
             // 非法配置统一以 IllegalArgumentException 明确失败，与 server.port/plugins.disabled 一致。
             val allow = when (val value = properties.getProperty("room.allow_controller_return", "true").trim()) {
                 "true" -> true

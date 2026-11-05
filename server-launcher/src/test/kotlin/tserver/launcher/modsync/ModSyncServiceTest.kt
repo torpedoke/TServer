@@ -12,6 +12,7 @@ import java.nio.file.Path
 import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
@@ -24,12 +25,16 @@ class ModSyncServiceTest {
     private val client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build()
     private var now = 0L
 
-    private fun source(): SyncSource {
-        val directory = Files.createDirectories(root.resolve("mod"))
-        Files.writeString(directory.resolve("mod-info.txt"), "[mod]\ntitle: 测试模组\n")
+    private fun source(
+        name: String = "测试模组",
+        directoryName: String = "mod",
+        verify: () -> Unit = {},
+    ): SyncSource {
+        val directory = Files.createDirectories(root.resolve(directoryName))
+        Files.writeString(directory.resolve("mod-info.txt"), "[mod]\ntitle: $name\n")
         Files.createDirectories(directory.resolve("units"))
         Files.writeString(directory.resolve("units/base.ini"), "[core]\nname: sample\n")
-        return SyncSource("测试模组", directory) { }
+        return SyncSource(name, directory, verify)
     }
 
     private fun service(port: Int = 0): ModSyncService = ModSyncService(
@@ -73,9 +78,10 @@ class ModSyncServiceTest {
     private fun encodedKey(service: ModSyncService): String =
         URLEncoder.encode(service.roomKey(), Charsets.UTF_8)
 
-    private fun ready(service: ModSyncService, base: String): JsonObject {
+    private fun ready(service: ModSyncService, base: String, observe: () -> Unit = {}): JsonObject {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
         while (System.nanoTime() < deadline) {
+            observe()
             val response = call(base, "/api/v1/rooms/${encodedKey(service)}")
             if (response.statusCode() == 200) {
                 val parsed = response.json()
@@ -85,6 +91,29 @@ class ModSyncServiceTest {
         }
         fail<Unit>("Mod packing did not finish")
         error("unreachable")
+    }
+
+    private fun assertPackingError(service: ModSyncService, base: String, code: String) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (service.status()["status"] != "error" && System.nanoTime() < deadline) Thread.sleep(10)
+        val status = service.status()
+        assertEquals("error", status["status"])
+        assertEquals(code, status["error_code"])
+        assertTrue((status["mods"] as List<*>).isEmpty())
+
+        val manifest = call(base, "/api/v1/rooms/${encodedKey(service)}")
+        assertEquals(503, manifest.statusCode())
+        assertEquals("manifest_unavailable", manifest.json()["error"].asString)
+        assertEquals(code, manifest.json()["error_code"].asString)
+        assertEquals(setOf("error", "error_code"), manifest.json().keySet())
+        val debug = call(base, "/tserver/modsync/status")
+        assertEquals(200, debug.statusCode())
+        assertEquals(code, debug.json()["error_code"].asString)
+        listOf(manifest, debug).forEach { response ->
+            val body = response.body().toString(Charsets.UTF_8)
+            assertFalse(body.contains(root.toString()))
+            assertFalse(body.contains("private-source.ini"))
+        }
     }
 
     private fun putPeer(
@@ -181,7 +210,7 @@ class ModSyncServiceTest {
                 starts += 1
                 OperationResult.Accepted
             }
-            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), blocked)
+            assertEquals(tserver.game.OperationFailureCode.MOD_SYNC_PENDING, (blocked as OperationResult.Rejected).detail?.code)
             assertEquals(0, starts)
             assertEquals(200, putPeer(base, service, "p2", "Bob", "synced", secondSecret).statusCode())
 
@@ -268,9 +297,9 @@ class ModSyncServiceTest {
             val connection = Any()
             assertTrue(service.allowsChecksumMismatch(connection, "Alice", "127.0.0.1"))
             now = TimeUnit.SECONDS.toNanos(46)
-            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), service.guardStart { OperationResult.Accepted })
+            assertEquals(tserver.game.OperationFailureCode.MOD_SYNC_PENDING, (service.guardStart { OperationResult.Accepted } as OperationResult.Rejected).detail?.code)
             service.connectionClosed(Any())
-            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), service.guardStart { OperationResult.Accepted })
+            assertEquals(tserver.game.OperationFailureCode.MOD_SYNC_PENDING, (service.guardStart { OperationResult.Accepted } as OperationResult.Rejected).detail?.code)
             service.connectionClosed(connection)
             assertEquals(OperationResult.Accepted, service.guardStart { OperationResult.Accepted })
         }
@@ -301,39 +330,188 @@ class ModSyncServiceTest {
             val connection = Any()
             assertTrue(service.allowsChecksumMismatch(connection, "Alice", "127.0.0.1"))
             assertTrue(service.deletePeer(service.roomKey(), "p1", secret, null))
-            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), service.guardStart { OperationResult.Accepted })
+            assertEquals(tserver.game.OperationFailureCode.MOD_SYNC_PENDING, (service.guardStart { OperationResult.Accepted } as OperationResult.Rejected).detail?.code)
             assertThrows(RuntimeException::class.java) {
                 service.upsertPeer(service.roomKey(), "p1", ModSyncService.PeerUpdate("Alice", "synced"), "wrong", "127.0.0.1")
             }
             val restored = service.upsertPeer(service.roomKey(), "p1", ModSyncService.PeerUpdate("Alice", "applying"), secret, "127.0.0.1")!!
             assertEquals(secret, restored.peerSecret)
             now = TimeUnit.SECONDS.toNanos(46)
-            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), service.guardStart { OperationResult.Accepted })
+            assertEquals(tserver.game.OperationFailureCode.MOD_SYNC_PENDING, (service.guardStart { OperationResult.Accepted } as OperationResult.Rejected).detail?.code)
             service.upsertPeer(service.roomKey(), "p1", ModSyncService.PeerUpdate("Alice", "synced"), secret, "127.0.0.1")
             assertEquals(OperationResult.Accepted, service.guardStart { OperationResult.Accepted })
         }
     }
 
     @Test
-    fun `failed packing waits for a new room scope before retrying`() {
+    fun `individually packable sources with duplicate display names fail closed without renaming`() {
         val calls = AtomicInteger()
-        val directory = Files.createDirectory(root.resolve("bad-mod"))
-        val bad = SyncSource("Bad Mod", directory) { calls.incrementAndGet(); error("invalid source") }
-        service().use { service ->
-            fun awaitCalls(count: Int) {
-                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-                while (calls.get() < count && System.nanoTime() < deadline) Thread.sleep(10)
-                assertTrue(calls.get() >= count)
+        val sources = listOf(
+            source("重复模组", "first-mod") { calls.incrementAndGet() },
+            source("重复模组", "second-mod") { calls.incrementAndGet() },
+        )
+        // 两个来源自身都能打包；失败原因只能是组合后的显示名歧义，不是源不可读。
+        sources.forEach { source ->
+            service().use { service ->
+                val base = "http://127.0.0.1:${service.start()!!.port}"
+                service.observe("single", true, listOf(source), 42L)
+                val descriptor = ready(service, base)["mods"].asJsonArray.single().asJsonObject
+                assertEquals(source.name, descriptor["name"].asString)
+                assertEquals(200, call(base, "/api/v1/files/${descriptor["sha256"].asString}").statusCode())
             }
-            service.observe("room:1", true, listOf(bad), 42L)
-            awaitCalls(1)
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-            while (service.status()["status"] != "error" && System.nanoTime() < deadline) Thread.sleep(10)
-            assertEquals("error", service.status()["status"])
-            repeat(20) { service.observe("room:1", true, listOf(bad), 42L); Thread.sleep(5) }
-            assertEquals(1, calls.get())
-            service.observe("room:2", true, listOf(bad), 42L)
-            awaitCalls(2)
+        }
+        val verified = calls.get()
+        assertEquals(4, verified) // 每个来源在打包前后各验证一次。
+        service().use { service ->
+            val base = "http://127.0.0.1:${service.start()!!.port}"
+            service.observe("room:1", true, sources, 42L)
+            assertPackingError(service, base, "duplicate_mod_name")
+            assertEquals(verified, calls.get())
+
+            repeat(20) {
+                service.observe("room:1", true, listOf(sources.first()), 42L)
+                Thread.sleep(5)
+            }
+            service.observe("room:1", true, emptyList(), 42L)
+            assertPackingError(service, base, "duplicate_mod_name")
+            assertEquals(verified, calls.get())
+
+            val manifest = ready(service, base) {
+                service.observe("room:2", true, listOf(sources.first()), 42L)
+            }
+            assertEquals("重复模组", manifest["mods"].asJsonArray.single().asJsonObject["name"].asString)
+            assertFalse(service.status().containsKey("error_code"))
+            assertEquals(verified + 2, calls.get())
         }
     }
+
+    @Test
+    fun `more than 64 distinct display names report the count limit without preparing sources`() {
+        val calls = AtomicInteger()
+        val sources = List(65) { index ->
+            source("Mod $index", "mod-$index") { calls.incrementAndGet() }
+        }
+        service().use { service ->
+            val base = "http://127.0.0.1:${service.start()!!.port}"
+            service.observe("room:1", true, sources, 42L)
+            assertPackingError(service, base, "mod_count_exceeded")
+            assertEquals(0, calls.get())
+        }
+    }
+
+    @Test
+    fun `invalid display names use a safe classification without exposing the name`() {
+        val calls = AtomicInteger()
+        val valid = source(verify = { calls.incrementAndGet() })
+        val invalidNames = listOf(
+            "", "   ", "x".repeat(513), "invalid\nname", "${root.resolve("private-source.ini")}\u0000",
+        )
+        invalidNames.forEach { name ->
+            service().use { service ->
+                val base = "http://127.0.0.1:${service.start()!!.port}"
+                service.observe("room:1", true, listOf(valid.copy(name = name)), 42L)
+                assertPackingError(service, base, "invalid_mod_name")
+            }
+        }
+        assertEquals(0, calls.get())
+    }
+
+    @Test
+    fun `two valid sources keep their exact TXJS artifact names`() {
+        val sources = listOf(source("Zulu Mod", "zulu"), source("Alpha 模组", "alpha"))
+        service().use { service ->
+            val base = "http://127.0.0.1:${service.start()!!.port}"
+            service.observe("room:1", true, sources, 42L)
+            val manifest = ready(service, base)
+            val descriptors = manifest["mods"].asJsonArray.map { it.asJsonObject }
+            assertEquals(sources.map { it.name }.sorted(), descriptors.map { it["name"].asString })
+            assertEquals(42L, manifest["host_units_checksum"].asLong)
+            assertFalse(manifest.has("error_code"))
+            assertFalse(service.status().containsKey("error_code"))
+            descriptors.forEach { descriptor ->
+                assertEquals(setOf("name", "size", "sha256"), descriptor.keySet())
+                val download = call(base, "/api/v1/files/${descriptor["sha256"].asString}")
+                assertEquals(200, download.statusCode())
+                assertEquals(descriptor["size"].asLong, download.body().size.toLong())
+            }
+        }
+    }
+
+    @Test
+    fun `unknown packing errors are safe and wait for a new room scope before recovery`() {
+        val calls = AtomicInteger()
+        val fail = AtomicBoolean(true)
+        val source = source(verify = {
+            calls.incrementAndGet()
+            // 即使异常 message 看起来像机器码，也不能按它分类或公开源路径。
+            check(!fail.get()) { "duplicate_mod_name: ${root.resolve("private-source.ini")}" }
+        })
+        service().use { service ->
+            val base = "http://127.0.0.1:${service.start()!!.port}"
+            service.observe("room:1", true, listOf(source), 42L)
+            assertPackingError(service, base, "pack_failed")
+            assertEquals(1, calls.get())
+            fail.set(false)
+            repeat(20) { service.observe("room:1", true, listOf(source), 42L); Thread.sleep(5) }
+            service.observe("room:1", true, emptyList(), 42L)
+            assertPackingError(service, base, "pack_failed")
+            assertEquals(1, calls.get())
+
+            val manifest = ready(service, base) { service.observe("room:2", true, listOf(source), 42L) }
+            assertEquals(source.name, manifest["mods"].asJsonArray.single().asJsonObject["name"].asString)
+            assertEquals(3, calls.get())
+            assertFalse(service.status().containsKey("error_code"))
+        }
+    }
+    @Test fun combinedAdmissionAndModSyncGuardDoesNotRelatchARejectedHandshake() {
+        service().use { sync ->
+            val room = tserver.room.RoomRef(tserver.room.ServerRef(tserver.room.ClusterId("c"), tserver.room.ServerId("s")),
+                tserver.room.RoomInstanceId("room"))
+            val ledger = tserver.runtime.room.RoomAdmissionLedger(room, tserver.room.CompatibilityKey("176", "test"),
+                tserver.room.RedirectEndpoint("127.0.0.1", 5123), 2, accepting = true, mode = tserver.room.AdmissionMode.OPEN)
+            fun connection(id: String) = tserver.room.ConnectionRef(room, tserver.room.ConnectionId(id))
+            sync.attachAdmission(ledger)
+            sync.observe("scope", true, emptyList(), 123)
+            val guard = tserver.runtime.room.StartAdmissionGuard(ledger)
+            for (admit in listOf(true, false)) {
+                val pending = connection("pending-" + admit)
+                assertEquals(tserver.room.RoomResult.Value(Unit), ledger.claimDirect(pending))
+                val rejection = guard.start { sync.guardStart { fail("Pending handshake must not start") } } as OperationResult.Rejected
+                assertEquals(tserver.game.OperationFailureCode.HANDSHAKES_PENDING, rejection.detail?.code)
+                assertFalse(ledger.startInProgress())
+                if (admit) assertEquals(tserver.room.RoomResult.Value(Unit), ledger.admit(pending)) else ledger.left(pending)
+                ledger.publish(true, 0)
+                val next = connection("next-" + admit)
+                assertEquals(tserver.room.RoomResult.Value(Unit), ledger.claimDirect(next))
+                ledger.left(next); ledger.left(pending)
+            }
+            // The accepted path calls beginStart only once. A nested ModSync gate must not
+            // misinterpret the outer gate as another start or release its ownership.
+            var calls = 0
+            assertEquals(OperationResult.Accepted, guard.start { sync.guardStart { calls++; OperationResult.Accepted } })
+            assertEquals(1, calls); assertTrue(ledger.startInProgress())
+            ledger.publish(true, 0)
+            assertEquals(tserver.room.RoomResult.Rejected(tserver.room.RoomFailure.NOT_READY), ledger.claimDirect(connection("late")))
+        }
+    }
+
+    @Test fun syncLeaseRejectsWithConcreteReasonAndDoesNotCloseOrdinaryAdmission() {
+        service().use { sync ->
+            val room = tserver.room.RoomRef(tserver.room.ServerRef(tserver.room.ClusterId("c"), tserver.room.ServerId("s")),
+                tserver.room.RoomInstanceId("room"))
+            val ledger = tserver.runtime.room.RoomAdmissionLedger(room, tserver.room.CompatibilityKey("176", "test"),
+                tserver.room.RedirectEndpoint("127.0.0.1", 5123), 2, accepting = true, mode = tserver.room.AdmissionMode.OPEN)
+            sync.attachAdmission(ledger); sync.observe("scope", true, emptyList(), 123)
+            val token = "a".repeat(64)
+            assertTrue(ledger.reserveSync("scope", token) is tserver.room.RoomResult.Value)
+            val guard = tserver.runtime.room.StartAdmissionGuard(ledger)
+            val rejection = guard.start { sync.guardStart { fail("Sync reservation must block start") } } as OperationResult.Rejected
+            assertEquals(tserver.game.OperationFailureCode.MOD_SYNC_PENDING, rejection.detail?.code)
+            assertEquals("1", rejection.detail?.context?.get("pending"))
+            assertFalse(ledger.startInProgress())
+            ledger.releaseSync("scope", token)
+            assertEquals(OperationResult.Accepted, guard.start { sync.guardStart { OperationResult.Accepted } })
+        }
+    }
+
 }

@@ -1,6 +1,7 @@
 package tserver.headless.official115
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -107,6 +108,38 @@ class Official115MapCatalogTest {
 
         assertEquals(listOf("Server Map.tmx"), scanned.map { it.enginePath })
         assertEquals(listOf(LobbyMapType.CUSTOM), scanned.map { it.type })
+    }
+
+    @Test
+    fun `map player slots use only placed object team values and ignore neutral metadata`(@TempDir dir: Path) {
+        val map = dir.resolve("map.tmx")
+        Files.writeString(map, """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <map>
+              <tileset><tile><properties>
+                <property name="team" value="99"/>
+              </properties></tile></tileset>
+              <objectgroup>
+                <object id="1"><properties>
+                  <property name="team" value="none"/><property name="unit" value="tree"/>
+                </properties></object>
+                <object id="2"><properties>
+                  <property name="team" value="-1"/><property name="unit" value="tree"/>
+                </properties></object>
+                <object id="3"><properties>
+                  <property name="team" value="2"/><property name="unit" value="tank"/>
+                </properties></object>
+                <object id="4"><properties>
+                  <property name="team" value="12"/><property name="unit" value="tank"/>
+                </properties></object>
+              </objectgroup>
+            </map>
+        """.trimIndent())
+        assertEquals(setOf(2, 12), Official115MapCatalog.referencedPlayerSlots(map))
+        assertEquals(emptySet<Int>(), Official115MapCatalog.referencedPlayerSlots(
+            dir.resolve("empty.tmx").also { Files.writeString(it, "<map><objectgroup/></map>") }))
+        assertNull(Official115MapCatalog.referencedPlayerSlots(
+            dir.resolve("bad.tmx").also { Files.writeString(it, "<map><object>") }))
     }
 
     private fun found(list: List<Official115MapEntry>, query: String): Official115MapEntry {

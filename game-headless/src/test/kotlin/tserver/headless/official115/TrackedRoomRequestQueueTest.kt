@@ -22,6 +22,22 @@ class TrackedRoomRequestQueueTest {
         TrackedRoomRequestQueue<ControllerStartRequest>(capacity, RoomRequestKind.START, ledger,
             { it.generation }, { RoomActor.Player(it.actor) })
 
+    @Test fun uncertainStartAfterGenerationAdvanceKeepsDispatchedReceiptUnknown() {
+        val ledger = RoomRequestReceiptLedger()
+        val queue = queue(ledger)
+        val request = start()
+        val id = queue.offer(request).receipt!!.id
+        queue.drain()
+        queue.invalidateScope(second)
+        assertEquals(RoomRequestState.UNKNOWN, ledger.query(id)!!.state)
+        val unknown = OperationResult.Rejected(RejectReason.LOAD_FAILED, OperationRejectionDetail(
+            OperationFailureCode.START_EXECUTION_UNCERTAIN, "start-lifecycle"))
+        queue.complete(request, unknown.toRoomRequestResult())
+        assertEquals(RoomRequestState.UNKNOWN, ledger.query(id)!!.state)
+        assertTrue(ledger.query(id)!!.result is RoomRequestResult.Unknown)
+        assertTrue(ledger.query(id)!!.history.none { it.state == RoomRequestState.REJECTED })
+    }
+
     @Test
     fun `queue overflow has queryable rejected receipt and exhausted reserve reports gap`() {
         val ledger = RoomRequestReceiptLedger(capacity = 4, rejectionCapacity = 1)

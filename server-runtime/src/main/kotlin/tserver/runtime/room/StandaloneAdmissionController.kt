@@ -21,22 +21,17 @@ class StandaloneAdmissionController(
     private var wasMatch = false
     private fun owner() { check(Thread.currentThread() === ownerThread) { "Admission publication requires host thread" } }
     init { require(!freshness.isNegative && !freshness.isZero && freshness <= Duration.ofMinutes(5)) }
+    private val startGuard = StartAdmissionGuard(ledger)
     fun guardStart(start: () -> OperationResult): OperationResult {
         owner()
-        if (closed || ledger.beginStart() !is RoomResult.Value) return OperationResult.Rejected(RejectReason.INVALID_STATE)
-        return try {
-            start().also { if (it is OperationResult.Rejected) ledger.endStart() }
-        } catch (error: Throwable) {
-            ledger.invalidatePublication()
-            if (error is VirtualMachineError || error is ThreadDeath) throw error
-            // An exception may follow submission. Keep the start barrier until authoritative phase evidence.
-            throw error
-        }
+        if (closed) return OperationResult.Rejected(RejectReason.DESTROYED)
+        return startGuard.start(start)
     }
     fun step() {
         owner()
         if (closed) return
         val began = nanoTime()
+        val occupancyRevision = ledger.existingOccupancyRevision()
         try {
             val report = session.report()
             val lobby = report.phase == EnginePhase.LOBBY
@@ -58,9 +53,9 @@ class StandaloneAdmissionController(
             // Only AI/local occupancy enters this term; remote admitted humans belong to ledger alone.
             val ai = snapshot.players.count { it.ai == true }
             ledger.updateCapacity(limit)
-            if (wasMatch && lobby) ledger.endStart()
-            wasMatch = report.phase == EnginePhase.IN_MATCH
-            ledger.publish(allowed, ai, Duration.ofNanos(remaining))
+            if (wasMatch && lobby) { ledger.endStart(); wasMatch = false }
+            if (report.phase == EnginePhase.IN_MATCH) wasMatch = true
+            ledger.publish(allowed, ai, Duration.ofNanos(remaining), occupancyRevision)
             ledger.maintain()
         } catch (error: Throwable) {
             ledger.invalidatePublication()

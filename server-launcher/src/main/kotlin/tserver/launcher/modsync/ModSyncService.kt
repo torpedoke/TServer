@@ -25,6 +25,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import tserver.game.OperationResult
 import tserver.game.RejectReason
 import tserver.web.transport.JvmHttpDefaults
+import tserver.runtime.room.RoomAdmissionLedger
+import tserver.room.RoomResult
 
 /**
  * TXJS 现有 relaymod 协议的只读服务器端。
@@ -49,7 +51,19 @@ internal class ModSyncService(
         /** 打包完成前也要让客户端看到“有 Mod”，避免它把空清单当成原版房直接进。 */
         val pendingNames: List<String> = emptyList(),
         val mods: List<SyncArtifact> = emptyList(),
+        val packError: PackError? = null,
     )
+
+    /** 只公开本服务定义的稳定分类；源校验/IO 异常可能包含本机路径。 */
+    private enum class PackError(val code: String, val diagnostic: String) {
+        MOD_COUNT_EXCEEDED("mod_count_exceeded", "启用 Mod 数量超限（最多 64 个）"),
+        INVALID_MOD_NAME("invalid_mod_name", "无效 Mod 显示名"),
+        DUPLICATE_MOD_NAME("duplicate_mod_name", "启用 Mod 显示名重复，无法生成同步清单"),
+        TOTAL_SIZE_EXCEEDED("total_size_exceeded", "模组传输总大小超限"),
+        PACK_FAILED("pack_failed", "Mod 同步工件准备失败"),
+    }
+
+    private class PackRejected(val failure: PackError) : RuntimeException(failure.diagnostic)
 
     private data class Peer(
         val id: String,
@@ -127,9 +141,12 @@ internal class ModSyncService(
     private val admitted = java.util.IdentityHashMap<Any, AdmittedConnection>()
     private val ownedFiles = java.util.concurrent.ConcurrentHashMap.newKeySet<Path>()
     @Volatile private var packing = false
+    @Volatile private var admissionLedger: RoomAdmissionLedger? = null
+    fun attachAdmission(ledger: RoomAdmissionLedger?) { admissionLedger = ledger }
+    fun syncPending(): Int = admissionLedger?.syncPendingCount() ?: 0
 
     fun start(): InetSocketAddress? = synchronized(mutex) {
-        if (!configuration.enabled) return null
+        if (!configuration.enabled || !configuration.httpEnabled) return null
         check(!closed.get())
         check(server == null)
         JvmHttpDefaults.applyOnce()
@@ -172,6 +189,29 @@ internal class ModSyncService(
 
     fun roomKey(): String = roomKey
 
+    /** Called by the independent game-port IO worker after prefix classification. */
+    fun serveDirect(socket: java.net.Socket) = DirectModSyncProtocol.serve(socket) {
+        synchronized(mutex) {
+            if (closed.get() || !configuration.enabled) null
+            else room?.let { DirectSyncRoom(it.scope, it.status, it.gameVersion,
+                it.lobby && startingKey != roomKey, it.hostUnitsChecksum, it.mods) }
+        }
+    }
+    fun serveDirectV2(socket: java.net.Socket) = DirectModSyncProtocol.serveV2(socket, {
+        synchronized(mutex) {
+            if (closed.get() || !configuration.enabled) null
+            else room?.let { DirectSyncRoom(it.scope, it.status, it.gameVersion,
+                it.lobby && startingKey != roomKey, it.hostUnitsChecksum, it.mods) }
+        }
+    }, object : DirectModSyncProtocol.LeaseAuthority {
+        override fun reserve(scope: String, token: String) = admissionLedger?.reserveSync(scope, token)
+            ?: RoomResult.Rejected(tserver.room.RoomFailure.NOT_READY)
+        override fun renew(scope: String, token: String) = admissionLedger?.renewSync(scope, token)
+            ?: RoomResult.Rejected(tserver.room.RoomFailure.NOT_FOUND)
+        override fun release(scope: String, token: String) = admissionLedger?.releaseSync(scope, token)
+            ?: RoomResult.Rejected(tserver.room.RoomFailure.NOT_FOUND)
+    })
+
     /**
      * 宿主循环调用。只在游戏线程采到 checksum 后开始打包；不在这里做文件 IO。
      */
@@ -183,6 +223,7 @@ internal class ModSyncService(
         gameVersion: String = GAME_VERSION,
     ) {
         if (!configuration.enabled || closed.get()) return
+        admissionLedger?.publishSyncScope(scope)
         val toPack: Pair<String, List<SyncSource>>? = synchronized(mutex) {
             prunePeers()
             if (scope == null || sources == null) {
@@ -215,11 +256,11 @@ internal class ModSyncService(
                 )
             }
             val effective = requireNotNull(room)
-            if (sources.isEmpty()) {
-                room = effective.copy(status = "ready", pendingNames = emptyList())
+            if (effective.status == "error") {
+                // 内容在一个房间代次内固定；空列表也不能清除失败，下一次开房才重试。
                 null
-            } else if (effective.status == "error") {
-                // 内容在一个房间代次内固定；失败后保留错误，下一次开房才重试。
+            } else if (sources.isEmpty()) {
+                room = effective.copy(status = "ready", pendingNames = emptyList())
                 null
             } else if (effective.hostUnitsChecksum == null) {
                 room = effective.copy(status = "preparing")
@@ -240,11 +281,13 @@ internal class ModSyncService(
             packer.execute {
                 val artifacts = mutableListOf<SyncArtifact>()
                 try {
-                    require(sources.all {
-                        it.name.isNotBlank() && it.name.length <= 512 && it.name.none(Char::isISOControl)
-                    }) { "无效 Mod 名称" }
-                    require(sources.size <= 64 && sources.map { it.name }.distinct().size == sources.size) {
-                        "启用 Mod 数量超限"
+                    if (sources.size > 64) throw PackRejected(PackError.MOD_COUNT_EXCEEDED)
+                    if (sources.any {
+                        it.name.isBlank() || it.name.length > 512 || it.name.any(Char::isISOControl)
+                    }) throw PackRejected(PackError.INVALID_MOD_NAME)
+                    if (sources.map { it.name }.distinct().size != sources.size) {
+                        // TXJS 使用原始 name 匹配 Mod；拒绝歧义，不自动重命名。
+                        throw PackRejected(PackError.DUPLICATE_MOD_NAME)
                     }
                     var total = 0L
                     sources.sortedBy { it.name }.forEach { source ->
@@ -252,21 +295,26 @@ internal class ModSyncService(
                         ownedFiles.add(artifact.file)
                         artifacts += artifact
                         total += artifact.size
-                        require(total <= configuration.maxTotalBytes) { "模组传输总大小超限" }
+                        if (total > configuration.maxTotalBytes) {
+                            throw PackRejected(PackError.TOTAL_SIZE_EXCEEDED)
+                        }
                     }
                     synchronized(mutex) {
                         if (!closed.get() && room?.scope == scope) {
-                            room = room!!.copy(status = "ready", pendingNames = emptyList(), mods = artifacts.toList())
+                            room = room!!.copy(
+                                status = "ready", pendingNames = emptyList(), mods = artifacts.toList(), packError = null,
+                            )
                         }
                     }
                     System.out.println(
                         "[ModSync] 清单已就绪：room=$roomKey，${artifacts.size} 个 Mod，$total 字节"
                     )
                 } catch (error: Exception) {
+                    val failure = (error as? PackRejected)?.failure ?: PackError.PACK_FAILED
                     synchronized(mutex) {
-                        if (room?.scope == scope) room = room!!.copy(status = "error")
+                        if (room?.scope == scope) room = room!!.copy(status = "error", packError = failure)
                     }
-                    if (!closed.get()) System.err.println("[ModSync] 准备失败：${error.message}")
+                    if (!closed.get()) System.err.println("[ModSync] 准备失败：${failure.code}（${failure.diagnostic}）")
                 } finally {
                     val retained = synchronized(mutex) {
                         if (room?.scope == scope) room?.mods?.map { it.file }?.toSet().orEmpty() else emptySet()
@@ -280,7 +328,7 @@ internal class ModSyncService(
         } catch (error: RejectedExecutionException) {
             synchronized(mutex) {
                 packing = false
-                if (room?.scope == scope) room = room!!.copy(status = "error")
+                if (room?.scope == scope) room = room!!.copy(status = "error", packError = PackError.PACK_FAILED)
             }
             if (!closed.get()) throw error
         }
@@ -305,30 +353,33 @@ internal class ModSyncService(
     /** 官方连接关闭回调，不依赖昵称，也不删除可能正在重连的 Presence。 */
     fun connectionClosed(connection: Any) = synchronized(mutex) { admitted.remove(connection); Unit }
 
-    /** 开局门控：任何未 synced 的 Presence 都阻止开局；不修改锁步或校验语义。 */
+    /** 同步状态门控；准入的原子开局边界只由外层 StartAdmissionGuard 持有，不能重复 beginStart。 */
     fun guardStart(start: () -> OperationResult): OperationResult {
-        val (blocked, guarded) = synchronized(mutex) {
+        val (pendingSync, guarded) = synchronized(mutex) {
             prunePeers()
             val current = room
-            if (current == null || !current.lobby) return@synchronized false to false
+            if (current == null || !current.lobby) return@synchronized 0 to false
             val unsynced = peers.values.filter { it.phase != PHASE_SYNCED }.map(::view)
-            if (unsynced.isNotEmpty() || admitted.isNotEmpty()) {
+            val reservations = syncPending()
+            if (unsynced.isNotEmpty() || admitted.isNotEmpty() || reservations > 0) {
                 val now = clock()
                 if (lastBlockedLog?.let { now - it < TimeUnit.SECONDS.toNanos(5) } != true) {
                     System.out.println(
                         "[ModSync] 暂缓开局：${unsynced.joinToString { "${it.displayName}(${it.phase})" }}" +
-                            "，待同步连接=${admitted.size}"
+                            "，待同步连接=${admitted.size}，同步预约=$reservations"
                     )
                     lastBlockedLog = now
                 }
-                true to false
+                (unsynced.size + admitted.size + reservations) to false
             } else {
                 startingKey = roomKey
                 room = current.copy(lobby = false)
-                false to true
+                0 to true
             }
         }
-        if (blocked) return OperationResult.Rejected(RejectReason.INVALID_STATE)
+        if (pendingSync > 0) return OperationResult.Rejected(RejectReason.INVALID_STATE,
+            tserver.game.OperationRejectionDetail(tserver.game.OperationFailureCode.MOD_SYNC_PENDING, "mod-sync",
+                mapOf(tserver.game.EXECUTION_NOT_STARTED to "true", "pending" to pendingSync.toString())))
         if (!guarded) return start()
         var accepted = false
         try {
@@ -451,7 +502,7 @@ internal class ModSyncService(
     fun status(): Map<String, Any?> = synchronized(mutex) {
         prunePeers()
         val current = room
-        mapOf(
+        linkedMapOf<String, Any?>(
             "enabled" to configuration.enabled,
             "server_id" to serverId,
             "room_key" to roomKey,
@@ -479,7 +530,9 @@ internal class ModSyncService(
                 "modSyncApiUrls" to endpoint(),
                 "join" to "从该列表进入房间；原版 TXJS 会用 sid 查询房间清单",
             ),
-        )
+        ).apply {
+            current?.packError?.let { put("error_code", it.code) }
+        }
     }
 
     private fun prunePeers() {
@@ -541,7 +594,10 @@ internal class ModSyncService(
             return false
         }
         if (current.status == "error") {
-            json(e, 503, mapOf("error" to "manifest_unavailable"))
+            json(e, 503, mapOf(
+                "error" to "manifest_unavailable",
+                "error_code" to (current.packError ?: PackError.PACK_FAILED).code,
+            ))
             return false
         }
         val descriptors = if (current.mods.isNotEmpty()) current.mods.map { it.descriptor() } else {

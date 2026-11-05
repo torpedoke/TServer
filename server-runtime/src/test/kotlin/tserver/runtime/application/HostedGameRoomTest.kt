@@ -16,6 +16,25 @@ import tserver.runtime.GameSession
 import java.time.Duration
 
 class HostedGameRoomTest {
+    @Test fun automationRegisteredInsideObservationWaitsUntilNextRoomBoundary() {
+        val game = FakeGame()
+        val room = HostedGameRoom(GameSession(game.ports()), null, null)
+        assertEquals(OperationResult.Accepted, room.open())
+        val first = room.commands.pluginRoomAutomation("first") { true }
+        val later = room.commands.pluginRoomAutomation("later") { true }
+        var created = false
+        var lateCalls = 0
+        first.subscribe {
+            assertThrows(IllegalStateException::class.java) { room.step() }
+            if (!created) { created = true; later.subscribe { lateCalls++ } }
+        }
+        room.step()
+        assertEquals(0, lateCalls)
+        room.step()
+        assertEquals(1, lateCalls)
+        room.close()
+    }
+
     private fun policyRuntime() = tserver.runtime.policy.RoomPolicyRuntime(
         tserver.room.RoomRef(
             tserver.room.ServerRef(tserver.room.ClusterId("cluster"), tserver.room.ServerId("server")),

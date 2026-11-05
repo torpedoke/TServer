@@ -6,6 +6,8 @@ import tserver.game.LobbyMapType
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Locale
+import javax.xml.XMLConstants
+import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.io.path.name
 
 /** 目录里的一条地图记录。`enginePath` 是官方相对路径，`title` 是客户端看到的显示名。 */
@@ -172,4 +174,49 @@ internal object Official115MapCatalog {
         LobbyMapType.CUSTOM -> "customMap"
         LobbyMapType.SAVED_GAME -> "savedGame"
     }
+
+    /**
+     * Player positions referenced by placed map objects. Values are the zero-based team indexes
+     * stored in Tiled object properties; `none` and negative neutral values are not player slots.
+     *
+     * Returns null for an unreadable/malformed map. An empty set is valid (for example many
+     * built-in skirmish maps contain no pre-placed units).
+     */
+    fun referencedPlayerSlots(source: Path): Set<Int>? = runCatching {
+        val factory = DocumentBuilderFactory.newInstance().apply {
+            isNamespaceAware = false
+            isXIncludeAware = false
+            setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+            setFeature("http://xml.org/sax/features/external-general-entities", false)
+            setFeature("http://xml.org/sax/features/external-parameter-entities", false)
+            setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
+            setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "")
+            setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "")
+        }
+        val document = Files.newInputStream(source).use { input ->
+            factory.newDocumentBuilder().parse(input)
+        }
+        val objects = document.getElementsByTagName("object")
+        val slots = linkedSetOf<Int>()
+        for (objectIndex in 0 until objects.length) {
+            val objectNode = objects.item(objectIndex)
+            val properties = objectNode.childNodes
+            for (propertyIndex in 0 until properties.length) {
+                val propertyGroup = properties.item(propertyIndex)
+                if (propertyGroup.nodeName != "properties") continue
+                val entries = propertyGroup.childNodes
+                for (entryIndex in 0 until entries.length) {
+                    val entry = entries.item(entryIndex)
+                    if (entry.nodeName != "property") continue
+                    val attributes = entry.attributes ?: continue
+                    if (attributes.getNamedItem("name")?.nodeValue != "team") continue
+                    val raw = attributes.getNamedItem("value")?.nodeValue?.trim() ?: continue
+                    if (raw.equals("none", ignoreCase = true)) continue
+                    val slot = raw.toIntOrNull() ?: error("地图玩家位不是整数")
+                    if (slot >= 0) slots += slot
+                }
+            }
+        }
+        slots.toSet()
+    }.getOrNull()
 }

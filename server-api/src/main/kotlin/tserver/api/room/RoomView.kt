@@ -53,6 +53,8 @@ class RoomViewSnapshot(
     connections: List<ConnectionView>,
     val currentMatch: MatchRef?,
     val roster: MatchRoster?,
+    /** null 表示当前后端未采样；不能把缺失字段解释为未锁定。 */
+    val teamsLocked: Boolean? = null,
 ) {
     val connections: List<ConnectionView> = Collections.unmodifiableList(ArrayList(connections))
 }

@@ -4,6 +4,19 @@ import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 
 class RoomRequestReceiptsTest {
+    @Test fun uncertainStartNeverBecomesPreflightRejectionButAFailedRoomsNewRequestIsDefinite() {
+        for (context in listOf(emptyMap(), mapOf(EXECUTION_NOT_STARTED to "true"))) {
+            val detail = OperationRejectionDetail(OperationFailureCode.START_EXECUTION_UNCERTAIN, "start-lifecycle", context)
+            assertEquals(RoomRequestResult.Unknown(RoomRequestUnknownReason.EXECUTION_UNCERTAIN, detail),
+                OperationResult.Rejected(RejectReason.LOAD_FAILED, detail).toRoomRequestResult())
+        }
+        assertEquals(RoomRequestResult.Rejected(RejectReason.LOAD_FAILED),
+            OperationResult.Rejected(RejectReason.LOAD_FAILED).toRoomRequestResult())
+        val failed = MatchStartAttempt(1, MatchGeneration(1), MatchStartState.FAILED, "map",
+            OperationFailureCode.START_LOAD_FAILED, "invalid map")
+        assertTrue(failed.rebuildRejection().toRoomRequestResult() is RoomRequestResult.Rejected)
+    }
+
     @Test
     fun `legacy RoomControl implementations need no new overrides`() {
         val control = object : RoomControl {
@@ -37,5 +50,27 @@ class RoomRequestReceiptsTest {
         RejectReason.entries.filter { it !in setOf(RejectReason.INVALID_STATE, RejectReason.OPEN_FAILED, RejectReason.RELEASE_FAILED) }.forEach { reason ->
             assertEquals(RoomRequestResult.Rejected(reason), OperationResult.Rejected(reason).toRoomRequestResult())
         }
+    }
+
+    @Test
+    fun `detail is frozen and only explicit no-execution evidence upgrades uncertain rejection`() {
+        val mutable = linkedMapOf("stage" to "preflight")
+        val detail = OperationRejectionDetail(OperationFailureCode.MAP_NOT_SELECTED, "engine", mutable)
+        mutable["stage"] = "changed"
+        assertEquals("preflight", detail.context["stage"])
+        assertThrows(UnsupportedOperationException::class.java) {
+            (detail.context as MutableMap<String, String>)["stage"] = "mutated"
+        }
+
+        assertEquals(
+            RoomRequestResult.Unknown(RoomRequestUnknownReason.EXECUTION_UNCERTAIN, detail),
+            OperationResult.Rejected(RejectReason.INVALID_STATE, detail).toRoomRequestResult(),
+        )
+        val proven = OperationRejectionDetail(OperationFailureCode.ALREADY_STARTING, "engine",
+            mapOf(EXECUTION_NOT_STARTED to "true"))
+        assertEquals(
+            RoomRequestResult.Rejected(RejectReason.INVALID_STATE, proven),
+            OperationResult.Rejected(RejectReason.INVALID_STATE, proven).toRoomRequestResult(),
+        )
     }
 }

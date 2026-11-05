@@ -5,17 +5,28 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Constructor
+import tserver.api.room.RoomViewSnapshot
+import tserver.api.room.ConnectionView
+import tserver.api.match.MatchRef
+import tserver.api.room.MatchRoster
 
-/**
- * API 6 是一次有意的基线断裂：自动结束 facts/operation 新增字段，MATCH_RESULT 显式迁为 MATCH_DISPOSAL。
- * API 7/8 只兼容新增，保留 API 6 构造器与枚举；API 5 仍在支持范围之外。
- * 这里固定住基线事实，避免有人再次把「保留旧签名」当成兼容手段加回来。
- */
-class PluginApiBinaryCompatibilityTest {
+/** Current development contract: older binary baselines are rejected by the host, not bridged. */
+class PluginApiContractTest {
     @Test
-    fun `api eight retains the version six baseline`() {
-        assertEquals(8, PluginApiLevel.CURRENT)
-        assertEquals(6, PluginApiLevel.MINIMUM)
+    fun `development plugins target only the current baseline`() {
+        assertEquals(14, PluginApiLevel.CURRENT)
+        assertEquals(PluginApiLevel.CURRENT, PluginApiLevel.MINIMUM)
+    }
+
+    @Test
+    fun `automation execution batches detach results and unsupported capability stays explicit`() {
+        val results = mutableListOf(AutomationExecutionResult(1, 1, MessageScope("s", "i", 1, RoomPhase.LOBBY),
+            AutomationOperationKind.SET_TEAM, AutomationExecutionState.CONFIRMED, "LOBBY_EFFECT_OBSERVED"))
+        val batch = AutomationExecutionBatch(results)
+        results.clear()
+        assertEquals(1, batch.results.size)
+        assertThrows(UnsupportedOperationException::class.java) { (batch.results as MutableList).clear() }
+        assertEquals(false, PluginRoomAutomation.Unsupported.drainExecutions().supported)
     }
 
     @Test
@@ -89,5 +100,26 @@ class PluginApiBinaryCompatibilityTest {
         val full = RoomMember(MessageTarget("s", "i", "p"), "alice", 0, null, false, "participant-1", "client-1")
         assertEquals("participant-1", full.participantId)
         assertEquals("client-1", full.clientFingerprint)
+    }
+
+    @Test
+    fun `room view snapshot has one current constructor and detached optional facts`() {
+        val constructors = RoomViewSnapshot::class.java.declaredConstructors.filterNot(Constructor<*>::isSynthetic)
+        assertEquals(1, constructors.size)
+        assertEquals(7, constructors.single().parameterCount)
+        assertThrows(NoSuchMethodException::class.java) {
+            RoomViewSnapshot::class.java.getConstructor(MessageScope::class.java,
+                Long::class.javaPrimitiveType, Long::class.javaObjectType,
+                List::class.java, MatchRef::class.java, MatchRoster::class.java)
+        }
+        val connections = mutableListOf<ConnectionView>()
+        val defaulted = RoomViewSnapshot(MessageScope("s", "i", 1, RoomPhase.LOBBY), 1L, null,
+            connections, null, null)
+        assertNull(defaulted.teamsLocked)
+        assertThrows(UnsupportedOperationException::class.java) {
+            (defaulted.connections as MutableList<ConnectionView>).clear()
+        }
+        val locked = RoomViewSnapshot(defaulted.scope, 2L, null, emptyList(), null, null, teamsLocked = true)
+        assertEquals(true, locked.teamsLocked)
     }
 }

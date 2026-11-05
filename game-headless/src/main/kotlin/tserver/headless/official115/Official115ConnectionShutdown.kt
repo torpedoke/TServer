@@ -36,6 +36,8 @@ internal class Official115ConnectionShutdown(
     private val naturalGraceMillis: Long = DEFAULT_NATURAL_GRACE_MILLIS,
     private val joinTimeoutMillis: Long = DEFAULT_JOIN_TIMEOUT_MILLIS,
     private val pollMillis: Long = DEFAULT_POLL_MILLIS,
+    /** Runtime serializes native cleanup; binding-only tests may invoke it directly. */
+    private val finalizeConnection: ((Any, String) -> Unit)? = null,
 ) {
     private val finalizeMethod: Method = connectionType.getMethod(
         "a", Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, String::class.java,
@@ -99,11 +101,15 @@ internal class Official115ConnectionShutdown(
         for (connection in forceCandidates) {
             try {
                 // a=true：已发出 111，官方跳过通知段，但仍执行 J/K 置位与 socket.close。
-                finalizeMethod.invoke(connection, true, true, reason)
+                val finalize = finalizeConnection
+                if (finalize == null) finalizeMethod.invoke(connection, true, true, reason) else finalize(connection, reason)
             } catch (error: InvocationTargetException) {
                 failures += "官方连接收尾失败 ${describe(connection)}：${error.cause ?: error}"
             } catch (error: IllegalAccessException) {
                 failures += "官方连接收尾无法调用 ${describe(connection)}：$error"
+            } catch (error: Exception) {
+                if (error is InterruptedException) Thread.currentThread().interrupt()
+                failures += "官方连接串行收尾未确认 ${describe(connection)}：${error.javaClass.simpleName}"
             }
         }
         // 即便官方收尾抛错，也先给已捕获线程一个共享的有界了结机会，再如实判定失败。

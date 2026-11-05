@@ -94,6 +94,25 @@ data class UnitSpawnRequest(
     }
 }
 
+/**
+ * 受最终 game-thread guard 保护的生成请求；不得退化为仅按槽位定位的旧 UnitSpawnRequest。
+ * 后端须证明当前 context、可信开局参赛身份与当前槽位目标仍一致，然后沿既有白名单锁步通道提交。
+ */
+data class GuardedUnitSpawnRequest(
+    val expectedContext: GameplayContext,
+    val expectedParticipantId: MatchParticipantId,
+    val ownerSlot: Int,
+    val typeKey: String,
+    val x: Double,
+    val y: Double,
+) {
+    fun valid(): Boolean = expectedContext.sessionId.value.isNotBlank() && expectedContext.sessionId.value.length <= 256 &&
+        expectedContext.sessionId.value.none { it.isISOControl() } && expectedContext.generation.value >= 0 && expectedContext.epoch.value >= 0 &&
+        expectedParticipantId.value.isNotBlank() && expectedParticipantId.value.length <= 256 &&
+        expectedParticipantId.value.none { it.isISOControl() } && typeKey.none { it.isISOControl() } &&
+        UnitSpawnRequest(ownerSlot, typeKey, x, y).valid()
+}
+
 sealed interface UnitSpawnSubmission {
     /** 已进入官方锁步队列；不保证本 tick 就出现在单位表里，需要重新采样确认。 */
     data class Queued(val context: GameplayContext, val targetTick: Long) : UnitSpawnSubmission
@@ -118,5 +137,12 @@ interface UnitGameplay {
         UnitActionSubmission.Rejected(UnitGameplayFailure.UNSUPPORTED)
 
     fun spawnUnit(request: UnitSpawnRequest): UnitSpawnSubmission =
+        UnitSpawnSubmission.Rejected(UnitGameplayFailure.UNSUPPORTED)
+
+    /** 仅已装配最终上下文/参赛身份 guard 的后端返回 true；不代表白名单授予写权限。 */
+    fun supportsTrackedSpawns(): Boolean = false
+
+    /** 默认绝不转调旧 spawn；明确拒绝表示未入队，跨入队边界的超时/异常必须报告 Unknown。 */
+    fun spawnGuardedUnit(request: GuardedUnitSpawnRequest): UnitSpawnSubmission =
         UnitSpawnSubmission.Rejected(UnitGameplayFailure.UNSUPPORTED)
 }

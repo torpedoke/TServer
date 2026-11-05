@@ -45,6 +45,10 @@ class AutomaticEndIntentExecutorTest {
             f.now = Duration.ofSeconds(6).toNanos()
             f.reportFailure = IllegalStateException("delayed close preflight observation unavailable")
             val latest = f.session.pollLifecycle()!!
+            assertEquals(SessionEndFailure.EXECUTION_FAILED, latest.failure)
+            assertEquals(SessionEndEvidence.POLL_FAILED, latest.transitions.last().evidence)
+            // Optional lobby catalogue warm-up cannot throw a second report error or rewrite ownership.
+            assertEquals(latest, f.session.lifecycleStatus())
             assertTrue(latest.retrySafe)
             assertFalse(latest.uncertain)
             assertEquals(SessionEndSubmissionState.NOT_SUBMITTED, latest.submissionState)

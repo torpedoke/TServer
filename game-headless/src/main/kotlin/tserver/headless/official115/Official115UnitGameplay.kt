@@ -203,7 +203,20 @@ internal class Official115UnitGameplay(
      * 在指定玩家位置生成一个白名单内的 Mod 单位。走官方锁步命令队列（与 action 提交同一条通道），
      * 生成前确认该玩家仍在局内且未失败（未投降 / 未科技失败 / 未全灭 / 未被判胜）。
      */
-    fun spawn(engine: Any, network: Any, context: GameplayContext, request: UnitSpawnRequest): UnitSpawnSubmission {
+    fun spawn(engine: Any, network: Any, context: GameplayContext, request: UnitSpawnRequest): UnitSpawnSubmission =
+        spawnImpl(engine, network, context, request, null)
+
+    /** Called under the engine's game-thread and member lock, with an exact start-player proof. */
+    fun spawnGuarded(engine: Any, network: Any, context: GameplayContext, request: GuardedUnitSpawnRequest,
+        expectedPlayer: Any): UnitSpawnSubmission {
+        if (!request.valid()) return UnitSpawnSubmission.Rejected(UnitGameplayFailure.INVALID_ARGUMENT)
+        if (request.expectedContext != context) return UnitSpawnSubmission.Rejected(UnitGameplayFailure.STALE_CONTEXT)
+        return spawnImpl(engine, network, context,
+            UnitSpawnRequest(request.ownerSlot, request.typeKey, request.x, request.y), expectedPlayer)
+    }
+
+    private fun spawnImpl(engine: Any, network: Any, context: GameplayContext, request: UnitSpawnRequest,
+        expectedPlayer: Any?): UnitSpawnSubmission {
         if (!request.valid()) return UnitSpawnSubmission.Rejected(UnitGameplayFailure.INVALID_ARGUMENT)
         if (request.typeKey !in allowedSpawns) return UnitSpawnSubmission.Rejected(UnitGameplayFailure.NOT_AUTHORIZED)
         val target = try {
@@ -211,6 +224,7 @@ internal class Official115UnitGameplay(
         } catch (_: Exception) {
             null
         } ?: return UnitSpawnSubmission.Rejected(UnitGameplayFailure.NOT_FOUND)
+        if (expectedPlayer != null && target !== expectedPlayer) return UnitSpawnSubmission.Rejected(UnitGameplayFailure.STALE_CONTEXT)
         val state = try {
             outcomes.read(target)
         } catch (_: Exception) {

@@ -169,7 +169,7 @@ internal fun registerPlayerModerationCommands(registry: CommandRegistry, session
                 generation = scope.generation,
                 action = LobbyAction.RemovePlayer(targetId),
             )
-            removeAiReply(session.applyLobbyAction(request))
+            removeAiReply(session.applyTrustedLobbyAction(request))
         }
     })
 
@@ -206,7 +206,7 @@ internal fun registerPlayerModerationCommands(registry: CommandRegistry, session
                 target = context[target],
             )
             val submitted = context[reason]?.let { request.copy(reason = it) } ?: request
-            kickReply(session.kickPlayer(submitted))
+            kickReply(session.kickTrustedPlayer(submitted))
         }
     })
 }
@@ -220,9 +220,7 @@ private fun joinSequencePlayer(
         override val example = "2"
 
         override fun parse(text: String, invocation: CommandInvocation): ArgumentResult<PlayerId> {
-            val digits = text.removePrefix("#")
-            val sequence = digits.takeIf { it.isNotEmpty() && it.all { ch -> ch in '0'..'9' } }?.toLongOrNull()
-                ?.takeIf { it > 0 }
+            val sequence = commandJoinSequence(text)
                 ?: return ArgumentResult.Invalid("需要正整数编号")
             val scope = invocation.scope
                 ?: return ArgumentResult.Invalid("玩家列表已过期，请重新输入 players")

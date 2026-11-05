@@ -173,6 +173,36 @@ internal class Official115ConnectionShutdownTest {
     }
 
     @Test
+    fun `direct serialized finalizer failure does not skip other tracked connections or retry ownership`() {
+        val first = blockedConnection(mutableListOf())
+        val second = blockedConnection(mutableListOf())
+        val attempted = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Any, Boolean>())
+        var failFirst = true
+        val shutdown = Official115ConnectionShutdown(ShutdownFixtureConnection::class.java,
+            naturalGraceMillis = 0, joinTimeoutMillis = 100, pollMillis = 1,
+            finalizeConnection = { raw, reason ->
+                attempted += raw
+                if (raw === first.first && failFirst) throw IllegalStateException("direct finalizer failure")
+                (raw as ShutdownFixtureConnection).a(true, true, reason)
+            })
+        try {
+            first.first.a("close"); second.first.a("close")
+            shutdown.track(first.first); shutdown.track(second.first)
+            assertThrows(IOException::class.java) { shutdown.closeAll("close") }
+            assertEquals(2, attempted.size, "A direct exception cannot skip the remaining connections")
+            assertTrue(second.first.socketClosed()); assertFalse(second.first.receiveWorker().isAlive)
+            assertFalse(first.first.socketClosed()); assertTrue(shutdown.trackedCount() > 0)
+            failFirst = false
+            shutdown.closeAll("retry")
+            assertTrue(first.first.socketClosed()); assertEquals(0, shutdown.trackedCount())
+        } finally {
+            first.second.close(); second.second.close()
+            first.first.a("cleanup"); second.first.a("cleanup")
+            first.first.a(true, true, "cleanup"); second.first.a(true, true, "cleanup")
+        }
+    }
+
+    @Test
     fun `already finalized connection closes quickly without a second finalize`() {
         val events = mutableListOf<String>()
         val (connection, client) = fixture(events)

@@ -1,9 +1,9 @@
 package tserver.api
 
-/** Single compatibility baseline for the public plugin API. */
+/** Development baseline: hosts load only plugins rebuilt for this exact public API generation. */
 object PluginApiLevel {
-    const val CURRENT: Int = 8
-    const val MINIMUM: Int = 6
+    const val CURRENT: Int = 14
+    const val MINIMUM: Int = CURRENT
 }
 
 /** Stable host capability identifiers describe optional host integration, not authorization. */

@@ -120,6 +120,38 @@ class DeferredReservationQueueTest {
         assertNull(q.submit("op", request("changed")))
     }
 
+    @Test fun confirmedReleaseRetiresPendingAndDetachesOldPolicyRuntime() {
+        val l = ledger()
+        val q = DeferredReservationQueue(l, nanoTime = { now })
+        val oldRuntime = runtime()
+        var oldCalls = 0
+        oldRuntime.forOwner("plugin") { true }.register("check") { _, _ -> oldCalls++ }
+        q.attach(oldRuntime)
+        assertNull(q.submit("old", request()))
+
+        q.resetAfterConfirmedRoomRelease()
+        assertEquals(RoomResult.Rejected(RoomFailure.STALE_ROOM), q.status("old"))
+        assertTrue(q.contains("old"))
+        now += Duration.ofMinutes(1).toNanos()
+        q.step()
+        assertEquals(0, oldCalls)
+
+        val newRuntime = runtime()
+        var newCalls = 0
+        newRuntime.forOwner("plugin") { true }.register("check") { _, completion ->
+            newCalls++
+            completion.complete(ConnectionAdmissionDecision.Allow)
+        }
+        q.attach(newRuntime)
+        assertNull(q.submit("new", request("new")))
+        q.step()
+        newRuntime.step()
+        newRuntime.step()
+        q.step()
+        assertTrue(q.status("new") is RoomResult.Value)
+        assertEquals(1, newCalls)
+    }
+
     @Test fun duplicateQueriesAndConflictsPreserveOriginalRetentionDeadline() {
         val q = DeferredReservationQueue(ledger(), policiesRequired = true, maxPending = 1, maxHistory = 1,
             nanoTime = { now })
@@ -257,4 +289,61 @@ class DeferredReservationQueueTest {
                 .apply { isAccessible = true }.invoke(q, record, result)
         }
     }
+
+    @Test fun oneStepCompletesAtMostEightReservationsAndLaterStepsKeepProgressing() {
+        val l = ledger(capacity = 17)
+        val q = DeferredReservationQueue(l, nanoTime = { now })
+        val operations = (1..17).map { "op-$it" }
+        operations.forEach { assertNull(q.submit(it, request(it))) }
+        var completed = 0
+        repeat(operations.size) {
+            q.step()
+            val next = operations.count { q.status(it) is RoomResult.Value }
+            if (completed < operations.size) {
+                assertTrue(next - completed in 1..8, "Each step must make bounded progress")
+            } else assertEquals(completed, next)
+            completed = next
+            assertEquals(completed, l.capacitySnapshot().pending)
+        }
+        assertEquals(operations.size, completed)
+    }
+
+    @Test fun waitingPoliciesDoNotStarveLaterReservations() {
+        val l = ledger()
+        val q = DeferredReservationQueue(l, nanoTime = { now })
+        val r = runtime()
+        val waiting = (1..8).map { "waiting-$it" }
+        val calls = mutableMapOf<ConnectionId, Int>()
+        r.forOwner("plugin") { true }.register("check") { facts, completion ->
+            val source = requireNotNull(facts.source).id
+            calls[source] = (calls[source] ?: 0) + 1
+            if (source == ConnectionId("ready")) completion.complete(ConnectionAdmissionDecision.Allow)
+        }
+        q.attach(r)
+        waiting.forEach { assertNull(q.submit(it, request(it))) }
+        q.step()
+        r.step()
+        assertEquals(8, calls.size)
+        assertTrue(r.history().all { it.state == ConnectionAdmissionState.WAITING })
+        assertEquals(0, l.capacitySnapshot().pending)
+
+        // The earlier policies deliberately never complete. The new request must still be evaluated.
+        val ready = request("ready")
+        assertNull(q.submit("ready", ready))
+        repeat(4) {
+            q.step()
+            r.step()
+            r.step()
+        }
+        q.step()
+        val grant = q.status("ready")
+        assertTrue(grant is RoomResult.Value, "A ready request must not wait for the first eight policies")
+        waiting.forEach { assertNull(q.status(it)) }
+        assertEquals(9, calls.size)
+        assertTrue(calls.values.all { it == 1 }, "Rotation must not invoke a policy twice")
+        assertEquals(1, l.capacitySnapshot().pending)
+        assertEquals(grant, q.submit("ready", ready))
+        assertEquals(RoomResult.Rejected(RoomFailure.KEY_CONFLICT), q.submit("ready", request("changed")))
+    }
+
 }

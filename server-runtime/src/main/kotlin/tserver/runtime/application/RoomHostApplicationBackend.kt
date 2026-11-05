@@ -174,13 +174,13 @@ class RoomHostApplicationBackend<R : ApplicationHostedRoom>(
                 cleanupUnconfirmed ->
                     ApplicationProblem(ApplicationProblemKind.ROOM_CLEANUP, CLEANUP_UNCONFIRMED)
                 result.reason in OPEN_FAILURES ->
-                    ApplicationProblem(ApplicationProblemKind.ROOM_OPEN, reasonText(result.reason))
+                    ApplicationProblem(ApplicationProblemKind.ROOM_OPEN, tserver.runtime.operationRejectionText(result))
                 else -> problem
             }
             val detail = if (cleanupUnconfirmed) {
                 "开房失败，且房间释放未确认；需要显式重试关闭"
             } else {
-                "开房失败：${reasonText(result.reason)}"
+                "开房失败：${tserver.runtime.operationRejectionText(result)}"
             }
             return finished(failureOf(result.reason), detail)
         }
@@ -194,7 +194,7 @@ class RoomHostApplicationBackend<R : ApplicationHostedRoom>(
         if (result is OperationResult.Rejected) {
             // RoomHost 只有确认释放才返回成功，因此失败即清理未完成。
             problem = ApplicationProblem(ApplicationProblemKind.ROOM_CLEANUP, CLEANUP_UNCONFIRMED)
-            return finished(failureOf(result.reason), "关房失败：${reasonText(result.reason)}")
+            return finished(failureOf(result.reason), "关房失败：${tserver.runtime.operationRejectionText(result)}")
         }
         problem = null
         return completed("房间已关闭并确认释放")
@@ -207,11 +207,11 @@ class RoomHostApplicationBackend<R : ApplicationHostedRoom>(
             problem = if (host.state == HostState.CLEANUP_FAILED) {
                 ApplicationProblem(ApplicationProblemKind.ROOM_CLEANUP, CLEANUP_UNCONFIRMED)
             } else if (result.reason in OPEN_FAILURES) {
-                ApplicationProblem(ApplicationProblemKind.ROOM_OPEN, reasonText(result.reason))
+                ApplicationProblem(ApplicationProblemKind.ROOM_OPEN, tserver.runtime.operationRejectionText(result))
             } else {
                 problem
             }
-            return finished(failureOf(result.reason), "重建房间失败：${reasonText(result.reason)}")
+            return finished(failureOf(result.reason), "重建房间失败：${tserver.runtime.operationRejectionText(result)}")
         }
         problem = null
         return completed("房间已重建并开放")
@@ -240,7 +240,14 @@ class RoomHostApplicationBackend<R : ApplicationHostedRoom>(
         }
         val result = room.returnToLobby(action.delaySeconds)
         if (result is OperationResult.Rejected) {
-            return finished(failureOf(result.reason), "返厅被拒绝：${reasonText(result.reason)}")
+            val operation = room.lifecycleOperation()
+            if (operation?.uncertain == true &&
+                operation.request.sessionId.value == action.expectedRoom.sessionId &&
+                operation.request.generation.value == action.expectedRoom.generation) {
+                return BackendExecution.Finished(BackendResult(OperationState.UNKNOWN,
+                    OperationFailure.OUTCOME_UNKNOWN, "返厅执行结果未确认：" + tserver.runtime.operationRejectionText(result)))
+            }
+            return finished(failureOf(result.reason), "返厅被拒绝：${tserver.runtime.operationRejectionText(result)}")
         }
         val submitted = room.lifecycleOperation()
             ?: return BackendExecution.Finished(BackendResult(
@@ -315,7 +322,7 @@ class RoomHostApplicationBackend<R : ApplicationHostedRoom>(
         /** 固定文案，不拼接异常消息或引擎输出。 */
         fun reasonText(reason: RejectReason): String = when (reason) {
             RejectReason.UNSUPPORTED -> "暂不支持"
-            RejectReason.INVALID_STATE -> "当前阶段不允许此操作"
+            RejectReason.INVALID_STATE -> "操作条件不满足，服务端未提供细化原因"
             RejectReason.STALE_GENERATION -> "对局代次已过期"
             RejectReason.DESTROYED -> "服务器已关闭"
             RejectReason.INVALID_CONFIGURATION -> "运行配置无效"

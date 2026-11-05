@@ -1,8 +1,12 @@
 package tserver.runtime.room
 
+import tserver.runtime.toPublicStartAttempt
+
 import tserver.api.application.RoomSnapshot
 import tserver.api.application.RoomDiagnosticsSnapshot
 import tserver.api.application.RoomConfigurationDiagnostic
+import tserver.api.application.RoomWriterDiagnostic
+import tserver.api.application.RoomAutomationDiagnostic
 import tserver.game.OperationResult
 import tserver.game.RejectReason
 import tserver.room.*
@@ -90,7 +94,9 @@ class ComposedGameRoom(
         val policies = spec?.policySelection ?: plugins?.policySelection ?: tserver.api.policy.PolicySelection()
         val connectionPolicies = spec?.connectionAdmissionSelection ?: plugins?.connectionAdmissionSelection
             ?: tserver.api.policy.ConnectionAdmissionSelection()
-        policyRuntime = tserver.runtime.policy.RoomPolicyRuntime(ref, policies)
+        policyRuntime = tserver.runtime.policy.RoomPolicyRuntime(ref, policies).also {
+            if (spec?.lobbyActionGates?.isNotEmpty() == true) it.selectLobbyActions(spec.lobbyActionGates)
+        }
         requestAdmission = ConnectionAdmissionRuntime(ref, connectionPolicies, supported = deferredRegistrationSupported,
             maxPending = spec?.limits?.connectionMaxPending ?: 64,
             maxRequestsPerStep = spec?.limits?.connectionMaxRequestsPerStep ?: 8)
@@ -182,13 +188,24 @@ class ComposedGameRoom(
         val ref = roomRef ?: return
         val configuration = resolvedSpec?.let { spec -> RoomConfigurationDiagnostic(spec.specId,
             spec.desiredRevision, appliedRevision, spec.effectiveDigest, configurationState) }
-        cachedDiagnostics = pluginHost?.diagnostics(configuration) ?: RoomDiagnosticsSnapshot(ref,
+        pluginHost?.let {
+            cachedDiagnostics = it.diagnostics(configuration)
+            return
+        }
+        val writers = resolvedSpec?.lobbyWriters ?: RoomWriteSelection()
+        val automation = hosted?.session?.automationCoordinator?.diagnosticSnapshot()?.let { snapshot ->
+            RoomAutomationDiagnostic(snapshot.boundary, snapshot.pending, snapshot.unknownScope,
+                snapshot.rejectedAdmissions, snapshot.rejectedExecutions, snapshot.droppedReceipts, snapshot.lastCodes.lastOrNull())
+        } ?: cachedDiagnostics?.automation
+        cachedDiagnostics = RoomDiagnosticsSnapshot(ref,
             if (closed) "CLOSED" else host?.state?.name ?: "NEW",
             policyRuntime?.now() ?: java.time.Instant.now(), ++diagnosticSequence, configuration, emptyList(),
             policyRuntime?.diagnosticProviders().orEmpty() + requestAdmission?.diagnosticProviders().orEmpty(),
             policyRuntime?.diagnosticDecisions().orEmpty() + requestAdmission?.diagnosticDecisions().orEmpty(),
             policyRuntime?.diagnosticProtections().orEmpty(), policyRuntime?.diagnosticIntents().orEmpty(),
-            requestAdmission?.diagnosticStates().orEmpty())
+            requestAdmission?.diagnosticStates().orEmpty(), emptyList(),
+            RoomWriterDiagnostic(writers.teams, writers.settings, writers.members, writers.moderation), automation,
+            hosted?.session?.report()?.startAttempt?.toPublicStartAttempt())
     }
 
     override fun roomSnapshot(): RoomSnapshot? = hosted?.roomSnapshot()?.also { cached = it } ?: cached

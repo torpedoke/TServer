@@ -183,4 +183,93 @@ class RoomAdmissionLedgerTest {
         assertEquals(RoomResult.Rejected(RoomFailure.FULL), ledger.claim(grant.token, connection("target")))
         assertEquals(0, ledger.capacitySnapshot().available)
     }
+
+    @Test fun expiredHandoffClaimKeepsSeatAcrossHistoryRetirementUntilLeft() {
+        for (explicitForget in listOf(false, true)) {
+            val f = Fixture(mode = AdmissionMode.OPEN)
+            val grant = f.reserve().value()
+            val owner = connection("target", "owner")
+            f.ledger.claim(grant.token, owner).value()
+            f.now = testBudget.duration.toNanos() - 1
+            assertEquals(ReservationState.CLAIMED, f.ledger.snapshots().single().state)
+            f.now++
+            assertEquals(ReservationState.EXPIRED, f.ledger.snapshots().single().state)
+            assertEquals(RoomCapacity(1, 0, 1), f.ledger.capacitySnapshot())
+            assertTrue(f.ledger.admit(owner) is RoomResult.Rejected)
+            assertTrue(f.ledger.claim(grant.token, owner) is RoomResult.Rejected)
+            if (explicitForget) assertEquals(RoomResult.Value(Unit), f.ledger.forget(grant.transfer))
+            else {
+                f.now = java.time.Duration.ofMinutes(11).toNanos()
+                f.ledger.maintain()
+            }
+            assertTrue(f.ledger.snapshots().isEmpty(), "Terminal history may retire independently of the seat")
+            assertEquals(RoomCapacity(1, 0, 1), f.ledger.capacitySnapshot())
+            assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), f.ledger.tryBeginStart())
+            assertFalse(f.ledger.startInProgress())
+            assertEquals(RoomResult.Rejected(RoomFailure.FULL), f.ledger.claimDirect(connection("target", "other")))
+            assertTrue(f.ledger.claimDirect(owner) is RoomResult.Rejected)
+            f.ledger.left(owner)
+            f.ledger.left(owner)
+            assertEquals(RoomCapacity(1, 0, 0), f.ledger.capacitySnapshot())
+            assertEquals(RoomResult.Value(Unit), f.ledger.claimDirect(connection("target", "other")))
+        }
+    }
+
+    @Test fun directClaimDeadlineStaysThirtySecondsWhileExpiredSeatWaitsForLeft() {
+        for (expired in listOf(false, true)) {
+            val f = Fixture(mode = AdmissionMode.OPEN)
+            val owner = connection("target", "owner")
+            f.ledger.claimDirect(owner).value()
+            f.now = java.time.Duration.ofSeconds(30).toNanos() - if (expired) 0L else 1L
+            if (!expired) {
+                assertEquals(RoomResult.Value(Unit), f.ledger.admit(owner))
+                assertEquals(RoomCapacity(1, 1, 0), f.ledger.capacitySnapshot())
+                continue
+            }
+            assertTrue(f.ledger.admit(owner) is RoomResult.Rejected, "The direct claim still expires at exactly 30 seconds")
+            assertEquals(RoomCapacity(1, 0, 1), f.ledger.capacitySnapshot())
+            f.ledger.publish(true, 0)
+            f.now = java.time.Duration.ofMinutes(11).toNanos()
+            f.ledger.maintain()
+            assertEquals(RoomCapacity(1, 0, 1), f.ledger.capacitySnapshot())
+            assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), f.ledger.tryBeginStart())
+            assertFalse(f.ledger.startInProgress())
+            assertTrue(f.ledger.claimDirect(owner) is RoomResult.Rejected)
+            assertEquals(RoomResult.Rejected(RoomFailure.FULL), f.ledger.claimDirect(connection("target", "other")))
+            f.ledger.left(owner)
+            f.ledger.left(owner)
+            assertEquals(RoomCapacity(1, 0, 0), f.ledger.capacitySnapshot())
+            assertEquals(RoomResult.Value(Unit), f.ledger.claimDirect(connection("target", "other")))
+        }
+    }
+
+    @Test fun confirmedRoomReleaseAndCloseClearExpiredHandshakeSeats() {
+        for (permanentClose in listOf(false, true)) {
+            val f = Fixture(capacity = 2, mode = AdmissionMode.OPEN)
+            val grant = f.reserve().value()
+            val handoff = connection("target", "handoff")
+            val direct = connection("target", "direct")
+            f.ledger.claim(grant.token, handoff).value()
+            f.ledger.claimDirect(direct).value()
+            f.now = java.time.Duration.ofSeconds(30).toNanos()
+            assertEquals(RoomCapacity(2, 0, 2), f.ledger.capacitySnapshot())
+            if (permanentClose) f.ledger.close() else f.ledger.resetAfterConfirmedRoomRelease()
+            assertEquals(RoomCapacity(2, 0, 0), f.ledger.capacitySnapshot(), "Confirmed release must not need later left callbacks")
+            repeat(2) {
+                f.ledger.left(handoff)
+                f.ledger.left(direct)
+                assertEquals(RoomCapacity(2, 0, 0), f.ledger.capacitySnapshot())
+            }
+            assertTrue(f.ledger.claim(grant.token, handoff) is RoomResult.Rejected)
+            val next = connection("target", "next")
+            if (permanentClose) {
+                assertEquals(RoomResult.Rejected(RoomFailure.STALE_ROOM), f.ledger.claimDirect(next))
+            } else {
+                assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), f.ledger.claimDirect(next))
+                f.ledger.publish(true, 0)
+                assertEquals(RoomResult.Value(Unit), f.ledger.claimDirect(next))
+            }
+        }
+    }
+
 }
