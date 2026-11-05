@@ -82,7 +82,7 @@ class OfficialGameComponentTest {
         }
         val catalog = tserver.runtime.plugin.PluginCatalog.scan(directory)
         val room = ComposedGameRoom(server, ::ref, OfficialRoomMode.GAME, OfficialRoomFactory { _, _ ->
-            HostedGameRoom(GameSession(FakeGame().ports()), root, catalog, requiredPlugins = setOf("legacy"), compositionManagedPlugins = true)
+            HostedGameRoom(GameSession(FakeGame().ports()), root, catalog, requiredPlugins = setOf("legacy"))
         }, ComposedRoomPlugins(directory, catalog, setOf("composed")))
         assertEquals(OperationResult.Accepted, room.open())
         assertTrue(java.nio.file.Files.exists(directory.resolve("legacy/enabled.txt")))

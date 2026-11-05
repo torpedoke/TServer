@@ -13,6 +13,46 @@ import tserver.api.*
 
 class SessionCommandsTest {
     @Test
+    fun `plugin command room actions only return the match for the controller`() {
+        val host = PlayerId("host")
+        val guest = PlayerId("guest")
+        val game = FakeGame().apply {
+            phase = EnginePhase.IN_MATCH
+            controller = host
+            deferReturn = true
+            players = listOf(host, guest).mapIndexed { slot, id ->
+                PlayerView(id, generation, slot, true, true, slot.toLong())
+            }
+        }
+        val commands = SessionCommands(GameSession(game.ports()))
+        val results = mutableListOf<RoomReturnResult>()
+        commands.pluginCommands("returner") { true }.register(PluginCommand(
+            name = "returner",
+            description = "请求返厅",
+            access = CommandAccess.EVERYONE,
+            phases = setOf(RoomPhase.IN_MATCH),
+        ), PluginCommandHandler { call ->
+            results += call.room.requestReturnToLobby(3)
+            CommandResponse(ReplyStatus.SUCCESS, "ok")
+        })
+        val replies = mutableListOf<CommandMessage>()
+        fun execute(source: CommandSource): CommandMessage {
+            commands.dispatcher.submit("returner", CommandInvocation(source,
+                CommandScope(game.report().sessionId, game.generation), CommandReply { replies += it }))
+            commands.dispatcher.drain()
+            return replies.last()
+        }
+
+        assertEquals(CommandStatus.SUCCESS, execute(CommandSource.Player(guest)).status)
+        assertEquals(RoomReturnResult.NOT_ALLOWED, results.last())
+
+        assertEquals(CommandStatus.SUCCESS, execute(CommandSource.Player(host)).status)
+        assertEquals(RoomReturnResult.ACCEPTED, results.last())
+        assertEquals(3, game.lastReturnDelay)
+        assertEquals(1, game.returnCalls)
+    }
+
+    @Test
     fun `match diagnostics only suggest commands executable in the current phase`() {
         val game = FakeGame().apply { phase = EnginePhase.IN_MATCH }
         SessionCommands(GameSession(game.ports())).use { commands ->

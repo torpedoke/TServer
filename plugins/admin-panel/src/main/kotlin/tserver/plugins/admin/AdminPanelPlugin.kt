@@ -48,6 +48,9 @@ class AdminPanelPlugin : ApplicationPlugin {
                     submitReturn(call)
                 }
                 registered += context.web.get(OPERATION_PATH, READ_ACCESS) { call -> operation(call) }
+                registered += context.web.get(DIAGNOSTICS_PATH, READ_ACCESS) { call ->
+                    WebResponse.json(AdminJson.diagnostics(call.server.roomDiagnostics()))
+                }
                 registered += context.web.assets("/", "panel/", WebAccess.Public)
                 registrations = registered.toList()
             } catch (error: Throwable) {
@@ -141,6 +144,7 @@ class AdminPanelPlugin : ApplicationPlugin {
     }
 
     private companion object {
+        const val DIAGNOSTICS_PATH = "/room/diagnostics"
         const val STATUS_PATH = "/status"
         const val UNITS_PATH = "/units"
         const val OPEN_PATH = "/room/open"

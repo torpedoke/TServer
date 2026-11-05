@@ -20,6 +20,37 @@ import java.math.BigDecimal
  * 这里不反射插件 DTO，也不引入 Gson/Ktor；字段名是面板页面的稳定契约。
  */
 internal object AdminJson {
+    /** Whitelisted projection of the same owner-published public DTO. */
+    fun diagnostics(report: tserver.api.application.RoomDiagnosticsReport): WebJson.Object {
+        fun room(s: tserver.api.application.RoomDiagnosticsSnapshot): Map<String, Any?> = linkedMapOf(
+            "room" to mapOf("cluster" to s.room.server.cluster.value, "server" to s.room.server.server.value, "instance" to s.room.instance.value),
+            "state" to s.state, "sampledAt" to s.sampledAt.toString(), "sequence" to s.sequence,
+            "configuration" to s.configuration?.let { mapOf("specId" to it.specId, "desiredRevision" to it.desiredRevision, "appliedRevision" to it.appliedRevision, "digest" to it.digest, "state" to it.state) },
+            "plugins" to s.plugins.map { mapOf("id" to it.id, "enabled" to it.enabled, "active" to it.active, "required" to it.required, "state" to it.state, "consume" to it.consume, "provide" to it.provide, "policyDomains" to it.policyDomains) },
+            "providers" to s.providers.map { mapOf("domain" to it.domain, "id" to it.id, "registered" to it.registered, "selected" to it.selected, "authorized" to it.authorized, "active" to it.active) },
+            "decisions" to s.decisions.map { mapOf("domain" to it.domain, "provider" to it.provider, "decision" to it.decision, "reason" to it.reason, "configurationRevision" to it.configurationRevision, "observedAt" to it.observedAt.toString()) },
+            "protections" to s.protections.map { mapOf("provider" to it.provider, "kind" to it.kind, "scope" to it.scope, "deadline" to it.deadline.toString(), "remainingMillis" to it.remainingMillis) },
+            "operations" to s.operations.map { mapOf("id" to it.id, "owner" to it.owner, "state" to it.state, "failure" to it.failure, "blocker" to it.blocker, "action" to it.action, "acceptedAt" to it.acceptedAt?.toString(), "remainingMillis" to it.remainingMillis, "revision" to it.revision) },
+            "admission" to s.admission.map { mapOf("state" to it.state, "count" to it.count) },
+            "presentations" to s.presentations.map { mapOf("slot" to it.slot, "provider" to it.provider, "registered" to it.registered, "selected" to it.selected, "authorized" to it.authorized, "active" to it.active, "lastOutcome" to it.lastOutcome) },
+        )
+        return diagnosticValue(linkedMapOf(
+            "availability" to report.availability.name, "scope" to "LOCAL_ONLY", "remoteAvailability" to "UNSUPPORTED", "isolatedWorkerAvailability" to "UNSUPPORTED",
+            "rooms" to report.rooms.map(::room),
+        )) as WebJson.Object
+    }
+
+    private fun diagnosticValue(value: Any?): WebJson = when (value) {
+        null -> WebJson.Null
+        is String -> WebJson.String(value)
+        is Boolean -> WebJson.Boolean(value)
+        is Long -> number(value)
+        is Int -> number(value.toLong())
+        is List<*> -> WebJson.Array(value.map(::diagnosticValue))
+        is Map<*, *> -> WebJson.Object(value.entries.associate { (key, item) -> (key as String) to diagnosticValue(item) })
+        else -> error("INVALID_DIAGNOSTIC_TYPE")
+    }
+
     fun snapshot(snapshot: ApplicationSnapshot): WebJson.Object = obj(
         "host" to host(snapshot.context),
         "state" to WebJson.String(snapshot.state.name),

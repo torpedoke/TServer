@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import tserver.api.PluginApiLevel
 import tserver.api.application.PluginState
 import tserver.runtime.plugin.PluginCatalog
 import tserver.runtime.plugin.PluginLifecycle
@@ -18,22 +19,39 @@ class PluginCatalogTest {
     @TempDir lateinit var root: Path
 
     @Test
-    fun `version three descriptors are accepted without dropping older versions`() {
-        PluginTestJars.write(root, "v1.jar", id = "v1", main = FixturePlugin::class.java, api = "1")
-        PluginTestJars.write(root, "v2.jar", id = "v2", main = FixturePlugin::class.java, api = "2")
-        PluginTestJars.write(root, "v3.jar", id = "v3", main = FixturePlugin::class.java, api = "3")
-        assertEquals(setOf("v1", "v2", "v3"), PluginCatalog.scan(root).descriptors.map { it.id }.toSet())
+    fun `only supported API baseline is accepted`() {
+        PluginTestJars.write(root, "current.jar", id = "current", main = FixturePlugin::class.java)
+        for (version in listOf("1", "2", "3", "4", "5", (PluginApiLevel.CURRENT + 1).toString(), "invalid")) {
+            PluginTestJars.write(root, "v$version.jar", id = "v$version", main = FixturePlugin::class.java, api = version)
+        }
+        assertEquals(listOf("current"), PluginCatalog.scan(root).descriptors.map { it.id })
     }
 
     @Test
-    fun `version four descriptors can own transaction storage`() {
+    fun `host capability ids are validated before activation`() {
+        PluginTestJars.write(root.resolve("valid"), id = "valid", main = FixturePlugin::class.java,
+            hostCapabilities = "core.room.view,core.services")
+        assertEquals(setOf(tserver.api.HostCapability.ROOM_VIEW, tserver.api.HostCapability.SERVICES),
+            PluginCatalog.scan(root.resolve("valid")).descriptors.single().requiredHostCapabilities)
+        for ((index, ids) in listOf("unknown", "core.services,", "core.services,core.services").withIndex()) {
+            val dir = root.resolve("bad-$index")
+            PluginTestJars.write(dir, id = "bad-$index", main = FixturePlugin::class.java, hostCapabilities = ids)
+            assertTrue(PluginCatalog.scan(dir).descriptors.isEmpty())
+        }
+        PluginTestJars.write(root.resolve("application"), id = "application", main = ApplicationFixturePlugin::class.java,
+            lifecycle = "application", hostCapabilities = "core.room.view")
+        assertTrue(PluginCatalog.scan(root.resolve("application")).descriptors.isEmpty())
+    }
+
+    @Test
+    fun `current descriptors can own transaction storage`() {
         PluginTestJars.write(
             root,
             file = "core.jar",
             id = CORE,
             main = ApplicationFixturePlugin::class.java,
             lifecycle = "application",
-            api = "4",
+            api = PluginApiLevel.CURRENT.toString(),
             namespace = CORE,
             migrations = "storage/migrations.properties",
         )
@@ -63,7 +81,7 @@ class PluginCatalogTest {
             rogue,
             id = "tserver-search-withdraw-extra",
             main = FixturePlugin::class.java,
-            api = "4",
+            api = PluginApiLevel.CURRENT.toString(),
             storageImport = CORE,
         )
         assertTrue(PluginCatalog.scan(rogue, storageImports = sharedGrants()).descriptors.isEmpty())
@@ -74,7 +92,7 @@ class PluginCatalogTest {
             file = "room.jar",
             id = ROOM,
             main = FixturePlugin::class.java,
-            api = "4",
+            api = PluginApiLevel.CURRENT.toString(),
             storageImport = "another-core",
         )
         assertTrue(PluginCatalog.scan(wrongOwner, storageImports = sharedGrants()).descriptors.isEmpty())
@@ -106,7 +124,7 @@ class PluginCatalogTest {
             id = CORE,
             main = ApplicationFixturePlugin::class.java,
             lifecycle = "room",
-            api = "4",
+            api = PluginApiLevel.CURRENT.toString(),
             namespace = CORE,
             migrations = "storage/migrations.properties",
         )
@@ -115,7 +133,7 @@ class PluginCatalogTest {
             file = "room.jar",
             id = ROOM,
             main = FixturePlugin::class.java,
-            api = "4",
+            api = PluginApiLevel.CURRENT.toString(),
             storageImport = CORE,
         )
 
@@ -135,7 +153,7 @@ class PluginCatalogTest {
             id = CORE,
             main = ApplicationFixturePlugin::class.java,
             lifecycle = "application",
-            api = "4",
+            api = PluginApiLevel.CURRENT.toString(),
             namespace = CORE,
             migrations = "storage/migrations.properties",
         )
@@ -145,7 +163,7 @@ class PluginCatalogTest {
             id = ROOM,
             main = ApplicationFixturePlugin::class.java,
             lifecycle = "application",
-            api = "4",
+            api = PluginApiLevel.CURRENT.toString(),
             storageImport = CORE,
         )
 
@@ -165,7 +183,7 @@ class PluginCatalogTest {
             id = CORE,
             main = ApplicationFixturePlugin::class.java,
             lifecycle = "application",
-            api = "4",
+            api = PluginApiLevel.CURRENT.toString(),
             namespace = CORE,
             migrations = "storage/migrations.properties",
             storageImport = CORE,
@@ -363,6 +381,12 @@ class PluginCatalogTest {
         assertTrue(PluginCatalog.scan(root.resolve("api")).descriptors.isEmpty())
 
         PluginTestJars.write(
+            root.resolve("room-contract"), id = "smuggler", main = FixturePlugin::class.java,
+            extraEntries = mapOf("tserver/room/RoomRef.class" to byteArrayOf(0)),
+        )
+        assertTrue(PluginCatalog.scan(root.resolve("room-contract")).descriptors.isEmpty())
+
+        PluginTestJars.write(
             root.resolve("game"), id = "smuggler", main = FixturePlugin::class.java,
             extraEntries = mapOf("com/corrodinggames/rts/gameFramework/GameState.class" to byteArrayOf(0)),
         )
@@ -416,7 +440,7 @@ class PluginCatalogTest {
             id = CORE,
             main = ApplicationFixturePlugin::class.java,
             lifecycle = "application",
-            api = "4",
+            api = PluginApiLevel.CURRENT.toString(),
             namespace = CORE,
             migrations = "storage/migrations.properties",
         )
@@ -425,7 +449,7 @@ class PluginCatalogTest {
             file = "room.jar",
             id = ROOM,
             main = FixturePlugin::class.java,
-            api = "4",
+            api = PluginApiLevel.CURRENT.toString(),
             storageImport = CORE,
         )
         PluginTestJars.write(
@@ -434,7 +458,7 @@ class PluginCatalogTest {
             id = WEB,
             main = ApplicationFixturePlugin::class.java,
             lifecycle = "application",
-            api = "4",
+            api = PluginApiLevel.CURRENT.toString(),
             storageImport = CORE,
         )
         PluginTestJars.write(
@@ -443,7 +467,7 @@ class PluginCatalogTest {
             id = ADMIN,
             main = ApplicationFixturePlugin::class.java,
             lifecycle = "application",
-            api = "4",
+            api = PluginApiLevel.CURRENT.toString(),
             storageImport = CORE,
         )
     }

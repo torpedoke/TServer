@@ -3,6 +3,7 @@ package tserver.runtime.plugin
 import tserver.api.application.ApplicationPlugin
 import tserver.api.application.ApplicationPluginContext
 import tserver.api.application.PluginResources
+import tserver.api.application.PluginState
 import tserver.api.application.ServerView
 import tserver.api.Registration
 import tserver.api.web.PluginWeb
@@ -54,6 +55,12 @@ class ApplicationPluginHost(
     }
 
     private fun enable(descriptor: PluginDescriptor) {
+        val missing = descriptor.requiredHostCapabilities - applicationHostCapabilities(nativeServices != null)
+        if (missing.isNotEmpty()) {
+            catalog.diagnostics.record(descriptor, PluginState.FAILED, "CAPABILITY_MISSING",
+                "应用宿主缺少必需能力：${missing.joinToString { it.id }}")
+            return
+        }
         nativeServices?.beginEnable(descriptor)
         val loader = URLClassLoader(
             arrayOf(descriptor.file.toUri().toURL()),
@@ -149,13 +156,8 @@ class ApplicationPluginHost(
         private var services: ApplicationPluginServices? = null
         private val scope = PluginResourceScope()
         private val ioOwner = nativeServices?.owner(true, { active })
-        private val servicePublisher = ioOwner?.let { nativeServices?.officialPublisher(descriptor, it) { active } }
-        private val serviceLookup = ioOwner?.let { nativeServices?.officialLookup(descriptor, it) { active } }
-        private val serviceRegistry = servicePublisher ?: object : tserver.api.service.PluginServiceRegistry {
-            override fun find(id: tserver.api.service.PluginServiceId) = serviceLookup?.find(id)
-            override fun publish(id: tserver.api.service.PluginServiceId, handler: tserver.api.service.PluginServiceHandler): tserver.api.Registration =
-                throw IllegalStateException("该插件没有发布官方服务的权限")
-        }
+        private val serviceRegistry = ioOwner?.let { nativeServices?.services(descriptor, it) { active } }
+            ?: tserver.api.service.PluginServiceRegistry.Unsupported
 
         /**
          * 租约内的资源入口：撤销后（含 onDisable 与启用失败回滚）拒绝接管新资源，
@@ -194,8 +196,12 @@ class ApplicationPluginHost(
             override val io get() = ioOwner ?: tserver.api.io.PluginIo.Unsupported
             override val storage get() = ioOwner?.let { nativeServices!!.storage(descriptor, it) } ?: tserver.api.storage.PluginStorage.Unsupported
             override val scheduler get() = ioOwner?.scheduler ?: tserver.api.schedule.PluginScheduler.Unsupported
-            override val services: tserver.api.service.PluginServiceRegistry get() =
-                serviceRegistry
+            override fun supports(capability: tserver.api.HostCapability): Boolean = when (capability) {
+                tserver.api.HostCapability.APPLICATION_CONTEXT,
+                tserver.api.HostCapability.SERVICES -> true
+                else -> false
+            }
+            override val services: tserver.api.service.PluginServiceRegistry get() = serviceRegistry
             override val pluginId: String get() = descriptor.id
             override val dataDirectory: Path by lazy {
                 directory.resolve(descriptor.id).also { Files.createDirectories(it) }
@@ -211,7 +217,7 @@ class ApplicationPluginHost(
             if (fullyClosed) return
             catalog.diagnostics.closing(descriptor)
             nativeServices?.beginClose(descriptor)
-            servicePublisher?.close()
+            (serviceRegistry as? AutoCloseable)?.close()
             // 先撤销租约，防止 onDisable 与清理期间产生新的路由、操作或资源登记。
             active = false
             ioOwner?.close()
@@ -269,6 +275,19 @@ class ApplicationPluginHost(
             if (next !== current) current.addSuppressed(next)
             return current
         }
+    }
+}
+
+private fun applicationHostCapabilities(nativeServicesAvailable: Boolean): Set<tserver.api.HostCapability> = buildSet {
+    add(tserver.api.HostCapability.APPLICATION_CONTEXT)
+    add(tserver.api.HostCapability.RESOURCES)
+    add(tserver.api.HostCapability.WEB)
+    add(tserver.api.HostCapability.SERVER)
+    if (nativeServicesAvailable) {
+        add(tserver.api.HostCapability.IO)
+        add(tserver.api.HostCapability.STORAGE)
+        add(tserver.api.HostCapability.SCHEDULER)
+        add(tserver.api.HostCapability.SERVICES)
     }
 }
 

@@ -10,7 +10,6 @@ import tserver.runtime.message.SessionMessageTransport
 import tserver.runtime.message.SessionMessages
 import java.util.logging.Logger
 import tserver.runtime.GameSession
-import tserver.runtime.application.RoomLifecycleModeRegistry
 import tserver.runtime.gameplay.PluginGameplayAdapter
 
 /** 每会话一个实例。submit/drain 由会话编排器调用，不从网络回调查询引擎。 */
@@ -19,19 +18,11 @@ class SessionCommands private constructor(
     private val messages: SessionMessages,
     private val ownsMessages: Boolean,
     private val debugPolicy: DebugCommandPolicy,
-    private val lifecycleModes: RoomLifecycleModeRegistry,
 ) : AutoCloseable {
     constructor(session: GameSession, debugPolicy: DebugCommandPolicy = DebugCommandPolicy()) :
-        this(session, SessionMessages(SessionMessageTransport(session)), true, debugPolicy,
-            RoomLifecycleModeRegistry())
+        this(session, SessionMessages(SessionMessageTransport(session)), true, debugPolicy)
     constructor(session: GameSession, messages: SessionMessages, debugPolicy: DebugCommandPolicy = DebugCommandPolicy()) :
-        this(session, messages, false, debugPolicy, RoomLifecycleModeRegistry())
-    constructor(
-        session: GameSession,
-        messages: SessionMessages,
-        debugPolicy: DebugCommandPolicy,
-        lifecycleModes: RoomLifecycleModeRegistry,
-    ) : this(session, messages, false, debugPolicy, lifecycleModes)
+        this(session, messages, false, debugPolicy)
 
     private val callbackTiming = tserver.runtime.CallbackTiming(Logger.getLogger(SessionCommands::class.java.name))
     private val replies: MessageSender = messages.sender("core-commands", MessageGrants(direct = true), MessageLane.CORE)
@@ -51,11 +42,8 @@ class SessionCommands private constructor(
         automation.toList().forEach { it.observe(snapshot, confirmedScope) }
     }
 
-    internal fun isAutomaticReturnDeferred(snapshot: tserver.game.MatchSnapshot): Boolean =
-        automation.any { it.isAutomaticReturnDeferred(snapshot) }
-
     internal fun pluginRoomAutomation(owner: String, active: () -> Boolean): tserver.api.PluginRoomAutomation =
-        tserver.runtime.room.PluginRoomAutomationAdapter(owner, session, lifecycleModes, active)
+        tserver.runtime.room.PluginRoomAutomationAdapter(owner, session, active)
             .also { automation += it }
     private val pluginPermissions = mutableMapOf<String, tserver.api.CommandAccess>()
     private val permissions = CommandPermissionPolicy { invocation, permission ->
@@ -103,7 +91,13 @@ class SessionCommands private constructor(
     }
     val dispatcher = CommandDispatcher(registry, permissions, guard, CommandRateLimit())
 
-    fun submitPlayer(input: tserver.game.PlayerTextCommand): CommandMessage {
+    fun submitPlayer(input: tserver.game.PlayerTextCommand): CommandMessage =
+        dispatcher.submit(input.text, playerInvocation(input))
+
+    internal fun submitPlayer(input: tserver.game.PlayerTextCommand, boundary: CommandDispatcher.Boundary): CommandMessage =
+        dispatcher.submitCaptured(input.text, playerInvocation(input), boundary)
+
+    private fun playerInvocation(input: tserver.game.PlayerTextCommand): CommandInvocation {
         // Capture the currently authenticated connection at acceptance time. A reply may cross
         // match generations, but can never be redirected to a later reconnect.
         val recipients = session.messageSnapshot()?.recipients.orEmpty()
@@ -122,10 +116,17 @@ class SessionCommands private constructor(
                 }
             }
         }
-        return dispatcher.submit(input.text,
-            CommandInvocation(CommandSource.Player(input.player), CommandScope(input.sessionId, input.generation),
-                CommandReply { message -> if (target != null && sender != null) enqueueReply(sender, target, message.text) },
-            ))
+        return CommandInvocation(CommandSource.Player(input.player), CommandScope(input.sessionId, input.generation),
+            CommandReply { message ->
+                session.completeTextCommand(input, when (message.status) {
+                    CommandStatus.SUCCESS, CommandStatus.ACCEPTED -> tserver.game.RoomRequestResult.Accepted
+                    CommandStatus.FAILED -> tserver.game.RoomRequestResult.Unknown(tserver.game.RoomRequestUnknownReason.EXECUTION_UNCERTAIN)
+                    CommandStatus.STALE -> tserver.game.RoomRequestResult.Rejected(tserver.game.RejectReason.STALE_GENERATION)
+                    else -> tserver.game.RoomRequestResult.Rejected(tserver.game.RejectReason.INVALID_STATE)
+                })
+                if (target != null && sender != null) enqueueReply(sender, target, message.text)
+            },
+        )
     }
 
     /** Compatibility-constructor tests can explicitly drive the private message queue. */
@@ -306,6 +307,7 @@ class SessionCommands private constructor(
                                         }
                                     }
                                 }
+
                             }
                         }
                         val response = try { callbackTiming.measure("plugin $owner command") { handler.execute(call) } } finally { callActive = false }

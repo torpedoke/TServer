@@ -30,8 +30,14 @@ class PluginDiagnostics {
 
     fun failed(descriptor: PluginDescriptor, error: Throwable) {
         val cause = pluginFailureCause(error)
-        if (cause is CommandConflictException) record(descriptor, PluginState.FAILED, "COMMAND_CONFLICT", cause.message!!)
-        else record(descriptor, PluginState.FAILED, "ENABLE_FAILED", "插件启用失败；完整原因见服务端日志")
+        when (cause) {
+            is CommandConflictException -> record(descriptor, PluginState.FAILED, "COMMAND_CONFLICT", cause.message.orEmpty())
+            is tserver.api.UnsupportedCapabilityException -> record(descriptor, PluginState.FAILED,
+                "CAPABILITY_UNSUPPORTED", "宿主未提供插件能力：${cause.capabilityId}")
+            is LinkageError -> record(descriptor, PluginState.FAILED, "API_MISMATCH",
+                "插件链接不兼容，请使用当前 SDK 重新编译；完整原因见服务端日志")
+            else -> record(descriptor, PluginState.FAILED, "ENABLE_FAILED", "插件启用失败；完整原因见服务端日志")
+        }
     }
 
     @Synchronized

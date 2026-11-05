@@ -105,7 +105,7 @@ class SqliteStorageSharingTest {
             directory.resolve("core.jar"),
             mapOf(
                 "tserver-plugin.properties" to (
-                    "id=$CORE\nname=Core\nversion=1\nauthor=Tests\napi-version=4\n" +
+                    "id=$CORE\nname=Core\nversion=1\nauthor=Tests\napi-version=${tserver.api.PluginApiLevel.CURRENT}\n" +
                         "main=example.MissingCore\nlifecycle=application\n" +
                         "storage.namespace=$CORE\nstorage.migrations=storage/migrations.properties\n"
                     ).toByteArray(Charsets.UTF_8),
@@ -122,7 +122,7 @@ class SqliteStorageSharingTest {
             directory.resolve(file),
             mapOf(
                 "tserver-plugin.properties" to (
-                    "id=$id\nname=Importer\nversion=1\nauthor=Tests\napi-version=4\n" +
+                    "id=$id\nname=Importer\nversion=1\nauthor=Tests\napi-version=${tserver.api.PluginApiLevel.CURRENT}\n" +
                         "main=example.MissingImporter\nlifecycle=$lifecycle\nstorage.import=$CORE\n"
                     ).toByteArray(Charsets.UTF_8),
             ),

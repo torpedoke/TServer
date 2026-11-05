@@ -1,68 +1,93 @@
 package tserver.api
 
 import org.junit.jupiter.api.Assertions.assertEquals
-import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
+import java.lang.reflect.Constructor
 
 /**
- * 二进制兼容门禁：已发布的插件 JAR 是按旧构造签名编译的，Kotlin 不会为
- * 「新增带默认值的参数」保留旧的 JVM 构造器。这里用反射固定住旧签名，
- * 避免只加默认真参数后悄悄打断旧插件。
+ * API 6 是一次有意的基线断裂：自动结束 facts/operation 新增字段，MATCH_RESULT 显式迁为 MATCH_DISPOSAL。
+ * API 7/8 只兼容新增，保留 API 6 构造器与枚举；API 5 仍在支持范围之外。
+ * 这里固定住基线事实，避免有人再次把「保留旧签名」当成兼容手段加回来。
  */
 class PluginApiBinaryCompatibilityTest {
     @Test
-    fun `RoomMember keeps the five argument constructor`() {
-        val constructor = RoomMember::class.java.getConstructor(
-            MessageTarget::class.java,
-            String::class.java,
-            Int::class.javaPrimitiveType,
-            Int::class.javaObjectType,
-            Boolean::class.javaPrimitiveType,
+    fun `api eight retains the version six baseline`() {
+        assertEquals(8, PluginApiLevel.CURRENT)
+        assertEquals(6, PluginApiLevel.MINIMUM)
+    }
+
+    @Test
+    fun `unsupported capabilities expose stable ids`() {
+        val exception = UnsupportedCapabilityException(HostCapability.POLICIES)
+        assertEquals("core.room.policies", exception.capabilityId)
+        assertEquals("core.messages", HostCapability.MESSAGES.id)
+        assertEquals("core.commands", HostCapability.COMMANDS.id)
+        assertEquals("core.server", HostCapability.SERVER.id)
+    }
+
+    @Test
+    fun `RoomMember has exactly one constructor carrying every field`() {
+        // Kotlin 会为带默认值的参数额外合成一个带 DefaultConstructorMarker 的构造器，它不算契约面。
+        val constructors = RoomMember::class.java.declaredConstructors.filterNot(Constructor<*>::isSynthetic)
+        assertEquals(1, constructors.size, constructors.map(Constructor<*>::toGenericString).toString())
+        val parameters = constructors.single().parameterTypes
+        assertEquals(
+            listOf(
+                MessageTarget::class.java,
+                String::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaObjectType,
+                Boolean::class.javaPrimitiveType,
+                String::class.java,
+                String::class.java,
+            ),
+            parameters.toList(),
         )
-        val target = MessageTarget("s", "i", "p")
-        val member = constructor.newInstance(target, "alice", 1, 2, true)
-        assertEquals("alice", member.name)
-        assertEquals(1, member.slot)
-        assertEquals(2, member.team)
-        assertEquals(true, member.controller)
+    }
+
+    @Test
+    fun `MatchStarted has exactly one constructor carrying every field`() {
+        val constructors = RoomEvent.MatchStarted::class.java.declaredConstructors.filterNot(Constructor<*>::isSynthetic)
+        assertEquals(1, constructors.size, constructors.map(Constructor<*>::toGenericString).toString())
+        assertEquals(
+            listOf(MessageScope::class.java, Long::class.javaPrimitiveType, List::class.java),
+            constructors.single().parameterTypes.toList(),
+        )
+    }
+
+    @Test
+    fun `removed legacy constructors are gone rather than retained`() {
+        assertThrows(NoSuchMethodException::class.java) {
+            RoomMember::class.java.getConstructor(
+                MessageTarget::class.java,
+                String::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaObjectType,
+                Boolean::class.javaPrimitiveType,
+            )
+        }
+        assertThrows(NoSuchMethodException::class.java) {
+            RoomEvent.MatchStarted::class.java.getConstructor(
+                MessageScope::class.java,
+                Long::class.javaPrimitiveType,
+            )
+        }
+    }
+
+    @Test
+    fun `optional fields keep their defaults for source callers`() {
+        val scope = MessageScope("s", "i", 3, RoomPhase.IN_MATCH)
+        val member = RoomMember(MessageTarget("s", "i", "p"), "alice", 0, null, false)
         assertNull(member.participantId)
-    }
-
-    @Test
-    fun `MatchStarted keeps the two argument constructor`() {
-        val constructor = RoomEvent.MatchStarted::class.java.getConstructor(
-            MessageScope::class.java,
-            Long::class.javaPrimitiveType,
-        )
-        val scope = MessageScope("s", "i", 3, RoomPhase.IN_MATCH)
-        val started = constructor.newInstance(scope, 7L)
-        assertEquals(7L, started.number)
-        assertNotNull(started.players)
-        assertEquals(0, started.players.size)
-    }
-
-    @Test
-    fun `RoomMember keeps the six argument constructor`() {
-        val constructor = RoomMember::class.java.getConstructor(
-            MessageTarget::class.java,
-            String::class.java,
-            Int::class.javaPrimitiveType,
-            Int::class.javaObjectType,
-            Boolean::class.javaPrimitiveType,
-            String::class.java,
-        )
-        val member = constructor.newInstance(MessageTarget("s", "i", "p"), "alice", 0, null, false, "participant-1")
-        assertEquals("participant-1", member.participantId)
         assertNull(member.clientFingerprint)
-    }
 
-    @Test
-    fun `new optional fields stay additive`() {
-        val scope = MessageScope("s", "i", 3, RoomPhase.IN_MATCH)
-        val member = RoomMember(MessageTarget("s", "i", "p"), "alice", 0, null, false, "participant-1")
-        assertEquals("participant-1", member.participantId)
-        val started = RoomEvent.MatchStarted(scope, 1L, listOf(member))
-        assertEquals(listOf(member), started.players)
+        val started = RoomEvent.MatchStarted(scope, 1L)
+        assertEquals(0, started.players.size)
+
+        val full = RoomMember(MessageTarget("s", "i", "p"), "alice", 0, null, false, "participant-1", "client-1")
+        assertEquals("participant-1", full.participantId)
+        assertEquals("client-1", full.clientFingerprint)
     }
 }

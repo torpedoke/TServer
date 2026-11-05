@@ -1,0 +1,966 @@
+public abstract interface class tserver/room/AdmissionClient {
+	public abstract fun cancel-Il2nkaI (Ltserver/room/RoomRef;Ljava/lang/String;)Ltserver/room/RoomCall;
+	public abstract fun lookup-Il2nkaI (Ltserver/room/RoomRef;Ljava/lang/String;)Ltserver/room/RoomCall;
+	public abstract fun reserve (Ltserver/room/ReservationRequest;)Ltserver/room/RoomCall;
+}
+
+public final class tserver/room/AdmissionDecision : java/lang/Enum {
+	public static final field CLOSED Ltserver/room/AdmissionDecision;
+	public static final field OPEN Ltserver/room/AdmissionDecision;
+	public static final field RESTRICTED Ltserver/room/AdmissionDecision;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/room/AdmissionDecision;
+	public static fun values ()[Ltserver/room/AdmissionDecision;
+}
+
+public final class tserver/room/AdmissionMode : java/lang/Enum {
+	public static final field CLOSED Ltserver/room/AdmissionMode;
+	public static final field HANDOFF_ONLY Ltserver/room/AdmissionMode;
+	public static final field OPEN Ltserver/room/AdmissionMode;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/room/AdmissionMode;
+	public static fun values ()[Ltserver/room/AdmissionMode;
+}
+
+public final class tserver/room/AdvertisementId {
+	public static final synthetic fun box-impl (Ljava/lang/String;)Ltserver/room/AdvertisementId;
+	public static fun constructor-impl (Ljava/lang/String;)Ljava/lang/String;
+	public fun equals (Ljava/lang/Object;)Z
+	public static fun equals-impl (Ljava/lang/String;Ljava/lang/Object;)Z
+	public static final fun equals-impl0 (Ljava/lang/String;Ljava/lang/String;)Z
+	public final fun getValue ()Ljava/lang/String;
+	public fun hashCode ()I
+	public static fun hashCode-impl (Ljava/lang/String;)I
+	public fun toString ()Ljava/lang/String;
+	public static fun toString-impl (Ljava/lang/String;)Ljava/lang/String;
+	public final synthetic fun unbox-impl ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/room/ClusterAgent {
+	public abstract fun getServer ()Ltserver/room/ServerRef;
+	public abstract fun leave-4aFZL7o (Ljava/lang/String;)Ltserver/room/RoomCall;
+	public abstract fun report (Ltserver/room/ServerPresence;)Ltserver/room/RoomCall;
+}
+
+public abstract interface class tserver/room/ClusterGateway {
+	public abstract fun getAdmissions ()Ltserver/room/AdmissionClient;
+	public abstract fun getCluster-vx8YOCs ()Ljava/lang/String;
+	public abstract fun select (Ltserver/room/RouteRequest;)Ltserver/room/RoomCall;
+}
+
+public final class tserver/room/ClusterId {
+	public static final synthetic fun box-impl (Ljava/lang/String;)Ltserver/room/ClusterId;
+	public static fun constructor-impl (Ljava/lang/String;)Ljava/lang/String;
+	public fun equals (Ljava/lang/Object;)Z
+	public static fun equals-impl (Ljava/lang/String;Ljava/lang/Object;)Z
+	public static final fun equals-impl0 (Ljava/lang/String;Ljava/lang/String;)Z
+	public final fun getValue ()Ljava/lang/String;
+	public fun hashCode ()I
+	public static fun hashCode-impl (Ljava/lang/String;)I
+	public fun toString ()Ljava/lang/String;
+	public static fun toString-impl (Ljava/lang/String;)Ljava/lang/String;
+	public final synthetic fun unbox-impl ()Ljava/lang/String;
+}
+
+public final class tserver/room/CompatibilityKey {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;)Ltserver/room/CompatibilityKey;
+	public static synthetic fun copy$default (Ltserver/room/CompatibilityKey;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Ltserver/room/CompatibilityKey;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getContent ()Ljava/lang/String;
+	public final fun getProtocol ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/ComposedRoomState : java/lang/Enum {
+	public static final field CLEANUP_FAILED Ltserver/room/ComposedRoomState;
+	public static final field CLOSED Ltserver/room/ComposedRoomState;
+	public static final field CLOSING Ltserver/room/ComposedRoomState;
+	public static final field DEGRADED Ltserver/room/ComposedRoomState;
+	public static final field FAILED Ltserver/room/ComposedRoomState;
+	public static final field NEW Ltserver/room/ComposedRoomState;
+	public static final field READY Ltserver/room/ComposedRoomState;
+	public static final field STARTING Ltserver/room/ComposedRoomState;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/room/ComposedRoomState;
+	public static fun values ()[Ltserver/room/ComposedRoomState;
+}
+
+public final class tserver/room/ConnectionId {
+	public static final synthetic fun box-impl (Ljava/lang/String;)Ltserver/room/ConnectionId;
+	public static fun constructor-impl (Ljava/lang/String;)Ljava/lang/String;
+	public fun equals (Ljava/lang/Object;)Z
+	public static fun equals-impl (Ljava/lang/String;Ljava/lang/Object;)Z
+	public static final fun equals-impl0 (Ljava/lang/String;Ljava/lang/String;)Z
+	public final fun getValue ()Ljava/lang/String;
+	public fun hashCode ()I
+	public static fun hashCode-impl (Ljava/lang/String;)I
+	public fun toString ()Ljava/lang/String;
+	public static fun toString-impl (Ljava/lang/String;)Ljava/lang/String;
+	public final synthetic fun unbox-impl ()Ljava/lang/String;
+}
+
+public final class tserver/room/ConnectionRef {
+	public synthetic fun <init> (Ltserver/room/RoomRef;Ljava/lang/String;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ltserver/room/RoomRef;
+	public final fun component2-ju0qxG8 ()Ljava/lang/String;
+	public final fun copy-qtvY228 (Ltserver/room/RoomRef;Ljava/lang/String;)Ltserver/room/ConnectionRef;
+	public static synthetic fun copy-qtvY228$default (Ltserver/room/ConnectionRef;Ltserver/room/RoomRef;Ljava/lang/String;ILjava/lang/Object;)Ltserver/room/ConnectionRef;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getId-ju0qxG8 ()Ljava/lang/String;
+	public final fun getRoom ()Ltserver/room/RoomRef;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/ConnectionState {
+	public fun <init> (Ltserver/room/ConnectionRef;Ltserver/room/RoomRole;Ltserver/room/GamePhase;)V
+	public final fun component1 ()Ltserver/room/ConnectionRef;
+	public final fun component2 ()Ltserver/room/RoomRole;
+	public final fun component3 ()Ltserver/room/GamePhase;
+	public final fun copy (Ltserver/room/ConnectionRef;Ltserver/room/RoomRole;Ltserver/room/GamePhase;)Ltserver/room/ConnectionState;
+	public static synthetic fun copy$default (Ltserver/room/ConnectionState;Ltserver/room/ConnectionRef;Ltserver/room/RoomRole;Ltserver/room/GamePhase;ILjava/lang/Object;)Ltserver/room/ConnectionState;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getGamePhase ()Ltserver/room/GamePhase;
+	public final fun getRef ()Ltserver/room/ConnectionRef;
+	public final fun getRole ()Ltserver/room/RoomRole;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/room/ConnectionTransport {
+	public abstract fun connection (Ltserver/room/ConnectionRef;)Ltserver/room/ConnectionState;
+	public abstract fun getCapabilities ()Ljava/util/Set;
+	public fun message (Ltserver/room/ConnectionRef;Ljava/lang/String;)Ltserver/room/RoomResult;
+	public fun question (Ltserver/room/ConnectionRef;Ljava/lang/String;Ljava/lang/String;)Ltserver/room/RoomResult;
+	public fun redirect (Ltserver/room/ConnectionRef;Ltserver/room/RedirectEndpoint;)Ltserver/room/RedirectSubmission;
+	public fun snapshot ()Ljava/util/List;
+}
+
+public final class tserver/room/ConnectionTransport$DefaultImpls {
+	public static fun message (Ltserver/room/ConnectionTransport;Ltserver/room/ConnectionRef;Ljava/lang/String;)Ltserver/room/RoomResult;
+	public static fun question (Ltserver/room/ConnectionTransport;Ltserver/room/ConnectionRef;Ljava/lang/String;Ljava/lang/String;)Ltserver/room/RoomResult;
+	public static fun redirect (Ltserver/room/ConnectionTransport;Ltserver/room/ConnectionRef;Ltserver/room/RedirectEndpoint;)Ltserver/room/RedirectSubmission;
+	public static fun snapshot (Ltserver/room/ConnectionTransport;)Ljava/util/List;
+}
+
+public abstract interface class tserver/room/DiscoveryPublisher {
+	public abstract fun publish (Ltserver/room/RoomAdvertisement;)Ltserver/room/RoomCall;
+	public abstract fun withdraw-hz6opI4 (Ljava/lang/String;)Ltserver/room/RoomCall;
+}
+
+public final class tserver/room/EntryAnswer {
+	public fun <init> (Ltserver/room/ConnectionRef;Ljava/lang/String;Ljava/lang/String;)V
+	public final fun component1 ()Ltserver/room/ConnectionRef;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun copy (Ltserver/room/ConnectionRef;Ljava/lang/String;Ljava/lang/String;)Ltserver/room/EntryAnswer;
+	public static synthetic fun copy$default (Ltserver/room/EntryAnswer;Ltserver/room/ConnectionRef;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Ltserver/room/EntryAnswer;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getConnection ()Ltserver/room/ConnectionRef;
+	public final fun getQuestionId ()Ljava/lang/String;
+	public final fun getText ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/EntryArrival {
+	public fun <init> (Ltserver/room/ConnectionRef;)V
+	public final fun component1 ()Ltserver/room/ConnectionRef;
+	public final fun copy (Ltserver/room/ConnectionRef;)Ltserver/room/EntryArrival;
+	public static synthetic fun copy$default (Ltserver/room/EntryArrival;Ltserver/room/ConnectionRef;ILjava/lang/Object;)Ltserver/room/EntryArrival;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getConnection ()Ltserver/room/ConnectionRef;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/room/EntryFlow {
+	public fun answered (Ltserver/room/EntryAnswer;)V
+	public abstract fun connected (Ltserver/room/EntryArrival;)V
+	public fun disconnected (Ltserver/room/ConnectionRef;)V
+	public abstract fun getMode ()Ltserver/room/EntryMode;
+	public abstract fun getRequiredCapabilities ()Ljava/util/Set;
+	public fun step ()V
+}
+
+public final class tserver/room/EntryFlow$DefaultImpls {
+	public static fun answered (Ltserver/room/EntryFlow;Ltserver/room/EntryAnswer;)V
+	public static fun disconnected (Ltserver/room/EntryFlow;Ltserver/room/ConnectionRef;)V
+	public static fun step (Ltserver/room/EntryFlow;)V
+}
+
+public final class tserver/room/EntryMode : java/lang/Enum {
+	public static final field LOBBY Ltserver/room/EntryMode;
+	public static final field REDIRECT Ltserver/room/EntryMode;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/room/EntryMode;
+	public static fun values ()[Ltserver/room/EntryMode;
+}
+
+public final class tserver/room/EntryRoomSpec : tserver/room/RoomSpec {
+	public synthetic fun <init> (Ljava/lang/String;Ltserver/room/CompatibilityKey;Ltserver/room/EntryMode;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1-C66nccU ()Ljava/lang/String;
+	public final fun component2 ()Ltserver/room/CompatibilityKey;
+	public final fun component3 ()Ltserver/room/EntryMode;
+	public final fun copy-0-Tih3U (Ljava/lang/String;Ltserver/room/CompatibilityKey;Ltserver/room/EntryMode;)Ltserver/room/EntryRoomSpec;
+	public static synthetic fun copy-0-Tih3U$default (Ltserver/room/EntryRoomSpec;Ljava/lang/String;Ltserver/room/CompatibilityKey;Ltserver/room/EntryMode;ILjava/lang/Object;)Ltserver/room/EntryRoomSpec;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun getCompatibility ()Ltserver/room/CompatibilityKey;
+	public fun getId-C66nccU ()Ljava/lang/String;
+	public final fun getMode ()Ltserver/room/EntryMode;
+	public fun getRole ()Ltserver/room/RoomRole;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/GamePhase : java/lang/Enum {
+	public static final field FINISHED Ltserver/room/GamePhase;
+	public static final field IN_MATCH Ltserver/room/GamePhase;
+	public static final field LOBBY Ltserver/room/GamePhase;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/room/GamePhase;
+	public static fun values ()[Ltserver/room/GamePhase;
+}
+
+public final class tserver/room/GameRoomSpec : tserver/room/RoomSpec {
+	public synthetic fun <init> (Ljava/lang/String;Ltserver/room/CompatibilityKey;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1-C66nccU ()Ljava/lang/String;
+	public final fun component2 ()Ltserver/room/CompatibilityKey;
+	public final fun copy-lvg-oAE (Ljava/lang/String;Ltserver/room/CompatibilityKey;)Ltserver/room/GameRoomSpec;
+	public static synthetic fun copy-lvg-oAE$default (Ltserver/room/GameRoomSpec;Ljava/lang/String;Ltserver/room/CompatibilityKey;ILjava/lang/Object;)Ltserver/room/GameRoomSpec;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun getCompatibility ()Ltserver/room/CompatibilityKey;
+	public fun getId-C66nccU ()Ljava/lang/String;
+	public fun getRole ()Ltserver/room/RoomRole;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/HandoffToken {
+	public fun <init> (Ljava/lang/String;)V
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getValue ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/room/JoinTarget {
+}
+
+public final class tserver/room/JoinTarget$External : tserver/room/JoinTarget {
+	public fun <init> (Ltserver/room/RedirectEndpoint;)V
+	public final fun component1 ()Ltserver/room/RedirectEndpoint;
+	public final fun copy (Ltserver/room/RedirectEndpoint;)Ltserver/room/JoinTarget$External;
+	public static synthetic fun copy$default (Ltserver/room/JoinTarget$External;Ltserver/room/RedirectEndpoint;ILjava/lang/Object;)Ltserver/room/JoinTarget$External;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getEndpoint ()Ltserver/room/RedirectEndpoint;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/JoinTarget$Pool : tserver/room/JoinTarget {
+	public fun <init> (Ltserver/room/PoolRef;)V
+	public final fun component1 ()Ltserver/room/PoolRef;
+	public final fun copy (Ltserver/room/PoolRef;)Ltserver/room/JoinTarget$Pool;
+	public static synthetic fun copy$default (Ltserver/room/JoinTarget$Pool;Ltserver/room/PoolRef;ILjava/lang/Object;)Ltserver/room/JoinTarget$Pool;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getRef ()Ltserver/room/PoolRef;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/JoinTarget$Room : tserver/room/JoinTarget {
+	public fun <init> (Ltserver/room/RoomRef;)V
+	public final fun component1 ()Ltserver/room/RoomRef;
+	public final fun copy (Ltserver/room/RoomRef;)Ltserver/room/JoinTarget$Room;
+	public static synthetic fun copy$default (Ltserver/room/JoinTarget$Room;Ltserver/room/RoomRef;ILjava/lang/Object;)Ltserver/room/JoinTarget$Room;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getRef ()Ltserver/room/RoomRef;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/PoolId {
+	public static final synthetic fun box-impl (Ljava/lang/String;)Ltserver/room/PoolId;
+	public static fun constructor-impl (Ljava/lang/String;)Ljava/lang/String;
+	public fun equals (Ljava/lang/Object;)Z
+	public static fun equals-impl (Ljava/lang/String;Ljava/lang/Object;)Z
+	public static final fun equals-impl0 (Ljava/lang/String;Ljava/lang/String;)Z
+	public final fun getValue ()Ljava/lang/String;
+	public fun hashCode ()I
+	public static fun hashCode-impl (Ljava/lang/String;)I
+	public fun toString ()Ljava/lang/String;
+	public static fun toString-impl (Ljava/lang/String;)Ljava/lang/String;
+	public final synthetic fun unbox-impl ()Ljava/lang/String;
+}
+
+public final class tserver/room/PoolRef {
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1-vx8YOCs ()Ljava/lang/String;
+	public final fun component2-HoG5pOk ()Ljava/lang/String;
+	public final fun copy-08RUqkw (Ljava/lang/String;Ljava/lang/String;)Ltserver/room/PoolRef;
+	public static synthetic fun copy-08RUqkw$default (Ltserver/room/PoolRef;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Ltserver/room/PoolRef;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getCluster-vx8YOCs ()Ljava/lang/String;
+	public final fun getPool-HoG5pOk ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/RedirectEndpoint {
+	public fun <init> (Ljava/lang/String;ILjava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;ILjava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()I
+	public final fun component3 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;ILjava/lang/String;)Ltserver/room/RedirectEndpoint;
+	public static synthetic fun copy$default (Ltserver/room/RedirectEndpoint;Ljava/lang/String;ILjava/lang/String;ILjava/lang/Object;)Ltserver/room/RedirectEndpoint;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getHost ()Ljava/lang/String;
+	public final fun getPort ()I
+	public final fun getQuery ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+	public final fun wireAddress ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/room/RedirectSubmission {
+}
+
+public final class tserver/room/RedirectSubmission$Rejected : tserver/room/RedirectSubmission {
+	public fun <init> (Ltserver/room/RoomFailure;)V
+	public final fun component1 ()Ltserver/room/RoomFailure;
+	public final fun copy (Ltserver/room/RoomFailure;)Ltserver/room/RedirectSubmission$Rejected;
+	public static synthetic fun copy$default (Ltserver/room/RedirectSubmission$Rejected;Ltserver/room/RoomFailure;ILjava/lang/Object;)Ltserver/room/RedirectSubmission$Rejected;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getReason ()Ltserver/room/RoomFailure;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/RedirectSubmission$Submitted : tserver/room/RedirectSubmission {
+	public static final field INSTANCE Ltserver/room/RedirectSubmission$Submitted;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/RedirectSubmission$Unknown : tserver/room/RedirectSubmission {
+	public static final field INSTANCE Ltserver/room/RedirectSubmission$Unknown;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/RequestBudget {
+	public fun <init> (Ljava/time/Duration;)V
+	public final fun component1 ()Ljava/time/Duration;
+	public final fun copy (Ljava/time/Duration;)Ltserver/room/RequestBudget;
+	public static synthetic fun copy$default (Ltserver/room/RequestBudget;Ljava/time/Duration;ILjava/lang/Object;)Ltserver/room/RequestBudget;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getDuration ()Ljava/time/Duration;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/ReservationGrant {
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ltserver/room/RoomRef;Ltserver/room/RedirectEndpoint;Ltserver/room/HandoffToken;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1-sXV2OpQ ()Ljava/lang/String;
+	public final fun component2-AYN4vNo ()Ljava/lang/String;
+	public final fun component3 ()Ltserver/room/RoomRef;
+	public final fun component4 ()Ltserver/room/RedirectEndpoint;
+	public final fun component5 ()Ltserver/room/HandoffToken;
+	public final fun copy-WgdjQc4 (Ljava/lang/String;Ljava/lang/String;Ltserver/room/RoomRef;Ltserver/room/RedirectEndpoint;Ltserver/room/HandoffToken;)Ltserver/room/ReservationGrant;
+	public static synthetic fun copy-WgdjQc4$default (Ltserver/room/ReservationGrant;Ljava/lang/String;Ljava/lang/String;Ltserver/room/RoomRef;Ltserver/room/RedirectEndpoint;Ltserver/room/HandoffToken;ILjava/lang/Object;)Ltserver/room/ReservationGrant;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getEndpoint ()Ltserver/room/RedirectEndpoint;
+	public final fun getId-sXV2OpQ ()Ljava/lang/String;
+	public final fun getTarget ()Ltserver/room/RoomRef;
+	public final fun getToken ()Ltserver/room/HandoffToken;
+	public final fun getTransfer-AYN4vNo ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/ReservationId {
+	public static final synthetic fun box-impl (Ljava/lang/String;)Ltserver/room/ReservationId;
+	public static fun constructor-impl (Ljava/lang/String;)Ljava/lang/String;
+	public fun equals (Ljava/lang/Object;)Z
+	public static fun equals-impl (Ljava/lang/String;Ljava/lang/Object;)Z
+	public static final fun equals-impl0 (Ljava/lang/String;Ljava/lang/String;)Z
+	public final fun getValue ()Ljava/lang/String;
+	public fun hashCode ()I
+	public static fun hashCode-impl (Ljava/lang/String;)I
+	public fun toString ()Ljava/lang/String;
+	public static fun toString-impl (Ljava/lang/String;)Ljava/lang/String;
+	public final synthetic fun unbox-impl ()Ljava/lang/String;
+}
+
+public final class tserver/room/ReservationRequest {
+	public synthetic fun <init> (Ljava/lang/String;Ltserver/room/ConnectionRef;Ltserver/room/RoomRef;Ltserver/room/CompatibilityKey;Ltserver/room/RequestBudget;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1-AYN4vNo ()Ljava/lang/String;
+	public final fun component2 ()Ltserver/room/ConnectionRef;
+	public final fun component3 ()Ltserver/room/RoomRef;
+	public final fun component4 ()Ltserver/room/CompatibilityKey;
+	public final fun component5 ()Ltserver/room/RequestBudget;
+	public final fun copy-J0EFXkw (Ljava/lang/String;Ltserver/room/ConnectionRef;Ltserver/room/RoomRef;Ltserver/room/CompatibilityKey;Ltserver/room/RequestBudget;)Ltserver/room/ReservationRequest;
+	public static synthetic fun copy-J0EFXkw$default (Ltserver/room/ReservationRequest;Ljava/lang/String;Ltserver/room/ConnectionRef;Ltserver/room/RoomRef;Ltserver/room/CompatibilityKey;Ltserver/room/RequestBudget;ILjava/lang/Object;)Ltserver/room/ReservationRequest;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getBudget ()Ltserver/room/RequestBudget;
+	public final fun getCompatibility ()Ltserver/room/CompatibilityKey;
+	public final fun getSource ()Ltserver/room/ConnectionRef;
+	public final fun getTarget ()Ltserver/room/RoomRef;
+	public final fun getTransfer-AYN4vNo ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/ReservationSnapshot {
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ltserver/room/RoomRef;Ltserver/room/ReservationState;Ltserver/room/ConnectionRef;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ltserver/room/RoomRef;Ltserver/room/ReservationState;Ltserver/room/ConnectionRef;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1-sXV2OpQ ()Ljava/lang/String;
+	public final fun component2-AYN4vNo ()Ljava/lang/String;
+	public final fun component3 ()Ltserver/room/RoomRef;
+	public final fun component4 ()Ltserver/room/ReservationState;
+	public final fun component5 ()Ltserver/room/ConnectionRef;
+	public final fun copy-WgdjQc4 (Ljava/lang/String;Ljava/lang/String;Ltserver/room/RoomRef;Ltserver/room/ReservationState;Ltserver/room/ConnectionRef;)Ltserver/room/ReservationSnapshot;
+	public static synthetic fun copy-WgdjQc4$default (Ltserver/room/ReservationSnapshot;Ljava/lang/String;Ljava/lang/String;Ltserver/room/RoomRef;Ltserver/room/ReservationState;Ltserver/room/ConnectionRef;ILjava/lang/Object;)Ltserver/room/ReservationSnapshot;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getConnection ()Ltserver/room/ConnectionRef;
+	public final fun getId-sXV2OpQ ()Ljava/lang/String;
+	public final fun getState ()Ltserver/room/ReservationState;
+	public final fun getTarget ()Ltserver/room/RoomRef;
+	public final fun getTransfer-AYN4vNo ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/ReservationState : java/lang/Enum {
+	public static final field ADMITTED Ltserver/room/ReservationState;
+	public static final field CANCELLED Ltserver/room/ReservationState;
+	public static final field CLAIMED Ltserver/room/ReservationState;
+	public static final field EXPIRED Ltserver/room/ReservationState;
+	public static final field FAILED Ltserver/room/ReservationState;
+	public static final field RESERVED Ltserver/room/ReservationState;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/room/ReservationState;
+	public static fun values ()[Ltserver/room/ReservationState;
+}
+
+public final class tserver/room/RoomAdvertisement {
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ltserver/room/RedirectEndpoint;Ltserver/room/JoinTarget;IILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1-JcSRK44 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ltserver/room/RedirectEndpoint;
+	public final fun component4 ()Ltserver/room/JoinTarget;
+	public final fun component5 ()I
+	public final fun component6 ()I
+	public final fun copy-fuONUZI (Ljava/lang/String;Ljava/lang/String;Ltserver/room/RedirectEndpoint;Ltserver/room/JoinTarget;II)Ltserver/room/RoomAdvertisement;
+	public static synthetic fun copy-fuONUZI$default (Ltserver/room/RoomAdvertisement;Ljava/lang/String;Ljava/lang/String;Ltserver/room/RedirectEndpoint;Ltserver/room/JoinTarget;IIILjava/lang/Object;)Ltserver/room/RoomAdvertisement;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getDisplayedCapacity ()I
+	public final fun getDisplayedPlayers ()I
+	public final fun getEndpoint ()Ltserver/room/RedirectEndpoint;
+	public final fun getId-JcSRK44 ()Ljava/lang/String;
+	public final fun getName ()Ljava/lang/String;
+	public final fun getTarget ()Ltserver/room/JoinTarget;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/room/RoomCall {
+	public static final field Companion Ltserver/room/RoomCall$Companion;
+	public abstract fun poll ()Ltserver/room/RoomResult;
+}
+
+public final class tserver/room/RoomCall$Companion {
+	public final fun completed (Ltserver/room/RoomResult;)Ltserver/room/RoomCall;
+	public final fun unsupported ()Ltserver/room/RoomCall;
+}
+
+public final class tserver/room/RoomCapability : java/lang/Enum {
+	public static final field AUTHORITATIVE_GAME Ltserver/room/RoomCapability;
+	public static final field BATTLEROOM Ltserver/room/RoomCapability;
+	public static final field DIRECT_MESSAGE Ltserver/room/RoomCapability;
+	public static final field ENTRY_QUESTION Ltserver/room/RoomCapability;
+	public static final field REDIRECT Ltserver/room/RoomCapability;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/room/RoomCapability;
+	public static fun values ()[Ltserver/room/RoomCapability;
+}
+
+public final class tserver/room/RoomCapabilityId {
+	public fun <init> (Ljava/lang/String;I)V
+	public synthetic fun <init> (Ljava/lang/String;IILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()I
+	public final fun copy (Ljava/lang/String;I)Ltserver/room/RoomCapabilityId;
+	public static synthetic fun copy$default (Ltserver/room/RoomCapabilityId;Ljava/lang/String;IILjava/lang/Object;)Ltserver/room/RoomCapabilityId;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getValue ()Ljava/lang/String;
+	public final fun getVersion ()I
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/RoomCapabilityState : java/lang/Enum {
+	public static final field ABSENT Ltserver/room/RoomCapabilityState;
+	public static final field CLOSED Ltserver/room/RoomCapabilityState;
+	public static final field DEGRADED Ltserver/room/RoomCapabilityState;
+	public static final field FAILED Ltserver/room/RoomCapabilityState;
+	public static final field READY Ltserver/room/RoomCapabilityState;
+	public static final field STARTING Ltserver/room/RoomCapabilityState;
+	public static final field STOPPED Ltserver/room/RoomCapabilityState;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/room/RoomCapabilityState;
+	public static fun values ()[Ltserver/room/RoomCapabilityState;
+}
+
+public final class tserver/room/RoomCapabilityStatus {
+	public fun <init> (Ltserver/room/RoomCapabilityId;Ltserver/room/RoomCapabilityState;Ljava/lang/String;)V
+	public synthetic fun <init> (Ltserver/room/RoomCapabilityId;Ltserver/room/RoomCapabilityState;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ltserver/room/RoomCapabilityId;
+	public final fun component2 ()Ltserver/room/RoomCapabilityState;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun copy (Ltserver/room/RoomCapabilityId;Ltserver/room/RoomCapabilityState;Ljava/lang/String;)Ltserver/room/RoomCapabilityStatus;
+	public static synthetic fun copy$default (Ltserver/room/RoomCapabilityStatus;Ltserver/room/RoomCapabilityId;Ltserver/room/RoomCapabilityState;Ljava/lang/String;ILjava/lang/Object;)Ltserver/room/RoomCapabilityStatus;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getId ()Ltserver/room/RoomCapabilityId;
+	public final fun getReason ()Ljava/lang/String;
+	public final fun getState ()Ltserver/room/RoomCapabilityState;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/RoomCapacity {
+	public fun <init> (III)V
+	public final fun component1 ()I
+	public final fun component2 ()I
+	public final fun component3 ()I
+	public final fun copy (III)Ltserver/room/RoomCapacity;
+	public static synthetic fun copy$default (Ltserver/room/RoomCapacity;IIIILjava/lang/Object;)Ltserver/room/RoomCapacity;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAvailable ()I
+	public final fun getLimit ()I
+	public final fun getOccupied ()I
+	public final fun getPending ()I
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/RoomComponentId {
+	public fun <init> (Ljava/lang/String;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;)Ltserver/room/RoomComponentId;
+	public static synthetic fun copy$default (Ltserver/room/RoomComponentId;Ljava/lang/String;ILjava/lang/Object;)Ltserver/room/RoomComponentId;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getValue ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/RoomDescriptor {
+	public fun <init> (Ltserver/room/RoomRef;Ltserver/room/RoomSpec;Ltserver/room/RoomLifecycle;Ltserver/room/GamePhase;Ltserver/room/AdmissionMode;Ltserver/room/RoomCapacity;Ltserver/room/RedirectEndpoint;Ljava/util/Set;Ljava/util/Set;)V
+	public synthetic fun <init> (Ltserver/room/RoomRef;Ltserver/room/RoomSpec;Ltserver/room/RoomLifecycle;Ltserver/room/GamePhase;Ltserver/room/AdmissionMode;Ltserver/room/RoomCapacity;Ltserver/room/RedirectEndpoint;Ljava/util/Set;Ljava/util/Set;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun getAcceptsNewPlayers ()Z
+	public final fun getAdmission ()Ltserver/room/AdmissionMode;
+	public final fun getCapabilities ()Ljava/util/Set;
+	public final fun getCapacity ()Ltserver/room/RoomCapacity;
+	public final fun getEndpoint ()Ltserver/room/RedirectEndpoint;
+	public final fun getGamePhase ()Ltserver/room/GamePhase;
+	public final fun getLifecycle ()Ltserver/room/RoomLifecycle;
+	public final fun getPools ()Ljava/util/Set;
+	public final fun getRef ()Ltserver/room/RoomRef;
+	public final fun getSpec ()Ltserver/room/RoomSpec;
+}
+
+public abstract interface class tserver/room/RoomDirectory {
+	public abstract fun find (Ltserver/room/RoomRef;)Ltserver/room/RoomDescriptor;
+	public abstract fun rooms ()Ljava/util/List;
+}
+
+public final class tserver/room/RoomFailure : java/lang/Enum {
+	public static final field EXPIRED Ltserver/room/RoomFailure;
+	public static final field FAILED Ltserver/room/RoomFailure;
+	public static final field FULL Ltserver/room/RoomFailure;
+	public static final field INCOMPATIBLE Ltserver/room/RoomFailure;
+	public static final field INVALID_ARGUMENT Ltserver/room/RoomFailure;
+	public static final field INVALID_STATE Ltserver/room/RoomFailure;
+	public static final field KEY_CONFLICT Ltserver/room/RoomFailure;
+	public static final field LIMIT_REACHED Ltserver/room/RoomFailure;
+	public static final field NOT_AUTHORIZED Ltserver/room/RoomFailure;
+	public static final field NOT_FOUND Ltserver/room/RoomFailure;
+	public static final field NOT_READY Ltserver/room/RoomFailure;
+	public static final field OUTCOME_UNKNOWN Ltserver/room/RoomFailure;
+	public static final field STALE_CONNECTION Ltserver/room/RoomFailure;
+	public static final field STALE_ROOM Ltserver/room/RoomFailure;
+	public static final field UNAVAILABLE Ltserver/room/RoomFailure;
+	public static final field UNSUPPORTED Ltserver/room/RoomFailure;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/room/RoomFailure;
+	public static fun values ()[Ltserver/room/RoomFailure;
+}
+
+public final class tserver/room/RoomInstanceId {
+	public static final synthetic fun box-impl (Ljava/lang/String;)Ltserver/room/RoomInstanceId;
+	public static fun constructor-impl (Ljava/lang/String;)Ljava/lang/String;
+	public fun equals (Ljava/lang/Object;)Z
+	public static fun equals-impl (Ljava/lang/String;Ljava/lang/Object;)Z
+	public static final fun equals-impl0 (Ljava/lang/String;Ljava/lang/String;)Z
+	public final fun getValue ()Ljava/lang/String;
+	public fun hashCode ()I
+	public static fun hashCode-impl (Ljava/lang/String;)I
+	public fun toString ()Ljava/lang/String;
+	public static fun toString-impl (Ljava/lang/String;)Ljava/lang/String;
+	public final synthetic fun unbox-impl ()Ljava/lang/String;
+}
+
+public final class tserver/room/RoomLifecycle : java/lang/Enum {
+	public static final field CLEANUP_FAILED Ltserver/room/RoomLifecycle;
+	public static final field CLOSED Ltserver/room/RoomLifecycle;
+	public static final field CLOSING Ltserver/room/RoomLifecycle;
+	public static final field DRAINING Ltserver/room/RoomLifecycle;
+	public static final field FAILED Ltserver/room/RoomLifecycle;
+	public static final field READY Ltserver/room/RoomLifecycle;
+	public static final field STARTING Ltserver/room/RoomLifecycle;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/room/RoomLifecycle;
+	public static fun values ()[Ltserver/room/RoomLifecycle;
+}
+
+public final class tserver/room/RoomProcessState : java/lang/Enum {
+	public static final field ALIVE Ltserver/room/RoomProcessState;
+	public static final field EXITED Ltserver/room/RoomProcessState;
+	public static final field STARTING Ltserver/room/RoomProcessState;
+	public static final field STOPPING Ltserver/room/RoomProcessState;
+	public static final field UNKNOWN Ltserver/room/RoomProcessState;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/room/RoomProcessState;
+	public static fun values ()[Ltserver/room/RoomProcessState;
+}
+
+public final class tserver/room/RoomRef {
+	public synthetic fun <init> (Ltserver/room/ServerRef;Ljava/lang/String;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ltserver/room/ServerRef;
+	public final fun component2-2CVf_Uw ()Ljava/lang/String;
+	public final fun copy-SBSif8c (Ltserver/room/ServerRef;Ljava/lang/String;)Ltserver/room/RoomRef;
+	public static synthetic fun copy-SBSif8c$default (Ltserver/room/RoomRef;Ltserver/room/ServerRef;Ljava/lang/String;ILjava/lang/Object;)Ltserver/room/RoomRef;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getInstance-2CVf_Uw ()Ljava/lang/String;
+	public final fun getServer ()Ltserver/room/ServerRef;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/room/RoomResult {
+}
+
+public final class tserver/room/RoomResult$Rejected : tserver/room/RoomResult {
+	public fun <init> (Ltserver/room/RoomFailure;)V
+	public final fun component1 ()Ltserver/room/RoomFailure;
+	public final fun copy (Ltserver/room/RoomFailure;)Ltserver/room/RoomResult$Rejected;
+	public static synthetic fun copy$default (Ltserver/room/RoomResult$Rejected;Ltserver/room/RoomFailure;ILjava/lang/Object;)Ltserver/room/RoomResult$Rejected;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getReason ()Ltserver/room/RoomFailure;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/RoomResult$Unknown : tserver/room/RoomResult {
+	public static final field INSTANCE Ltserver/room/RoomResult$Unknown;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/RoomResult$Value : tserver/room/RoomResult {
+	public fun <init> (Ljava/lang/Object;)V
+	public final fun component1 ()Ljava/lang/Object;
+	public final fun copy (Ljava/lang/Object;)Ltserver/room/RoomResult$Value;
+	public static synthetic fun copy$default (Ltserver/room/RoomResult$Value;Ljava/lang/Object;ILjava/lang/Object;)Ltserver/room/RoomResult$Value;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getValue ()Ljava/lang/Object;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/RoomRole : java/lang/Enum {
+	public static final field ENTRY Ltserver/room/RoomRole;
+	public static final field GAME Ltserver/room/RoomRole;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/room/RoomRole;
+	public static fun values ()[Ltserver/room/RoomRole;
+}
+
+public final class tserver/room/RoomRuntimeState {
+	public synthetic fun <init> (Ltserver/room/RoomRef;Ljava/lang/String;Ltserver/room/RoomRole;Ltserver/room/RoomProcessState;Ltserver/room/RoomSampleQuality;Ljava/lang/Long;Ljava/lang/Long;Ltserver/room/RoomDescriptor;Ljava/lang/String;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ltserver/room/RoomRef;
+	public final fun component2-C66nccU ()Ljava/lang/String;
+	public final fun component3 ()Ltserver/room/RoomRole;
+	public final fun component4 ()Ltserver/room/RoomProcessState;
+	public final fun component5 ()Ltserver/room/RoomSampleQuality;
+	public final fun component6 ()Ljava/lang/Long;
+	public final fun component7 ()Ljava/lang/Long;
+	public final fun component8 ()Ltserver/room/RoomDescriptor;
+	public final fun component9 ()Ljava/lang/String;
+	public final fun copy-3LPn-YI (Ltserver/room/RoomRef;Ljava/lang/String;Ltserver/room/RoomRole;Ltserver/room/RoomProcessState;Ltserver/room/RoomSampleQuality;Ljava/lang/Long;Ljava/lang/Long;Ltserver/room/RoomDescriptor;Ljava/lang/String;)Ltserver/room/RoomRuntimeState;
+	public static synthetic fun copy-3LPn-YI$default (Ltserver/room/RoomRuntimeState;Ltserver/room/RoomRef;Ljava/lang/String;Ltserver/room/RoomRole;Ltserver/room/RoomProcessState;Ltserver/room/RoomSampleQuality;Ljava/lang/Long;Ljava/lang/Long;Ltserver/room/RoomDescriptor;Ljava/lang/String;ILjava/lang/Object;)Ltserver/room/RoomRuntimeState;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getDescriptor ()Ltserver/room/RoomDescriptor;
+	public final fun getProcess ()Ltserver/room/RoomProcessState;
+	public final fun getQuality ()Ltserver/room/RoomSampleQuality;
+	public final fun getReason ()Ljava/lang/String;
+	public final fun getRef ()Ltserver/room/RoomRef;
+	public final fun getRole ()Ltserver/room/RoomRole;
+	public final fun getSampleAgeMillis ()Ljava/lang/Long;
+	public final fun getSampleSequence ()Ljava/lang/Long;
+	public final fun getSchedulable ()Z
+	public final fun getSpecId-C66nccU ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/RoomSampleQuality : java/lang/Enum {
+	public static final field FAILED Ltserver/room/RoomSampleQuality;
+	public static final field FRESH Ltserver/room/RoomSampleQuality;
+	public static final field NEVER_SAMPLED Ltserver/room/RoomSampleQuality;
+	public static final field STALE Ltserver/room/RoomSampleQuality;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/room/RoomSampleQuality;
+	public static fun values ()[Ltserver/room/RoomSampleQuality;
+}
+
+public abstract interface class tserver/room/RoomSpec {
+	public abstract fun getCompatibility ()Ltserver/room/CompatibilityKey;
+	public abstract fun getId-C66nccU ()Ljava/lang/String;
+	public abstract fun getRole ()Ltserver/room/RoomRole;
+}
+
+public final class tserver/room/RoomSpecId {
+	public static final synthetic fun box-impl (Ljava/lang/String;)Ltserver/room/RoomSpecId;
+	public static fun constructor-impl (Ljava/lang/String;)Ljava/lang/String;
+	public fun equals (Ljava/lang/Object;)Z
+	public static fun equals-impl (Ljava/lang/String;Ljava/lang/Object;)Z
+	public static final fun equals-impl0 (Ljava/lang/String;Ljava/lang/String;)Z
+	public final fun getValue ()Ljava/lang/String;
+	public fun hashCode ()I
+	public static fun hashCode-impl (Ljava/lang/String;)I
+	public fun toString ()Ljava/lang/String;
+	public static fun toString-impl (Ljava/lang/String;)Ljava/lang/String;
+	public final synthetic fun unbox-impl ()Ljava/lang/String;
+}
+
+public final class tserver/room/RoomTypeId {
+	public fun <init> (Ljava/lang/String;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;)Ltserver/room/RoomTypeId;
+	public static synthetic fun copy$default (Ltserver/room/RoomTypeId;Ljava/lang/String;ILjava/lang/Object;)Ltserver/room/RoomTypeId;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getValue ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/RouteRequest {
+	public fun <init> (Ltserver/room/JoinTarget;Ltserver/room/CompatibilityKey;)V
+	public final fun component1 ()Ltserver/room/JoinTarget;
+	public final fun component2 ()Ltserver/room/CompatibilityKey;
+	public final fun copy (Ltserver/room/JoinTarget;Ltserver/room/CompatibilityKey;)Ltserver/room/RouteRequest;
+	public static synthetic fun copy$default (Ltserver/room/RouteRequest;Ltserver/room/JoinTarget;Ltserver/room/CompatibilityKey;ILjava/lang/Object;)Ltserver/room/RouteRequest;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getCompatibility ()Ltserver/room/CompatibilityKey;
+	public final fun getTarget ()Ltserver/room/JoinTarget;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/room/SelectedTarget {
+}
+
+public final class tserver/room/SelectedTarget$External : tserver/room/SelectedTarget {
+	public fun <init> (Ltserver/room/RedirectEndpoint;)V
+	public final fun component1 ()Ltserver/room/RedirectEndpoint;
+	public final fun copy (Ltserver/room/RedirectEndpoint;)Ltserver/room/SelectedTarget$External;
+	public static synthetic fun copy$default (Ltserver/room/SelectedTarget$External;Ltserver/room/RedirectEndpoint;ILjava/lang/Object;)Ltserver/room/SelectedTarget$External;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getEndpoint ()Ltserver/room/RedirectEndpoint;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/SelectedTarget$Managed : tserver/room/SelectedTarget {
+	public fun <init> (Ltserver/room/RoomRef;)V
+	public final fun component1 ()Ltserver/room/RoomRef;
+	public final fun copy (Ltserver/room/RoomRef;)Ltserver/room/SelectedTarget$Managed;
+	public static synthetic fun copy$default (Ltserver/room/SelectedTarget$Managed;Ltserver/room/RoomRef;ILjava/lang/Object;)Ltserver/room/SelectedTarget$Managed;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getRoom ()Ltserver/room/RoomRef;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/ServerId {
+	public static final synthetic fun box-impl (Ljava/lang/String;)Ltserver/room/ServerId;
+	public static fun constructor-impl (Ljava/lang/String;)Ljava/lang/String;
+	public fun equals (Ljava/lang/Object;)Z
+	public static fun equals-impl (Ljava/lang/String;Ljava/lang/Object;)Z
+	public static final fun equals-impl0 (Ljava/lang/String;Ljava/lang/String;)Z
+	public final fun getValue ()Ljava/lang/String;
+	public fun hashCode ()I
+	public static fun hashCode-impl (Ljava/lang/String;)I
+	public fun toString ()Ljava/lang/String;
+	public static fun toString-impl (Ljava/lang/String;)Ljava/lang/String;
+	public final synthetic fun unbox-impl ()Ljava/lang/String;
+}
+
+public final class tserver/room/ServerInstanceId {
+	public static final synthetic fun box-impl (Ljava/lang/String;)Ltserver/room/ServerInstanceId;
+	public static fun constructor-impl (Ljava/lang/String;)Ljava/lang/String;
+	public fun equals (Ljava/lang/Object;)Z
+	public static fun equals-impl (Ljava/lang/String;Ljava/lang/Object;)Z
+	public static final fun equals-impl0 (Ljava/lang/String;Ljava/lang/String;)Z
+	public final fun getValue ()Ljava/lang/String;
+	public fun hashCode ()I
+	public static fun hashCode-impl (Ljava/lang/String;)I
+	public fun toString ()Ljava/lang/String;
+	public static fun toString-impl (Ljava/lang/String;)Ljava/lang/String;
+	public final synthetic fun unbox-impl ()Ljava/lang/String;
+}
+
+public final class tserver/room/ServerPresence {
+	public synthetic fun <init> (Ltserver/room/ServerRef;Ljava/lang/String;JLjava/util/List;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun getInstance-TgQ9kMI ()Ljava/lang/String;
+	public final fun getRooms ()Ljava/util/List;
+	public final fun getSequence ()J
+	public final fun getServer ()Ltserver/room/ServerRef;
+}
+
+public final class tserver/room/ServerRef {
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1-vx8YOCs ()Ljava/lang/String;
+	public final fun component2-O-Bc-s0 ()Ljava/lang/String;
+	public final fun copy-YoNxJSk (Ljava/lang/String;Ljava/lang/String;)Ltserver/room/ServerRef;
+	public static synthetic fun copy-YoNxJSk$default (Ltserver/room/ServerRef;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Ltserver/room/ServerRef;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getCluster-vx8YOCs ()Ljava/lang/String;
+	public final fun getServer-O-Bc-s0 ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/StandardRoomCapabilities {
+	public static final field INSTANCE Ltserver/room/StandardRoomCapabilities;
+	public final fun getAUTHORITATIVE_GAME ()Ltserver/room/RoomCapabilityId;
+	public final fun getBATTLEROOM ()Ltserver/room/RoomCapabilityId;
+	public final fun getCOMMANDS ()Ltserver/room/RoomCapabilityId;
+	public final fun getCONNECTION ()Ltserver/room/RoomCapabilityId;
+	public final fun getGAME_ENGINE ()Ltserver/room/RoomCapabilityId;
+	public final fun getMAPS ()Ltserver/room/RoomCapabilityId;
+	public final fun getNATIVE_UI_ACTIONS ()Ltserver/room/RoomCapabilityId;
+	public final fun getPLAYER_CHAT ()Ltserver/room/RoomCapabilityId;
+	public final fun getQUESTION ()Ltserver/room/RoomCapabilityId;
+	public final fun getREDIRECT ()Ltserver/room/RoomCapabilityId;
+	public final fun getROOM_OPTIONS ()Ltserver/room/RoomCapabilityId;
+	public final fun getROSTER ()Ltserver/room/RoomCapabilityId;
+	public final fun getSERVER_MESSAGES ()Ltserver/room/RoomCapabilityId;
+	public final fun getSTART_GAME ()Ltserver/room/RoomCapabilityId;
+}
+
+public final class tserver/room/StandardRoomComponents {
+	public static final field INSTANCE Ltserver/room/StandardRoomComponents;
+	public final fun getENTRY_FLOW ()Ltserver/room/RoomComponentId;
+	public final fun getENTRY_PROTOCOL ()Ltserver/room/RoomComponentId;
+	public final fun getOFFICIAL_GAME ()Ltserver/room/RoomComponentId;
+	public final fun getOFFICIAL_LOBBY ()Ltserver/room/RoomComponentId;
+}
+
+public final class tserver/room/StandardRoomTypes {
+	public static final field INSTANCE Ltserver/room/StandardRoomTypes;
+	public final fun getENTRY ()Ltserver/room/RoomTypeId;
+	public final fun getGAME ()Ltserver/room/RoomTypeId;
+	public final fun getROOM ()Ltserver/room/RoomTypeId;
+}
+
+public abstract interface class tserver/room/TargetSelector {
+	public abstract fun select (Ltserver/room/RouteRequest;)Ltserver/room/RoomCall;
+}
+
+public final class tserver/room/TransferId {
+	public static final synthetic fun box-impl (Ljava/lang/String;)Ltserver/room/TransferId;
+	public static fun constructor-impl (Ljava/lang/String;)Ljava/lang/String;
+	public fun equals (Ljava/lang/Object;)Z
+	public static fun equals-impl (Ljava/lang/String;Ljava/lang/Object;)Z
+	public static final fun equals-impl0 (Ljava/lang/String;Ljava/lang/String;)Z
+	public final fun getValue ()Ljava/lang/String;
+	public fun hashCode ()I
+	public static fun hashCode-impl (Ljava/lang/String;)I
+	public fun toString ()Ljava/lang/String;
+	public static fun toString-impl (Ljava/lang/String;)Ljava/lang/String;
+	public final synthetic fun unbox-impl ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/room/TransferPolicy {
+	public abstract fun check (Ltserver/room/TransferRequest;Ltserver/room/ConnectionState;)Ltserver/room/RoomFailure;
+}
+
+public final class tserver/room/TransferRequest {
+	public synthetic fun <init> (Ljava/lang/String;Ltserver/room/ConnectionRef;Ltserver/room/RouteRequest;Ltserver/room/RequestBudget;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1-AYN4vNo ()Ljava/lang/String;
+	public final fun component2 ()Ltserver/room/ConnectionRef;
+	public final fun component3 ()Ltserver/room/RouteRequest;
+	public final fun component4 ()Ltserver/room/RequestBudget;
+	public final fun copy-iQSG99A (Ljava/lang/String;Ltserver/room/ConnectionRef;Ltserver/room/RouteRequest;Ltserver/room/RequestBudget;)Ltserver/room/TransferRequest;
+	public static synthetic fun copy-iQSG99A$default (Ltserver/room/TransferRequest;Ljava/lang/String;Ltserver/room/ConnectionRef;Ltserver/room/RouteRequest;Ltserver/room/RequestBudget;ILjava/lang/Object;)Ltserver/room/TransferRequest;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getBudget ()Ltserver/room/RequestBudget;
+	public final fun getId-AYN4vNo ()Ljava/lang/String;
+	public final fun getRoute ()Ltserver/room/RouteRequest;
+	public final fun getSource ()Ltserver/room/ConnectionRef;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/room/TransferService {
+	public abstract fun find-39hC_uU (Ljava/lang/String;)Ltserver/room/TransferSnapshot;
+	public abstract fun submit (Ltserver/room/TransferRequest;)Ltserver/room/RoomResult;
+}
+
+public final class tserver/room/TransferSnapshot {
+	public synthetic fun <init> (Ljava/lang/String;Ltserver/room/ConnectionRef;Ltserver/room/TransferState;Ltserver/room/RoomRef;Ltserver/room/RoomFailure;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public synthetic fun <init> (Ljava/lang/String;Ltserver/room/ConnectionRef;Ltserver/room/TransferState;Ltserver/room/RoomRef;Ltserver/room/RoomFailure;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1-AYN4vNo ()Ljava/lang/String;
+	public final fun component2 ()Ltserver/room/ConnectionRef;
+	public final fun component3 ()Ltserver/room/TransferState;
+	public final fun component4 ()Ltserver/room/RoomRef;
+	public final fun component5 ()Ltserver/room/RoomFailure;
+	public final fun copy-J0EFXkw (Ljava/lang/String;Ltserver/room/ConnectionRef;Ltserver/room/TransferState;Ltserver/room/RoomRef;Ltserver/room/RoomFailure;)Ltserver/room/TransferSnapshot;
+	public static synthetic fun copy-J0EFXkw$default (Ltserver/room/TransferSnapshot;Ljava/lang/String;Ltserver/room/ConnectionRef;Ltserver/room/TransferState;Ltserver/room/RoomRef;Ltserver/room/RoomFailure;ILjava/lang/Object;)Ltserver/room/TransferSnapshot;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getFailure ()Ltserver/room/RoomFailure;
+	public final fun getId-AYN4vNo ()Ljava/lang/String;
+	public final fun getSource ()Ltserver/room/ConnectionRef;
+	public final fun getState ()Ltserver/room/TransferState;
+	public final fun getTarget ()Ltserver/room/RoomRef;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/room/TransferState : java/lang/Enum {
+	public static final field ABANDONED Ltserver/room/TransferState;
+	public static final field ADMITTED Ltserver/room/TransferState;
+	public static final field AWAITING_ADMISSION Ltserver/room/TransferState;
+	public static final field REDIRECTING Ltserver/room/TransferState;
+	public static final field REDIRECT_SUBMITTED Ltserver/room/TransferState;
+	public static final field REJECTED Ltserver/room/TransferState;
+	public static final field RESERVING Ltserver/room/TransferState;
+	public static final field SELECTING Ltserver/room/TransferState;
+	public static final field UNKNOWN Ltserver/room/TransferState;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/room/TransferState;
+	public static fun values ()[Ltserver/room/TransferState;
+}
+

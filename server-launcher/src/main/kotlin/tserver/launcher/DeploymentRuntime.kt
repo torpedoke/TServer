@@ -38,35 +38,88 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
         var stop: CompletableFuture<JsonObject>? = null
         var stopAt = 0L
         var protocol: ProtocolEntryBackend? = null
-        var entryHost: ComposedRoomHost? = null
+        var entryHost: tserver.runtime.plugin.RoomCompositionPluginHost? = null
+        var entrySpec: ResolvedRoomSpec? = null
+        var entryAppliedRevision: Long? = null
+        var entryDiagnostics: RoomDiagnosticsSnapshot? = null
+        private fun publishEntryDiagnostics(source: tserver.runtime.plugin.RoomCompositionPluginHost? = entryHost,
+            configurationState: String? = null) {
+            if (source == null) return // Keep the last immutable terminal publication after resources are released.
+            entryDiagnostics = source.diagnostics(entrySpec?.let { resolved ->
+                RoomConfigurationDiagnostic(resolved.specId, resolved.desiredRevision, entryAppliedRevision,
+                    resolved.effectiveDigest, configurationState ?: entryRoomConfigurationState(stopAt != 0L, hasEntryResources,
+                        source.isClosePending, source.lastFailure, source.room?.state))
+            })
+        }
         var entryBuilder: RoomCompositionBuilder? = null
+        val hasEntryResources: Boolean get() = entryHost != null || entryBuilder != null
         private fun closeEntry() {
-            val host = entryHost ?: return
-            if (host.shutdown() is RoomResult.Value) {
-                entryBuilder?.close()
-                entryHost = null
-                protocol = null
+            val host = entryHost
+            var cleanupPending = false
+            try {
+                host?.close()
+                if (host == null || host.isCloseConfirmed) {
+                    publishEntryDiagnostics(host, "CLOSED")
+                    entryBuilder?.close()
+                    entryBuilder = null
+                    entryHost = null
+                    protocol = null
+                }
+            } catch (error: Exception) {
+                cleanupPending = true
+                if (error is InterruptedException) Thread.currentThread().interrupt()
+                if (host?.isClosePending != true) System.err.println("入口房插件/组件清理待重试：$specId ${error.message}")
+            } finally {
+                publishEntryDiagnostics(configurationState = if (cleanupPending) "CLEANUP_PENDING" else null)
             }
         }
         fun start() {
             controlStore.put("room-history",ref.instance.value,RoomWire.obj("spec" to specId).apply { add("ref",RoomWire.ref(ref)) })
             if (template.backend == "PROTOCOL") {
-                val builder = RoomCompositionBuilder().also { entryBuilder = it }
+                val configurationRoot = data.takeIf { Files.exists(it.resolve("config/server.properties")) } ?: root
+                val entryConfiguration = ServerConfiguration.load(configurationRoot)
+                val resolved = entryConfiguration.resolveRoomSpec(catalog, specId,
+                    type = StandardRoomTypes.ENTRY, components = setOf(StandardRoomComponents.ENTRY_FLOW),
+                    builtinComponents = setOf(StandardRoomComponents.ENTRY_PROTOCOL, StandardRoomComponents.ENTRY_FLOW),
+                    supportedTypes = setOf(StandardRoomTypes.ENTRY, StandardRoomTypes.ROOM),
+                    connectionAdmissionSupported = false,
+                )
+                resolved.requireProtocolPlacement()
+                entrySpec = resolved
+                val builder = RoomCompositionBuilder(resolved.limits.maxComponents, resolved.limits.maxComponentsPerPlugin)
+                    .also { entryBuilder = it }
                 builder.registerHostComponent(ProtocolEntryBackend.DEFINITION) {
                     ProtocolEntryBackend(port, template.capacity).also { protocol = it }
                 }
-                val routing = DeploymentEntryRouting(transfers, ref, template.routeCluster ?: config.server.cluster,
-                    template.compatibility) { pool ->
-                    val targetCluster = template.routeCluster ?: config.server.cluster
-                    (clusterAgent?.rooms ?: directory.rooms()).any { it.ref.server.cluster == targetCluster && it.acceptsNewPlayers && pool in it.pools && it.spec.compatibility == template.compatibility }
-                }
+                val targetCluster = template.routeCluster ?: config.server.cluster
+                fun rooms() = clusterAgent?.rooms ?: directory.rooms()
+                val routing = DeploymentEntryRouting(transfers, ref, targetCluster, template.compatibility, availability = { pool ->
+                    val candidates = rooms().filter {
+                        it.ref.server.cluster == targetCluster && pool in it.pools && it.spec.compatibility == template.compatibility
+                    }
+                    val joinableInMatch = candidates.firstNotNullOfOrNull { room ->
+                        room.endpoint?.takeIf {
+                            room.gamePhase == GamePhase.IN_MATCH && room.admission == AdmissionMode.OPEN && room.capacity.available > 0
+                        }
+                    }
+                    when {
+                        candidates.isEmpty() -> PoolAvailability.Missing
+                        candidates.any { it.acceptsNewPlayers } -> PoolAvailability.Ready
+                        // 房间显式开启 joinInMatch 时对局中仍可直接进入，是否接纳由目标与引擎裁决。
+                        joinableInMatch != null -> PoolAvailability.Direct(joinableInMatch)
+                        candidates.all { it.gamePhase == GamePhase.IN_MATCH } -> PoolAvailability.InMatch
+                        candidates.none { it.capacity.available > 0 } -> PoolAvailability.Full
+                        else -> PoolAvailability.Busy
+                    }
+                }, transport = { protocol?.transport })
                 builder.registerHostComponent(EntryFlowComponent.DEFINITION) {
                     EntryFlowComponent(EntryFlowConfig(template.routePool?.let(::PoolId), template.entryStrategy), routing)
                 }
-                val host = ComposedRoomHost(config.server, builder.plan(StandardRoomTypes.ENTRY, setOf(StandardRoomComponents.ENTRY_FLOW))) { ref }
+                val host = resolved.createPluginHost(data.resolve("plugins"), catalog, builder, config.server, ref,
+                    nativeServices = nativeServices)
                 entryHost = host
-                check(host.open() is RoomResult.Value) { "Entry assembly failed" }
-                check(host.room!!.activateAdmission() == tserver.game.OperationResult.Accepted)
+                check(host.open() is RoomResult.Value) { "Entry assembly failed; admission remains closed" }
+                publishEntryDiagnostics()
                 return
             }
             Files.createDirectories(home)
@@ -85,10 +138,12 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
                 addProperty("spec", specId); addProperty("role", template.role.name); addProperty("mode", template.mode.name)
                 addProperty("protocol", template.compatibility.protocol); addProperty("content", template.compatibility.content)
                 addProperty("capacity", template.capacity); addProperty("controlPort", controlPort)
+                if (template.joinInMatch) addProperty("joinInMatch", true)
                 add("pools", RoomWire.gson.toJsonTree(template.pools.map { it.value }))
                 add("endpoint", RoomWire.endpoint(RedirectEndpoint(config.publicHost, port)))
             }
-            val builder = ProcessBuilder(executable.toString(), "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8", "-cp", cp, "tserver.launcher.MainKt")
+            val builder = ProcessBuilder(listOf(executable.toString()) + config.workerJvmArgs +
+                listOf("-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8", "-cp", cp, "tserver.launcher.MainKt"))
                 .directory(home.toFile()).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(data.resolve("worker.log").toFile()))
             builder.environment().apply {
                 remove("TSERVER_DEPLOYMENT"); remove("TSERVER_COORDINATOR"); remove("TSERVER_ONCE"); remove("TSERVER_LOG_FILE")
@@ -103,10 +158,15 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
             println("[房间] $specId instance=${ref.instance.value} pid=${process!!.pid()} port=$port")
         }
         fun step(now: Long) {
+            if (entryHost == null && entryBuilder != null && stopAt != 0L) {
+                closeEntry()
+                state.process(if (hasEntryResources) RoomProcessState.STOPPING else RoomProcessState.EXITED)
+                return
+            }
             entryHost?.let { host ->
                 if (stopAt != 0L) {
                     closeEntry()
-                    state.process(if (entryHost == null) RoomProcessState.EXITED else RoomProcessState.STOPPING)
+                    state.process(if (hasEntryResources) RoomProcessState.STOPPING else RoomProcessState.EXITED)
                     return
                 }
                 val result = host.step()
@@ -114,11 +174,13 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
                 val ready = result is RoomResult.Value && backend?.isOpen == true && host.room?.admissionDecision() == AdmissionDecision.OPEN
                 state.process(if (ready) RoomProcessState.ALIVE else RoomProcessState.STOPPING)
                 if (ready) {
+                    entryAppliedRevision = entrySpec?.desiredRevision
                     val d = RoomDescriptor(ref, EntryRoomSpec(RoomSpecId(specId), template.compatibility, EntryMode.REDIRECT),
                         RoomLifecycle.READY, null, AdmissionMode.OPEN, RoomCapacity(template.capacity, backend.transport.snapshot().orEmpty().size, 0),
                         RedirectEndpoint(config.publicHost, port), backend.transport.capabilities)
                     state.sample((state.snapshot().sampleSequence ?: 0) + 1, d, Duration.ofSeconds(5))
                 } else requestStop()
+                publishEntryDiagnostics()
                 return
             }
             if (process?.isAlive != true) { state.process(RoomProcessState.EXITED); observed = null; return }
@@ -188,7 +250,7 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
         }
         override fun close() {
             closeEntry()
-            check(entryHost == null) { "Entry cleanup is not confirmed" }
+            check(!hasEntryResources) { "Entry cleanup is not confirmed" }
             process?.let { p ->
                 if (p.isAlive) {
                     try { rpc.call("stop", target()).get(1, TimeUnit.SECONDS) } catch (_: Exception) { }
@@ -238,6 +300,8 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
             rooms = applicationRooms.get().map { RoomWire.descriptor(it.asJsonObject) },
             roomSpecs = config.rooms.flatMap { t -> (0 until t.max).map { "${t.id}-$it" } },
             localServer = config.server, roomStates = roomStates.get())
+        override fun roomDiagnostics() = localProtocolDiagnostics(
+            config.rooms.any { it.backend == "PROTOCOL" }, workers.values.mapNotNull { it.entryDiagnostics })
         override fun execute(action: ServerAction): BackendExecution {
             fun failed(f: OperationFailure) = BackendExecution.Finished(BackendResult(OperationState.FAILED, f))
             if (action.expectedHost != HostContext(applicationId, 0)) return failed(OperationFailure.STALE_CONTEXT)
@@ -260,7 +324,7 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
                 val confirmed = when (action) {
                     is ServerAction.OpenRoom -> workers[specId]?.descriptor(System.nanoTime()) != null
                     is ServerAction.CloseRoom -> if (action.drain) workers.values.firstOrNull { it.ref == target }?.descriptor(System.nanoTime())?.lifecycle == RoomLifecycle.DRAINING
-                        else workers.values.none { it.ref == target && (it.process?.isAlive == true || it.entryHost != null) }
+                        else workers.values.none { it.ref == target && (it.process?.isAlive == true || it.hasEntryResources) }
                     is ServerAction.RestartRoom -> workers.values.any { it.specId == priorSpec && it.ref != target && it.descriptor(System.nanoTime()) != null }
                     is ServerAction.ReturnToLobby -> false
                 }
@@ -301,7 +365,8 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
     private val retryAt = mutableMapOf<ConnectionRef, Long>()
     private val backoff = mutableMapOf<String, Long>()
     private val server = RoomControlServer(InetSocketAddress(config.bind, config.port), config.token,
-        clusterAgent?.let { mapOf("coordinator" to it.callbackToken) }.orEmpty()) { o ->
+        clusterAgent?.let { mapOf("coordinator" to it.callbackToken) }.orEmpty(),
+        preserveResponseNulls = { it.str("op") == "room-diagnostics" }) { o ->
         if (o.str("_principal") == "coordinator" && (clusterAgent?.acceptsCallback(o) != true || o.str("op") !in setOf("reserve","lookup","cancel","operation")))
             return@RoomControlServer RoomWire.reject(RoomFailure.NOT_AUTHORIZED)
         when (o.str("op")) {
@@ -314,6 +379,7 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
                     if (remaining > 0) { room.addProperty("sampleRemainingNanos", remaining); add(room) }
                 } })
             }
+            "room-diagnostics" -> publishedDiagnostics(o.get("spec")?.asString)
             "cluster" -> RoomWire.ok(RoomWire.obj("mode" to if (clusterAgent == null) "PEERS" else "COORDINATOR",
                 "problem" to clusterAgent?.problem,"instance" to clusterAgent?.instance?.value,"generation" to clusterAgent?.generation))
             "transfers" -> {
@@ -350,6 +416,12 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
             }
         }
     }
+    /** Control reads share the application cache and never inspect a worker or wait for its owner. */
+    private fun publishedDiagnostics(specId: String?): JsonObject {
+        val backends = config.rooms.flatMap { t -> (0 until t.max).map { slot -> (t.id + "-" + slot) to t.backend } }.toMap()
+        return roomDiagnosticsResponse(web.publishedView.roomDiagnostics(), specId, backends)
+    }
+
     private fun publish(d: RoomDescriptor) {
         val old = leases[d.ref]
         if (old == null) {
@@ -369,7 +441,7 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
         web.drainOperations(8); nativeServices.drain()
         rebuilding.toList().forEach { id ->
             val old = workers[id]
-            if (old?.process?.isAlive != true && old?.entryHost == null) {
+            if (old?.process?.isAlive != true && old?.hasEntryResources != true) {
                 old?.close(); workers.remove(id); disabled.remove(id); rebuilding.remove(id); backoff.remove(id)
             }
         }
@@ -432,12 +504,12 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
             }
         }
         config.rooms.forEach { template ->
-            val existing = workers.values.filter { it.template == template && it.stopAt == 0L && (it.entryHost != null || it.process?.isAlive == true) }
+            val existing = workers.values.filter { it.template == template && it.stopAt == 0L && (it.hasEntryResources || it.process?.isAlive == true) }
             val demand = workers.values.any { it.template.role == RoomRole.ENTRY && it.transport().snapshot().orEmpty().isNotEmpty() }
             val full = existing.none { it.descriptor(now)?.acceptsNewPlayers == true }
             val desired = if (template.role == RoomRole.GAME && demand && full) (existing.size + 1).coerceAtMost(template.max) else template.min
             if (existing.size < desired) {
-                val slot = (0 until template.max).firstOrNull { i -> "${template.id}-$i" !in disabled && workers["${template.id}-$i"]?.let { it.process?.isAlive == true || it.entryHost != null } != true }
+                val slot = (0 until template.max).firstOrNull { i -> "${template.id}-$i" !in disabled && workers["${template.id}-$i"]?.let { it.process?.isAlive == true || it.hasEntryResources } != true }
                 if (slot != null) {
                     val id = "${template.id}-$slot"
                     if (now >= (backoff[id] ?: 0)) {
@@ -509,6 +581,20 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
     private fun execute(o: JsonObject): JsonObject {
         val op = o.str("op")
         if (op == "shutdown") { stopping.set(true); return RoomWire.ok() }
+        if (op == "room-recommendations") return RoomWire.ok(RoomWire.obj("report" to roomRecommendationReport(catalog)))
+        if (op == "room-config") {
+            val worker = workers[o.str("spec")] ?: return RoomWire.reject(RoomFailure.NOT_FOUND)
+            val resolved = worker.entrySpec ?: return RoomWire.reject(RoomFailure.UNSUPPORTED)
+            return RoomWire.ok(RoomWire.obj("spec" to resolved.specId, "schema" to resolved.schema,
+                "desiredRevision" to resolved.desiredRevision, "appliedRevision" to worker.entryAppliedRevision,
+                "digest" to resolved.effectiveDigest, "applyMode" to resolved.applyMode,
+                "state" to entryRoomConfigurationState(worker.stopAt != 0L, worker.hasEntryResources,
+                    worker.entryHost?.isClosePending == true, worker.entryHost?.lastFailure, worker.entryHost?.room?.state)).apply {
+                add("values", RoomWire.gson.toJsonTree(resolved.effectiveValues))
+                add("sources", RoomWire.gson.toJsonTree(resolved.fieldSources))
+                add("imports", RoomWire.gson.toJsonTree(resolved.recommendationImports))
+            })
+        }
         if (op == "transfer-abandon") return when (val result = transfers.abandon(TransferId(o.str("transfer")))) {
             is RoomResult.Value -> RoomWire.ok()
             is RoomResult.Rejected -> RoomWire.reject(result.reason)
@@ -519,7 +605,7 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
             val template = config.rooms.firstOrNull { spec.startsWith("${it.id}-") } ?: return RoomWire.reject(RoomFailure.NOT_FOUND)
             val slot = spec.removePrefix("${template.id}-").toIntOrNull() ?: return RoomWire.reject(RoomFailure.INVALID_ARGUMENT)
             if (slot !in 0 until template.max) return RoomWire.reject(RoomFailure.INVALID_ARGUMENT)
-            if (workers[spec]?.let { it.process?.isAlive == true || it.entryHost != null } == true) return RoomWire.reject(RoomFailure.INVALID_STATE)
+            if (workers[spec]?.let { it.process?.isAlive == true || it.hasEntryResources } == true) return RoomWire.reject(RoomFailure.INVALID_STATE)
             workers.remove(spec)?.close(); disabled.remove(spec)
             val w = Worker(template, slot); workers[spec] = w
             try { w.start() } catch (e: Exception) { w.requestStop(); throw e }
@@ -580,32 +666,36 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
         return 0
     }
     override fun close() {
-        var failure: Exception? = null
-        fun release(action: () -> Unit) {
-            try { action() } catch (e: Exception) {
-                val current = failure
-                if (current == null) failure = e else current.addSuppressed(e)
+        val cleanup = DeploymentCleanup()
+        var primary: Throwable? = null
+        var workerCleanup: ExecutorService? = null
+        try {
+            cleanup.release { web.close() }
+            cleanup.release { server.close() }
+            workers.values.filter { it.hasEntryResources }.forEach { worker ->
+                cleanup.release { worker.requestStop() }
+                cleanup.retry({ worker.hasEntryResources }, {
+                    nativeServices.drain()
+                    worker.step(System.nanoTime())
+                }, Duration.ofSeconds(10))
+                cleanup.release { worker.close() }
             }
-        }
-        release { web.close() }
-        release { server.close() }
-        workers.values.filter { it.entryHost != null }.forEach { worker ->
-            worker.requestStop()
-            val deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos()
-            while (worker.entryHost != null && System.nanoTime() < deadline) {
-                worker.step(System.nanoTime())
-                if (worker.entryHost != null) Thread.sleep(10)
+            cleanup.release {
+                val executor = Executors.newFixedThreadPool(8).also { workerCleanup = it }
+                executor.invokeAll(workers.values.filter { it.template.backend != "PROTOCOL" }
+                    .map { worker -> Callable { worker.close() } }).forEach { future -> cleanup.release { future.get() } }
             }
-            release { worker.close() }
+        } catch (error: Throwable) {
+            primary = error
+        } finally {
+            cleanup.release { workerCleanup?.shutdownNow() }
+            peers.values.forEach { cleanup.release { it.close() } }
+            leases.values.forEach { cleanup.release { it.first.close() } }
+            cleanup.release { nativeServices.close(); check(nativeServices.finishClose()) { "Native cleanup not confirmed" } }
+            cleanup.release { clusterAgent?.close() }
+            cleanup.release { controlStore.close() }
         }
-        val cleanup = Executors.newFixedThreadPool(8)
-        try { cleanup.invokeAll(workers.values.filter { it.template.backend != "PROTOCOL" }.map { worker -> Callable { worker.close() } }).forEach { future -> release { future.get() } } }
-        finally {
-            cleanup.shutdownNow(); peers.values.forEach { release { it.close() } }; leases.values.forEach { release { it.first.close() } }
-            release { nativeServices.close(); check(nativeServices.finishClose()) { "Native cleanup not confirmed" } }
-            release { clusterAgent?.close() }; release { controlStore.close() }
-        }
-        failure?.let { throw it }
+        cleanup.finish(primary)
     }
     companion object {
         fun run(path: Path): Int = try {
@@ -615,3 +705,15 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
         } catch (e: Exception) { System.err.println("部署失败：${e.javaClass.simpleName}：${e.message}"); 1 }
     }
 }
+
+/** Pure projection; unavailable official/remote diagnostics are never fabricated. */
+internal fun roomDiagnosticsResponse(report: RoomDiagnosticsReport, specId: String?, backends: Map<String, String>): JsonObject {
+    if (specId == null) return RoomWire.ok(roomDiagnosticsJson(report))
+    val backend = backends[specId] ?: return RoomWire.reject(RoomFailure.NOT_FOUND)
+    if (backend != "PROTOCOL") return RoomWire.reject(RoomFailure.UNSUPPORTED)
+    return RoomWire.ok(roomDiagnosticsJson(RoomDiagnosticsReport(report.availability,
+        report.rooms.filter { it.configuration?.specId == specId })))
+}
+
+internal fun localProtocolDiagnostics(supported: Boolean, snapshots: List<RoomDiagnosticsSnapshot>): RoomDiagnosticsReport =
+    if (supported) RoomDiagnosticsReport(DiagnosticsAvailability.AVAILABLE, snapshots) else RoomDiagnosticsReport.Unsupported

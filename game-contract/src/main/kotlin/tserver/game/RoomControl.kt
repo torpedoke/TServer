@@ -18,6 +18,30 @@ data class ConnectionRedirectRequest(
 )
 
 interface RoomControl {
+    /** Host request-processing boundary: send a bounded batch of deferred request notifications.
+     * Network callbacks and non-blocking drains must not wait for this delivery.
+     */
+    fun dispatchRequestNotifications() {}
+
+    /** Trusted host acknowledgements only; Accepted never asserts engine/client completion. */
+    fun completeStartRequest(request: ControllerStartRequest, result: RoomRequestResult): RoomRequestReceipt? = null
+
+    fun completeLobbyRequest(request: LobbyRequest, result: RoomRequestResult): RoomRequestReceipt? = null
+
+    fun completeKickRequest(request: PlayerKickRequest, result: RoomRequestResult): RoomRequestReceipt? = null
+
+    /** Includes parse/permission rejection and uncertain dispatch; no untyped payload API. */
+    fun completeTextCommand(request: PlayerTextCommand, result: RoomRequestResult): RoomRequestReceipt? = null
+
+    /** null may mean unsupported, outside the declared terminal-retention window, or a receipt gap. */
+    fun roomRequestReceipt(id: RoomRequestId): RoomRequestReceipt? = null
+
+    /** Bounded retained snapshots, not an unbounded lifecycle ledger. */
+    fun roomRequestReceipts(): List<RoomRequestReceipt> = emptyList()
+
+    /** Exposes admission backpressure and any unreceipted rejections, if supported. */
+    fun roomRequestReceiptStats(): RoomRequestReceiptStats? = null
+
     /** 只有适配器实现并启用真实发送路径后才报告支持。 */
     fun supportsConnectionRedirect(): Boolean = false
 

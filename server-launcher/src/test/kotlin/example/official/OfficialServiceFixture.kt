@@ -240,7 +240,7 @@ internal object OfficialServiceFixture {
                 name=Official Core Fixture
                 version=1
                 author=Tests
-                api-version=4
+                api-version=6
                 main=${OfficialServiceFixtureCorePlugin::class.java.name}
                 lifecycle=application
                 storage.namespace=$CORE
@@ -259,7 +259,7 @@ internal object OfficialServiceFixture {
                 name=Official Room Fixture
                 version=1
                 author=Tests
-                api-version=4
+                api-version=6
                 main=${OfficialServiceFixtureRoomPlugin::class.java.name}
                 storage.import=$CORE
             """.trimIndent().toByteArray(Charsets.UTF_8),
@@ -272,7 +272,7 @@ internal object OfficialServiceFixture {
                 name=Official Web Fixture
                 version=1
                 author=Tests
-                api-version=4
+                api-version=6
                 main=${OfficialServiceFixtureWebPlugin::class.java.name}
                 lifecycle=application
                 storage.import=$CORE

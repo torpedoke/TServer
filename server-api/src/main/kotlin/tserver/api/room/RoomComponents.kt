@@ -97,7 +97,7 @@ interface PluginRoomComponentRegistrar {
 
     object Unsupported : PluginRoomComponentRegistrar {
         override fun register(definition: RoomComponentDefinition, factory: RoomComponentFactory): Registration =
-            throw IllegalStateException("宿主未提供房间组件装配能力")
+            throw tserver.api.UnsupportedCapabilityException(tserver.api.HostCapability.ROOM_CAPABILITIES)
     }
 }
 

@@ -44,6 +44,69 @@ import java.time.Instant
 import java.util.concurrent.ExecutionException
 
 class AdminPanelPluginTest {
+    @Test
+    fun diagnosticsRouteUsesReadPermissionAndOnlyThePublishedReport() {
+        val server = FakeServer()
+        server.snapshotFailure = IllegalStateException("token-prompt-answer-player-secret")
+        val ref = RoomRef(ServerRef(ClusterId("local"), ServerId("server")), RoomInstanceId("instance-old"))
+        server.diagnosticsValue = tserver.api.application.RoomDiagnosticsReport(
+            tserver.api.application.DiagnosticsAvailability.AVAILABLE, listOf(tserver.api.application.RoomDiagnosticsSnapshot(
+                ref, "OPEN", Instant.EPOCH, 7,
+                tserver.api.application.RoomConfigurationDiagnostic("spec", 2, 1, "digest", "RECREATE_REQUIRED"),
+                listOf(tserver.api.application.PluginRuntimeDiagnostic("probe", true, true, true, "ACTIVE", listOf("room.view"), emptyList(), listOf("join"))),
+                listOf(tserver.api.application.PolicyProviderDiagnostic("join", "probe:join", true, true, true, true)),
+                listOf(tserver.api.application.PolicyDecisionDiagnostic("join", "probe:join", "DENY", "POLICY_DENIED", 2, Instant.EPOCH)),
+                listOf(tserver.api.application.ProtectionDiagnostic("probe", "MIGRATION", "ROOM", Instant.EPOCH, 100)),
+                listOf(tserver.api.application.IntentDiagnostic("op-1", "probe", "PENDING", null, "PROTECTION", "CLOSE", null, 30, 2)),
+                listOf(tserver.api.application.AdmissionDiagnostic("DEFERRED", 3)),
+                listOf(tserver.api.application.PresentationDiagnostic("question", "probe:question", true, true, true, true, "SENT")),
+            )))
+        val harness = enable(server)
+        val route = harness.web.route(WebMethod.GET, "/room/diagnostics")
+        assertEquals(WebAccess.Permission("server.read"), route.route.access)
+        val response = route.handler.respond(call(server, WebMethod.GET, "/room/diagnostics"))
+        assertEquals(200, response.status)
+        val json = response.jsonObject()
+        assertEquals(setOf("availability", "scope", "remoteAvailability", "isolatedWorkerAvailability", "rooms"), json.fields.keys)
+        assertEquals("LOCAL_ONLY", json.field("scope").asText())
+        assertEquals("UNSUPPORTED", json.field("remoteAvailability").asText())
+        assertEquals("UNSUPPORTED", json.field("isolatedWorkerAvailability").asText())
+        val room = (json.field("rooms") as WebJson.Array).values.single().asObject()
+        assertEquals("instance-old", room.field("room").asObject().field("instance").asText())
+        assertEquals(7L, room.field("sequence").asLong())
+        assertEquals(Instant.EPOCH.toString(), room.field("sampledAt").asText())
+        assertEquals("POLICY_DENIED", (room.field("decisions") as WebJson.Array).values.single().asObject().field("reason").asText())
+        val forbidden = setOf("token", "prompt", "answer", "playerId", "players", "stackTrace", "message", "detail")
+        fun inspect(value: WebJson) {
+            when (value) {
+                is WebJson.Object -> { assertTrue(value.fields.keys.none { it in forbidden }); value.fields.values.forEach(::inspect) }
+                is WebJson.Array -> value.values.forEach(::inspect)
+                is WebJson.String -> assertFalse(value.value.contains("token-prompt-answer-player-secret"))
+                else -> Unit
+            }
+        }
+        inspect(json)
+        assertEquals(0, server.snapshotCalls)
+        assertEquals(1, server.diagnosticsCalls)
+        assertTrue(server.submitted.isEmpty())
+        harness.plugin.onDisable()
+    }
+
+    @Test
+    fun diagnosticsUnsupportedAndAccessDenialAreNotHiddenAsEmptySuccess() {
+        val server = FakeServer()
+        val harness = enable(server)
+        val handler = harness.web.route(WebMethod.GET, "/room/diagnostics").handler
+        val json = handler.respond(call(server, WebMethod.GET, "/room/diagnostics")).jsonObject()
+        assertEquals("UNSUPPORTED", json.field("availability").asText())
+        server.diagnosticsFailure = ServerAccessDeniedException()
+        val failure = assertThrows(ExecutionException::class.java) {
+            handler.respond(call(server, WebMethod.GET, "/room/diagnostics"))
+        }
+        assertTrue(failure.cause is ServerAccessDeniedException)
+        harness.plugin.onDisable()
+    }
+
     private class Harness(val plugin: AdminPanelPlugin, val context: FakeContext) {
         val web: RecordingWeb get() = context.web
     }
@@ -614,7 +677,7 @@ class AdminPanelPluginTest {
         val harness = enable()
         val registrations = harness.web.registrations
 
-        assertEquals(8, registrations.size)
+        assertEquals(9, registrations.size)
         assertTrue(registrations.all { it.closes == 0 })
 
         harness.plugin.onDisable()
@@ -642,7 +705,7 @@ class AdminPanelPluginTest {
 
         assertThrows(IllegalStateException::class.java) { AdminPanelPlugin().onEnable(context) }
 
-        assertEquals(7, web.registrations.size)
+        assertEquals(8, web.registrations.size)
         assertTrue(web.registrations.all { it.closes == 1 })
     }
 }

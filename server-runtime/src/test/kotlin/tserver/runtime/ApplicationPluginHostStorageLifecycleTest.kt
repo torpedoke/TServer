@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import tserver.api.PluginApiLevel
 import tserver.api.Registration
 import tserver.api.application.ApplicationSnapshot
 import tserver.api.application.ApplicationState
@@ -126,7 +127,7 @@ class ApplicationPluginHostStorageLifecycleTest {
             id = CORE,
             main = StorageLifecycleFixturePlugin::class.java,
             lifecycle = "application",
-            api = "4",
+            api = PluginApiLevel.CURRENT.toString(),
             namespace = CORE,
             migrations = "storage/migrations.properties",
         )
@@ -136,7 +137,7 @@ class ApplicationPluginHostStorageLifecycleTest {
             id = WEB,
             main = StorageLifecycleFixturePlugin::class.java,
             lifecycle = "application",
-            api = "4",
+            api = PluginApiLevel.CURRENT.toString(),
             storageImport = CORE,
         )
         return PluginCatalog.scan(

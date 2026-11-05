@@ -65,7 +65,15 @@ class EntryFlowComponent(
                             session.done = true
                         } else if (session.pool == null) {
                             session.pool = try { PoolId(text) } catch (_: IllegalArgumentException) { null }
-                        } else {
+                        } else if (!transferring) {
+                            // 等待期间允许换房号：合法且不同则切换并立刻重试，不能只当作刷新。
+                            val candidate = try { PoolId(text) } catch (_: IllegalArgumentException) { null }
+                            if (candidate != null && candidate != session.pool) {
+                                session.pool = candidate
+                                session.attempted = false
+                                session.waiting = false
+                                session.nextAttempt = 0L
+                            }
                             answered = true
                         }
                     }
@@ -95,9 +103,17 @@ class EntryFlowComponent(
             session.waiting = session.waiting && updated !is EntryRouteState.Rejected ||
                 updated is EntryRouteState.Rejected && updated.failure in WAITABLE
             if (session.waiting && session.ticket == null && updated != EntryRouteState.InFlight && updated != EntryRouteState.Unknown) {
-                val text = if (config.strategy == EntryWaitStrategy.AUTO_REDIRECT)
-                    "当前没有可加入的房间或服务暂不可用，正在自动等待。输入任意内容刷新状态，输入 cancel 退出。"
-                else "当前没有可加入的房间或服务暂不可用。提交任意内容检查是否有空位，输入 cancel 退出。"
+                val failure = (updated as? EntryRouteState.Rejected)?.failure
+                val poolName = session.pool?.value
+                val retry = if (config.strategy == EntryWaitStrategy.AUTO_REDIRECT) "本局结束后会自动跳转。" else "本局结束后提交任意内容重试。"
+                val text = when {
+                    failure == RoomFailure.NOT_FOUND -> "没有 $poolName 号房间。输入其他房间号切换，输入 cancel 退出。"
+                    failure == RoomFailure.UNAVAILABLE -> "$poolName 号房间正在对局中，${retry}输入其他房间号切换，输入 cancel 退出。"
+                    failure == RoomFailure.FULL -> "$poolName 号房间已满。输入其他房间号切换，输入 cancel 退出。"
+                    config.strategy == EntryWaitStrategy.AUTO_REDIRECT ->
+                        "当前没有可加入的房间或服务暂不可用，正在自动等待。输入其他房间号切换，输入 cancel 退出。"
+                    else -> "当前没有可加入的房间或服务暂不可用。提交任意内容检查是否有空位，输入其他房间号切换，输入 cancel 退出。"
+                }
                 ask(ref, session, text)
             }
         }

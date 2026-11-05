@@ -10,6 +10,7 @@ import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import tserver.api.PluginApiLevel
 import tserver.api.application.PluginState
 import tserver.api.io.CancellationSignal
 import tserver.api.io.IoFailure
@@ -22,7 +23,7 @@ import tserver.api.storage.StorageReadResult
 import tserver.api.storage.StorageWriteResult
 import tserver.api.storage.TransactionRequest
 import tserver.api.storage.TransactionResult
-import tserver.api.service.PluginServiceLookup
+import tserver.api.service.PluginServiceRegistry
 import tserver.runtime.PluginTestJars
 import tserver.runtime.plugin.PluginCatalog
 import tserver.runtime.plugin.PluginDescriptor
@@ -157,28 +158,37 @@ class PluginNativeServicesStorageSharingTest {
     }
 
     @Test
-    fun `official service roles require both the trusted id and expected lifecycle`() {
-        val descriptors = sharedCatalog().descriptors.associateBy { it.id }
+    fun `generic service registry publication is revoked by lease close`() {
+        val descriptor = sharedCatalog().descriptors.first { it.id == WEB }
         val native = PluginNativeServices()
         val owner = native.owner(false, { true })
-        try {
-            val adminWrongLifecycle = descriptors.getValue(WEB).copy(
-                id = ADMIN,
-                lifecycle = PluginLifecycle.ROOM,
-            )
-            val adminApplication = descriptors.getValue(WEB).copy(id = ADMIN)
-            val coreWrongLifecycle = descriptors.getValue(CORE).copy(lifecycle = PluginLifecycle.ROOM)
-            val coreWithoutStorage = descriptors.getValue(CORE).copy(storageNamespace = null, storageMigrations = null)
-            val coreApplication = descriptors.getValue(CORE)
+        val registry = native.services(descriptor, owner) { true }
+        val serviceId = tserver.api.service.PluginServiceId("$WEB.echo", 1)
+        val publication = registry.publish(serviceId) { _, context -> context.complete(tserver.api.io.IoValue.Null) }
+        assertNotNull(registry.find(serviceId))
+        owner.close()
+        assertNull(registry.find(serviceId))
+        publication.close()
+        assertTrue(native.finishClose(1000))
+    }
 
-            assertSame(
-                PluginServiceLookup.Unsupported,
-                native.officialLookup(adminWrongLifecycle, owner) { true },
-            )
-            assertTrue(native.officialLookup(adminApplication, owner) { true } !== PluginServiceLookup.Unsupported)
-            assertNull(native.officialPublisher(coreWrongLifecycle, owner) { true })
-            assertNull(native.officialPublisher(coreWithoutStorage, owner) { true })
-            assertNotNull(native.officialPublisher(coreApplication, owner) { true })
+
+    @Test
+    fun `generic services reuse owner registry and revoke publications`() {
+        val descriptors = sharedCatalog().descriptors.associateBy { it.id }
+        val native = PluginNativeServices()
+        val owner = native.owner(true, { true })
+        try {
+            val provider = descriptors.getValue(WEB)
+            val registry = native.services(provider, owner) { true }
+            val serviceId = tserver.api.service.PluginServiceId("$WEB.echo", 1)
+            val publication = registry.publish(serviceId) { _, context -> context.complete(tserver.api.io.IoValue.Null) }
+
+            assertNotNull(native.services(provider, owner) { true }.find(serviceId))
+            assertNotNull(registry.find(serviceId))
+            owner.close()
+            assertNull(registry.find(serviceId))
+            publication.close()
         } finally {
             owner.close()
             assertTrue(native.finishClose(1000))
@@ -193,7 +203,7 @@ class PluginNativeServicesStorageSharingTest {
             id = CORE,
             main = ApplicationFixturePlugin::class.java,
             lifecycle = "application",
-            api = "4",
+            api = PluginApiLevel.CURRENT.toString(),
             namespace = CORE,
             migrations = "storage/migrations.properties",
         )
@@ -202,7 +212,7 @@ class PluginNativeServicesStorageSharingTest {
             file = "room.jar",
             id = ROOM,
             main = FixturePlugin::class.java,
-            api = "4",
+            api = PluginApiLevel.CURRENT.toString(),
             storageImport = CORE,
         )
         PluginTestJars.write(
@@ -211,7 +221,7 @@ class PluginNativeServicesStorageSharingTest {
             id = WEB,
             main = ApplicationFixturePlugin::class.java,
             lifecycle = "application",
-            api = "4",
+            api = PluginApiLevel.CURRENT.toString(),
             storageImport = CORE,
         )
         return PluginCatalog.scan(

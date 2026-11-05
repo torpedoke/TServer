@@ -1,6 +1,7 @@
 package tserver.runtime.application
 
 import tserver.api.application.ApplicationSnapshot
+import tserver.api.application.RoomDiagnosticsReport
 import tserver.api.application.OperationFailure
 import tserver.api.application.OperationId
 import tserver.api.application.OperationLookup
@@ -84,12 +85,22 @@ class ApplicationOperations(
     private var closed = false
     private var draining = false
 
-    /** 构造时采样，之后只由 [publish] 在编排线程替换。 */
+    /** 构造时采样，之后仅由 owner 的 publish/drain 原子替换整对发布值。 */
     @Volatile
-    private var published: ApplicationSnapshot = backend.snapshot()
+    private var publication: Publication = Publication(backend.snapshot(), backend.roomDiagnostics())
+
+    private data class Publication(val snapshot: ApplicationSnapshot, val diagnostics: RoomDiagnosticsReport)
+
+    /** Both values are obtained before the single volatile publication. */
+    private fun samplePublication(): Publication {
+        val sampled = backend.snapshot().copy(plugins = java.util.Collections.unmodifiableList(pluginHealth().toList()))
+        return Publication(sampled, backend.roomDiagnostics())
+    }
 
     /** HTTP/管理面只读缓存；不采样引擎，也不等待会话线程。 */
-    override fun snapshot(): ApplicationSnapshot = published
+    override fun snapshot(): ApplicationSnapshot = publication.snapshot
+
+    override fun roomDiagnostics(): RoomDiagnosticsReport = publication.diagnostics
 
     /**
      * 编排线程从后端采样并原子发布。
@@ -98,9 +109,9 @@ class ApplicationOperations(
      */
     fun publish(): ApplicationSnapshot {
         requireOwnerThread("publish")
-        val sampled = backend.snapshot().copy(plugins = java.util.Collections.unmodifiableList(pluginHealth().toList()))
-        published = sampled
-        return sampled
+        val sampled = samplePublication()
+        publication = sampled
+        return sampled.snapshot
     }
 
     /**
@@ -263,7 +274,7 @@ class ApplicationOperations(
         // 同一批 drain 里前一条操作可能已经推进 revision/代次，因此必须逐条重新采样；
         // 采样在 owner 线程、内部锁外进行，失败即不可执行。
         val sampled = try {
-            backend.snapshot()
+            samplePublication()
         } catch (error: Exception) {
             synchronized(stateLock) {
                 finishLocked(
@@ -275,8 +286,8 @@ class ApplicationOperations(
             }
             return false
         }
-        published = sampled
-        if (!contextMatches(record.action, sampled)) {
+        publication = sampled
+        if (!contextMatches(record.action, sampled.snapshot)) {
             synchronized(stateLock) {
                 finishLocked(
                     record,
@@ -419,7 +430,7 @@ class ApplicationOperations(
                 }
             }
 
-            val snapshot = published
+            val snapshot = publication.snapshot
             if (action.expectedHost != snapshot.context) {
                 return@synchronized OperationSubmission.Rejected(OperationFailure.STALE_CONTEXT)
             }
@@ -545,7 +556,12 @@ class ApplicationOperations(
             override fun snapshot(): ApplicationSnapshot {
                 // 插件常驻视图也跟随真实租约：失效后不能再读新状态。
                 if (!isActive || SERVER_READ_PERMISSION !in grants) throw ServerAccessDeniedException()
-                return published
+                return publication.snapshot
+            }
+
+            override fun roomDiagnostics(): RoomDiagnosticsReport {
+                if (!isActive || SERVER_READ_PERMISSION !in grants) throw ServerAccessDeniedException()
+                return publication.diagnostics
             }
         }
 
@@ -604,7 +620,12 @@ class ApplicationOperations(
     ) : ServerRequestAccess {
         override fun snapshot(): ApplicationSnapshot {
             if (!canReadNow(lease, authorization)) throw ServerAccessDeniedException()
-            return published
+            return publication.snapshot
+        }
+
+        override fun roomDiagnostics(): RoomDiagnosticsReport {
+            if (!canReadNow(lease, authorization)) throw ServerAccessDeniedException()
+            return publication.diagnostics
         }
 
         override fun submit(requestKey: String, action: ServerAction): OperationSubmission =

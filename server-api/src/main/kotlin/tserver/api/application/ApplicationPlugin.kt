@@ -17,6 +17,8 @@ interface ApplicationPlugin {
 }
 
 interface ApplicationPluginContext {
+    /** Optional host capabilities are queried without throwing from getters. */
+    fun supports(capability: tserver.api.HostCapability): Boolean = false
     val scheduler: tserver.api.schedule.PluginScheduler get() = tserver.api.schedule.PluginScheduler.Unsupported
     val io: tserver.api.io.PluginIo get() = tserver.api.io.PluginIo.Unsupported
     val storage: tserver.api.storage.PluginStorage get() = tserver.api.storage.PluginStorage.Unsupported
@@ -25,9 +27,11 @@ interface ApplicationPluginContext {
     val pluginId: String
     val dataDirectory: Path
     val logger: Logger
-    val web: PluginWeb
-    val server: ServerView
-    val resources: PluginResources
+    /** 宿主未借出 HTTP 接入时的安全占位：注册按稳定能力 ID 拒绝，查询不抛。 */
+    val web: PluginWeb get() = PluginWeb.Unsupported
+    /** 宿主未借出服务器视图时的安全占位：查询按稳定能力 ID 拒绝，不伪造空快照。 */
+    val server: ServerView get() = ServerView.Unsupported
+    val resources: PluginResources get() = PluginResources.Unsupported
 }
 
 /**
@@ -37,4 +41,9 @@ interface ApplicationPluginContext {
 interface PluginResources {
     /** 关闭后的租约必须拒绝接管；所有权仅在本方法正常返回后转移。 */
     fun own(resource: AutoCloseable): Registration
+
+    object Unsupported : PluginResources {
+        override fun own(resource: AutoCloseable): Registration =
+            throw tserver.api.UnsupportedCapabilityException(tserver.api.HostCapability.RESOURCES)
+    }
 }

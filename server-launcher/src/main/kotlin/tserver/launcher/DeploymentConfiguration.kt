@@ -11,6 +11,8 @@ internal data class DeployedRoom(
     val routePool: String?, val min: Int, val max: Int,
     val routeCluster: ClusterId? = null,
     val entryStrategy: tserver.runtime.room.entry.EntryWaitStrategy = tserver.runtime.room.entry.EntryWaitStrategy.AUTO_REDIRECT,
+    /** 对局中也开放准入：入口按房号直接跳转，由官方引擎裁决是否为原玩家重连。仅对 GAME 房间生效。 */
+    val joinInMatch: Boolean = false,
 )
 internal data class ControlPeer(val server: ServerRef, val uri: URI, val token: String)
 { override fun toString() = "ControlPeer(server=$server, uri=$uri, token=<redacted>)" }
@@ -18,6 +20,8 @@ internal data class DeploymentConfiguration(
     val server: ServerRef, val bind: String, val port: Int, val publicHost: String, val token: String,
     val rooms: List<DeployedRoom>, val peers: List<ControlPeer>,
     val coordinator: CoordinatorLink? = null,
+    /** JVM 参数，逐项传给每个 room worker；用于给每个引擎进程固定堆上限。 */
+    val workerJvmArgs: List<String> = emptyList(),
 ) {
     override fun toString() = "DeploymentConfiguration(server=$server, rooms=${rooms.size}, token=<redacted>)"
     companion object {
@@ -37,7 +41,8 @@ internal data class DeploymentConfiguration(
                     r.get("routePool")?.asString?.also { PoolId(it) },
                     r.get("min")?.asInt ?: 1, r.get("max")?.asInt ?: 1,
                     r.get("routeCluster")?.asString?.let(::ClusterId),
-                    tserver.runtime.room.entry.EntryWaitStrategy.valueOf(r.get("entryStrategy")?.asString ?: "AUTO_REDIRECT"))
+                    tserver.runtime.room.entry.EntryWaitStrategy.valueOf(r.get("entryStrategy")?.asString ?: "AUTO_REDIRECT"),
+                    r.get("joinInMatch")?.asBoolean ?: false)
             }
             require(rooms.isNotEmpty() && rooms.size <= 64 && rooms.map { it.id }.distinct().size == rooms.size)
             require(rooms.all { it.min in 0..it.max && it.max in 1..32 && it.port in 1..65535 && it.port + it.max - 1 <= 65535 })
@@ -60,7 +65,13 @@ internal data class DeploymentConfiguration(
                 CoordinatorLink(ServerId(it.str("id")).value, ClusterConfiguration.uri(it.str("url")), ClusterConfiguration.secret(it))
             }
             require(coordinator == null || peers.isEmpty()) { "coordinator and legacy peers cannot be enabled together" }
-            return DeploymentConfiguration(server, bind, port, publicHost, token, rooms, peers, coordinator)
+            val jvmArgs = o.getAsJsonArray("workerJvmArgs")?.map { it.asString } ?: emptyList()
+            jvmArgs.forEach {
+                require(it.startsWith("-X") && it.length in 2..256 && it.none(Char::isWhitespace) && it.none(Char::isISOControl)) {
+                    "workerJvmArgs 只接受 -X 开头的单个参数，实际为：$it"
+                }
+            }
+            return DeploymentConfiguration(server, bind, port, publicHost, token, rooms, peers, coordinator, jvmArgs)
         }
     }
 }

@@ -81,6 +81,11 @@ internal class SessionRoomView(
 
     fun lease(active: () -> Boolean): Lease = Lease(active)
 
+    fun snapshotForHost(): RoomViewSnapshot? {
+        check(Thread.currentThread() === ownerThread)
+        return current
+    }
+
     fun clear() {
         check(Thread.currentThread() === ownerThread)
         current = null

@@ -29,11 +29,11 @@ class RoomCommandsPluginTest {
         assertEquals(listOf("延迟"), context.definition.arguments.map { it.name })
         val delay = context.definition.arguments.single()
         assertEquals(TextArgumentType.INTEGER_SECONDS, delay.type)
-        assertEquals("5s", delay.defaultValue)
-        assertEquals("5s", delay.example)
+        assertEquals("15s", delay.defaultValue)
+        assertEquals("15s", delay.example)
         assertNotNull(delay.purpose)
-        assertEquals(listOf("return 5s"), context.definition.examples)
-        for ((text, expected) in listOf(null to 5, "0" to 0, "0s" to 0, "5" to 5, "12s" to 12, "3S" to 3, "3600s" to 3600)) {
+        assertEquals(listOf("return 15s"), context.definition.examples)
+        for ((text, expected) in listOf(null to 15, "0" to 0, "0s" to 0, "5" to 5, "12s" to 12, "3S" to 3, "3600s" to 3600)) {
             var received: Int? = null
             val response = context.handler.execute(object : CommandCall {
                 override fun argument(name: String) = text

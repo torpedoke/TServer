@@ -53,4 +53,11 @@ sealed interface PluginMessageSubmission {
 interface PluginMessages {
     fun toPlayer(target: MessageTarget, message: RoomMessage): PluginMessageSubmission
     fun toRoom(message: RoomMessage): PluginMessageSubmission
+
+    object Unsupported : PluginMessages {
+        override fun toPlayer(target: MessageTarget, message: RoomMessage): PluginMessageSubmission =
+            throw UnsupportedCapabilityException(HostCapability.MESSAGES)
+        override fun toRoom(message: RoomMessage): PluginMessageSubmission =
+            throw UnsupportedCapabilityException(HostCapability.MESSAGES)
+    }
 }

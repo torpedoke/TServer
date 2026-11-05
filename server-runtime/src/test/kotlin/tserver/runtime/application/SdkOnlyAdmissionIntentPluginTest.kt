@@ -1,0 +1,77 @@
+package tserver.runtime.application
+
+import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import tserver.api.MessageScope
+import tserver.api.RoomPhase
+import tserver.api.policy.*
+import tserver.game.*
+import tserver.room.*
+import tserver.runtime.FakeGame
+import tserver.runtime.GameSession
+import tserver.runtime.command.SessionCommands
+import tserver.runtime.message.SessionMessages
+import tserver.runtime.message.SessionMessageTransport
+import tserver.runtime.plugin.PluginCatalog
+import tserver.runtime.plugin.PluginHost
+import tserver.runtime.policy.RoomPolicyRuntime
+import tserver.runtime.room.*
+import java.nio.file.Files
+import java.nio.file.Path
+import java.time.Duration
+
+/** SDK-only independently compiled bytes, with production descriptor/host/private classloader. Fake backend only. */
+class SdkOnlyAdmissionIntentPluginTest {
+    @Test fun `independent plugin distinguishes applicants and cancels protected accepted plan`(@TempDir directory: Path) {
+        val plugin = directory.resolve("probe.jar")
+        requireNotNull(javaClass.getResourceAsStream("/compat/api7-admission-intent-plugin.jar")).use { Files.copy(it, plugin) }
+        assertEquals("67efdff61d5aa23ebb6e608a7a2c138c3e79932e9be191b5da28b0ba88f6b0ca",
+            java.security.MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(plugin)).joinToString("") { "%02x".format(it) })
+        val room = RoomRef(ServerRef(ClusterId("test"), ServerId("server")), RoomInstanceId("room"))
+        val game = FakeGame().apply { phase = EnginePhase.IN_MATCH; deferReturn = true }
+        val policies = RoomPolicyRuntime(room, PolicySelection(automaticEnd = PolicyId(OWNER, "cancel-plan")))
+        val admission = ConnectionAdmissionRuntime(room, ConnectionAdmissionSelection(setOf(PolicyId(OWNER, "name-rule"))), supported = true)
+        val session = GameSession(game.ports(), policyRuntime = policies)
+        val auto = RoomAutoReturn(RoomAutoReturnPolicy(ResultReturnPolicy.DISABLED, emptyGrace = Duration.ZERO), System::nanoTime, policies)
+        val scope = MessageScope("fake", game.messageInstanceId, game.generation.value, RoomPhase.IN_MATCH)
+        SessionMessages(SessionMessageTransport(session)).use { messages ->
+            SessionCommands(session, messages).use { commands ->
+                val catalog = PluginCatalog.scan(directory)
+                lateinit var allowed: ConnectionAdmissionRequest
+                PluginHost(directory, commands, catalog = catalog, policyRuntime = policies, connectionAdmission = admission).use { host ->
+                    host.start()
+                    assertEquals(setOf(OWNER), host.enabledPluginIds())
+                    policies.requireValidSelection()
+                    admission.validateSelection()
+                    admission.attach(scope, GamePhase.IN_MATCH, RoomSampleQuality.FRESH, 1)
+                    allowed = ConnectionAdmissionRequest("allow", room, connection = ConnectionRef(room, ConnectionId("a")),
+                        stage = ConnectionAdmissionStage.DIRECT, identity = AdmissionIdentity(declaredName = "allowed", trust = AdmissionIdentityTrust.CLIENT_DECLARED))
+                    val denied = allowed.copy(requestId = "deny", connection = ConnectionRef(room, ConnectionId("b")),
+                        identity = AdmissionIdentity(declaredName = "denied", trust = AdmissionIdentityTrust.CLIENT_DECLARED))
+                    admission.submit(allowed); admission.submit(denied)
+                    admission.step()
+                    assertEquals(ConnectionAdmissionState.WAITING, admission.status("allow")!!.state)
+                    admission.step()
+                    assertEquals(ConnectionAdmissionState.ALLOWED, admission.status("allow")!!.state)
+                    assertEquals(ConnectionAdmissionState.DENIED, admission.status("deny")!!.state)
+                    auto.observeScope(session)
+                    val protection = policies.forOwnerProtection("settlement") { true }.acquire(AutomaticEndProtectionRequest(
+                        scope, AutomaticEndProtectionKind.MATCH_DISPOSAL, "settlement", "protect", Duration.ofSeconds(20)))
+                    auto.observe(session, game.snapshot())
+                    val receipt = policies.forOwnerIntents(OWNER) { true }.find(scope, "sdk7-plan")!!
+                    assertEquals(AutomaticEndIntentState.PLANNED, receipt.state)
+                    assertEquals(0, game.returnCalls)
+                    auto.observeScope(session) // deferred receipt notification can cancel, but cannot directly execute.
+                    assertEquals(AutomaticEndIntentState.CANCELLED, policies.forOwnerIntents(OWNER) { true }.get(receipt.id)!!.state)
+                    protection.close()
+                    auto.observe(session, game.snapshot())
+                    assertEquals(0, game.returnCalls)
+                }
+                assertFalse(admission.validate(allowed), "unload immediately invalidates the old applicant evidence")
+            }
+        }
+        admission.close()
+    }
+    private companion object { const val OWNER = "external-admission-intent" }
+}

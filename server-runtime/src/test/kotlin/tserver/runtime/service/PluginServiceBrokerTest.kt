@@ -41,14 +41,15 @@ import java.util.jar.JarOutputStream
 class PluginServiceBrokerTest {
     @TempDir lateinit var root: Path
 
-    private val id = PluginServiceId("tserver-test.ledger", apiVersion = 1)
+    private val id = PluginServiceId("application-owner.ledger", apiVersion = 1)
+    private val consumerId = PluginServiceId("room-consumer.lookup", apiVersion = 1)
 
     @Test
     fun `handler runs only on host drain and response is delivered on a later drain`() {
         val broker = PluginServiceBroker()
         val runtime = runtime()
         try {
-            val publisher = broker.publisher("application-owner", appOwner(runtime)) { true }
+            val publisher = broker.registry("application-owner", appOwner(runtime)) { true }
             val handlerThread = AtomicReference<Thread>()
             val handled = AtomicInteger()
             publisher.publish(id, PluginServiceHandler { call, context ->
@@ -57,7 +58,7 @@ class PluginServiceBrokerTest {
                 context.complete(call.payload)
             })
             val consumer = roomOwner(runtime)
-            val service = requireNotNull(broker.lookup(consumer, "room-consumer") { true }.find(id))
+            val service = requireNotNull(broker.registry("room-consumer", consumer) { true }.find(id))
             val delivered = AtomicReference<IoResult>()
             val original = byteArrayOf(1, 2, 3)
             val submission = service.request(
@@ -94,7 +95,7 @@ class PluginServiceBrokerTest {
         val runtime = runtime()
         try {
             val publisherOwner = appOwner(runtime)
-            val publisher = broker.publisher("application-owner", publisherOwner) { true }
+            val publisher = broker.registry("application-owner", publisherOwner) { true }
             val applicationTarget = captured(publisherOwner.targets.application())
             val observedThread = AtomicReference<Thread>()
             publisher.publish(id, PluginServiceHandler { _, context ->
@@ -112,7 +113,7 @@ class PluginServiceBrokerTest {
             })
 
             val consumer = appOwner(runtime)
-            val service = requireNotNull(broker.lookup(consumer, "room-consumer") { true }.find(id))
+            val service = requireNotNull(broker.registry("room-consumer", consumer) { true }.find(id))
             val consumerTarget = applicationSink(consumer)
             val delivered = AtomicReference<IoResult>()
             val callbackThread = AtomicReference<Thread>()
@@ -154,11 +155,11 @@ class PluginServiceBrokerTest {
         val broker = PluginServiceBroker()
         val runtime = runtime()
         try {
-            val publisher = broker.publisher("application-owner", appOwner(runtime)) { true }
+            val publisher = broker.registry("application-owner", appOwner(runtime)) { true }
             publisher.publish(id, PluginServiceHandler { _, context -> context.complete(IoValue.Null) })
             val scope = AtomicReference(IoScope(room = "room-a", generation = 1, epoch = 1))
             val consumer = runtime.owner(false, { true }) { scope.get() }
-            val service = requireNotNull(broker.lookup(consumer) { true }.find(id))
+            val service = requireNotNull(broker.registry("room-consumer", consumer) { true }.find(id))
             val roomTarget = roomSink(consumer)
             val matchTarget = matchSink(consumer)
             scope.set(IoScope(room = "room-b", generation = 2, epoch = 2))
@@ -191,7 +192,7 @@ class PluginServiceBrokerTest {
         val broker = PluginServiceBroker()
         val runtime = runtime()
         try {
-            val publisher = broker.publisher("application-owner", appOwner(runtime)) { true }
+            val publisher = broker.registry("application-owner", appOwner(runtime)) { true }
             val contexts = mutableListOf<PluginServiceCallContext>()
             val calls = AtomicInteger()
             publisher.publish(id, PluginServiceHandler { _, context ->
@@ -199,7 +200,7 @@ class PluginServiceBrokerTest {
                 contexts += context
             })
             val consumer = roomOwner(runtime)
-            val service = requireNotNull(broker.lookup(consumer, "room-consumer") { true }.find(id))
+            val service = requireNotNull(broker.registry("room-consumer", consumer) { true }.find(id))
             val queuedResult = AtomicReference<IoResult>()
 
             val queued = service.request(
@@ -236,12 +237,12 @@ class PluginServiceBrokerTest {
         val broker = PluginServiceBroker()
         val runtime = runtime()
         try {
-            val publisher = broker.publisher("application-owner", appOwner(runtime)) { true }
+            val publisher = broker.registry("application-owner", appOwner(runtime)) { true }
             val context = AtomicReference<PluginServiceCallContext>()
             publisher.publish(id, PluginServiceHandler { _, callContext -> context.set(callContext) })
             val active = java.util.concurrent.atomic.AtomicBoolean(true)
             val consumer = runtime.owner(false, active::get) { IoScope(room = "room-1") }
-            val service = requireNotNull(broker.lookup(consumer, active = active::get).find(id))
+            val service = requireNotNull(broker.registry("room-consumer", consumer, active = active::get).find(id))
             val callbacks = AtomicInteger()
             service.request(
                 PluginServiceCall(id, "settle"),
@@ -269,7 +270,7 @@ class PluginServiceBrokerTest {
         val runtime = runtime()
         try {
             val publisherOwner = appOwner(runtime)
-            val publisher = broker.publisher("application-owner", publisherOwner) { true }
+            val publisher = broker.registry("application-owner", publisherOwner) { true }
             val applicationTarget = captured(publisherOwner.targets.application())
             val context = AtomicReference<PluginServiceCallContext>()
             val committed = CountDownLatch(1)
@@ -286,7 +287,7 @@ class PluginServiceBrokerTest {
                 }
             })
             val consumer = roomOwner(runtime)
-            val service = requireNotNull(broker.lookup(consumer) { true }.find(id))
+            val service = requireNotNull(broker.registry("room-consumer", consumer) { true }.find(id))
             val delivered = AtomicReference<IoResult>()
             val accepted = service.request(
                 PluginServiceCall(id, "settle"),
@@ -297,7 +298,7 @@ class PluginServiceBrokerTest {
 
             registration.close()
             assertTrue(context.get().cancellation.isCancellationRequested())
-            assertNull(broker.lookup(consumer) { true }.find(id))
+            assertNull(broker.registry("room-consumer", consumer) { true }.find(id))
             assertFalse(context.get().complete(IoValue.Null))
             drainUntil(runtime) { runtime.stats().outstanding == 0 }
             broker.drain()
@@ -319,14 +320,14 @@ class PluginServiceBrokerTest {
         val broker = PluginServiceBroker(maxPendingBytes = 70, maxPendingBytesPerConsumer = 70)
         val runtime = runtime()
         try {
-            val publisher = broker.publisher("application-owner", appOwner(runtime)) { true }
+            val publisher = broker.registry("application-owner", appOwner(runtime)) { true }
             val calls = AtomicInteger()
             val registration = publisher.publish(id, PluginServiceHandler { _, context ->
                 calls.incrementAndGet()
                 context.complete(IoValue.Null)
             })
             val consumer = roomOwner(runtime)
-            val service = requireNotNull(broker.lookup(consumer) { true }.find(id))
+            val service = requireNotNull(broker.registry("room-consumer", consumer) { true }.find(id))
             val delivered = AtomicReference<IoResult>()
             service.request(
                 PluginServiceCall(id, "queued", IoValue.Text("x".repeat(50))),
@@ -335,9 +336,9 @@ class PluginServiceBrokerTest {
             )
 
             registration.close()
-            val replacementPublisher = broker.publisher("replacement-owner", appOwner(runtime)) { true }
+            val replacementPublisher = broker.registry("application-owner", appOwner(runtime)) { true }
             replacementPublisher.publish(id, PluginServiceHandler { _, context -> context.complete(IoValue.Null) })
-            val replacementService = requireNotNull(broker.lookup(consumer) { true }.find(id))
+            val replacementService = requireNotNull(broker.registry("room-consumer", consumer) { true }.find(id))
             assertInstanceOf(
                 IoSubmission.Accepted::class.java,
                 replacementService.request(
@@ -362,10 +363,10 @@ class PluginServiceBrokerTest {
         val broker = PluginServiceBroker(maxPendingRequests = 2, maxPendingPerConsumer = 1)
         val runtime = runtime()
         try {
-            val publisher = broker.publisher("application-owner", appOwner(runtime)) { true }
+            val publisher = broker.registry("application-owner", appOwner(runtime)) { true }
             publisher.publish(id, PluginServiceHandler { _, _ -> throw IllegalStateException("boom") })
             val consumer = roomOwner(runtime)
-            val service = requireNotNull(broker.lookup(consumer) { true }.find(id))
+            val service = requireNotNull(broker.registry("room-consumer", consumer) { true }.find(id))
             val failure = AtomicReference<IoResult>()
             val sink: CompletionSink<IoResult> = roomSink(consumer).sink { failure.set(it) }
 
@@ -382,7 +383,7 @@ class PluginServiceBrokerTest {
             assertEquals(IoResult.OutcomeUnknown(accepted.ticket.snapshot().id), failure.get())
 
             val otherConsumer = roomOwner(runtime)
-            val otherService = requireNotNull(broker.lookup(otherConsumer) { true }.find(id))
+            val otherService = requireNotNull(broker.registry("room-consumer", otherConsumer) { true }.find(id))
             assertInstanceOf(
                 IoSubmission.Accepted::class.java,
                 otherService.request(PluginServiceCall(id, "fail"), roomSink(otherConsumer).sink { }),
@@ -399,7 +400,7 @@ class PluginServiceBrokerTest {
         val broker = PluginServiceBroker()
         val runtime = runtime()
         try {
-            val publisher = broker.publisher("application-owner", appOwner(runtime)) { true }
+            val publisher = broker.registry("application-owner", appOwner(runtime)) { true }
             publisher.publish(id, PluginServiceHandler { call, context ->
                 when (call.method) {
                     "large" -> context.complete(IoValue.Text("x".repeat(128)))
@@ -409,7 +410,7 @@ class PluginServiceBrokerTest {
                 }
             })
             val consumer = roomOwner(runtime)
-            val service = requireNotNull(broker.lookup(consumer) { true }.find(id))
+            val service = requireNotNull(broker.registry("room-consumer", consumer) { true }.find(id))
 
             listOf("large", "invalid", "failed").forEach { method ->
                 val delivered = AtomicReference<IoResult>()
@@ -435,11 +436,11 @@ class PluginServiceBrokerTest {
         val broker = PluginServiceBroker(nanoTime = now::get)
         val runtime = runtime()
         try {
-            val publisher = broker.publisher("application-owner", appOwner(runtime)) { true }
+            val publisher = broker.registry("application-owner", appOwner(runtime)) { true }
             val context = AtomicReference<PluginServiceCallContext>()
             publisher.publish(id, PluginServiceHandler { _, callContext -> context.set(callContext) })
             val consumer = roomOwner(runtime)
-            val service = requireNotNull(broker.lookup(consumer) { true }.find(id))
+            val service = requireNotNull(broker.registry("room-consumer", consumer) { true }.find(id))
             val delivered = AtomicReference<IoResult>()
             val accepted = service.request(
                 PluginServiceCall(id, "late"),
@@ -465,11 +466,11 @@ class PluginServiceBrokerTest {
         val broker = PluginServiceBroker()
         val runtime = runtime()
         try {
-            val publisher = broker.publisher("application-owner", appOwner(runtime)) { true }
+            val publisher = broker.registry("application-owner", appOwner(runtime)) { true }
             publisher.publish(id, PluginServiceHandler { _, context -> context.complete(IoValue.Null) })
             val scope = AtomicReference(IoScope(room = "room-a"))
             val consumer = runtime.owner(false, { true }) { scope.get() }
-            val service = requireNotNull(broker.lookup(consumer) { true }.find(id))
+            val service = requireNotNull(broker.registry("room-consumer", consumer) { true }.find(id))
             val callbacks = AtomicInteger()
             val accepted = service.request(
                 PluginServiceCall(id, "read"),
@@ -494,11 +495,11 @@ class PluginServiceBrokerTest {
         val broker = PluginServiceBroker()
         val runtime = runtime()
         try {
-            val publisher = broker.publisher("application-owner", appOwner(runtime)) { true }
+            val publisher = broker.registry("application-owner", appOwner(runtime)) { true }
             publisher.publish(id, PluginServiceHandler { _, context -> context.complete(IoValue.Null) })
             val sinkOwner = roomOwner(runtime)
             val requestOwner = roomOwner(runtime)
-            val service = requireNotNull(broker.lookup(requestOwner) { true }.find(id))
+            val service = requireNotNull(broker.registry("room-consumer", requestOwner) { true }.find(id))
 
             assertEquals(
                 IoSubmission.Rejected(IoFailure.STALE_TARGET),
@@ -523,10 +524,10 @@ class PluginServiceBrokerTest {
         val broker = PluginServiceBroker()
         val runtime = runtime()
         try {
-            val publisher = broker.publisher("application-owner", appOwner(runtime)) { true }
+            val publisher = broker.registry("application-owner", appOwner(runtime)) { true }
             publisher.publish(id, PluginServiceHandler { _, context -> context.complete(IoValue.Null) })
             val consumer = roomOwner(runtime)
-            val service = requireNotNull(broker.lookup(consumer) { true }.find(id))
+            val service = requireNotNull(broker.registry("room-consumer", consumer) { true }.find(id))
             val first = service.request(
                 PluginServiceCall(id, "owner-close"),
                 roomSink(consumer).sink { },
@@ -537,7 +538,7 @@ class PluginServiceBrokerTest {
             assertEquals(TaskDelivery.DROPPED, first.ticket.snapshot().delivery)
 
             val secondConsumer = roomOwner(runtime)
-            val secondService = requireNotNull(broker.lookup(secondConsumer) { true }.find(id))
+            val secondService = requireNotNull(broker.registry("room-consumer", secondConsumer) { true }.find(id))
             val second = secondService.request(
                 PluginServiceCall(id, "broker-close"),
                 roomSink(secondConsumer).sink { },
@@ -563,14 +564,14 @@ class PluginServiceBrokerTest {
         )
         val runtime = runtime()
         try {
-            val publisher = broker.publisher("application-owner", appOwner(runtime)) { true }
+            val publisher = broker.registry("application-owner", appOwner(runtime)) { true }
             publisher.publish(id, PluginServiceHandler { _, context -> context.complete(IoValue.Null) })
             val firstConsumer = roomOwner(runtime)
             val secondConsumer = roomOwner(runtime)
             val thirdConsumer = roomOwner(runtime)
-            val firstService = requireNotNull(broker.lookup(firstConsumer) { true }.find(id))
-            val secondService = requireNotNull(broker.lookup(secondConsumer) { true }.find(id))
-            val thirdService = requireNotNull(broker.lookup(thirdConsumer) { true }.find(id))
+            val firstService = requireNotNull(broker.registry("room-consumer", firstConsumer) { true }.find(id))
+            val secondService = requireNotNull(broker.registry("room-consumer", secondConsumer) { true }.find(id))
+            val thirdService = requireNotNull(broker.registry("room-consumer", thirdConsumer) { true }.find(id))
             val call = PluginServiceCall(id, "reserve", IoValue.Text("x".repeat(50)))
             val options = IoOptions(maxResultBytes = 4)
 
@@ -610,10 +611,10 @@ class PluginServiceBrokerTest {
         val broker = PluginServiceBroker(maxRequestBytes = 128)
         val runtime = runtime()
         try {
-            val publisher = broker.publisher("application-owner", appOwner(runtime)) { true }
+            val publisher = broker.registry("application-owner", appOwner(runtime)) { true }
             publisher.publish(id, PluginServiceHandler { _, context -> context.complete(IoValue.Null) })
             val consumer = roomOwner(runtime)
-            val service = requireNotNull(broker.lookup(consumer) { true }.find(id))
+            val service = requireNotNull(broker.registry("room-consumer", consumer) { true }.find(id))
             val sink: CompletionSink<IoResult> = roomSink(consumer).sink { }
 
             assertEquals(
@@ -645,10 +646,10 @@ class PluginServiceBrokerTest {
                 .getConstructor()
                 .newInstance() as PluginServiceHandler
             assertNotSame(ServiceHandlerFixture::class.java.classLoader, provider.javaClass.classLoader)
-            val publisher = broker.publisher("application-owner", appOwner(runtime)) { true }
+            val publisher = broker.registry("application-owner", appOwner(runtime)) { true }
             publisher.publish(id, provider)
             val consumer = roomOwner(runtime)
-            val proxy = requireNotNull(broker.lookup(consumer) { true }.find(id))
+            val proxy = requireNotNull(broker.registry("room-consumer", consumer) { true }.find(id))
 
             assertNotSame(provider.javaClass, proxy.javaClass)
         } finally {
@@ -660,7 +661,73 @@ class PluginServiceBrokerTest {
     }
 
     @Test
-    fun `drain rejects non host threads`() {
+    fun `publication owner enforces namespace and quota and owner close clears pending`() {
+        val broker = PluginServiceBroker(maxPublicationsPerOwner = 2)
+        val runtime = runtime()
+        try {
+            val providerOwner = appOwner(runtime)
+            val registry = broker.registry("application-owner", providerOwner) { true }
+            assertThrows(IllegalStateException::class.java) {
+                registry.publish(PluginServiceId("other-owner.ledger", 1)) { _, _ -> }
+            }
+            registry.publish(PluginServiceId("application-owner", 1)) { _, _ -> }
+            registry.publish(PluginServiceId("application-owner.audit", 1)) { _, _ -> }
+            assertThrows(IllegalStateException::class.java) {
+                registry.publish(PluginServiceId("application-owner.extra", 1)) { _, _ -> }
+            }
+
+            val consumer = roomOwner(runtime)
+            val service = requireNotNull(broker.registry("room-consumer", consumer) { true }.find(
+                PluginServiceId("application-owner", 1),
+            ))
+            val accepted = service.request(
+                PluginServiceCall(PluginServiceId("application-owner", 1), "pending"),
+                roomSink(consumer).sink { },
+            ) as IoSubmission.Accepted
+            providerOwner.close()
+
+            assertNull(registry.find(PluginServiceId("application-owner", 1)))
+            assertEquals(TaskExecution.FINISHED, accepted.ticket.snapshot().execution)
+            assertTrue(broker.publishedServiceIds().isEmpty())
+        } finally {
+            broker.close()
+            runtime.close()
+            runtime.awaitTermination(2000)
+        }
+    }
+
+    @Test
+    fun `owner quota spans every registry handle of the same lease`() {
+        val broker = PluginServiceBroker(maxPublicationsPerOwner = 2)
+        val runtime = runtime()
+        try {
+            val providerOwner = appOwner(runtime)
+            val first = broker.registry("application-owner", providerOwner) { true }
+            val second = broker.registry("application-owner", providerOwner) { true }
+            first.publish(PluginServiceId("application-owner.one", 1)) { _, _ -> }
+
+            // 同一 owner 租约再开一个 registry 句柄不能绕过上限。
+            second.publish(PluginServiceId("application-owner.two", 1)) { _, _ -> }
+            assertThrows(IllegalStateException::class.java) {
+                broker.registry("application-owner", providerOwner) { true }
+                    .publish(PluginServiceId("application-owner.three", 1)) { _, _ -> }
+            }
+
+            // 撤销其中一个句柄后配额随之释放，另一个句柄的发布仍计入总量。
+            first.close()
+            second.publish(PluginServiceId("application-owner.three", 1)) { _, _ -> }
+            assertThrows(IllegalStateException::class.java) {
+                second.publish(PluginServiceId("application-owner.four", 1)) { _, _ -> }
+            }
+        } finally {
+            broker.close()
+            runtime.close()
+            runtime.awaitTermination(2000)
+        }
+    }
+
+    @Test
+    fun `broker drain enforces owner thread`() {
         val broker = PluginServiceBroker()
         val runtime = runtime()
         try {

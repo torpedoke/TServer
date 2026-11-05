@@ -13,9 +13,27 @@ import java.util.concurrent.atomic.AtomicReference
 /** Worker HTTP only accesses atomic admission metadata or posts bounded work to the room loop. */
 internal class WorkerControl private constructor(val ref: RoomRef, private val spec: RoomSpec,
     private val endpoint: RedirectEndpoint, private val pools: Set<PoolId>, capacity: Int,
-    private val token: String, port: Int,
+    private val token: String, port: Int, private val joinInMatch: Boolean = false,
+    connectionAdmissionRequired: Boolean = false,
 ) : AutoCloseable {
     val ledger = RoomAdmissionLedger(ref, spec.compatibility, endpoint, capacity, mode = AdmissionMode.OPEN)
+    private val reserves = DeferredReservationQueue(ledger, connectionAdmissionRequired)
+    private var connectionAdmission: ConnectionAdmissionRuntime? = null
+    private var advanceConnectionAdmission = true
+    fun attachConnectionAdmission(runtime: ConnectionAdmissionRuntime, advanceRuntime: Boolean = true) {
+        require(runtime.room == ref)
+        reserves.attach(runtime)
+        connectionAdmission = runtime
+        advanceConnectionAdmission = advanceRuntime
+    }
+    private fun reserveReply(result: RoomResult<ReservationGrant>?): JsonObject = when (result) {
+        is RoomResult.Value -> RoomWire.ok(RoomWire.obj("id" to result.value.id.value,
+            "transfer" to result.value.transfer.value, "token" to result.value.token.value).apply {
+            add("target", RoomWire.ref(ref)); add("endpoint", RoomWire.endpoint(endpoint))
+        })
+        is RoomResult.Rejected -> RoomWire.reject(result.reason)
+        else -> RoomWire.reject(RoomFailure.OUTCOME_UNKNOWN)
+    }
     private val archiveStore = DurableControlStore(requireNotNull(ServerDirectory.resolve()).resolve("data/admission.sqlite"))
     private val archive = AdmissionArchive(archiveStore)
     private data class Sample(val value: JsonObject, val sequence: Long, val at: Long)
@@ -30,6 +48,7 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
     private val results = ConcurrentHashMap<String, Pair<String, JsonObject>>()
     @Volatile private var draining = false
     private val server = RoomControlServer(InetSocketAddress("127.0.0.1", port), token, handler = ::handle)
+    val specId: String get() = spec.id.value
     val entry get() = spec.role == RoomRole.ENTRY
     fun start() = server.start()
     private fun handle(o: JsonObject): JsonObject {
@@ -45,11 +64,10 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
                 if (entry) return RoomWire.reject(RoomFailure.INVALID_STATE)
                 val r = ReservationRequest(TransferId(o.str("transfer")), RoomWire.connection(o.getAsJsonObject("source")), ref,
                     CompatibilityKey(o.str("protocol"), o.str("content")), RequestBudget(Duration.ofMillis(o.get("budgetMs").asLong)))
-                when (val result = ledger.reserve(r).poll()) {
-                    is RoomResult.Value -> RoomWire.ok(RoomWire.obj("id" to result.value.id.value, "transfer" to r.transfer.value,
-                        "token" to result.value.token.value).apply { add("target", RoomWire.ref(ref)); add("endpoint", RoomWire.endpoint(endpoint)) })
-                    is RoomResult.Rejected -> RoomWire.reject(result.reason)
-                    else -> RoomWire.reject(RoomFailure.OUTCOME_UNKNOWN)
+                val id = o.str("requestId")
+                synchronized(results) {
+                    if (results.containsKey(id)) return RoomWire.reject(RoomFailure.KEY_CONFLICT)
+                    reserveReply(reserves.submit(id, r))
                 }
             }
             "lookup" -> when (val result = ledger.lookup(ref, TransferId(o.str("transfer"))).poll()) {
@@ -57,7 +75,7 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
                 is RoomResult.Rejected -> RoomWire.reject(result.reason)
                 else -> RoomWire.reject(RoomFailure.OUTCOME_UNKNOWN)
             }
-            "cancel" -> when (val result = ledger.cancel(ref, TransferId(o.str("transfer"))).poll()) {
+            "cancel" -> when (val result = reserves.cancel(TransferId(o.str("transfer")))) {
                 is RoomResult.Value -> RoomWire.ok()
                 is RoomResult.Rejected -> RoomWire.reject(result.reason)
                 else -> RoomWire.reject(RoomFailure.OUTCOME_UNKNOWN)
@@ -67,6 +85,7 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
                 val id = o.str("requestId")
                 val fingerprint = RoomWire.gson.toJson(o)
                 synchronized(results) {
+                    if (reserves.contains(id)) return RoomWire.reject(RoomFailure.KEY_CONFLICT)
                     results[id]?.let { return if (it.first == fingerprint) it.second else RoomWire.reject(RoomFailure.KEY_CONFLICT) }
                     if (results.size >= 4096) return RoomWire.reject(RoomFailure.LIMIT_REACHED)
                     val pending = RoomWire.reject(RoomFailure.OUTCOME_UNKNOWN)
@@ -75,7 +94,11 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
                     pending
                 }
             }
-            "operation" -> results[o.str("operationId")]?.second ?: RoomWire.reject(RoomFailure.NOT_FOUND)
+            "operation" -> {
+                val id = o.str("operationId")
+                if (reserves.contains(id)) reserveReply(reserves.status(id))
+                else results[id]?.second ?: RoomWire.reject(RoomFailure.NOT_FOUND)
+            }
             else -> RoomWire.reject(RoomFailure.UNSUPPORTED)
         }
     }
@@ -89,7 +112,8 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
     private var samplingFailed = false
 
     fun sampleFailure(error: Exception) {
-        ledger.publish(false, 0)
+        ledger.invalidatePublication()
+        connectionAdmission?.invalidateFacts()
         snapshot.set(null)
         if (!samplingFailed) System.err.println("[ERROR] room=${ref.instance.value} code=SNAPSHOT_FAILED type=${error.javaClass.simpleName}")
         samplingFailed = true
@@ -106,7 +130,7 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
         ledger.maintain()
         archive.capture(ledger.snapshots())
         if (session == null) {
-            ledger.publish(false, 0); snapshot.set(null)
+            ledger.invalidatePublication(); connectionAdmission?.invalidateFacts(); snapshot.set(null)
             repeat(8) {
                 val request = queue.poll() ?: return@repeat
                 val result = if (request.str("op") == "stop") { stop(); RoomWire.ok() } else RoomWire.reject(RoomFailure.NOT_READY)
@@ -118,6 +142,8 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
         val report = session.report()
         val lobby = report.phase == EnginePhase.LOBBY
         if (wasMatch && lobby) ledger.endStart()
+        // joinInMatch：开局门控只保护开局过渡本身；对局中要解除，否则原玩家重连会被 NOT_READY 拒绝。
+        if (report.phase == EnginePhase.IN_MATCH && joinInMatch) ledger.endStart()
         wasMatch = report.phase == EnginePhase.IN_MATCH
         val transport = SessionConnectionTransport(ref, session)
         // Stable transport identity is retained separately below.
@@ -141,8 +167,12 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
         val connections = requireNotNull(current.snapshot()) { "Connection snapshot unavailable" }
         require(gameSnapshot.sessionId == report.sessionId && gameSnapshot.generation == report.generation) { "Stale game snapshot" }
         val remaining = freshness.toNanos() - (System.nanoTime() - sampleStarted)
-        if (remaining > 0) ledger.publish(lobby && !draining && admissionOpen, gameSnapshot.players.count { it.ai == true }, Duration.ofNanos(remaining))
-        else ledger.publish(false, gameSnapshot.players.count { it.ai == true })
+        // joinInMatch：对局中也开放准入，由引擎决定是否为原玩家重连；默认仍只在大厅接纳。
+        val admitting = (lobby || joinInMatch && !entry) && !draining && admissionOpen && session.admissionPolicyAllows()
+        if (remaining > 0) ledger.publish(admitting, gameSnapshot.players.count { it.ai == true }, Duration.ofNanos(remaining))
+        else ledger.invalidatePublication()
+        if (advanceConnectionAdmission) connectionAdmission?.step()
+        reserves.step()
         repeat(8) {
             val request = queue.poll() ?: return@repeat
             val result = try {
@@ -167,7 +197,7 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
         }
         val phase = if (entry) null else if (lobby) GamePhase.LOBBY else if (wasMatch) GamePhase.IN_MATCH else null
         val descriptor = RoomDescriptor(ref, spec, if (draining) RoomLifecycle.DRAINING else RoomLifecycle.READY, phase,
-            if (lobby && !draining && admissionOpen) AdmissionMode.OPEN else AdmissionMode.CLOSED, ledger.capacitySnapshot(), endpoint,
+            if (admitting) AdmissionMode.OPEN else AdmissionMode.CLOSED, ledger.capacitySnapshot(), endpoint,
             current.capabilities + RoomCapability.BATTLEROOM + if (entry) emptySet() else setOf(RoomCapability.AUTHORITATIVE_GAME), pools)
         val value = RoomWire.descriptor(descriptor).apply {
             addProperty("ready", lobby || wasMatch)
@@ -181,18 +211,22 @@ internal class WorkerControl private constructor(val ref: RoomRef, private val s
     }
     private var activeSession: GameSession? = null
     private var activeTransport: SessionConnectionTransport? = null
-    override fun close() { archive.capture(ledger.snapshots()); ledger.close(); try { server.close() } finally { archiveStore.close() } }
+    override fun close() { reserves.close(); archive.capture(ledger.snapshots()); ledger.close(); try { server.close() } finally { archiveStore.close() } }
     companion object {
-        fun fromEnvironment(): WorkerControl? {
+        fun fromEnvironment(connectionAdmissionRequired: Boolean = false): WorkerControl? {
             val json = System.getenv("TSERVER_ROOM_WORKER") ?: return null
             val o = JsonParser.parseString(json).asJsonObject
+            require(!connectionAdmissionRequired || o.get("backend")?.asString != "PROTOCOL") {
+                "Connection admission is UNSUPPORTED by PROTOCOL backend"
+            }
             val ref = RoomWire.ref(o)
             val key = CompatibilityKey(o.str("protocol"), o.str("content"))
             val spec = if (o.str("role") == "GAME") GameRoomSpec(RoomSpecId(o.str("spec")), key)
                 else EntryRoomSpec(RoomSpecId(o.str("spec")), key, EntryMode.valueOf(o.str("mode")))
             return WorkerControl(ref, spec, RoomWire.endpoint(o.getAsJsonObject("endpoint")),
                 o.getAsJsonArray("pools").map { PoolId(it.asString) }.toSet(), o.get("capacity").asInt,
-                System.getenv("TSERVER_WORKER_TOKEN"), o.get("controlPort").asInt)
+                System.getenv("TSERVER_WORKER_TOKEN"), o.get("controlPort").asInt,
+                o.get("joinInMatch")?.asBoolean ?: false, connectionAdmissionRequired)
         }
     }
 }

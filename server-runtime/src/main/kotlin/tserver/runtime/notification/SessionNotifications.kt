@@ -65,6 +65,45 @@ class SessionNotifications(
     private val services = LinkedHashSet<PluginServices>()
     private val roomView = SessionRoomView()
     private val closed = AtomicBoolean(false)
+    private var presentation: RoomPresentationDispatcher? = null
+
+    internal fun installPresentationRuntime(runtime: RoomPresentationRuntime) {
+        check(Thread.currentThread() === ownerThread)
+        val current = presentation
+        if (current == null) presentation = RoomPresentationDispatcher(session, messages, runtime) else current.runtime = runtime
+    }
+    internal fun setLegacyReturnClaimed(claimed: Boolean) { presentation?.legacyReturnClaimed = claimed }
+    internal fun beginPresentationBoundary() { presentation?.runtime?.beginBoundary() }
+    internal fun queuePresentation(notice: tserver.api.presentation.PresentationNotice) { presentation?.enqueue(notice) }
+    internal fun flushPresentations(): Int = presentation?.drain() ?: 0
+
+    /** Publish execution results after commit without redelivering business facts or policies. */
+    internal fun queueLifecyclePresentation() {
+        val operation = session.lifecycleStatus() ?: return
+        if (operation.request.target != SessionEndTarget.RETURN_TO_LOBBY) return
+        val scope = initialScope() ?: return
+        if (scope.sessionId != operation.request.sessionId.value) return
+        val state = when (operation.state) {
+            SessionEndState.PENDING -> {
+                if (scope.phase != RoomPhase.IN_MATCH || scope.generation != operation.request.generation.value) return
+                tserver.api.presentation.ReturnPresentationState.STARTED
+            }
+            SessionEndState.COMPLETED -> {
+                if (scope.phase != RoomPhase.LOBBY || scope.generation <= operation.request.generation.value) return
+                tserver.api.presentation.ReturnPresentationState.COMPLETED
+            }
+            SessionEndState.FAILED -> tserver.api.presentation.ReturnPresentationState.FAILED
+        }
+        val failure = if (state != tserver.api.presentation.ReturnPresentationState.FAILED) null else when (operation.failure) {
+            tserver.runtime.SessionEndFailure.REJECTED -> tserver.api.RoomReturnFailure.REJECTED
+            tserver.runtime.SessionEndFailure.TIMED_OUT -> tserver.api.RoomReturnFailure.TIMED_OUT
+            tserver.runtime.SessionEndFailure.CONTEXT_CHANGED -> tserver.api.RoomReturnFailure.CONTEXT_CHANGED
+            tserver.runtime.SessionEndFailure.EXECUTION_FAILED -> tserver.api.RoomReturnFailure.EXECUTION_FAILED
+            null -> tserver.api.RoomReturnFailure.UNKNOWN
+        }
+        queuePresentation(tserver.api.presentation.PresentationNotice.ReturnToLobby(scope, operation.id, state,
+            operation.request.returnDelaySeconds, failure))
+    }
 
     /** 最近一次 observe 的宿主上下文；插件消息只能声明与之相同的阶段作用域。 */
     @Volatile
@@ -196,6 +235,7 @@ class SessionNotifications(
         val pending = ArrayList<RoomEvent>()
         // 只有可信消息快照才能更新在线连接与遗漏计数；否则“读不到”会被误当成“都离开”。
         if (trustedRoom != null) observeConnections(snapshot, recipients, scope, pending)
+        session.observePolicyScope(scope)
         roomView.observe(snapshot, scope, recipients)
         if (trustedRoom != null && scope.phase == RoomPhase.IN_MATCH && startedGeneration != snapshot.generation) {
             startedGeneration = snapshot.generation
@@ -214,6 +254,7 @@ class SessionNotifications(
             if (event is MatchEvent.Finished) observeFinished(event, snapshot, scope, pending)
         }
         lifecycle?.let { observeLifecycle(it, snapshot, scope, pending) }
+        pending.forEach { presentation?.enqueue(it) }
         if (pending.isNotEmpty()) dispatch(pending)
     }
 
@@ -446,8 +487,12 @@ class SessionNotifications(
         }
     }
 
+    internal fun policyViewSnapshot(): tserver.api.room.RoomViewSnapshot? {
+        check(Thread.currentThread() === ownerThread) { "room view access must run on the room thread" }
+        return roomView.snapshotForHost()
+    }
+
     /**
-     * 供 [tserver.runtime.plugin.PluginHost] 按 owner 借出消息与事件能力；关闭时撤销该插件
      * 的全部订阅并关闭 sender，排队中及尚未完成的分段随之失效。
      */
     internal fun pluginServices(owner: String, grants: MessageGrants, active: () -> Boolean): PluginServices {
@@ -510,6 +555,8 @@ class SessionNotifications(
         missedSamples.clear()
         callbackClosed.clear()
         roomView.close()
+        presentation?.close()
+        presentation = null
     }
 
     private companion object {
