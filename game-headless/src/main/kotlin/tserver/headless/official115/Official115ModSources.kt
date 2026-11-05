@@ -5,6 +5,8 @@ import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.nio.file.StandardOpenOption.CREATE_NEW
+import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.Locale
 import java.util.zip.ZipFile
@@ -111,7 +113,7 @@ internal object Official115ModSources {
                         "mod 解压内容超限：$archive"
                     }
                     zip.getInputStream(entry).use { input ->
-                        Files.newOutputStream(target).use { raw ->
+                        Files.newOutputStream(target, CREATE_NEW, WRITE).use { raw ->
                             val output = LimitedOutput(raw, entry.size)
                             input.copyTo(output)
                             output.finish()

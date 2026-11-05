@@ -198,4 +198,34 @@ class DeferredLedgerRegistrationAdmissionTest {
             assertEquals(RoomCapacity(1, 0, 0), l.capacitySnapshot())
         }
     }
+
+    @Test fun expiredOrdinaryAndHandoffClaimsRemainOwnedWhenTicketCancellationArrivesLate() {
+        for (handoff in listOf(false, true)) {
+            now = 0L
+            val l = ledger()
+            val query = if (handoff) l.reserve(ReservationRequest(TransferId("transfer"), connection("entry"), room,
+                CompatibilityKey("p", "c"), testBudget)).result().value().token.value else null
+            val gate = LedgerRegistrationAdmission(l, nanoTime = { now })
+            val ticket = gate.enqueue(attempt(query = query))
+            assertEquals(DeferredRegistrationDecision.Allow, ticket.poll())
+            assertNull(gate.beforeRegister(ConnectionId("a"), query))
+            now = if (handoff) testBudget.duration.toNanos() else Duration.ofSeconds(30).toNanos()
+            // Expiry is observed before the delayed cancellation/registration callbacks arrive.
+            l.capacitySnapshot()
+            ticket.cancel()
+            assertFalse(gate.registered(ConnectionId("a")))
+            assertFalse(ticket.validateAllow())
+            assertEquals(RoomCapacity(1, 0, 1), l.capacitySnapshot(), "handoff=$handoff")
+            assertFalse(gate.addExistingSlot { fail("Expired registration still owns a native slot") })
+            now = Duration.ofMinutes(11).toNanos()
+            l.maintain()
+            assertEquals(RoomCapacity(1, 0, 1), l.capacitySnapshot())
+            assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), l.tryBeginStart())
+            gate.closed(ConnectionId("a"))
+            gate.closed(ConnectionId("a"))
+            assertEquals(RoomCapacity(1, 0, 0), l.capacitySnapshot())
+            assertEquals(RoomResult.Value(Unit), l.claimDirect(ConnectionRef(room, ConnectionId("next"))))
+        }
+    }
+
 }

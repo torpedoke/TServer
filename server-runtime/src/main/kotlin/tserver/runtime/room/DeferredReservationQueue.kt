@@ -4,6 +4,7 @@ import tserver.api.policy.ConnectionAdmissionReason
 import tserver.api.policy.ConnectionAdmissionStage
 import tserver.room.*
 import java.time.Duration
+import java.util.ArrayDeque
 
 /** Worker reserve inbox. HTTP methods touch only local metadata; step is the sole policy/execution owner. */
 class DeferredReservationQueue(
@@ -23,6 +24,8 @@ class DeferredReservationQueue(
     }
     private val records = linkedMapOf<String, Record>()
     private val transfers = mutableMapOf<TransferId, Record>()
+    // Scheduling order is independent of the insertion-ordered idempotency history.
+    private val pendingOrder = ArrayDeque<Record>()
     private var runtime: ConnectionAdmissionRuntime? = null
     private var closed = false
     // Match the ledger default and exceed the maximum five-minute request budget.
@@ -44,6 +47,7 @@ class DeferredReservationQueue(
             return@synchronized RoomResult.Rejected(RoomFailure.LIMIT_REACHED)
         val r = Record(operationId, request, nanoTime())
         records[operationId] = r; transfers[request.transfer] = r
+        pendingOrder.addLast(r)
         null
     }
     fun status(operationId: String): RoomResult<ReservationGrant>? = synchronized(lock) {
@@ -68,6 +72,7 @@ class DeferredReservationQueue(
 
     /** All result publication and retirement share the queue lock; queries never renew retention. */
     private fun complete(r: Record, result: RoomResult<ReservationGrant>) {
+        pendingOrder.remove(r)
         r.result = result
         if (r.completedAt == null && knownTerminal(result)) r.completedAt = nanoTime()
     }
@@ -86,7 +91,9 @@ class DeferredReservationQueue(
         check(Thread.currentThread() === ownerThread)
         val pending = synchronized(lock) {
             maintainHistory()
-            records.values.filter { it.result == null }.take(8)
+            List(minOf(8, pendingOrder.size)) {
+                pendingOrder.removeFirst().also { pendingOrder.addLast(it) }
+            }
         }
         pending.forEach { r ->
             var rejection: RoomFailure? = null

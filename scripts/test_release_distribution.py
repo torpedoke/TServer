@@ -24,6 +24,7 @@ from release_common import (  # noqa: E402
     collect_source_state,
     inspect_package_abi,
     parse_api_level,
+    scan_sensitive_package,
     verify_package,
     write_manifest,
 )
@@ -174,6 +175,121 @@ class ParseApiLevelTest(unittest.TestCase):
         api.write_text(text + "const val CURRENT: Int = 13\n", encoding="utf-8")
         with self.assertRaisesRegex(ReleaseError, "PluginApiLevel.CURRENT"):
             parse_api_level(self.root)
+
+
+class JsonCredentialScanTest(unittest.TestCase):
+    """Pure release-scanner regressions; only synthetic config files are inspected."""
+
+    sentinel = "synthetic-audit-value-never-echo"
+    relative = "config/settings.json"
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.package = Path(self.temp.name)
+        self.config = self.package / self.relative
+        self.config.parent.mkdir()
+
+    def write_config(self, value: str | bytes) -> None:
+        self.config.write_bytes(value.encode("utf-8") if isinstance(value, str) else value)
+
+    def assert_rejected(self, value: str | bytes, expected: str = "credential") -> None:
+        self.write_config(value)
+        with self.assertRaises(ReleaseError) as raised:
+            scan_sensitive_package(self.package)
+        message = str(raised.exception)
+        self.assertIn(self.relative, message)
+        self.assertIn(expected.lower(), message.lower())
+        self.assertNotIn(self.sentinel, message)
+        self.assertNotIn(str(self.package), message)
+
+    def test_compact_json_secret_is_rejected(self) -> None:
+        self.assert_rejected(json.dumps({"token": self.sentinel}, separators=(",", ":")))
+
+    def test_secret_after_nonsecret_field_is_rejected(self) -> None:
+        self.assert_rejected(json.dumps({"enabled": True, "token": self.sentinel}))
+
+    def test_nested_object_secret_is_rejected(self) -> None:
+        self.assert_rejected(json.dumps({"control": {"token": self.sentinel}}))
+
+    def test_secret_in_array_object_is_rejected(self) -> None:
+        self.assert_rejected(json.dumps({"controls": [False, {"token": self.sentinel}]}))
+
+    def test_secret_in_top_level_array_is_rejected(self) -> None:
+        self.assert_rejected(json.dumps([{"token": self.sentinel}]))
+
+    def test_escaped_secret_key_is_rejected(self) -> None:
+        self.assert_rejected('{"to\\u006ben":' + json.dumps(self.sentinel) + '}')
+
+    def test_duplicate_key_cannot_hide_earlier_secret_with_empty_value(self) -> None:
+        self.assert_rejected('{"token":' + json.dumps(self.sentinel) + ',"token":""}')
+
+    def test_nested_duplicate_key_cannot_hide_earlier_secret_with_null(self) -> None:
+        self.assert_rejected('{"items":[{"token":' + json.dumps(self.sentinel) + ',"token":null}]}')
+
+    def test_existing_sensitive_key_forms_are_rejected(self) -> None:
+        for key in ("web.token", "access_key", "api-key", "credential", "passwd", "private_key", "secret", "TOKEN"):
+            with self.subTest(key=key):
+                self.assert_rejected(json.dumps({key: self.sentinel}))
+
+    def test_nonempty_sensitive_containers_are_rejected(self) -> None:
+        for value in ([self.sentinel], {"enabled": True}, [None], {"token": ""}):
+            with self.subTest(value_type=type(value).__name__):
+                self.assert_rejected(json.dumps({"token": value}))
+
+    def test_sensitive_numbers_and_booleans_are_rejected(self) -> None:
+        for value in (0, 1, -1, 1.5, True, False):
+            with self.subTest(value=value):
+                self.assert_rejected(json.dumps({"token": value}))
+
+    def test_malformed_json_is_rejected_without_echoing_content(self) -> None:
+        for value in ('{"label":"' + self.sentinel + '"', '{"label":"' + self.sentinel + '",}', '["' + self.sentinel + '",]'):
+            with self.subTest(shape=value[:1]):
+                self.assert_rejected(value, "JSON")
+
+    def test_invalid_utf8_is_rejected_without_echoing_content(self) -> None:
+        self.assert_rejected(b'{"label":"' + self.sentinel.encode("ascii") + b'\xff"}', "UTF")
+
+    def test_utf8_bom_secret_is_rejected(self) -> None:
+        self.assert_rejected(b"\xef\xbb\xbf" + json.dumps({"token": self.sentinel}).encode("utf-8"))
+
+    def test_null_empty_and_existing_placeholder_values_are_allowed(self) -> None:
+        values = (None, "", "null", "none", "changeme", "change_me", "<redacted>", "redacted", "REDACTED")
+        for value in values:
+            with self.subTest(value=value):
+                self.write_config(json.dumps({"token": value}))
+                scan_sensitive_package(self.package)
+
+    def test_empty_sensitive_containers_are_allowed(self) -> None:
+        for value in ([], {}):
+            with self.subTest(value_type=type(value).__name__):
+                self.write_config(json.dumps({"token": value}))
+                scan_sensitive_package(self.package)
+
+    def test_ordinary_nested_values_remain_allowed(self) -> None:
+        self.write_config(json.dumps({
+            "enabled": True,
+            "retries": 0,
+            "threshold": 1.5,
+            "items": [False, 2, None, {"label": self.sentinel}],
+        }))
+        scan_sensitive_package(self.package)
+
+    def test_sensitive_key_matching_is_not_broadened(self) -> None:
+        self.write_config(json.dumps({key: self.sentinel for key in ("tokenHint", "mytoken", "tokens", "secretEnabled")}))
+        scan_sensitive_package(self.package)
+
+    def test_safe_utf8_bom_json_is_allowed(self) -> None:
+        self.write_config(b"\xef\xbb\xbf" + json.dumps({"token": "", "label": "safe"}).encode("utf-8"))
+        scan_sensitive_package(self.package)
+
+    def test_pretty_json_secret_control_is_rejected(self) -> None:
+        self.assert_rejected(json.dumps({"token": self.sentinel}, indent=2))
+
+    def test_properties_secret_control_is_rejected(self) -> None:
+        self.relative = "config/settings.properties"
+        self.config = self.package / self.relative
+        self.assert_rejected("web.token=" + self.sentinel + "\n")
 
 
 class ReleaseDistributionTest(unittest.TestCase):

@@ -60,6 +60,8 @@ _SECRET_PROPERTY = re.compile(
     r"private[._-]?key|secret|token)$"
 )
 
+_SECRET_PLACEHOLDERS = {"null", "none", "changeme", "change_me", "<redacted>", "redacted"}
+
 
 class ReleaseError(RuntimeError):
     """A release package or source state is not acceptable."""
@@ -492,9 +494,59 @@ def _validated_zip_entries(archive: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
     return entries
 
 
+class _JsonObjectPairs(list[tuple[str, object]]):
+    """Keep duplicate object keys distinct from JSON arrays during validation."""
+
+
+def _validate_secret_json(path: Path, relative: str) -> None:
+    def reject_constant(_value: str) -> None:
+        raise ValueError("non-standard JSON constant")
+
+    try:
+        document = json.loads(
+            path.read_text(encoding="utf-8-sig"),
+            object_pairs_hook=_JsonObjectPairs,
+            parse_constant=reject_constant,
+        )
+    except UnicodeDecodeError as error:
+        raise ReleaseError(
+            f"release package contains invalid UTF-8 JSON at {relative} (byte {error.start})"
+        ) from None
+    except json.JSONDecodeError as error:
+        raise ReleaseError(
+            f"release package contains invalid JSON at {relative}:{error.lineno}:{error.colno}"
+        ) from None
+    except (ValueError, RecursionError):
+        raise ReleaseError(f"release package contains invalid JSON at {relative}") from None
+
+    def safe_secret_value(value: object) -> bool:
+        if value is None:
+            return True
+        if isinstance(value, str):
+            return not value or value.lower() in _SECRET_PLACEHOLDERS
+        # Empty objects and arrays carry no value; false and zero are not empty strings.
+        return isinstance(value, list) and not value
+
+    pending = [document]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, _JsonObjectPairs):
+            for key, child in value:
+                if _SECRET_PROPERTY.search(key) and not safe_secret_value(child):
+                    raise ReleaseError(
+                        f"release package appears to contain a credential at {relative} (JSON)"
+                    )
+                pending.append(child)
+        elif isinstance(value, list):
+            pending.extend(value)
+
+
 def _validate_secret_properties(path: Path, relative: str) -> None:
     lowered_parts = {part.lower() for part in PurePosixPath(relative).parts[:-1]}
     if "config" not in lowered_parts or path.suffix.lower() not in {".properties", ".json", ".yaml", ".yml"}:
+        return
+    if path.suffix.lower() == ".json":
+        _validate_secret_json(path, relative)
         return
     text = path.read_text(encoding="utf-8", errors="replace")
     for line_number, line in enumerate(text.splitlines(), 1):
@@ -508,7 +560,7 @@ def _validate_secret_properties(path: Path, relative: str) -> None:
         value = match.group(2).strip().strip("\"',")
         if not _SECRET_PROPERTY.search(key):
             continue
-        if value and value.lower() not in {"null", "none", "changeme", "change_me", "<redacted>", "redacted"}:
+        if value and value.lower() not in _SECRET_PLACEHOLDERS:
             raise ReleaseError(
                 f"release package appears to contain a credential at {relative}:{line_number} ({key})"
             )

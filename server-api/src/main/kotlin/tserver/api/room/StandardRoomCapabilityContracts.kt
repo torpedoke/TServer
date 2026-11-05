@@ -8,6 +8,7 @@ import tserver.room.RedirectEndpoint
 import tserver.room.RedirectSubmission
 import tserver.room.RoomCapabilityId
 import tserver.room.RoomResult
+import java.util.Collections
 
 /**
  * P1/P2/P3 标准能力的固定公共接口；实现位于 server-api 父加载器，所有插件子加载器共享，
@@ -167,10 +168,10 @@ object StandardRoomCapabilityContracts {
     val ROOM_OPTIONS = key<RoomRoomOptionsCapability>("core.room.options")
     val MAPS = key<RoomMapsCapability>("core.maps")
 
-    val bindings: Map<RoomCapabilityId, RoomCapabilityKey<*>> = listOf(
+    val bindings: Map<RoomCapabilityId, RoomCapabilityKey<*>> = Collections.unmodifiableMap(listOf(
         CONNECTION, QUESTION, REDIRECT, GAME_ENGINE, AUTHORITATIVE_GAME, START_GAME, BATTLEROOM,
         ROSTER, PLAYER_CHAT, SERVER_MESSAGES, COMMANDS, NATIVE_UI_ACTIONS, ROOM_OPTIONS, MAPS,
-    ).associateByTo(linkedMapOf()) { it.id }
+    ).associateByTo(linkedMapOf()) { it.id })
 
     /** 标准能力 ID 必须使用这里绑定的契约；返回 null 表示自定义能力，不受限。 */
     fun standardContractFor(id: RoomCapabilityId): RoomCapabilityKey<*>? = bindings[id]

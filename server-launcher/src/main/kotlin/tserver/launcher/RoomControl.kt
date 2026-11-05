@@ -70,16 +70,23 @@ internal class RoomControlServer(bind: InetSocketAddress, token: String,
     constructor(bind: InetSocketAddress, token: String, credentials: Map<String, String>,
         handler: (JsonObject) -> JsonObject) : this(bind, token, credentials, { false }, handler)
 
-    private val secret = "Bearer $token".toByteArray(UTF_8)
-    private val executor = ThreadPoolExecutor(2, 4, 30, TimeUnit.SECONDS, ArrayBlockingQueue(64),
-        ThreadFactory { Thread(it, "room-control").apply { isDaemon = true } }, ThreadPoolExecutor.AbortPolicy())
-    private val server = HttpServer.create(bind, 32)
-    val address: InetSocketAddress get() = server.address
+    // A rejected constructor cannot be closed; validate before acquiring a listener or executor.
     init {
         require(token.length >= 24)
         require("admin" !in credentials) { "Admin is reserved for the primary credential" }
         require(credentials.values.all { it.length >= 24 } && (credentials.values + token).distinct().size == credentials.size + 1)
-        server.executor = executor
+    }
+    private val bindAddress = bind
+    private val secret = "Bearer $token".toByteArray(UTF_8)
+    private val stateLock = Any()
+    private var startAttempted = false
+    private var closed = false
+    private var executor: ExecutorService? = null
+    private var server: HttpServer? = null
+    @Volatile private var actualAddress: InetSocketAddress? = null
+    val address: InetSocketAddress get() = checkNotNull(actualAddress) { "Room control server has not started" }
+
+    private fun installHandler(server: HttpServer) {
         server.createContext("/v1/rooms") { exchange ->
             try {
                 val supplied = exchange.requestHeaders.getFirst("Authorization").orEmpty().toByteArray(UTF_8)
@@ -111,20 +118,67 @@ internal class RoomControlServer(bind: InetSocketAddress, token: String,
             } finally { exchange.close() }
         }
     }
-    fun start() = server.start()
-    override fun close() { server.stop(0); executor.shutdownNow() }
+    fun start() {
+        var created: HttpServer? = null
+        var workers: ExecutorService? = null
+        val failure = synchronized(stateLock) {
+            check(!closed && !startAttempted) { "Room control server cannot be started again" }
+            startAttempted = true
+            try {
+                val newExecutor = ThreadPoolExecutor(2, 4, 30, TimeUnit.SECONDS, ArrayBlockingQueue(64),
+                    ThreadFactory { Thread(it, "room-control").apply { isDaemon = true } }, ThreadPoolExecutor.AbortPolicy())
+                    .also { workers = it }
+                val newServer = HttpServer.create().also { created = it }
+                newServer.executor = newExecutor
+                installHandler(newServer)
+                // No user setup between bind and start. A JDK dispatcher-thread creation failure
+                // after bind still has the JDK limitation: stop cannot guarantee selector FD release.
+                newServer.bind(bindAddress, 32)
+                newServer.start()
+                actualAddress = newServer.address
+                server = newServer
+                executor = newExecutor
+                null
+            } catch (error: Throwable) {
+                closed = true
+                error
+            }
+        }
+        // Unpublished startup resources must also be released outside the lifecycle lock.
+        if (failure != null) releaseResources(created, workers, failure)
+    }
+
+    override fun close() {
+        val resources = synchronized(stateLock) {
+            if (closed) return
+            closed = true
+            (server to executor).also {
+                server = null
+                executor = null
+            }
+        }
+        // stop may wait for the dispatcher; handlers must remain free to read address or close.
+        releaseResources(resources.first, resources.second)
+    }
+
+    private fun releaseResources(server: HttpServer?, executor: ExecutorService?, primary: Throwable? = null) {
+        val cleanup = DeploymentCleanup()
+        cleanup.release { server?.stop(0) }
+        cleanup.release { executor?.shutdownNow() }
+        cleanup.finish(primary)
+    }
 }
 
 internal class RoomControlClient(private val uri: URI, private val token: String) : AutoCloseable {
-    private val executor = Executors.newFixedThreadPool(2) { Thread(it, "room-rpc").apply { isDaemon = true } }
-    private val client = HttpClient.newBuilder().executor(executor).connectTimeout(Duration.ofSeconds(2)).build()
     init {
         require(token.length >= 24)
-        require(uri.scheme == "https" || uri.scheme == "http" && uri.host in setOf("localhost", "127.0.0.1", "::1")) {
+        require(uri.scheme == "https" || uri.scheme == "http" && uri.hasControlLoopbackHost()) {
             "Remote control requires HTTPS"
         }
         require(uri.userInfo == null && uri.query == null && uri.fragment == null)
     }
+    private val executor = Executors.newFixedThreadPool(2) { Thread(it, "room-rpc").apply { isDaemon = true } }
+    private val client = HttpClient.newBuilder().executor(executor).connectTimeout(Duration.ofSeconds(2)).build()
     fun call(op: String, body: JsonObject = JsonObject(), requestId: String = java.util.UUID.randomUUID().toString()): CompletableFuture<JsonObject> {
         val request = body.deepCopy().apply { addProperty("version", 1); addProperty("op", op); addProperty("requestId", requestId) }
         return client.sendAsync(HttpRequest.newBuilder(uri.resolve("/v1/rooms"))

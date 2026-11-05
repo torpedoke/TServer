@@ -10,16 +10,35 @@ class TransferRecoveryTest {
         val saved = linkedMapOf<TransferId,TransferCheckpoint>()
         var delayRedirect = false
         var fail = false
+        var delayUnknown = false
+        var rejectUnknown = false
+        var unknownSaves = 0
+        private var unknownResult: RoomResult<Unit>? = null
         var pending: TransferCheckpoint? = null
         override fun load() = saved.values.toList()
         override fun save(checkpoint: TransferCheckpoint): RoomCall<Unit> {
             if (fail) return RoomCall.completed(RoomResult.Rejected(RoomFailure.UNAVAILABLE))
+            if (checkpoint.snapshot.state == TransferState.UNKNOWN) {
+                unknownSaves++
+                if (rejectUnknown) return RoomCall.completed(RoomResult.Rejected(RoomFailure.UNAVAILABLE))
+                if (delayUnknown) {
+                    pending = checkpoint
+                    return RoomCall { unknownResult }
+                }
+            }
             if (delayRedirect && checkpoint.snapshot.state == TransferState.REDIRECTING) {
                 pending = checkpoint
                 return RoomCall { null }
             }
             saved[checkpoint.request.id] = checkpoint
             return RoomCall.completed(RoomResult.Value(Unit))
+        }
+        fun completeUnknown(result: RoomResult<Unit>) {
+            val checkpoint = requireNotNull(pending)
+            check(checkpoint.snapshot.state == TransferState.UNKNOWN)
+            check(unknownResult == null)
+            if (result is RoomResult.Value) saved[checkpoint.request.id] = checkpoint
+            unknownResult = result
         }
     }
     private val request = TransferRequest(TransferId("recover"),connection("entry"),
@@ -85,4 +104,155 @@ class TransferRecoveryTest {
         assertEquals(TransferState.REJECTED,recovered.find(request.id)?.state)
         assertEquals(0,ledger.capacitySnapshot().pending); assertEquals(0,transport.redirectCount)
     }
+
+    private inner class TimeoutFixture {
+        var now = 0L
+        val journal = Journal()
+        val transport = TestTransport()
+        private val grant = ReservationGrant(ReservationId("timeout-reservation"), request.id,
+            roomRef("target"), testEndpoint, HandoffToken("timeout-token"))
+        var reserveCalls = 0
+        var lookupCalls = 0
+        var lookupPolls = 0
+        var cancelCalls = 0
+        var lookupResult: RoomResult<ReservationSnapshot>? = null
+        private val admissions = object : AdmissionClient {
+            override fun reserve(request: ReservationRequest): RoomCall<ReservationGrant> {
+                reserveCalls++
+                return RoomCall.completed(RoomResult.Value(grant))
+            }
+            override fun lookup(target: RoomRef, transfer: TransferId): RoomCall<ReservationSnapshot> {
+                lookupCalls++
+                return RoomCall { lookupPolls++; lookupResult }
+            }
+            override fun cancel(target: RoomRef, transfer: TransferId): RoomCall<Unit> {
+                cancelCalls++
+                return RoomCall.completed(RoomResult.Value(Unit))
+            }
+        }
+        val coordinator = TransferCoordinator(selector, admissions, { transport }, LobbyTransferPolicy { true },
+            lookupInterval = Duration.ZERO, nanoTime = { now }, journal = journal, epochMillis = { 0L })
+
+        fun start(pendingLookup: Boolean = false) {
+            coordinator.submit(request).value()
+            coordinator.step()
+            assertEquals(TransferState.AWAITING_ADMISSION, snapshot().state)
+            if (pendingLookup) {
+                coordinator.step()
+                assertEquals(1, lookupCalls)
+                assertEquals(1, lookupPolls)
+            }
+            assertNoReplay()
+        }
+        fun expireWithAdmissionReady() {
+            now = request.budget.duration.toNanos()
+            lookupResult = RoomResult.Value(ReservationSnapshot(grant.id, request.id, grant.target,
+                ReservationState.ADMITTED, connection("target")))
+        }
+        fun snapshot() = requireNotNull(coordinator.find(request.id))
+        fun assertNoReplay() {
+            assertEquals(1, reserveCalls)
+            assertEquals(1, transport.redirectCount)
+            assertEquals(0, cancelCalls)
+        }
+    }
+
+    @Test fun timeoutWaitsForPendingCheckpointBeforeStartingLookup() {
+        val f = TimeoutFixture()
+        f.start()
+        f.journal.delayUnknown = true
+        f.expireWithAdmissionReady()
+        repeat(2) {
+            assertDoesNotThrow { f.coordinator.step() }
+            assertEquals(0, f.lookupCalls)
+            assertEquals(0, f.lookupPolls)
+            assertEquals(TransferState.AWAITING_ADMISSION, f.snapshot().state, "Only durable state is published")
+            f.assertNoReplay()
+        }
+        assertEquals(1, f.journal.unknownSaves)
+        f.journal.completeUnknown(RoomResult.Value(Unit))
+        repeat(3) { f.coordinator.step() }
+        assertEquals(TransferState.ADMITTED, f.snapshot().state)
+        assertNull(f.snapshot().failure)
+        assertEquals(1, f.lookupCalls)
+        assertEquals(1, f.lookupPolls)
+        assertEquals(1, f.journal.unknownSaves)
+        f.assertNoReplay()
+    }
+
+    @Test fun timeoutResumesOriginalLookupAfterCheckpointCommits() {
+        val f = TimeoutFixture()
+        f.start(pendingLookup = true)
+        f.journal.delayUnknown = true
+        f.expireWithAdmissionReady()
+        repeat(2) {
+            assertDoesNotThrow { f.coordinator.step() }
+            assertEquals(1, f.lookupCalls)
+            assertEquals(1, f.lookupPolls, "An existing lookup must not be polled while the checkpoint is pending")
+        }
+        f.journal.completeUnknown(RoomResult.Value(Unit))
+        repeat(3) { f.coordinator.step() }
+        assertEquals(TransferState.ADMITTED, f.snapshot().state)
+        assertEquals(1, f.lookupCalls, "Resume the original lookup instead of sending another request")
+        assertEquals(2, f.lookupPolls)
+        assertEquals(1, f.journal.unknownSaves)
+        assertEquals(RoomResult.Value(f.snapshot()), f.coordinator.submit(request))
+        f.assertNoReplay()
+    }
+
+    @Test fun timeoutJournalFailureStopsLookupAndKeepsUnknown() {
+        for (pendingLookup in listOf(false, true)) {
+            val f = TimeoutFixture()
+            f.start(pendingLookup)
+            val pollsBeforeTimeout = f.lookupPolls
+            val callsBeforeTimeout = f.lookupCalls
+            f.journal.rejectUnknown = true
+            f.expireWithAdmissionReady()
+            repeat(3) {
+                assertDoesNotThrow { f.coordinator.step() }
+                assertEquals(TransferState.UNKNOWN, f.snapshot().state)
+                assertEquals(RoomFailure.UNAVAILABLE, f.snapshot().failure)
+                assertEquals(callsBeforeTimeout, f.lookupCalls)
+                assertEquals(pollsBeforeTimeout, f.lookupPolls)
+                f.assertNoReplay()
+            }
+            assertEquals(1, f.journal.unknownSaves)
+        }
+    }
+
+    @Test fun failedPendingTimeoutCheckpointDoesNotConsumeReadyLookup() {
+        val f = TimeoutFixture()
+        f.start(pendingLookup = true)
+        f.journal.delayUnknown = true
+        f.expireWithAdmissionReady()
+        assertDoesNotThrow { f.coordinator.step() }
+        f.journal.completeUnknown(RoomResult.Rejected(RoomFailure.UNAVAILABLE))
+        repeat(3) {
+            assertDoesNotThrow { f.coordinator.step() }
+            assertEquals(TransferState.UNKNOWN, f.snapshot().state)
+            assertEquals(RoomFailure.UNAVAILABLE, f.snapshot().failure)
+            assertEquals(1, f.lookupCalls)
+            assertEquals(1, f.lookupPolls)
+            f.assertNoReplay()
+        }
+        assertEquals(1, f.journal.unknownSaves)
+    }
+
+    @Test fun immediateTimeoutCheckpointStillReconcilesAdmission() {
+        for (pendingLookup in listOf(false, true)) {
+            val f = TimeoutFixture()
+            f.start(pendingLookup)
+            f.expireWithAdmissionReady()
+            f.coordinator.step()
+            assertEquals(TransferState.ADMITTED, f.snapshot().state)
+            assertNull(f.snapshot().failure)
+            assertEquals(TransferState.ADMITTED, f.journal.saved.getValue(request.id).snapshot.state)
+            assertEquals(1, f.lookupCalls)
+            assertEquals(if (pendingLookup) 2 else 1, f.lookupPolls)
+            assertEquals(1, f.journal.unknownSaves)
+            repeat(3) { f.coordinator.step() }
+            f.assertNoReplay()
+        }
+    }
+
 }

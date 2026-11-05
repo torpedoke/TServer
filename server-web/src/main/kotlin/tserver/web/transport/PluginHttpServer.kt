@@ -31,10 +31,9 @@ import java.util.concurrent.CompletionException
 import java.util.concurrent.CompletionStage
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
-import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -66,8 +65,11 @@ class PluginHttpServer(
     private val dispatcher = RequestDispatcher(config.workerThreads, config.queuedRequests)
     private val ownerLimits = OwnerLimiter(config.maxConcurrentPerOwner)
     // 两个线程：一个慢客户端不能拖住所有请求的截止时间处理。
-    private val scheduler: ScheduledExecutorService = Executors.newScheduledThreadPool(2) { runnable ->
+    private val scheduler = ScheduledThreadPoolExecutor(2) { runnable ->
         Thread(runnable, "tserver-web-deadline").apply { isDaemon = true }
+    }.apply {
+        // 正常请求会提前取消截止任务；立即移除，避免队列保留到原定截止时间。
+        removeOnCancelPolicy = true
     }
     private val openRequests = ConcurrentHashMap.newKeySet<RequestContext>()
     private val requestSequence = AtomicLong()
@@ -766,6 +768,7 @@ class PluginHttpServer(
     ) : WebRequestBody {
         private val lock = Any()
         private var cached: ByteArray? = null
+        private var readFailure: Exception? = null
 
         override val size: Long get() = load().size.toLong()
 
@@ -778,9 +781,20 @@ class PluginHttpServer(
             return codec.parse(load())
         }
 
-        /** 限长读取（含 chunked）；不暴露网络流，返回副本。 */
+        /** 成功与读取失败均缓存；流在失败前可能已前进，不能把剩余片段当完整正文重读。 */
         private fun load(): ByteArray = synchronized(lock) {
             cached?.let { return it }
+            readFailure?.let { throw it }
+            try {
+                readBody().also { cached = it }
+            } catch (error: Exception) {
+                readFailure = error
+                throw error
+            }
+        }
+
+        /** 限长读取（含 chunked）；仅由 load 在持锁时调用，致命 Error 保持原样传播。 */
+        private fun readBody(): ByteArray {
             if (!context.requestActive.get()) throw WebClientAbortException()
             if (declaredLength > config.maxRequestBytes.toLong()) {
                 throw WebPayloadTooLargeException("Content-Length 超过上限")
@@ -806,8 +820,7 @@ class PluginHttpServer(
             if (declaredLength >= 0 && data.size.toLong() != declaredLength) {
                 throw WebInputException(WebInputFailure.INVALID_ARGUMENT)
             }
-            cached = data
-            data
+            return data
         }
     }
 

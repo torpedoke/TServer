@@ -726,14 +726,33 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
         add("source",RoomWire.connection(s.source)); s.target?.let { add("target",RoomWire.ref(it)) }
     }
     fun run(): Int {
-        nativeServices.prepare(catalog)
-        web.start()
-        server.start()
-        val hook = Thread({ stopping.set(true); stopped.await(30, TimeUnit.SECONDS) }, "deployment-stop")
-        Runtime.getRuntime().addShutdownHook(hook)
-        println("[应用] ${config.server} control=${config.bind}:${config.port}")
-        try { while (!stopping.get()) { step(); Thread.sleep(50) } }
-        finally { try { close() } finally { stopped.countDown() }; try { Runtime.getRuntime().removeShutdownHook(hook) } catch (_: IllegalStateException) { } }
+        val cleanup = DeploymentCleanup()
+        var primary: Throwable? = null
+        var registeredHook: Thread? = null
+        try {
+            nativeServices.prepare(catalog)
+            web.start()
+            server.start()
+            val hook = Thread({ stopping.set(true); stopped.await(30, TimeUnit.SECONDS) }, "deployment-stop")
+            Runtime.getRuntime().addShutdownHook(hook)
+            registeredHook = hook
+            println("[应用] ${config.server} control=${config.bind}:${config.port}")
+            while (!stopping.get()) { step(); Thread.sleep(50) }
+        } catch (error: Throwable) {
+            primary = error
+        } finally {
+            try {
+                cleanup.release { close() }
+            } finally {
+                stopped.countDown()
+                registeredHook?.let { hook ->
+                    cleanup.release {
+                        try { Runtime.getRuntime().removeShutdownHook(hook) } catch (_: IllegalStateException) { }
+                    }
+                }
+            }
+        }
+        cleanup.finish(primary)
         return 0
     }
     override fun close() {

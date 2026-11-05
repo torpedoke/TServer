@@ -261,6 +261,53 @@ class Official115ModsTest {
     }
 
     @Test
+    fun `archive case aliases never overwrite entries on the target filesystem`(@TempDir dir: Path) {
+        val home = home(dir)
+        // Probe the extraction filesystem rather than inferring its behavior from the OS name.
+        val probe = Files.writeString(home.resolve("case-probe.txt"), "probe", Charsets.UTF_8)
+        val caseSensitive = try {
+            !Files.exists(home.resolve("CASE-PROBE.TXT"))
+        } finally { Files.delete(probe) }
+        val root = Files.createDirectory(dir.resolve("mods"))
+        val archive = root.resolve("alpha.rwmod")
+        val contents = linkedMapOf(
+            "mod-info.txt" to "[mod]\ntitle: Alpha",
+            "units/tank.ini" to "[core]\nname: lowerTank",
+            "units/TANK.ini" to "[core]\nname: upperTank",
+        )
+        ZipOutputStream(Files.newOutputStream(archive)).use { zip ->
+            for ((name, content) in contents) {
+                zip.putNextEntry(ZipEntry(name))
+                zip.write(content.toByteArray(Charsets.UTF_8))
+                zip.closeEntry()
+            }
+        }
+        val originalArchive = Files.readAllBytes(archive)
+        val enabled = home.resolve("assets/builtin_mods_enabled")
+        val sentinel = enabled.resolve("mods_here_will_be_enabled_by_default.txt")
+        Files.writeString(sentinel, "preserve", Charsets.UTF_8)
+        val destination = enabled.resolve("alpha")
+        if (caseSensitive) {
+            assertEquals("alpha", Official115ModFiles.install(root, setOf("alpha"), home).single().id)
+            for ((name, content) in contents) {
+                assertEquals(content, Files.readString(destination.resolve(name), Charsets.UTF_8))
+            }
+            assertFalse(Files.isSameFile(destination.resolve("units/tank.ini"), destination.resolve("units/TANK.ini")))
+            assertEquals(listOf("alpha", sentinel.fileName.toString()), enabledNames(home))
+        } else {
+            assertThrows(IOException::class.java) { Official115ModFiles.install(root, setOf("alpha"), home) }
+            assertEquals(listOf(sentinel.fileName.toString()), enabledNames(home))
+            assertFalse(Files.exists(destination), "A conflicting archive must not publish a partial mod")
+        }
+        assertEquals("preserve", Files.readString(sentinel, Charsets.UTF_8))
+        assertArrayEquals(originalArchive, Files.readAllBytes(archive))
+        assertNoStaging(home)
+        assertTrue(Files.list(home).use { paths ->
+            paths.noneMatch { it.fileName.toString().startsWith("tserver-mod-inspect-") }
+        }, "Archive inspection must not leave temporary directories")
+    }
+
+    @Test
     fun `archives reject traversal duplicate ids and missing mod info`(@TempDir dir: Path) {
         fun archive(path: Path, name: String, content: String = "resource") {
             ZipOutputStream(Files.newOutputStream(path)).use { zip ->

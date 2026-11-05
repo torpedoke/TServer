@@ -2050,6 +2050,46 @@ class Official115AdapterTest {
     }
 
     @Test
+    fun `targeted message failures preserve interruption without interrupting ordinary failures`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        val connection = Any()
+        val records = listOf(Official115Connection(connection, null, 0, true, true))
+        var failure: Exception = IllegalStateException("ordinary send failure")
+        var attempts = 0
+        val adapter = Official115Adapter(dir) { _, _ -> object : Official115Engine {
+            private var hosting = false
+            override val lobbyOpen get() = hosting
+            override fun start() {}
+            override fun openLobby(): Boolean { hosting = true; return true }
+            override fun connections() = records
+            override fun sendTargetedChat(connection: Any, text: String, sender: String?, colorIndex: Int): Boolean {
+                attempts++
+                throw failure
+            }
+            override fun close() { hosting = false }
+        } }
+        try {
+            assertEquals(OperationResult.Accepted, adapter.load())
+            assertEquals(OperationResult.Accepted, adapter.openLobby())
+            val target = adapter.messageSnapshot()!!.recipients.single()
+            assertFalse(Thread.currentThread().isInterrupted)
+            val rejected = ChatSendResult.Rejected(ChatSendFailure.ENGINE_FAILURE)
+            assertEquals(rejected, adapter.sendMessage(target, ChatFrame("ordinary failure")))
+            assertEquals(1, attempts)
+            assertFalse(Thread.currentThread().isInterrupted, "An ordinary failure must not set the interruption flag")
+
+            // Future.get throws this exception with the caller's interruption flag already cleared.
+            failure = InterruptedException("game-thread wait interrupted")
+            assertEquals(rejected, adapter.sendMessage(target, ChatFrame("interrupted send")))
+            assertEquals(2, attempts)
+            assertTrue(Thread.currentThread().isInterrupted, "Returning ENGINE_FAILURE must preserve cancellation")
+        } finally {
+            Thread.interrupted() // Clear the test thread before cleanup waits on the initialization executor.
+            adapter.destroy()
+        }
+    }
+
+    @Test
     fun `targeted messages map palette validate identity and survive match generation only`(@TempDir dir: Path) {
         prepareDirectory(dir)
         val original = Any()

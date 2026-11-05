@@ -446,10 +446,16 @@ class RoomAdmissionLedger(
         val now = nanoTime()
         records.values.filter { (it.state == ReservationState.RESERVED || it.state == ReservationState.CLAIMED) &&
             now - it.created >= it.lifetimeNanos }.forEach {
+            // Expiry revokes admission, not the native connection; retain its seat until left.
+            if (it.state == ReservationState.CLAIMED) it.connection?.let(retiringConnections::add)
             it.state = ReservationState.EXPIRED
             tokens.remove(it.grant.token)
         }
-        directClaims.entries.removeIf { now - it.value >= java.time.Duration.ofSeconds(30).toNanos() }
+        directClaims.entries.removeIf { (connection, claimedAt) ->
+            val expired = now - claimedAt >= java.time.Duration.ofSeconds(30).toNanos()
+            if (expired) retiringConnections += connection
+            expired
+        }
         syncRecords.values.filter { (it.state == ReservationState.RESERVED || it.state == ReservationState.CLAIMED) &&
             (now - it.touched >= SYNC_TTL_NANOS || now - it.created >= SYNC_MAX_NANOS) }.forEach { it.state = ReservationState.EXPIRED }
     }

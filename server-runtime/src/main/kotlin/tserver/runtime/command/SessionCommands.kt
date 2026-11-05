@@ -278,6 +278,7 @@ class SessionCommands private constructor(
                     aliases(*spec.aliases.toTypedArray())
                     if (spec.examples.isNotEmpty()) examples(*spec.examples.toTypedArray())
                     val validation = CommandInvocation(CommandSource.Console, null, CommandReply { })
+                    val defaults = mutableMapOf<String, String>()
                     val arguments = spec.arguments.associate { argument ->
                         require(argument.optional || argument.defaultValue == null)
                         require(argument.type == tserver.api.TextArgumentType.TEXT || argument.choices.isEmpty()) {
@@ -296,7 +297,10 @@ class SessionCommands private constructor(
                                 "插件参数「${argument.name}」的$what 无效"
                             }
                         }
-                        argument.defaultValue?.let { validate(it, "默认值") }
+                        argument.defaultValue?.let {
+                            validate(it, "默认值")
+                            defaults[argument.name] = it
+                        }
                         argument.example?.let { validate(it, "示例") }
                         argument.name to if (argument.optional) optional(argument.name, type,
                             purpose = argument.purpose, example = argument.example ?: type.example)
@@ -309,7 +313,7 @@ class SessionCommands private constructor(
                         var callActive = true
                         val call = object : tserver.api.CommandCall {
                             override fun argument(name: String): String? = arguments[name]?.let { context[it] }
-                                ?: spec.arguments.firstOrNull { it.name == name }?.defaultValue
+                                ?: defaults[name]
                             override val actor: tserver.api.CommandActor? = when (val source = context.invocation.source) {
                                 CommandSource.Console -> null
                                 is CommandSource.Player -> {

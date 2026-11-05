@@ -181,6 +181,8 @@ class TransferCoordinator(
         if (record.snapshot.state !in setOf(TransferState.AWAITING_ADMISSION, TransferState.UNKNOWN)) return
         val target = (record.target as? SelectedTarget.Managed)?.room ?: return
         if (expired(record)) unknown(record)
+        // Settle the timeout checkpoint before a lookup can publish another transition.
+        if (record.journalCall != null || record.persistenceFailed) return
         if (record.lookup == null) {
             val last = record.lastLookup
             if (last != null && nanoTime() - last < lookupInterval.toNanos()) return

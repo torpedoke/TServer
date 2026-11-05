@@ -62,11 +62,17 @@ tasks.register("pluginSdk") {
 val pythonExecutable = providers.environmentVariable("PYTHON").orElse("python")
 tasks.register<Exec>("testReleaseScripts") {
     group = "verification"
-    description = "Run the self-contained Python tests for release packaging and verification."
+    description = "Run the self-contained Python release, control CLI, and probe-verdict tests."
+    workingDir(rootProject.file("scripts"))
     commandLine(
         pythonExecutable.get(),
         "-X",
         "utf8",
-        rootProject.file("scripts/test_release_distribution.py").absolutePath,
+        "-m",
+        "unittest",
+        "-v",
+        "test_release_distribution",
+        "test_cluster_control",
+        "test_basic_room_features_probe",
     )
 }

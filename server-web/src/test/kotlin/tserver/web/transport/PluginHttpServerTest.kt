@@ -1,6 +1,9 @@
 package tserver.web.transport
 
+import com.sun.net.httpserver.HttpExchange
 import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertAll
+import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -26,6 +29,7 @@ import tserver.api.web.WebInputException
 import tserver.api.web.WebInputFailure
 import tserver.api.web.WebJson
 import tserver.api.web.WebPrincipal
+import tserver.api.web.WebRequestBody
 import tserver.api.web.WebResponse
 import tserver.api.web.get
 import tserver.api.web.getAsync
@@ -33,7 +37,9 @@ import tserver.api.web.post
 import tserver.web.registry.WebOwnerLease
 import tserver.web.registry.WebResolution
 import tserver.web.registry.WebRouteRegistry
+import java.io.FilterInputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -46,6 +52,8 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
@@ -378,6 +386,109 @@ class PluginHttpServerTest {
         )
         assertTrue(response.startsWith("HTTP/1.1 200"), "期望 200，实际：${response.lineSequence().first()}")
         assertEquals("wikipedia", seen)
+    }
+
+    @Test
+    fun `successful body reads stay cached and bytes remain defensive copies`() {
+        data class Readback(val bytes: ByteArray, val text: String, val size: Long, val extraReads: Int)
+        val result = CompletableFuture<Readback>()
+        val lease = newLease()
+        lease.post("/cached-body", WebAccess.Public) { call ->
+            try {
+                val input = countRequestBodyReads(call.request.body)
+                val first = call.request.body.bytes()
+                val initialReads = input.readCalls
+                first.fill(0)
+                val bytes = call.request.body.bytes()
+                val text = call.request.body.text()
+                val size = call.request.body.size
+                result.complete(Readback(bytes, text, size, input.readCalls - initialReads))
+                WebResponse.text("checked")
+            } catch (error: Throwable) {
+                result.completeExceptionally(error)
+                throw error
+            }
+        }
+        start()
+
+        val payload = "中文-body"
+        assertEquals(200, request("/plugins/$PLUGIN/api/v1/cached-body", method = "POST", body = payload).statusCode())
+        val readback = result.get(5, TimeUnit.SECONDS)
+        assertArrayEquals(payload.toByteArray(Charsets.UTF_8), readback.bytes)
+        assertEquals(payload, readback.text)
+        assertEquals(payload.toByteArray(Charsets.UTF_8).size.toLong(), readback.size)
+        assertEquals(0, readback.extraReads, "成功缓存后的正文访问不能重复 IO")
+    }
+
+    @Test
+    fun `oversized chunked body stays failed for bytes text and size without rereading`() {
+        val firstReadFinished = CountDownLatch(1)
+        val retryAllowed = CountDownLatch(1)
+        val result = CompletableFuture<BodyFailureProbe>()
+        val lease = newLease()
+        lease.post("/retry-body", WebAccess.Public) { call ->
+            try {
+                val input = countRequestBodyReads(call.request.body)
+                result.complete(probeFailedBody(call.request.body, input) {
+                    firstReadFinished.countDown()
+                    check(retryAllowed.await(5, TimeUnit.SECONDS)) { "重读同步信号未到达" }
+                })
+                WebResponse.text("checked")
+            } catch (error: Throwable) {
+                result.completeExceptionally(error)
+                throw error
+            } finally {
+                firstReadFinished.countDown()
+            }
+        }
+        start(maxRequestBytes = 8, requestTimeout = Duration.ofSeconds(30))
+
+        Socket("127.0.0.1", port).use { socket ->
+            socket.soTimeout = 5000
+            try {
+                val output = socket.getOutputStream()
+                output.write((
+                    "POST /plugins/$PLUGIN/api/v1/retry-body HTTP/1.1\r\n" +
+                        "Host: 127.0.0.1:$port\r\n" +
+                        "Transfer-Encoding: chunked\r\n" +
+                        "Connection: close\r\n\r\n" +
+                        "9\r\n123456789\r\n"
+                    ).toByteArray(Charsets.US_ASCII))
+                output.flush()
+                assertTrue(firstReadFinished.await(5, TimeUnit.SECONDS), "首个 chunk 应先触发 8 字节预算超限")
+                // 第二个 chunk 只在首读结束后发送，不能被首读顺便消费。
+                output.write("4\r\ntail\r\n0\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                output.flush()
+                retryAllowed.countDown()
+                val probe = result.get(5, TimeUnit.SECONDS)
+                readFullResponse(socket)
+                assertStickyBodyFailure(probe, WebPayloadTooLargeException::class.java)
+            } finally {
+                // 即使断言或网络失败也解除处理器等待；use/AfterEach 继续关闭 socket/server。
+                retryAllowed.countDown()
+            }
+        }
+    }
+
+    @Test
+    fun `body IO failure stays failed for bytes text and size without rereading`() {
+        val result = CompletableFuture<BodyFailureProbe>()
+        val lease = newLease()
+        lease.post("/io-failure", WebAccess.Public) { call ->
+            try {
+                val input = countRequestBodyReads(call.request.body, IOException("injected body read failure"))
+                result.complete(probeFailedBody(call.request.body, input))
+                WebResponse.text("checked")
+            } catch (error: Throwable) {
+                result.completeExceptionally(error)
+                throw error
+            }
+        }
+        start()
+
+        // 只让第一次底层读取抛 IOException；后续底层读取本可成功，因此能检测非法重试。
+        request("/plugins/$PLUGIN/api/v1/io-failure", method = "POST", body = "tail")
+        assertStickyBodyFailure(result.get(5, TimeUnit.SECONDS), WebClientAbortException::class.java)
     }
 
     @Test
@@ -767,6 +878,30 @@ class PluginHttpServerTest {
     }
 
     @Test
+    fun `completed requests do not retain cancelled deadline tasks`() {
+        val lease = newLease()
+        lease.get("/deadline-cleanup", WebAccess.Public) { WebResponse.text("ok") }
+        start(requestTimeout = Duration.ofMinutes(5), workerThreads = 1)
+        val current = requireNotNull(server)
+        val dispatcher = PluginHttpServer::class.java.getDeclaredField("dispatcher")
+            .apply { isAccessible = true }.get(current) as RequestDispatcher
+        val scheduler = PluginHttpServer::class.java.getDeclaredField("scheduler")
+            .apply { isAccessible = true }.get(current) as ScheduledThreadPoolExecutor
+
+        repeat(8) {
+            assertEquals(200, request("/plugins/$PLUGIN/api/v1/deadline-cleanup").statusCode())
+        }
+        // HTTP 客户端收完正文不证明 handler 的 finally 已运行；唯一工作线程的 FIFO 屏障才证明。
+        val requestsFinished = CountDownLatch(1)
+        dispatcher.execute(Runnable { requestsFinished.countDown() })
+        assertTrue(requestsFinished.await(5, TimeUnit.SECONDS), "所有请求收尾后应执行工作线程屏障")
+        assertTrue(accessFactory.calls.all { !it.requestActive() })
+        val retained = scheduler.queue.toList()
+        assertTrue(retained.all { it is Future<*> && it.isCancelled }, "工作线程收尾后不应留下未取消的截止任务")
+        assertTrue(retained.isEmpty(), "已完成请求的截止任务仍在队列中：" + retained.size)
+    }
+
+    @Test
     fun `requestActive turns false after the response finishes`() {
         val lease = newLease()
         lease.get("/ping", WebAccess.Public) { WebResponse.text("ok") }
@@ -861,6 +996,77 @@ class PluginHttpServerTest {
         server!!.close()
         assertNull(server!!.address)
         assertThrows(IllegalStateException::class.java) { server!!.start() }
+    }
+
+    private data class BodyFailureProbe(
+        val firstFailure: Throwable?,
+        val bytesFailure: Throwable?,
+        val textFailure: Throwable?,
+        val sizeFailure: Throwable?,
+        val readsAtFailure: Int,
+        val readsAfterRetries: Int,
+    )
+
+    private fun probeFailedBody(
+        body: WebRequestBody,
+        input: ReadCountingInputStream,
+        afterFirstRead: () -> Unit = {},
+    ): BodyFailureProbe {
+        val firstFailure = runCatching { body.bytes() }.exceptionOrNull()
+        val readsAtFailure = input.readCalls
+        afterFirstRead()
+        val bytesFailure = runCatching { body.bytes() }.exceptionOrNull()
+        val textFailure = runCatching { body.text() }.exceptionOrNull()
+        val sizeFailure = runCatching { body.size }.exceptionOrNull()
+        // 在处理器响应前保存计数；宿主之后为干净关闭执行的 drain 不属于正文 API 重读。
+        return BodyFailureProbe(firstFailure, bytesFailure, textFailure, sizeFailure,
+            readsAtFailure, input.readCalls)
+    }
+
+    private fun assertStickyBodyFailure(probe: BodyFailureProbe, failureType: Class<out Throwable>) {
+        assertAll(
+            { assertTrue(failureType.isInstance(probe.firstFailure), "首读应按预期失败：" + probe.firstFailure) },
+            { assertTrue(failureType.isInstance(probe.bytesFailure), "bytes() 不能把失败后的剩余片段当正文：" + probe.bytesFailure) },
+            { assertTrue(failureType.isInstance(probe.textFailure), "text() 必须保留首读失败：" + probe.textFailure) },
+            { assertTrue(failureType.isInstance(probe.sizeFailure), "size 必须保留首读失败：" + probe.sizeFailure) },
+            { assertEquals(probe.readsAtFailure, probe.readsAfterRetries, "失败后的正文访问不能再次执行底层读取") },
+        )
+    }
+
+    /** 仅测试反射借出 exchange 来计数/注入 IO，不给生产 API 添加测试钩子。 */
+    private fun countRequestBodyReads(body: WebRequestBody, failure: IOException? = null): ReadCountingInputStream {
+        val context = requireNotNull(body.javaClass.getDeclaredField("context")
+            .apply { isAccessible = true }.get(body))
+        val exchange = context.javaClass.getDeclaredField("exchange")
+            .apply { isAccessible = true }.get(context) as HttpExchange
+        val counting = ReadCountingInputStream(exchange.requestBody, failure)
+        exchange.setStreams(counting, null)
+        return counting
+    }
+
+    private class ReadCountingInputStream(
+        private val delegate: InputStream,
+        private var firstReadFailure: IOException?,
+    ) : FilterInputStream(delegate) {
+        var readCalls = 0
+            private set
+
+        override fun read(): Int {
+            beforeRead()
+            return delegate.read()
+        }
+
+        override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+            beforeRead()
+            return delegate.read(bytes, offset, length)
+        }
+
+        private fun beforeRead() {
+            readCalls++
+            val failure = firstReadFailure
+            firstReadFailure = null
+            if (failure != null) throw failure
+        }
     }
 
     private class RecordingAccessFactory : WebRequestAccessFactory {

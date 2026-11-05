@@ -995,7 +995,8 @@ class Official115Adapter internal constructor(
         val runtime = engine ?: return ChatSendResult.Rejected(ChatSendFailure.NOT_READY)
         val submitted = try {
             runtime.sendTargetedChat(connection, frame.text, sender, colorIndex)
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            if (error is InterruptedException) Thread.currentThread().interrupt()
             return ChatSendResult.Rejected(ChatSendFailure.ENGINE_FAILURE)
         }
         return if (submitted) ChatSendResult.Submitted
