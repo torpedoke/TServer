@@ -9,6 +9,16 @@
 - 同仓内置插件统一编译、打包为当前基线。外部插件同步升级源码/依赖后重新编译，**不能只修改旧 JAR 的 api-version**。已有服务器目录中的旧内置/外部插件也要替换为重新构建的 JAR；启动时自动补齐机制不会覆盖用户现有插件。
 - 发行版本号仍是 `0.1.0`，本轮不进行发布命名重整。每次取 SDK 必须同时核对开发基线和具体构建，不只看文件名。
 
+<a id="plugin-repositories"></a>
+
+## 插件项目的仓库归属（2026-11-08）
+
+- TServer 的源码集成以 `origin/master` 为唯一主线；当前同步结果与短期工作分支见[唯一路线的开发基线](组合式房间重构计划-2026-10-31.md#development-baseline)，历史分支不是新的开发起点。
+- **内置插件例外**：继续留在本仓 `plugins/`，与宿主、公共契约、SDK 一起审查、重编和发行。当前内置集合以 [settings.gradle.kts](../settings.gradle.kts) 与 [BuiltinPlugins.defaults](../server-launcher/src/main/kotlin/tserver/launcher/BuiltinPlugins.kt) 为准；不把内置源码拆到外部仓库。
+- **所有外部/推荐插件各自独立 Git 插件项目**：独立源码历史、版本、测试和发行；同一项目可含协作模块和多个 JAR。后续建立/补齐项目仓库前先保全现有源码，不按目录名、JAR 名或历史宿主分支猜测成果归属。
+- 外部插件只依赖匹配的公共 SDK/已发布契约，不依赖 runtime/headless 或 includeBuild 宿主实现。验收同时记录插件项目提交与 dirty、宿主/SDK 提交或源码指纹、API 代次及 SDK/JAR 散列；`0.1.0` 同名不证明同一构建。
+- 外部源码、插件业务数据、Mod、部署配置与宿主分别保全；独立 Git 不自动备份忽略数据。项目迁移/重编仍归既有 G1/G2，不以初始化 Git 或改 api-version 宣称完成。本轮只确认归属，不初始化、迁移、升级或部署外部插件。
+
 ## 2026-11-04：API14
 
 管理员能力补足：公共大厅设置/规则/事前策略增加 revealedMap、roomLocked、unitCap；AutomationSnapshot 和房间诊断增加相关联的启动尝试事实。Java消费者按新构造器迁移，内置插件同包重编译。旧API13拒绝初始化，不增加旧JVM构造桥。设计、实际状态和验收见[管理救急与公共能力补足](2026-11-04-管理救急与公共能力补足.md)。
@@ -38,9 +48,9 @@
 - 网络游戏协议、TXJS Direct v1/v2、Mod 内容、配置/数据库/存档迁移不是本轮删除对象。是否破坏这些外部契约需另行明确范围，不能因“不兼容旧插件 API”一并删除。
 - 不为了清理旧名称而一次性重写无关子系统。仍在使用的过渡接口按相应功能任务迁移，避免把本轮扩大成整仓重构。
 
-## 验证
+## API12 历史验证
 
-本轮本地验证通过：
+以下为 API12 实施轮的本地验证，不是 2026-11-08 Git 基线同步的测试结果：
 
 - 全量 `test checkKotlinAbi pluginSdk :server-launcher:installDist distZip` 通过，JUnit **1816 项，0 失败/错误，1 项既有 Windows symlink 条件跳过**。
 - Launcher 携带官方 fixture 单独强制重跑：Direct 普通连接与显式测试 Mod 两个隔离真实引擎测试均通过；本轮不声称实战重 Mod 或 PC/Android 安装验收。
