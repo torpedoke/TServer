@@ -822,8 +822,133 @@ async function testActionWithoutRandomUUID() {
   assert.match(request.options.headers.get('Idempotency-Key'), /^[0-9a-f]{32}$/);
 }
 
+async function renderSnapshotForSummary(value) {
+  const harness = createHarness();
+  await harness.settle();
+  harness.el('token').value = 'token-summary';
+  harness.el('connect').click();
+  await harness.settle();
+  await harness.respond(isStatus, 200, value);
+  return harness;
+}
+
+async function testRoomStateLocalizationAndIcons() {
+  const states = [
+    ['OPENING', '创建中', 'loader-circle', 'warning'],
+    ['LOBBY', '大厅中', 'door-open', 'success'],
+    ['IN_MATCH', '对局中', 'swords', 'success'],
+    ['CLOSING', '关闭中', 'power', 'warning'],
+    ['CLEANUP_FAILED', '清理失败', 'triangle-alert', 'error'],
+    ['FUTURE_STATE', '状态未知', 'circle-help', 'neutral'],
+  ];
+  for (const [code, label, icon, tone] of states) {
+    const value = snapshot('app-summary', [], null);
+    value.room = roomBody([]);
+    value.room.state = code;
+    const harness = await renderSnapshotForSummary(value);
+    assert.strictEqual(harness.el('room-phase').textContent, label);
+    assert.strictEqual(harness.el('room-phase').dataset.icon, icon);
+    assert.strictEqual(harness.el('room-phase').title, '状态代码：' + code);
+    assert.strictEqual(harness.el('room-summary').dataset.tone, tone);
+    assert.strictEqual(harness.el('room-icon').dataset.icon, 'gamepad-2');
+    assert.strictEqual(harness.el('application-state').textContent, '运行正常');
+    assert.strictEqual(harness.el('application-state').dataset.icon, 'circle-check');
+  }
+}
+
+async function testSummaryMetricsAndSampleWarnings() {
+  const value = snapshot('app-summary', [], null);
+  value.room = roomBody([]);
+  value.room.state = 'IN_MATCH';
+  value.room.sampleQuality = 'STALE';
+  value.room.unitSampleFailure = 'engine sample <unconfirmed>';
+  value.room.players = [
+    { playerId: '1', joinSequence: 1, name: 'Player', controller: true, spectator: false },
+    { playerId: '2', joinSequence: 2, name: 'Observer', controller: false, spectator: true },
+  ];
+  value.room.units = {
+    tick: 720, sampledAt: '2026-11-08T06:00:00Z', count: 42, byOwner: [], byType: [],
+  };
+  const harness = await renderSnapshotForSummary(value);
+  assert.strictEqual(harness.el('room-primary-count').textContent, '2');
+  assert.strictEqual(harness.el('room-secondary-count').textContent, '1');
+  assert.strictEqual(harness.el('room-units-count').textContent, '42');
+  assert.strictEqual(harness.el('room-tick').textContent, '720');
+  assert.strictEqual(harness.el('room-stats').hidden, false);
+  assert.strictEqual(harness.el('room-units-stat').hidden, false);
+  assert.strictEqual(harness.el('room-sample-note').hidden, false);
+  assert.ok(harness.el('room-sample-text').textContent.includes('成员快照已过期'));
+  assert.ok(harness.el('room-sample-text').textContent.includes(value.room.unitSampleFailure));
+
+  harness.el('refresh').click();
+  await harness.settle();
+  const fresh = snapshot('app-summary', [], null);
+  fresh.room = roomBody([]);
+  fresh.room.sampleQuality = 'FRESH';
+  await harness.respond(isStatus, 200, fresh);
+  assert.strictEqual(harness.el('room-phase').textContent, '大厅中');
+  assert.strictEqual(harness.el('room-sample-note').hidden, true);
+  assert.strictEqual(harness.el('room-units-stat').hidden, true);
+  assert.strictEqual(harness.el('room-tick-stat').hidden, true);
+  assert.strictEqual(harness.el('room-primary-count').textContent, '0');
+  harness.el('forget').click();
+  assert.strictEqual(harness.el('application-state').textContent, '未连接');
+  assert.strictEqual(harness.el('room-phase').textContent, '未创建');
+  assert.strictEqual(harness.el('room-icon').dataset.icon, 'door-closed');
+  assert.strictEqual(harness.el('room-stats').hidden, true);
+}
+
+async function testEmptyRoomUsesActualApplicationState() {
+  const states = [
+    ['STARTING', '启动中', '服务器正在启动'],
+    ['READY', '运行正常', '可以创建新房间'],
+    ['STOPPING', '停止中', '服务器正在停止'],
+    ['FAILED', '运行异常', '服务器运行异常'],
+    ['FUTURE_STATE', '状态未知', '未识别的状态'],
+  ];
+  for (const [code, label, description] of states) {
+    const value = snapshot('app-summary', [], null);
+    value.state = code;
+    value.room = null;
+    const harness = await renderSnapshotForSummary(value);
+    assert.strictEqual(harness.el('application-state').textContent, label);
+    assert.strictEqual(harness.el('room-phase').textContent, '未创建');
+    assert.strictEqual(harness.el('room-stats').hidden, true);
+    assert.ok(harness.el('room-state').textContent.includes(description));
+  }
+}
+
+async function testDeploymentSummaryDoesNotTreatAllRoomsAsReady() {
+  const value = snapshot('app-summary', [], null);
+  value.room = null;
+  value.roomSpecs = ['games-0', 'games-1', 'games-2'];
+  const base = { cluster: 'local', server: 'worker', role: 'GAME', phase: 'LOBBY', admission: 'OPEN',
+    protocol: 'official115', content: 'vanilla-115', mode: null, pools: [], endpoint: null,
+    occupied: 0, pending: 0, capacity: 10 };
+  value.rooms = [
+    { ...base, specId: 'games-0', instance: 'ready', state: 'READY' },
+    { ...base, specId: 'games-1', instance: 'starting', state: 'STARTING' },
+  ];
+  value.roomStates = [
+    { cluster: 'local', server: 'worker', instance: 'ready', specId: 'games-0', process: 'ALIVE', quality: 'FRESH', role: 'GAME', reason: null },
+    { cluster: 'local', server: 'worker', instance: 'unknown', specId: 'games-2', process: 'UNKNOWN', quality: 'STALE', role: 'GAME', reason: null },
+  ];
+  const harness = await renderSnapshotForSummary(value);
+  assert.strictEqual(harness.el('room-phase').textContent, '多房间');
+  assert.strictEqual(harness.el('room-primary-label').textContent, '房间实例');
+  assert.strictEqual(harness.el('room-primary-count').textContent, '3');
+  assert.strictEqual(harness.el('room-secondary-label').textContent, '已就绪');
+  assert.strictEqual(harness.el('room-secondary-count').textContent, '1');
+  assert.strictEqual(harness.el('room-stats').hidden, false);
+  assert.strictEqual(harness.el('room-icon').dataset.icon, 'list-tree');
+}
+
 async function main() {
   const tests = [
+    ['localized room states have semantic icons', testRoomStateLocalizationAndIcons],
+    ['room metrics and stale sample warnings stay separate', testSummaryMetricsAndSampleWarnings],
+    ['empty room respects actual application state', testEmptyRoomUsesActualApplicationState],
+    ['deployment summary distinguishes ready from unknown', testDeploymentSummaryDoesNotTreatAllRoomsAsReady],
     ['late old connect response is ignored', testLateConnectResponseIsIgnored],
     ['forget fences in-flight refresh', testForgetFencesInFlightRefresh],
     ['forget fences in-flight poll', testForgetFencesInFlightPoll],

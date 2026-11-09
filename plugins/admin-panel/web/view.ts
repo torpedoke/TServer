@@ -38,6 +38,35 @@ const PHASE_NAMES: Record<string, string> = {
   FINISHED: "已结束",
 };
 
+interface StatusPresentation {
+  label: string;
+  icon: string;
+  tone: "success" | "neutral" | "warning" | "error";
+  description: string;
+}
+
+const APPLICATION_STATES: Record<string, StatusPresentation> = {
+  STARTING: { label: "启动中", icon: "loader-circle", tone: "warning", description: "服务器正在启动，房间尚未就绪。" },
+  READY: { label: "运行正常", icon: "circle-check", tone: "success", description: "当前没有房间，可以创建新房间。" },
+  STOPPING: { label: "停止中", icon: "power", tone: "warning", description: "服务器正在停止，请等待清理完成。" },
+  FAILED: { label: "运行异常", icon: "triangle-alert", tone: "error", description: "服务器运行异常，请查看下方错误信息。" },
+};
+
+const ROOM_STATES: Record<string, StatusPresentation> = {
+  OPENING: { label: "创建中", icon: "loader-circle", tone: "warning", description: "正在准备房间，请等待创建完成。" },
+  LOBBY: { label: "大厅中", icon: "door-open", tone: "success", description: "当前处于大厅阶段，尚未开始对局。" },
+  IN_MATCH: { label: "对局中", icon: "swords", tone: "success", description: "对局正在进行；下方展示已发布的成员与单位快照。" },
+  CLOSING: { label: "关闭中", icon: "power", tone: "warning", description: "正在断开房间连接并清理资源。" },
+  CLEANUP_FAILED: { label: "清理失败", icon: "triangle-alert", tone: "error", description: "房间资源未完全释放，请查看错误信息。" },
+};
+
+const NO_ROOM: StatusPresentation = {
+  label: "未创建", icon: "door-closed", tone: "neutral", description: "当前没有房间。",
+};
+const UNKNOWN_STATE: StatusPresentation = {
+  label: "状态未知", icon: "circle-help", tone: "neutral", description: "服务器报告了未识别的状态，请查看状态码。",
+};
+
 export class PanelView {
   deploymentSpec(): string | undefined { return (document.getElementById("deployment-spec") as HTMLSelectElement | null)?.value || undefined; }
   onDeploymentAction?: (
@@ -47,6 +76,7 @@ export class PanelView {
     occupied: number,
   ) => void;
   repaintIcons?: () => void;
+  private iconsChanged = false;
   readonly token = element<HTMLInputElement>("token");
   readonly connect = element<HTMLButtonElement>("connect");
   readonly forget = element<HTMLButtonElement>("forget");
@@ -161,27 +191,11 @@ export class PanelView {
 
   renderStatus(snapshot: Snapshot): void {
     this.renderDeployment(snapshot);
-    element("application-state").textContent = snapshot.state;
+    const application = APPLICATION_STATES[snapshot.state] ?? UNKNOWN_STATE;
+    this.renderStateBadge("application-state", application, snapshot.state);
     element("application-id").textContent = snapshot.host.applicationId;
     element("revision").textContent = String(snapshot.host.revision);
-    element("room-name").textContent = snapshot.room ? "游戏房间" : "尚未创建";
-    if (snapshot.room) {
-      const units = snapshot.room.units;
-      const unitState = units
-        ? ` · 单位 ${units.count} · tick ${units.tick}`
-        : snapshot.room.unitSampleFailure
-          ? ` · 单位采样 ${snapshot.room.unitSampleFailure}`
-          : "";
-      const sampleState = snapshot.room.sampleQuality && snapshot.room.sampleQuality !== "FRESH"
-        ? ` · 采样 ${snapshot.room.sampleQuality}（玩家数据可能过期）` : "";
-      element("room-state").textContent = `房间状态 ${snapshot.room.state}${unitState}${sampleState}`;
-    } else {
-      element("room-state").textContent = "服务器已就绪，可以创建房间";
-    }
-    if (snapshot.roomSpecs?.length) {
-      element("room-name").textContent = "部署房间";
-      element("room-state").textContent = `${snapshot.rooms?.length ?? 0} 个房间已就绪；选择房间配置后可创建更多房间`;
-    }
+    this.renderRoomSummary(snapshot, application);
     element("session-row").hidden = snapshot.room === null;
     element("generation-row").hidden = snapshot.room === null;
     element("session-id").textContent = snapshot.room?.context.sessionId ?? "-";
@@ -200,13 +214,23 @@ export class PanelView {
       item.textContent = `${plugin.id ?? plugin.file} · ${plugin.state} · ${plugin.code} · ${plugin.detail}`;
       plugins.append(item);
     }
+    this.repaintChangedIcons();
   }
 
   clearStatus(): void {
     for (const id of ["application-id", "revision", "session-id", "generation"]) element(id).textContent = "-";
-    element("application-state").textContent = "读取中";
+    this.renderStateBadge("application-state", { ...UNKNOWN_STATE, label: "未连接" });
+    this.renderStateBadge("room-phase", NO_ROOM);
+    element("room-summary").dataset.tone = "neutral";
+    this.renderIcon("room-icon", "door-closed");
     element("room-name").textContent = "尚未创建";
     element("room-state").textContent = "尚未连接。";
+    element("room-stats").hidden = true;
+    element("room-units-stat").hidden = true;
+    element("room-tick-stat").hidden = true;
+    element("room-sample-note").hidden = true;
+    element("room-sample-text").textContent = "";
+    for (const id of ["room-primary-count", "room-secondary-count", "room-units-count", "room-tick"]) element(id).textContent = "—";
     element("session-row").hidden = true;
     element("generation-row").hidden = true;
     element("problem").hidden = true;
@@ -220,6 +244,91 @@ export class PanelView {
     this.roomActions.hidden = false;
     this.renderPlayers([]);
     element("plugins").replaceChildren();
+    this.repaintChangedIcons();
+  }
+
+  private repaintChangedIcons(): void {
+    if (!this.iconsChanged) return;
+    this.repaintIcons?.();
+    this.iconsChanged = false;
+  }
+
+  private renderStateBadge(id: string, state: StatusPresentation, code = ""): void {
+    const badge = element(id);
+    badge.className = `status-badge ${state.tone}`;
+    badge.title = code ? `状态代码：${code}` : "";
+    badge.dataset.state = code;
+    if (badge.dataset.icon === state.icon && badge.textContent === state.label) return;
+    const icon = document.createElement("i");
+    icon.dataset.lucide = state.icon;
+    const label = document.createElement("span");
+    label.textContent = state.label;
+    badge.replaceChildren(icon, label);
+    badge.dataset.icon = state.icon;
+    this.iconsChanged = true;
+  }
+
+  private renderIcon(id: string, name: string): void {
+    const container = element(id);
+    if (container.dataset.icon === name) return;
+    const icon = document.createElement("i");
+    icon.dataset.lucide = name;
+    container.replaceChildren(icon);
+    container.dataset.icon = name;
+    this.iconsChanged = true;
+  }
+
+  private renderRoomMetric(primary: boolean, label: string, count: number, iconName: string): void {
+    const prefix = primary ? "room-primary" : "room-secondary";
+    element(`${prefix}-label`).textContent = label;
+    element(`${prefix}-count`).textContent = String(count);
+    this.renderIcon(`${prefix}-icon`, iconName);
+  }
+
+  private renderRoomSummary(snapshot: Snapshot, application: StatusPresentation): void {
+    const room = snapshot.room;
+    const deployed = (snapshot.roomSpecs?.length ?? 0) > 0 || (snapshot.rooms?.length ?? 0) > 0;
+    const phase = room ? ROOM_STATES[room.state] ?? UNKNOWN_STATE : NO_ROOM;
+    element("room-summary").dataset.tone = deployed ? "neutral" : phase.tone;
+    element("room-name").textContent = deployed ? "部署房间" : room ? "游戏房间" : "尚未创建";
+    this.renderIcon("room-icon", deployed ? "list-tree" : room ? "gamepad-2" : "door-closed");
+    this.renderStateBadge("room-phase", deployed
+      ? { ...NO_ROOM, label: "多房间", icon: "list-tree" } : phase, deployed ? "" : room?.state);
+    element("room-stats").hidden = !deployed && room === null;
+    element("room-units-stat").hidden = deployed || room?.units == null;
+    element("room-tick-stat").hidden = deployed || room?.units == null;
+    element("room-sample-note").hidden = true;
+    element("room-sample-text").textContent = "";
+
+    if (deployed) {
+      const rooms = snapshot.rooms ?? [];
+      const missing = (snapshot.roomStates ?? []).filter(state => !rooms.some(room =>
+        room.cluster === state.cluster && room.server === state.server && room.instance === state.instance));
+      element("room-state").textContent = "在房间资源中查看各实例状态；未确认的实例不计入已就绪数量。";
+      this.renderRoomMetric(true, "房间实例", rooms.length + missing.length, "list-tree");
+      this.renderRoomMetric(false, "已就绪", rooms.filter(room => room.state === "READY").length, "circle-check");
+      return;
+    }
+    element("room-state").textContent = room ? phase.description : application.description;
+    if (!room) return;
+    this.renderRoomMetric(true, "房间成员", room.players.length, "users");
+    this.renderRoomMetric(false, "其中观战", room.players.filter(player => player.spectator).length, "eye");
+    if (room.units) {
+      element("room-units-count").textContent = String(room.units.count);
+      element("room-tick").textContent = String(room.units.tick);
+    }
+    const notes: string[] = [];
+    if (room.sampleQuality && room.sampleQuality !== "FRESH") {
+      const qualityNames: Record<string, string> = {
+        NEVER_SAMPLED: "成员尚未完成采样，显示的人数暂不可确认。",
+        STALE: "成员快照已过期，显示的人数可能不准确。",
+        FAILED: "成员采样失败，显示的名册可能不是最新状态。",
+      };
+      notes.push(qualityNames[room.sampleQuality] ?? `快照状态未识别（${room.sampleQuality}），成员数据新鲜度未确认。`);
+    }
+    if (room.unitSampleFailure) notes.push(`单位采样未确认：${room.unitSampleFailure}`);
+    element("room-sample-note").hidden = notes.length === 0;
+    element("room-sample-text").textContent = notes.join(" ");
   }
 
   private availableSpecs(status: Snapshot | null): string[] {
@@ -259,6 +368,7 @@ export class PanelView {
     this.deploymentList.replaceChildren();
 
     for (const room of rooms) this.deploymentList.append(this.roomRow(room, snapshot.localServer));
+    if (rooms.length > 0) this.iconsChanged = true;
     for (const room of missing) {
       const row = document.createElement("article");
       row.className = "deployment-room";
@@ -269,7 +379,6 @@ export class PanelView {
       row.append(title, detail);
       this.deploymentList.append(row);
     }
-    this.repaintIcons?.();
   }
 
   private roomRow(room: DeploymentRoom, localServer: Snapshot["localServer"]): HTMLElement {
@@ -302,8 +411,8 @@ export class PanelView {
       const target = { cluster: room.cluster, server: room.server, instance: room.instance };
       actions.append(
         this.resourceAction("drain", "排空", "arrow-right", target, true, room.occupied, room.state !== "READY"),
-        this.resourceAction("close", "关闭", "square", target, false, room.occupied, room.state === "CLOSING"),
-        this.resourceAction("restart", "重建", "rotate-ccw", target, false, room.occupied, room.state === "CLOSING"),
+        this.resourceAction("close", "关闭", "power", target, false, room.occupied, room.state === "CLOSING"),
+        this.resourceAction("restart", "重建", "hammer", target, false, room.occupied, room.state === "CLOSING"),
       );
       heading.append(actions);
     } else {
@@ -395,6 +504,7 @@ export class PanelView {
     button.type = "button";
     button.disabled = disabled;
     button.setAttribute("aria-label", `${target.instance} ${label}`);
+    if (kind === "restart") button.title = "关闭并重新创建房间；当前玩家需要重新连接";
     const graphic = document.createElement("i");
     graphic.dataset.lucide = icon;
     const text = document.createElement("span");

@@ -249,3 +249,43 @@ test("deployment room resources remain usable on mobile", async ({ page }) => {
   expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(390);
   await page.screenshot({ path: "test-results/room-resources-390.png", fullPage: true });
 });
+
+// Presentation checks only: no real server operations are submitted.
+test("room summary uses localized badges and distinct action icons", async ({ page }) => {
+  await page.setViewportSize({ width: 538, height: 1000 });
+  await login(page);
+  await expect(page.locator("#application-state")).toHaveText("运行正常");
+  await expect(page.locator("#room-phase")).toHaveText("大厅中");
+  await expect(page.locator("#room-phase svg")).toHaveAttribute("data-lucide", "door-open");
+  await expect(page.locator("#room-primary-count")).toHaveText("2");
+  await expect(page.locator("#room-secondary-count")).toHaveText("1");
+  await expect(page.locator("#close svg")).toHaveAttribute("data-lucide", "power");
+  await expect(page.locator("#restart svg")).toHaveAttribute("data-lucide", "hammer");
+  await expect(page.locator("#refresh svg")).toHaveAttribute("data-lucide", "refresh-cw");
+  await expect(page.locator("#restart")).toHaveAttribute("title", "关闭并重新创建房间；当前玩家需要重新连接");
+  await expect(page.locator("#room-sample-note")).toBeHidden();
+  await page.getByRole("button", { name: "深色主题" }).click();
+  await page.screenshot({ path: "test-results/room-summary-538-dark.png", fullPage: true });
+});
+
+test("match summary keeps unit data and stale warning visible on mobile", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 1000 });
+  await page.route("**/api/v1/status", async route => {
+    await route.fulfill({ json: {
+      ...snapshot,
+      room: { ...snapshot.room, state: "IN_MATCH", sampleQuality: "STALE", unitSampleFailure: "单位快照暂不可确认",
+        units: { tick: 720, sampledAt: "2026-11-08T06:00:00Z", count: 42, byOwner: [], byType: [] } },
+    } });
+  });
+  await page.goto("/admin/index.html");
+  await page.getByLabel("管理员访问令牌", { exact: true }).fill("test-token");
+  await page.getByRole("button", { name: "连接服务器" }).click();
+  await expect(page.locator("#room-phase")).toHaveText("对局中");
+  await expect(page.locator("#room-phase svg")).toHaveAttribute("data-lucide", "swords");
+  await expect(page.locator("#room-units-count")).toHaveText("42");
+  await expect(page.locator("#room-tick")).toHaveText("720");
+  await expect(page.locator("#room-sample-note")).toBeVisible();
+  await expect(page.locator("#room-sample-note")).toContainText("成员快照已过期");
+  await expect(page.locator("#room-sample-note")).toContainText("单位快照暂不可确认");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});

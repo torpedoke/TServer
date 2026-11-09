@@ -1,16 +1,16 @@
 import {
-  Activity, ArrowRight, CircleCheck, CornerUpLeft, DoorOpen, Eye, EyeOff, Inbox, ListTree,
-  LogOut, Moon, Plus, RefreshCw, RotateCcw, SlidersHorizontal, Square, Sun,
-  Terminal, TriangleAlert, Users, X, createIcons,
+  Activity, ArrowRight, Boxes, CircleCheck, CircleHelp, CornerUpLeft, DoorClosed, DoorOpen,
+  Eye, EyeOff, Gamepad2, Hammer, Inbox, ListTree, LoaderCircle, LogOut, Moon, Plus, Power,
+  RefreshCw, SlidersHorizontal, Sun, Swords, Terminal, TriangleAlert, Users, X, createIcons,
 } from "lucide";
 import { ApiError, getOperation, getStatus, submitRoomAction } from "./api";
 import type { Operation, OperationId, Snapshot } from "./model";
 import { PanelView } from "./view";
 
 const icons = {
-  Activity, ArrowRight, CircleCheck, CornerUpLeft, DoorOpen, Eye, EyeOff, Inbox, ListTree,
-  LogOut, Moon, Plus, RefreshCw, RotateCcw, SlidersHorizontal, Square, Sun,
-  Terminal, TriangleAlert, Users, X,
+  Activity, ArrowRight, Boxes, CircleCheck, CircleHelp, CornerUpLeft, DoorClosed, DoorOpen,
+  Eye, EyeOff, Gamepad2, Hammer, Inbox, ListTree, LoaderCircle, LogOut, Moon, Plus, Power,
+  RefreshCw, SlidersHorizontal, Sun, Swords, Terminal, TriangleAlert, Users, X,
 };
 
 function paintIcons(): void {
