@@ -11,6 +11,7 @@ internal class Official115UnitGameplay(
     private val allowedSpawns: Set<String> = emptySet(),
     private val queryLimits: Official115QueryLimits = Official115QueryLimits(),
     private val queryClock: () -> Long = System::nanoTime,
+    private val ruleTable: UnitActionRuleTable = UnitActionRuleTable.compile(allowedActions, emptySet()),
 ) {
     private fun type(name: String) = Class.forName(name, false, loader)
     private fun field(owner: Class<*>, name: String) = owner.getDeclaredField(name).apply { check(trySetAccessible()) }
@@ -66,8 +67,6 @@ internal class Official115UnitGameplay(
     private val string = dataType.getMethod("readString", actual)
     private val unit = type("com.corrodinggames.rts.game.units.custom.logicBooleans.VariableScope\$VariableDataUnit").getMethod("readUnit", actual)
     private val actionIdType = type("com.corrodinggames.rts.game.units.a.c")
-    private val actionId = actionIdType.getMethod("a", String::class.java)
-    private val actionKey = actionIdType.getMethod("a")
     private val networkType = type("com.corrodinggames.rts.gameFramework.j.ad")
     private val commandType = type("com.corrodinggames.rts.gameFramework.e")
     private val enqueue = networkType.getMethod("a", commandType)
@@ -185,18 +184,44 @@ internal class Official115UnitGameplay(
         return Collections.unmodifiableMap(result)
     }
 
+    private fun authorized(type: String, key: Official115ActionKey): Boolean =
+        ruleTable.serverAllows(type, key.id, key.sourceName)
+
+    private fun executable(target: Any, action: Any): Boolean = !dead.getBoolean(target) &&
+        customAction.isInstance(action) && action.javaClass.getMethod("e").invoke(action) in noArgumentKinds &&
+        action.javaClass.getMethod("b", base).invoke(action, target) == true &&
+        action.javaClass.getMethod("a", base, Boolean::class.javaPrimitiveType).invoke(action, target, false) == true
+
     private fun availableActions(target: Any, budget: Official115QueryBudget): List<String> {
         if (!custom.isInstance(target) || dead.getBoolean(target)) return emptyList()
         val type = typeKey(target)
         val actions = target.javaClass.getMethod("N").invoke(target) as Iterable<*>
         return Collections.unmodifiableList(actions.asSequence().onEach { budget.action() }.filterNotNull().mapNotNull { action ->
-            val key = actionKey.invoke(action.javaClass.getMethod("N").invoke(action)) as String
-            budget.text(key)
-            key.takeIf { "$type/$it" in allowedActions && it.startsWith("c") &&
-                customAction.isInstance(action) && action.javaClass.getMethod("e").invoke(action) in noArgumentKinds &&
-                action.javaClass.getMethod("b", base).invoke(action, target) == true &&
-                action.javaClass.getMethod("a", base, Boolean::class.javaPrimitiveType).invoke(action, target, false) == true }
+            if (!customAction.isInstance(action)) return@mapNotNull null
+            val key = Official115ActionKeys.read(action)
+            budget.text(key.id)
+            budget.text(key.sourceName)
+            key.id.takeIf { UnitActionSelector.validId(it) && authorized(type, key) && executable(target, action) }
         }.distinct().toList())
+    }
+
+    /** Resolve within this unit's current action table. Ambiguous names/IDs fail closed. */
+    private fun resolveAction(target: Any, selector: String, budget: Official115QueryBudget): Any? {
+        var selected: Any? = null
+        for (action in target.javaClass.getMethod("N").invoke(target) as Iterable<*>) {
+            budget.action()
+            if (action == null || !customAction.isInstance(action)) continue
+            val key = Official115ActionKeys.read(action)
+            budget.text(key.id)
+            budget.text(key.sourceName)
+            if (!UnitActionSelector.matches(selector, key.id, key.sourceName)) continue
+            if (selected != null) return null
+            selected = action
+        }
+        val action = selected ?: return null
+        val registered = action.javaClass.getMethod("N").invoke(action)
+        // The engine's own unit-local lookup is authoritative, including temporary type changes.
+        return action.takeIf { target.javaClass.getMethod("a", actionIdType).invoke(target, registered) === action }
     }
 
     /**
@@ -264,17 +289,19 @@ internal class Official115UnitGameplay(
         budget: Official115QueryBudget): UnitActionSubmission {
         fun reject(reason: UnitGameplayFailure) = UnitActionSubmission.Rejected(reason)
         if (request.target.context != context) return reject(UnitGameplayFailure.STALE_CONTEXT)
-        if (!request.actionId.matches(Regex("c[A-Za-z0-9_.:-]{1,128}"))) return reject(UnitGameplayFailure.INVALID_ARGUMENT)
+        if (!UnitActionSelector.valid(request.actionId)) return reject(UnitGameplayFailure.INVALID_ARGUMENT)
         val target = (pool.get(null) as Iterable<*>).asSequence().onEach { budget.scan() }
             .filterNotNull().filter(actual::isInstance).firstOrNull { id.getLong(it) == request.target.id }
             ?: return reject(UnitGameplayFailure.NOT_FOUND)
-        if (!custom.isInstance(target) || "${typeKey(target)}/${request.actionId}" !in allowedActions) {
-            return reject(UnitGameplayFailure.NOT_AUTHORIZED)
-        }
-        if (request.actionId !in availableActions(target, budget)) return reject(UnitGameplayFailure.ACTION_UNAVAILABLE)
-        val owner = player.get(target) ?: return reject(UnitGameplayFailure.ACTION_UNAVAILABLE)
-        val action = target.javaClass.getMethod("a", actionIdType).invoke(target, actionId.invoke(null, request.actionId))
+        if (!custom.isInstance(target)) return reject(UnitGameplayFailure.NOT_AUTHORIZED)
+        val type = typeKey(target)
+        if (!ruleTable.hasServerActions(type)) return reject(UnitGameplayFailure.NOT_AUTHORIZED)
+        val action = resolveAction(target, request.actionId, budget)
             ?: return reject(UnitGameplayFailure.ACTION_UNAVAILABLE)
+        val key = Official115ActionKeys.read(action)
+        if (!UnitActionSelector.validId(key.id) || !authorized(type, key)) return reject(UnitGameplayFailure.NOT_AUTHORIZED)
+        if (!executable(target, action)) return reject(UnitGameplayFailure.ACTION_UNAVAILABLE)
+        val owner = player.get(target) ?: return reject(UnitGameplayFailure.ACTION_UNAVAILABLE)
         val registered = action.javaClass.getMethod("N").invoke(action)
         // b() 不自动入队；b(Player) 会排队，不能与 NetworkEngine.a(Command) 叠加。
         val controller = engine.javaClass.getField("cf").get(engine)

@@ -45,7 +45,7 @@ data class UnitView(
     val declaredTags: Set<String>?,
     /** null 表示未采样；已采样但无 scope 时为空。不存在的键由 get 返回 null。 */
     val memory: Map<String, UnitMemoryValue>?,
-    /** 官方真实 ID（包含 c 前缀）；只公开可执行的无参数 Mod action。 */
+    /** 官方真实 ID（显式 c... 或自动编号）；只公开已授权、可执行的无参数 Mod action。 */
     val actionIds: List<String>?,
 )
 
@@ -74,6 +74,7 @@ sealed interface UnitCountResult {
     data class Rejected(val reason: UnitGameplayFailure) : UnitCountResult
 }
 
+/** Native ID or action:<loaded section suffix>; resolved by the core per target unit. */
 data class UnitActionRequest(val target: UnitRef, val actionId: String)
 
 /**
@@ -130,6 +131,7 @@ sealed interface UnitActionSubmission {
 }
 
 interface UnitGameplay {
+    fun readActionRules(): UnitActionRulesResult = UnitActionRulesResult.Rejected(UnitGameplayFailure.UNSUPPORTED)
     fun countUnits(query: UnitCountQuery): UnitCountResult = UnitCountResult.Rejected(UnitGameplayFailure.UNSUPPORTED)
     fun readUnits(query: UnitQuery = UnitQuery()): UnitQueryResult =
         UnitQueryResult.Rejected(UnitGameplayFailure.UNSUPPORTED)

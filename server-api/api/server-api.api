@@ -2244,6 +2244,7 @@ public final class tserver/api/gameplay/GameplayKt {
 }
 
 public abstract interface class tserver/api/gameplay/PluginGameplay {
+	public fun readActionRules ()Ltserver/api/gameplay/UnitActionRulesResult;
 	public abstract fun readUnits (Ltserver/api/gameplay/UnitQuery;)Ltserver/api/gameplay/UnitQueryResult;
 	public static synthetic fun readUnits$default (Ltserver/api/gameplay/PluginGameplay;Ltserver/api/gameplay/UnitQuery;ILjava/lang/Object;)Ltserver/api/gameplay/UnitQueryResult;
 	public fun spawnOperation (Ltserver/api/gameplay/TrackedSpawnId;)Ltserver/api/gameplay/TrackedSpawnLookup;
@@ -2254,6 +2255,7 @@ public abstract interface class tserver/api/gameplay/PluginGameplay {
 }
 
 public final class tserver/api/gameplay/PluginGameplay$DefaultImpls {
+	public static fun readActionRules (Ltserver/api/gameplay/PluginGameplay;)Ltserver/api/gameplay/UnitActionRulesResult;
 	public static synthetic fun readUnits$default (Ltserver/api/gameplay/PluginGameplay;Ltserver/api/gameplay/UnitQuery;ILjava/lang/Object;)Ltserver/api/gameplay/UnitQueryResult;
 	public static fun spawnOperation (Ltserver/api/gameplay/PluginGameplay;Ltserver/api/gameplay/TrackedSpawnId;)Ltserver/api/gameplay/TrackedSpawnLookup;
 	public static fun spawnTracked (Ltserver/api/gameplay/PluginGameplay;Ljava/lang/String;Ltserver/api/gameplay/TrackedUnitSpawnRequest;)Ltserver/api/gameplay/TrackedSpawnSubmission;
@@ -2263,6 +2265,7 @@ public final class tserver/api/gameplay/PluginGameplay$DefaultImpls {
 
 public final class tserver/api/gameplay/PluginGameplay$Unsupported : tserver/api/gameplay/PluginGameplay {
 	public static final field INSTANCE Ltserver/api/gameplay/PluginGameplay$Unsupported;
+	public fun readActionRules ()Ltserver/api/gameplay/UnitActionRulesResult;
 	public fun readUnits (Ltserver/api/gameplay/UnitQuery;)Ltserver/api/gameplay/UnitQueryResult;
 	public fun spawnOperation (Ltserver/api/gameplay/TrackedSpawnId;)Ltserver/api/gameplay/TrackedSpawnLookup;
 	public fun spawnTracked (Ljava/lang/String;Ltserver/api/gameplay/TrackedUnitSpawnRequest;)Ltserver/api/gameplay/TrackedSpawnSubmission;
@@ -2464,6 +2467,14 @@ public final class tserver/api/gameplay/TrackedUnitSpawnRequest {
 	public final fun valid ()Z
 }
 
+public final class tserver/api/gameplay/UnitActionClientScope : java/lang/Enum {
+	public static final field LEGACY_GLOBAL_ID Ltserver/api/gameplay/UnitActionClientScope;
+	public static final field UNIT_TYPE Ltserver/api/gameplay/UnitActionClientScope;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/gameplay/UnitActionClientScope;
+	public static fun values ()[Ltserver/api/gameplay/UnitActionClientScope;
+}
+
 public final class tserver/api/gameplay/UnitActionRequest {
 	public fun <init> (Ltserver/api/gameplay/UnitRef;Ljava/lang/String;)V
 	public final fun component1 ()Ltserver/api/gameplay/UnitRef;
@@ -2475,6 +2486,59 @@ public final class tserver/api/gameplay/UnitActionRequest {
 	public final fun getTarget ()Ltserver/api/gameplay/UnitRef;
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/gameplay/UnitActionRule {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;ZZLtserver/api/gameplay/UnitActionClientScope;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Z
+	public final fun component4 ()Z
+	public final fun component5 ()Ltserver/api/gameplay/UnitActionClientScope;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;ZZLtserver/api/gameplay/UnitActionClientScope;)Ltserver/api/gameplay/UnitActionRule;
+	public static synthetic fun copy$default (Ltserver/api/gameplay/UnitActionRule;Ljava/lang/String;Ljava/lang/String;ZZLtserver/api/gameplay/UnitActionClientScope;ILjava/lang/Object;)Ltserver/api/gameplay/UnitActionRule;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getActionSelector ()Ljava/lang/String;
+	public final fun getClientDenied ()Z
+	public final fun getClientScope ()Ltserver/api/gameplay/UnitActionClientScope;
+	public final fun getServerAllowed ()Z
+	public final fun getTypeKey ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/api/gameplay/UnitActionRulesResult {
+}
+
+public final class tserver/api/gameplay/UnitActionRulesResult$Available : tserver/api/gameplay/UnitActionRulesResult {
+	public fun <init> (Ltserver/api/gameplay/UnitActionRulesSnapshot;)V
+	public final fun component1 ()Ltserver/api/gameplay/UnitActionRulesSnapshot;
+	public final fun copy (Ltserver/api/gameplay/UnitActionRulesSnapshot;)Ltserver/api/gameplay/UnitActionRulesResult$Available;
+	public static synthetic fun copy$default (Ltserver/api/gameplay/UnitActionRulesResult$Available;Ltserver/api/gameplay/UnitActionRulesSnapshot;ILjava/lang/Object;)Ltserver/api/gameplay/UnitActionRulesResult$Available;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getSnapshot ()Ltserver/api/gameplay/UnitActionRulesSnapshot;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/gameplay/UnitActionRulesResult$Rejected : tserver/api/gameplay/UnitActionRulesResult {
+	public fun <init> (Ltserver/api/gameplay/UnitGameplayFailure;)V
+	public final fun component1 ()Ltserver/api/gameplay/UnitGameplayFailure;
+	public final fun copy (Ltserver/api/gameplay/UnitGameplayFailure;)Ltserver/api/gameplay/UnitActionRulesResult$Rejected;
+	public static synthetic fun copy$default (Ltserver/api/gameplay/UnitActionRulesResult$Rejected;Ltserver/api/gameplay/UnitGameplayFailure;ILjava/lang/Object;)Ltserver/api/gameplay/UnitActionRulesResult$Rejected;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getReason ()Ltserver/api/gameplay/UnitGameplayFailure;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/gameplay/UnitActionRulesSnapshot {
+	public fun <init> (Ltserver/api/gameplay/GameplayContext;JLjava/util/List;JJ)V
+	public final fun getContext ()Ltserver/api/gameplay/GameplayContext;
+	public final fun getDeniedClientCommands ()J
+	public final fun getFailedClientChecks ()J
+	public final fun getRevision ()J
+	public final fun getRules ()Ljava/util/List;
 }
 
 public abstract interface class tserver/api/gameplay/UnitActionSubmission {

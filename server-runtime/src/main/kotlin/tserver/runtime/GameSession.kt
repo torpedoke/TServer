@@ -278,6 +278,29 @@ class GameSession(
         }
     }
 
+    /** Read-only configuration/counters; no live writer and no inferred action availability. */
+    fun readActionRules(): tserver.game.UnitActionRulesResult {
+        fun ready(report: EngineReport) = report.phase in setOf(EnginePhase.LOBBY, EnginePhase.IN_MATCH) &&
+            !lifecycle.blocksMutations()
+        if (!ready(report())) return tserver.game.UnitActionRulesResult.Rejected(UnitGameplayFailure.NOT_READY)
+        if (!unitQueryLimiter.acquire()) return tserver.game.UnitActionRulesResult.Rejected(UnitGameplayFailure.RATE_LIMITED)
+        val result = try { ports.gameplay.readActionRules() } catch (_: Exception) {
+            return tserver.game.UnitActionRulesResult.Rejected(UnitGameplayFailure.ENGINE_FAILURE)
+        }
+        return when (result) {
+            is tserver.game.UnitActionRulesResult.Rejected -> result
+            is tserver.game.UnitActionRulesResult.Available -> {
+                val current = report()
+                when {
+                    !ready(current) -> tserver.game.UnitActionRulesResult.Rejected(UnitGameplayFailure.NOT_READY)
+                    result.snapshot.context != gameplayContext(current) ->
+                        tserver.game.UnitActionRulesResult.Rejected(UnitGameplayFailure.STALE_CONTEXT)
+                    else -> result
+                }
+            }
+        }
+    }
+
     /** 与单位读取共用会话预算；整体失败不能返回部分统计。 */
     fun countUnits(query: tserver.game.UnitCountQuery): tserver.game.UnitCountResult {
         if (report().phase != EnginePhase.IN_MATCH || lifecycle.blocksMutations()) {

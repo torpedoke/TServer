@@ -70,6 +70,23 @@ internal class PluginGameplayAdapter(
         }
     }
 
+    override fun readActionRules(): tserver.api.gameplay.UnitActionRulesResult {
+        if (!isActive()) return tserver.api.gameplay.UnitActionRulesResult.Rejected(UnitGameplayFailure.OWNER_CLOSED)
+        if (Thread.currentThread() !== ownerThread) return tserver.api.gameplay.UnitActionRulesResult.Rejected(UnitGameplayFailure.WRONG_THREAD)
+        if (!queryLimiter.acquire()) return tserver.api.gameplay.UnitActionRulesResult.Rejected(UnitGameplayFailure.RATE_LIMITED)
+        return when (val result = session.readActionRules()) {
+            is tserver.game.UnitActionRulesResult.Rejected -> tserver.api.gameplay.UnitActionRulesResult.Rejected(result.reason.toApi())
+            is tserver.game.UnitActionRulesResult.Available -> {
+                val snapshot = result.snapshot
+                tserver.api.gameplay.UnitActionRulesResult.Available(tserver.api.gameplay.UnitActionRulesSnapshot(
+                    snapshot.context.toApi(), snapshot.revision, snapshot.rules.map {
+                        tserver.api.gameplay.UnitActionRule(it.typeKey, it.actionSelector, it.serverAllowed, it.clientDenied,
+                            tserver.api.gameplay.UnitActionClientScope.valueOf(it.clientScope.name))
+                    }, snapshot.deniedClientCommands, snapshot.failedClientChecks))
+            }
+        }
+    }
+
     override fun readUnits(query: UnitQuery): UnitQueryResult {
         if (!isActive()) return UnitQueryResult.Rejected(UnitGameplayFailure.OWNER_CLOSED)
         if (Thread.currentThread() !== ownerThread) {

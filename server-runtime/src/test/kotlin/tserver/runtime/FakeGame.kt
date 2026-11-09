@@ -56,6 +56,10 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
         tserver.game.UnitCountResult.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
     }
     val unitActions: MutableList<UnitActionRequest> = mutableListOf()
+    var actionRulesRead: () -> tserver.game.UnitActionRulesResult = {
+        tserver.game.UnitActionRulesResult.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
+    }
+    override fun readActionRules(): tserver.game.UnitActionRulesResult = actionRulesRead()
     var unitRead: (UnitQuery) -> UnitQueryResult = { unavailableUnits() }
     var unitWrite: (UnitActionRequest) -> UnitActionSubmission = { unavailableUnitAction() }
     var unitSpawn: (tserver.game.UnitSpawnRequest) -> tserver.game.UnitSpawnSubmission = {

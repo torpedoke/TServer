@@ -106,16 +106,18 @@ internal data class ServerConfiguration(
             val mods = properties.getProperty("mods.enabled", "").split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
             require(mods.all { it.matches(Regex("[a-z][a-z0-9_-]{0,63}")) }) { "mods.enabled 包含无效 Mod ID" }
             val actions = properties.getProperty("gameplay.unit_actions", "").split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
-            require(actions.all { it.matches(Regex("[A-Za-z0-9_][A-Za-z0-9_.:-]*/c[A-Za-z0-9_.:-]{1,128}")) }) {
-                "gameplay.unit_actions 必须为 typeKey/cActionId，以逗号分隔"
+            require(actions.all(tserver.game.UnitActionSelector::validQualified)) {
+                "gameplay.unit_actions 必须为 typeKey/原生ID 或 typeKey/action:行动名称，以逗号分隔"
             }
             require(actions.isEmpty() || mods.isNotEmpty()) { "action 写入要求显式启用 Mod" }
             val serverOnly = properties.getProperty("gameplay.server_only_actions")?.split(',')?.map { it.trim() }
                 ?.filter { it.isNotEmpty() }?.toSet() ?: actions
-            require(serverOnly.all { it.matches(Regex("[A-Za-z0-9_][A-Za-z0-9_.:-]*/c[A-Za-z0-9_.:-]{1,128}")) }) {
-                "gameplay.server_only_actions 必须为 typeKey/cActionId"
+            require(serverOnly.all(tserver.game.UnitActionSelector::validQualified)) {
+                "gameplay.server_only_actions 必须为 typeKey/原生ID 或 typeKey/action:行动名称"
             }
             require(serverOnly.isEmpty() || mods.isNotEmpty()) { "服务器专用 action 要求显式启用 Mod" }
+            // Compile once here for bounded/conflict validation before any worker/socket is created.
+            tserver.game.UnitActionRuleTable.compile(actions, serverOnly)
             val spawnTypes = properties.getProperty("gameplay.spawn_units", "")
                 .split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
             require(spawnTypes.all { it.matches(Regex("[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}")) }) {

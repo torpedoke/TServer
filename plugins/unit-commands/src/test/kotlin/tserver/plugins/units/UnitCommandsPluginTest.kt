@@ -34,6 +34,9 @@ class UnitCommandsPluginTest {
     private class FakeGameplay : PluginGameplay {
         var result: UnitQueryResult =
             UnitQueryResult.Available(UnitSnapshot(GameplayContext("session", 3, 1), 42, emptyList()))
+        var rules: tserver.api.gameplay.UnitActionRulesResult =
+            tserver.api.gameplay.UnitActionRulesResult.Rejected(UnitGameplayFailure.UNSUPPORTED)
+        override fun readActionRules() = rules
         var submission: UnitActionSubmission =
             UnitActionSubmission.Rejected(UnitGameplayFailure.UNSUPPORTED)
         val queries = mutableListOf<UnitQuery>()
@@ -121,11 +124,31 @@ class UnitCommandsPluginTest {
     @Test
     fun `all commands require independent debug permission and only run in match`() {
         val (_, test) = setup()
-        assertEquals(setOf("units", "unit show", "unit action"), test.definitions.keys)
+        assertEquals(setOf("unit rules", "units", "unit show", "unit action"), test.definitions.keys)
         test.definitions.values.forEach { (command, _) ->
             assertEquals(CommandAccess.DEBUG, command.access)
-            assertEquals(setOf(RoomPhase.IN_MATCH), command.phases)
+            assertEquals(if (command.name == "unit rules") setOf(RoomPhase.LOBBY, RoomPhase.IN_MATCH)
+                else setOf(RoomPhase.IN_MATCH), command.phases)
         }
+    }
+
+    @Test
+    fun `ruleDiagnosticsAreReadOnlyBoundedAndNotEffectReceipts`() {
+        val (gameplay, test) = setup()
+        gameplay.rules = tserver.api.gameplay.UnitActionRulesResult.Available(tserver.api.gameplay.UnitActionRulesSnapshot(
+            context, 1, listOf(tserver.api.gameplay.UnitActionRule("pad", "action:deploy", true, true,
+                tserver.api.gameplay.UnitActionClientScope.UNIT_TYPE)), 2, 3))
+        val response = execute(test, "unit rules", emptyMap())
+        assertEquals(ReplyStatus.SUCCESS, response.status)
+        assertTrue(response.text.contains("revision=1"))
+        assertTrue(response.text.contains("规则拒绝=2"))
+        assertTrue(response.text.contains("pad/action:deploy"))
+        assertTrue(response.text.contains("运行中冻结"))
+        assertTrue(response.text.contains("不拦截 AI"))
+        assertTrue(gameplay.submissions.isEmpty())
+        assertTrue(gameplay.queries.isEmpty())
+        gameplay.rules = tserver.api.gameplay.UnitActionRulesResult.Rejected(UnitGameplayFailure.UNSUPPORTED)
+        assertEquals(ReplyStatus.REJECTED, execute(test, "unit rules", emptyMap()).status)
     }
 
     @Test
@@ -201,6 +224,26 @@ class UnitCommandsPluginTest {
         assertEquals(ReplyStatus.REJECTED, notListed.status)
         assertTrue(notListed.text.contains("可用动作：clab0001, cburst0001"))
         assertEquals(1, gameplay.submissions.size)
+    }
+
+    @Test
+    fun nativeActionIdsAreSubmittedUnchanged() {
+        val (gameplay, test) = setup(unit(actionIds = listOf("_0")), submission = UnitActionSubmission.Queued(context, 88))
+        val response = execute(test, "unit action", mapOf("单位编号" to "209", "动作" to "_0"))
+        assertEquals(ReplyStatus.ACCEPTED, response.status)
+        assertEquals("_0", gameplay.submissions.single().third)
+        assertEquals(209L, gameplay.submissions.single().second.id)
+    }
+
+    @Test
+    fun namedSelectorsAreResolvedOnlyByTheCoreAndKeepHostAuthorization() {
+        val (gameplay, test) = setup(unit(actionIds = listOf("_0")), submission = UnitActionSubmission.Rejected(UnitGameplayFailure.NOT_AUTHORIZED))
+        val response = execute(test, "unit action", mapOf("单位编号" to "209", "动作" to "action:撤离233666"))
+        assertEquals(ReplyStatus.REJECTED, response.status)
+        assertEquals("action:撤离233666", gameplay.submissions.single().third)
+        assertTrue(response.text.contains("白名单未授权"))
+        assertEquals(209L, gameplay.queries.single().unitId)
+        assertEquals(1, gameplay.queries.single().limit)
     }
 
     @Test

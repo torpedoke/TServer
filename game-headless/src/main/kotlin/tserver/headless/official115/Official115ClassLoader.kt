@@ -18,7 +18,7 @@ internal class Official115ClassLoader private constructor(
     parent: ClassLoader,
     private val patchRegistrationChecksum: Boolean,
     private val patchQueryLogs: Boolean,
-    private val serverOnlyActions: Set<String>,
+    val actionRules: tserver.game.UnitActionRuleTable,
     val registrationSuspensionEnabled: Boolean,
     private val requestedCapacity: Int?,
     val retirementSerializationEnabled: Boolean,
@@ -40,7 +40,7 @@ internal class Official115ClassLoader private constructor(
             patched = Official115NetworkEnginePatch.patch(patched)
             requestedCapacity?.let { patched = Official115HostingCapacityPatch.patch(patched, it) }
             if (patchQueryLogs) patched = Official115QueryLogPatch.patch(patched)
-            patched = Official115ClientActionPatch.patch(patched, required = serverOnlyActions.isNotEmpty())
+            patched = Official115ClientActionPatch.patch(patched, required = actionRules.hasClientRestrictions)
         }
         if (patchRegistrationChecksum && name == Official115ChecksumAdmissionPatch.TARGET) {
             patched = Official115ChecksumAdmissionPatch.patch(patched)
@@ -82,6 +82,7 @@ internal class Official115ClassLoader private constructor(
             requestedCapacity: Int? = null,
             retirementSerializationEnabled: Boolean = false,
             patchQueryLogs: Boolean = true,
+            actionRules: tserver.game.UnitActionRuleTable = tserver.game.UnitActionRuleTable.compile(emptySet(), serverOnlyActions),
         ): Official115ClassLoader {
             require(requestedCapacity == null || requestedCapacity in 1..100) { "Official capacity must be in 1..100" }
             val directory = gameDir.toAbsolutePath().normalize()
@@ -103,12 +104,12 @@ internal class Official115ClassLoader private constructor(
                 parent,
                 patchRegistrationChecksum,
                 patchQueryLogs,
-                serverOnlyActions.toSet(),
+                actionRules,
                 registrationSuspensionEnabled,
                 requestedCapacity,
                 retirementSerializationEnabled,
             ).also {
-                Official115ClientActions.register(it, serverOnlyActions)
+                Official115ClientActions.register(it, actionRules)
             }
         }
     }

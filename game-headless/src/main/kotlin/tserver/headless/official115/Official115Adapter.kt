@@ -70,6 +70,7 @@ class Official115Adapter internal constructor(
     private val enabledMods: Set<String> = emptySet(),
     private val serverOnlyActions: Set<String> = emptySet(),
     private val requestedRegistrationCapacity: Int? = null,
+    private val actionRules: tserver.game.UnitActionRuleTable = tserver.game.UnitActionRuleTable.compile(emptySet(), serverOnlyActions),
     private val createEngine: (Official115ClassLoader, Official115Bindings) -> Official115Engine,
 ) :
     //主机生命周期    // 观察匹配
@@ -84,7 +85,8 @@ class Official115Adapter internal constructor(
         serverOnlyActions: Set<String> = allowedUnitActions,
         spawnUnitTypes: Set<String> = emptySet(),
         requestedCapacity: Int? = null) : this(
-        gameDir, customMapsDir, officialMapsEnabled, commandPrefixes, modsDir, enabledMods, serverOnlyActions, requestedCapacity, { loader, checked ->
+        gameDir, customMapsDir, officialMapsEnabled, commandPrefixes, modsDir, enabledMods, serverOnlyActions, requestedCapacity,
+        tserver.game.UnitActionRuleTable.compile(allowedUnitActions, serverOnlyActions), { loader, checked ->
             Official115EngineRuntime(loader, checked, requireNotNull(gameDir).toAbsolutePath().normalize(),
                 publicInfoQueryEnabled, customMapsDir, listenPort,
                 Official115Mods(loader, checked, modsDir, enabledMods), allowedUnitActions, spawnUnitTypes,
@@ -389,7 +391,7 @@ class Official115Adapter internal constructor(
             return OperationResult.Rejected(RejectReason.INVALID_CONFIGURATION)
         }
         return try {
-            val loader = Official115ClassLoader.open(dir, requestedCapacity = requestedRegistrationCapacity, serverOnlyActions = serverOnlyActions,
+            val loader = Official115ClassLoader.open(dir, requestedCapacity = requestedRegistrationCapacity, serverOnlyActions = serverOnlyActions, actionRules = actionRules,
                 registrationSuspensionEnabled = registrationAdmission is tserver.game.DeferredRegistrationAdmission,
                 retirementSerializationEnabled = true)
             // 先登记所有权，后续任一步失败都由 releaseResources() 清理。
@@ -860,6 +862,17 @@ class Official115Adapter internal constructor(
         return try { runtime.countUnits(query, ::gameplayContext) } catch (error: Exception) {
             handleUnitFailure(error)
             tserver.game.UnitCountResult.Rejected(tserver.game.UnitGameplayFailure.ENGINE_FAILURE)
+        }
+    }
+
+    override fun readActionRules(): tserver.game.UnitActionRulesResult {
+        val runtime = engine
+        if (!ready || destroyed || returning || runtime == null) {
+            return tserver.game.UnitActionRulesResult.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
+        }
+        return try { runtime.readActionRules(::gameplayContext) } catch (error: Exception) {
+            handleUnitFailure(error)
+            tserver.game.UnitActionRulesResult.Rejected(tserver.game.UnitGameplayFailure.ENGINE_FAILURE)
         }
     }
 

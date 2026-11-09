@@ -133,6 +133,23 @@ class ServerConfigurationTest {
     }
 
     @Test
+    fun nativeActionIdsAndEngineNamesAreConfiguredWithoutChangingTheMod(@TempDir root: Path) {
+        write(root, "mods.enabled=test-actions\ngameplay.unit_actions=actiontor/action:撤离233666,actiontor/_0,helper/tank_12\n")
+        val config = ServerConfiguration.load(root)
+        assertEquals(setOf("actiontor/action:撤离233666", "actiontor/_0", "helper/tank_12"), config.allowedUnitActions)
+        assertEquals(config.allowedUnitActions, config.serverOnlyUnitActions)
+        write(root, "mods.enabled=test-actions\ngameplay.unit_actions=actiontor/action:撤离233666\ngameplay.server_only_actions=\n")
+        assertTrue(ServerConfiguration.load(root).serverOnlyUnitActions.isEmpty())
+        for (value in listOf("actiontor/action:", "actiontor/action:*", "actiontor/action:name/other", "actiontor/_x")) {
+            write(root, "mods.enabled=test-actions\ngameplay.unit_actions=$value\n")
+            assertThrows(IllegalArgumentException::class.java) { ServerConfiguration.load(root) }
+        }
+        // Reserved client actions are independently configurable; they need not grant plugin writes.
+        write(root, "mods.enabled=test-actions\ngameplay.unit_actions=actiontor/action:撤离233666\ngameplay.server_only_actions=other/action:撤离233666\n")
+        assertEquals(setOf("other/action:撤离233666"), ServerConfiguration.load(root).serverOnlyUnitActions)
+    }
+
+    @Test
     fun `host policy defaults to first player and none can be selected`(@TempDir root: Path) {
         assertEquals(RoomHostPolicyMode.FIRST_PLAYER, ServerConfiguration.load(null).hostPolicy)
         assertEquals(RoomHostPolicyMode.FIRST_PLAYER, ServerConfiguration.load(root).hostPolicy)

@@ -142,6 +142,8 @@ internal interface Official115Engine : AutoCloseable {
     val tick: Long? get() = null
     /** 本机官方网络存档重载次数；只在游戏线程读取。 */
     fun observeResyncCount(await: Boolean, observer: (Int) -> Unit) { observer(0) }
+    fun readActionRules(context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitActionRulesResult =
+        tserver.game.UnitActionRulesResult.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
     fun readUnits(query: tserver.game.UnitQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitQueryResult =
         tserver.game.UnitQueryResult.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
     fun countUnits(query: tserver.game.UnitCountQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitCountResult =
@@ -213,7 +215,7 @@ internal class Official115EngineRuntime(
         private set
     private var engine: Any? = null
     private val unitGameplay by lazy {
-        Official115UnitGameplay(loader, allowedUnitActions.toSet(), allowedSpawnTypes.toSet())
+        Official115UnitGameplay(loader, allowedUnitActions.toSet(), allowedSpawnTypes.toSet(), ruleTable = loader.actionRules)
     }
     private var gameThread: Thread? = null
     private var factoryAttempted = false
@@ -1433,6 +1435,14 @@ internal class Official115EngineRuntime(
 
     private val resyncObservationPending = java.util.concurrent.atomic.AtomicBoolean(false)
 
+    override fun readActionRules(context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitActionRulesResult =
+        withLoader { onGameThread {
+            if ((!lobbyOpen && !inMatch) || returnRequested) {
+                return@onGameThread tserver.game.UnitActionRulesResult.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
+            }
+            Official115ClientActions.snapshot(loader, context(resyncCountField.getInt(requireNotNull(network))))
+        } }
+
     override fun readUnits(query: tserver.game.UnitQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitQueryResult =
         withLoader { onGameThread {
             if (!inMatch || returnRequested) return@onGameThread tserver.game.UnitQueryResult.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
@@ -1502,6 +1512,7 @@ internal class Official115EngineRuntime(
             // TODO(HTTP兼容): 接入官方列表/HTTPS 时补齐 Android HTTP 空桩，再验证开启路径。
             publicInfoQuery.setBoolean(null, publicInfoQueryEnabled)
             val loadedMods = mods?.apply(requireNotNull(engine), net).orEmpty()
+            Official115ActionRuleBindings.validate(loader, loader.actionRules)
             refreshHandshakeChecksum(requireNotNull(engine))
             // 官方 b(boolean) 会无条件用 SettingsEngine.networkPort 覆盖 NetworkEngine.m，
             // 所以必须在调用前写入配置端口；无头环境写 Preferences 无效（getIntPref 走默认值）。

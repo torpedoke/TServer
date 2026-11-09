@@ -2,7 +2,7 @@ package tserver.api
 
 /** Development baseline: hosts load only plugins rebuilt for this exact public API generation. */
 object PluginApiLevel {
-    const val CURRENT: Int = 14
+    const val CURRENT: Int = 15
     const val MINIMUM: Int = CURRENT
 }
 

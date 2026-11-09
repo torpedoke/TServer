@@ -11,6 +11,7 @@ import java.util.jar.JarFile
 class Official115ClientActionsTest {
     class Action(@JvmField val value: String) { fun a() = value }
     class Command(@JvmField var k: Action? = null, @JvmField var allow: Boolean = true) {
+        @JvmField var j: Any? = null
         var validations = 0
         fun l(): Boolean { validations++; return allow }
     }
