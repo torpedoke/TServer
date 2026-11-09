@@ -9,6 +9,14 @@ import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import tserver.game.AiDifficulty
+import tserver.game.FogMode
+import tserver.game.LobbySettings
+import tserver.game.LobbyRulesObservation
+import tserver.game.LobbyWritePrecondition
+import tserver.game.StartingCredits
+import tserver.game.StartingUnitsId
+import tserver.game.operationRejectionDetail
 import tserver.game.ControllerStartRequest
 import tserver.game.ConnectionEvent
 import tserver.game.ChatColor
@@ -2600,6 +2608,240 @@ class Official115AdapterTest {
         )
         assertEquals(OperationResult.Accepted, adapter.destroy())
     }
+    @Test
+    fun `lobby settings reject invalid or empty batches without entering either writer`(@TempDir dir: Path) {
+        val engine = LobbySettingsEngine()
+        val adapter = lobbySettingsAdapter(dir, engine)
+        try {
+            val expected = lobbySettingsGuard(adapter)
+            val invalid = buildList {
+                add(LobbySettingsPatch())
+                for (index in listOf(-1, 9, 4000, Int.MAX_VALUE))
+                    add(LobbySettingsPatch(startingCredits = StartingCredits.Preset(index), sharedControl = true))
+                for (units in listOf("-1", "256", "2147483648", "", " 1 ", "1.0", "abc"))
+                    add(LobbySettingsPatch(startingUnits = StartingUnitsId(units), sharedControl = true))
+                for (income in listOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, 0f, -0f, -1f))
+                    add(LobbySettingsPatch(incomeMultiplier = income, sharedControl = true))
+                for (cap in listOf(-1, 0, 1_000_001, Int.MAX_VALUE))
+                    add(LobbySettingsPatch(unitCap = cap, sharedControl = true))
+            }
+            for (patch in invalid) {
+                val request = LobbyRequest(RoomActor.Server, expected.generation, LobbyAction.UpdateSettings(patch))
+                assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT), adapter.applyLobbyAction(request), patch.toString())
+                assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE, operationRejectionDetail(
+                    OperationFailureCode.POLICY_DENIED, "lobby-guard", mapOf(EXECUTION_NOT_STARTED to "true"))),
+                    adapter.applyGuardedLobbyAction(request, expected), patch.toString())
+                assertTrue(engine.applied.isEmpty(), "A rejected batch must not partially write: $patch")
+                assertEquals(0, engine.guardCalls, "Validation must finish before the final-lock operation: $patch")
+            }
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `lobby settings preserve boundaries raw unit ids and ordered single batch writes`(@TempDir dir: Path) {
+        val engine = LobbySettingsEngine()
+        val adapter = lobbySettingsAdapter(dir, engine)
+        try {
+            val expected = lobbySettingsGuard(adapter)
+            val cases = buildList<Pair<LobbySettingsPatch, Map<String, String>>> {
+                add(LobbySettingsPatch(startingCredits = StartingCredits.Default) to mapOf("starting_credits" to "0"))
+                for (index in listOf(0, 8))
+                    add(LobbySettingsPatch(startingCredits = StartingCredits.Preset(index)) to mapOf("starting_credits" to "$index"))
+                for (units in listOf("0", "255", "+1", "01", "-0"))
+                    add(LobbySettingsPatch(startingUnits = StartingUnitsId(units)) to mapOf("starting_units" to units))
+                for (income in listOf(Float.MIN_VALUE, 1f, Float.MAX_VALUE))
+                    add(LobbySettingsPatch(incomeMultiplier = income) to mapOf("income_multiplier" to income.toString()))
+                for (cap in listOf(1, 1_000_000))
+                    add(LobbySettingsPatch(unitCap = cap) to mapOf("unit_cap" to cap.toString()))
+                add(LobbySettingsPatch(startingCredits = StartingCredits.Preset(8), fog = FogMode.LINE_OF_SIGHT,
+                    aiDifficulty = AiDifficulty.VERY_EASY, startingUnits = StartingUnitsId("01"), incomeMultiplier = 2.5f,
+                    noNukes = false, sharedControl = false, teamsLocked = false, fixedTeams = false,
+                    allowSpectators = false, revealedMap = false, roomLocked = false, unitCap = 1_000_000) to linkedMapOf(
+                    "starting_credits" to "8", "fog" to "2", "ai_difficulty" to "-2", "starting_units" to "01",
+                    "income_multiplier" to "2.5", "no_nukes" to "false", "shared_control" to "false",
+                    "team_lock" to "false", "fixed_ally_teams" to "false", "allow_spectators" to "false",
+                    "revealed_map" to "false", "room_lock" to "false", "unit_cap" to "1000000"))
+            }
+            for ((patch, rules) in cases) {
+                engine.applied.clear()
+                engine.guardCalls = 0
+                val request = LobbyRequest(RoomActor.Server, expected.generation, LobbyAction.UpdateSettings(patch))
+                assertEquals(OperationResult.Accepted, adapter.applyLobbyAction(request), patch.toString())
+                assertEquals(listOf(rules.entries.toList()), engine.applied.map { it.entries.toList() })
+                assertEquals(0, engine.guardCalls)
+                assertEquals(OperationResult.Accepted, adapter.applyGuardedLobbyAction(request, expected), patch.toString())
+                assertEquals(listOf(rules.entries.toList(), rules.entries.toList()), engine.applied.map { it.entries.toList() })
+                assertEquals(1, engine.guardCalls, "The guarded path must enter the final lock exactly once")
+            }
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `lobby settings keep ordinary and guarded unconfirmed writer receipts distinct`(@TempDir dir: Path) {
+        val engine = LobbySettingsEngine().apply { rulesResult = false }
+        val adapter = lobbySettingsAdapter(dir, engine)
+        try {
+            val expected = lobbySettingsGuard(adapter)
+            val request = LobbyRequest(RoomActor.Server, expected.generation,
+                LobbyAction.UpdateSettings(LobbySettingsPatch(noNukes = false)))
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), adapter.applyLobbyAction(request))
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE, operationRejectionDetail(
+                OperationFailureCode.ENGINE_OPERATION_UNCONFIRMED, "lobby-settings")),
+                adapter.applyGuardedLobbyAction(request, expected))
+            assertEquals(listOf(mapOf("no_nukes" to "false"), mapOf("no_nukes" to "false")), engine.applied)
+            assertEquals(1, engine.guardCalls)
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `lobby settings do not recast ordinary exceptions or retry uncertain guarded writes`(@TempDir dir: Path) {
+        val engine = LobbySettingsEngine()
+        val adapter = lobbySettingsAdapter(dir, engine)
+        try {
+            val expected = lobbySettingsGuard(adapter)
+            val request = LobbyRequest(RoomActor.Server, expected.generation,
+                LobbyAction.UpdateSettings(LobbySettingsPatch(unitCap = 500)))
+            val ordinaryFailure = java.io.IOException("writer receipt lost")
+            engine.ruleFailure = ordinaryFailure
+            assertSame(ordinaryFailure, assertThrows(java.io.IOException::class.java) { adapter.applyLobbyAction(request) })
+            assertEquals(1, engine.applied.size)
+            assertEquals(0, engine.guardCalls)
+            for (failure in listOf(java.io.IOException("broadcast receipt lost"), InterruptedException("cancelled"))) {
+                assertFalse(Thread.currentThread().isInterrupted)
+                engine.ruleFailure = failure
+                val before = engine.applied.size
+                try {
+                    assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE, operationRejectionDetail(
+                        OperationFailureCode.ENGINE_OPERATION_UNCONFIRMED, "lobby-guard",
+                        mapOf("failure" to failure.javaClass.simpleName))), adapter.applyGuardedLobbyAction(request, expected))
+                    assertEquals(before + 1, engine.applied.size, "Unconfirmed writes must not retry")
+                    assertEquals(failure is InterruptedException, Thread.currentThread().isInterrupted)
+                } finally { Thread.interrupted() }
+            }
+            assertEquals(2, engine.guardCalls)
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `lobby settings preserve final guard refusals and uncertain guard failures without fallback`(@TempDir dir: Path) {
+        val engine = LobbySettingsEngine()
+        val adapter = lobbySettingsAdapter(dir, engine)
+        try {
+            val expected = lobbySettingsGuard(adapter)
+            val request = LobbyRequest(RoomActor.Server, expected.generation,
+                LobbyAction.UpdateSettings(LobbySettingsPatch(sharedControl = false)))
+            val refusal = OperationResult.Rejected(RejectReason.INVALID_STATE, operationRejectionDetail(
+                OperationFailureCode.STALE_FACTS, "lobby-guard", mapOf(EXECUTION_NOT_STARTED to "true")))
+            engine.guardResult = refusal
+            assertSame(refusal, adapter.applyGuardedLobbyAction(request, expected))
+            engine.guardResult = null
+            engine.guardFailure = java.io.IOException("final lock failed")
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE, operationRejectionDetail(
+                OperationFailureCode.ENGINE_OPERATION_UNCONFIRMED, "lobby-guard", mapOf("failure" to "IOException"))),
+                adapter.applyGuardedLobbyAction(request, expected))
+            assertTrue(engine.applied.isEmpty())
+            assertEquals(2, engine.guardCalls)
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `lobby settings map routing keeps unsupported and unknown outcomes ahead of rule validation`(@TempDir dir: Path) {
+        val engine = LobbySettingsEngine()
+        val adapter = lobbySettingsAdapter(dir, engine)
+        try {
+            val expected = lobbySettingsGuard(adapter)
+            val map = LobbyMapSelection(LobbyMapType.SKIRMISH, LobbyMapId("maps/skirmish/x.tmx"))
+            for (patch in listOf(LobbySettingsPatch(map = map, noNukes = false),
+                LobbySettingsPatch(map = map, unitCap = 0),
+                LobbySettingsPatch(map = LobbyMapSelection(LobbyMapType.SAVED_GAME, LobbyMapId("save"))))) {
+                val request = LobbyRequest(RoomActor.Server, expected.generation, LobbyAction.UpdateSettings(patch))
+                assertEquals(OperationResult.Rejected(RejectReason.UNSUPPORTED), adapter.applyLobbyAction(request))
+                assertEquals(OperationResult.Rejected(RejectReason.UNSUPPORTED), adapter.applyGuardedLobbyAction(request, expected))
+            }
+            val unknown = LobbyRequest(RoomActor.Server, expected.generation,
+                LobbyAction.UpdateSettings(LobbySettingsPatch(map = LobbyMapSelection(LobbyMapType.CUSTOM, LobbyMapId("missing")))))
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT), adapter.applyLobbyAction(unknown))
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE, operationRejectionDetail(
+                OperationFailureCode.MAP_NOT_SELECTED, "lobby-guard", mapOf(EXECUTION_NOT_STARTED to "true"))),
+                adapter.applyGuardedLobbyAction(unknown, expected))
+            assertEquals(0, engine.guardCalls)
+            assertTrue(engine.applied.isEmpty())
+            assertTrue(engine.selected.isEmpty())
+            val known = LobbyRequest(RoomActor.Server, expected.generation, LobbyAction.UpdateSettings(LobbySettingsPatch(map = map)))
+            assertEquals(OperationResult.Accepted, adapter.applyLobbyAction(known))
+            assertEquals(OperationResult.Accepted, adapter.applyGuardedLobbyAction(known, expected))
+            assertEquals(listOf(map, map), engine.selected.map { it.selection() })
+            assertEquals(1, engine.guardCalls)
+            assertTrue(engine.applied.isEmpty())
+        } finally { adapter.destroy() }
+    }
+
+    private fun lobbySettingsAdapter(dir: Path, engine: LobbySettingsEngine): Official115Adapter {
+        prepareDirectory(dir)
+        Files.createDirectories(dir.resolve("assets/maps/skirmish"))
+        Files.writeString(dir.resolve("assets/maps/skirmish/x.tmx"), "", java.nio.charset.StandardCharsets.UTF_8)
+        val adapter = Official115Adapter(dir) { _, _ -> engine }
+        try {
+            assertEquals(OperationResult.Accepted, adapter.load())
+            assertEquals(OperationResult.Accepted, adapter.openLobby())
+            return adapter
+        } catch (failure: Throwable) {
+            adapter.destroy()
+            throw failure
+        }
+    }
+
+    private fun lobbySettingsGuard(adapter: Official115Adapter): LobbyWritePrecondition {
+        val roster = adapter.snapshot()
+        assertTrue(roster.players.isEmpty())
+        return LobbyWritePrecondition(roster.sessionId, requireNotNull(adapter.messageSnapshot()).instanceId, roster.generation,
+            roster.controller, emptyList(), roster.lobbySettings, roster.teamsLocked, roster.lobbyRules)
+    }
+
+    private class LobbySettingsEngine : Official115Engine {
+        private var hosting = false
+        override val lobbyOpen get() = hosting
+        override val guardedLobbySupported get() = true
+        override val teamsLocked get() = false
+        override val lobbySettings = LobbySettings(
+            LobbyMapSelection(LobbyMapType.SKIRMISH, LobbyMapId("maps/skirmish/x.tmx")),
+            AiDifficulty.NORMAL, StartingUnitsId("1"), FogMode.BASIC, StartingCredits.Default, 1f, false, false)
+        private val rules = LobbyRulesObservation(fixedTeams = false, allowSpectators = true, capacity = 10)
+        override fun observe(resyncObserver: (Int) -> Unit) =
+            super<Official115Engine>.observe(resyncObserver).copy(lobbyRules = rules)
+        val applied = mutableListOf<Map<String, String>>()
+        val selected = mutableListOf<Official115MapEntry>()
+        var guardCalls = 0
+        var rulesResult = true
+        var ruleFailure: Exception? = null
+        var guardResult: OperationResult? = null
+        var guardFailure: Exception? = null
+        override fun start() {}
+        override fun openLobby(): Boolean { hosting = true; return true }
+        override fun applyRoomRules(rules: Map<String, String>): Boolean {
+            applied += LinkedHashMap(rules)
+            ruleFailure?.let { throw it }
+            return rulesResult
+        }
+        override fun selectMap(entry: Official115MapEntry, connection: Any?): Boolean {
+            assertNull(connection)
+            selected += entry
+            return true
+        }
+        override fun guardedLobbyOperation(expected: Official115LobbyGuard, op: () -> OperationResult): OperationResult {
+            guardCalls++
+            assertTrue(expected.members.isEmpty())
+            assertNull(expected.controller)
+            assertEquals(lobbySettings, expected.settings)
+            assertEquals(teamsLocked, expected.teamsLocked)
+            assertEquals(rules, expected.rules)
+            guardResult?.let { return it }
+            guardFailure?.let { throw it }
+            return op()
+        }
+        override fun close() { hosting = false }
+    }
+
     @Test
     fun `room rules and catalog map reach the engine while unknown maps are rejected`(@TempDir dir: Path) {
         prepareDirectory(dir)

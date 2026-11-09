@@ -13,7 +13,7 @@ class Official115LobbySettingsTest {
     @org.junit.jupiter.api.Test
     fun fixedTeamsAndSpectatorsMapToDistinctNativeRuleFields() {
         org.junit.jupiter.api.Assertions.assertEquals(mapOf("fixed_ally_teams" to "true", "allow_spectators" to "false"),
-            Official115LobbySettings.rules(tserver.game.LobbySettingsPatch(fixedTeams = true, allowSpectators = false)))
+            Official115LobbySettings.validatedRules(tserver.game.LobbySettingsPatch(fixedTeams = true, allowSpectators = false)))
         org.junit.jupiter.api.Assertions.assertEquals(tserver.game.LobbySettingsPatch(allowSpectators = true),
             Official115LobbySettings.patch("spectators", "true"))
     }
@@ -39,10 +39,10 @@ class Official115LobbySettingsTest {
     fun `team lock command writes the official team lock rule`() {
         val lock = Official115LobbySettings.patch("teamlock", "true")!!
         assertEquals(true, lock.teamsLocked)
-        assertEquals(mapOf("team_lock" to "true"), Official115LobbySettings.rules(lock))
+        assertEquals(mapOf("team_lock" to "true"), Official115LobbySettings.validatedRules(lock))
         val unlock = Official115LobbySettings.patch("teamlock", "false")!!
         assertEquals(false, unlock.teamsLocked)
-        assertEquals(mapOf("team_lock" to "false"), Official115LobbySettings.rules(unlock))
+        assertEquals(mapOf("team_lock" to "false"), Official115LobbySettings.validatedRules(unlock))
     }
 
     @Test
@@ -66,10 +66,10 @@ class Official115LobbySettingsTest {
     @Test
     fun `patch becomes stable rule keys in one batch`() {
         val patch = Official115LobbySettings.patch("startingunits", "4")!!
-        assertEquals(mapOf("starting_units" to "4"), Official115LobbySettings.rules(patch))
+        assertEquals(mapOf("starting_units" to "4"), Official115LobbySettings.validatedRules(patch))
 
         val credits = Official115LobbySettings.patch("credits", "50000")!!
-        assertEquals(mapOf("starting_credits" to "6"), Official115LobbySettings.rules(credits))
+        assertEquals(mapOf("starting_credits" to "6"), Official115LobbySettings.validatedRules(credits))
 
         val combined = tserver.game.LobbySettingsPatch(
             startingUnits = StartingUnitsId("3"),
@@ -88,7 +88,7 @@ class Official115LobbySettingsTest {
                 "shared_control" to "true",
                 "team_lock" to "true",
             ),
-            Official115LobbySettings.rules(combined),
+            Official115LobbySettings.validatedRules(combined),
         )
     }
 
@@ -114,7 +114,7 @@ class Official115LobbySettingsTest {
         cases.forEach { (command, sample) ->
             for (spelling in listOf(command, command.uppercase())) {
                 val patch = requireNotNull(Official115LobbySettings.patch(spelling, sample.first)) { spelling }
-                assertEquals(sample.second, Official115LobbySettings.rules(patch), spelling)
+                assertEquals(sample.second, Official115LobbySettings.validatedRules(patch), spelling)
             }
             for (bad in listOf("", " ", "not-a-value", sample.first + " unexpected"))
                 assertNull(Official115LobbySettings.patch(command, bad), "$command: $bad")
@@ -128,7 +128,7 @@ class Official115LobbySettingsTest {
             for (value in listOf(1, 500, 1_000_000)) {
                 val patch = Official115LobbySettings.patch(alias, " $value ")
                 assertEquals(LobbySettingsPatch(unitCap = value), patch)
-                assertEquals(mapOf("unit_cap" to value.toString()), Official115LobbySettings.rules(requireNotNull(patch)))
+                assertEquals(mapOf("unit_cap" to value.toString()), Official115LobbySettings.validatedRules(requireNotNull(patch)))
             }
             for (bad in listOf("0", "-1", "1000001", "2147483648", "-2147483649", "1.0", "1e3", "NaN", "1_000", "1 2"))
                 assertNull(Official115LobbySettings.patch(alias, bad), "$alias: $bad")
@@ -148,8 +148,53 @@ class Official115LobbySettingsTest {
         val patch = LobbySettingsPatch(noNukes = true, teamsLocked = false,
             revealedMap = false, roomLocked = true, unitCap = 1_000_000)
         assertEquals(linkedMapOf("no_nukes" to "true", "team_lock" to "false", "revealed_map" to "false",
-            "room_lock" to "true", "unit_cap" to "1000000"), Official115LobbySettings.rules(patch))
-        assertEquals(emptyMap<String, String>(), Official115LobbySettings.rules(LobbySettingsPatch()))
+            "room_lock" to "true", "unit_cap" to "1000000"), Official115LobbySettings.validatedRules(patch))
+        assertNull(Official115LobbySettings.validatedRules(LobbySettingsPatch()))
+    }
+
+    @Test
+    fun `validated rules reject the whole batch when one bounded field is invalid`() {
+        val invalid = listOf(
+            LobbySettingsPatch(startingCredits = StartingCredits.Preset(-1)),
+            LobbySettingsPatch(startingCredits = StartingCredits.Preset(9)),
+            LobbySettingsPatch(startingUnits = StartingUnitsId("-1")),
+            LobbySettingsPatch(startingUnits = StartingUnitsId("256")),
+            LobbySettingsPatch(startingUnits = StartingUnitsId(" 1 ")),
+            LobbySettingsPatch(incomeMultiplier = Float.NaN),
+            LobbySettingsPatch(incomeMultiplier = Float.POSITIVE_INFINITY),
+            LobbySettingsPatch(incomeMultiplier = Float.NEGATIVE_INFINITY),
+            LobbySettingsPatch(incomeMultiplier = 0f),
+            LobbySettingsPatch(incomeMultiplier = -0f),
+            LobbySettingsPatch(incomeMultiplier = -1f),
+            LobbySettingsPatch(unitCap = 0),
+            LobbySettingsPatch(unitCap = 1_000_001),
+        )
+        for (patch in invalid) {
+            assertNull(Official115LobbySettings.validatedRules(patch), patch.toString())
+            assertNull(Official115LobbySettings.validatedRules(patch.copy(noNukes = false)),
+                "A valid boolean must not allow the invalid field to partially project: $patch")
+        }
+    }
+
+    @Test
+    fun `validated rules distinguish defaults false values and untouched fields`() {
+        val patch = LobbySettingsPatch(startingCredits = StartingCredits.Default, startingUnits = StartingUnitsId("+1"),
+            incomeMultiplier = Float.MIN_VALUE, noNukes = false, unitCap = 1)
+        val expected = linkedMapOf("starting_credits" to "0", "starting_units" to "+1",
+            "income_multiplier" to Float.MIN_VALUE.toString(), "no_nukes" to "false", "unit_cap" to "1")
+        repeat(2) {
+            val actual = requireNotNull(Official115LobbySettings.validatedRules(patch))
+            assertEquals(expected.entries.toList(), actual.entries.toList())
+        }
+        assertEquals("+1", patch.startingUnits!!.value)
+        assertNull(Official115LobbySettings.validatedRules(LobbySettingsPatch()))
+    }
+
+    @Test
+    fun `validated rules cannot project a map or silently discard mixed map settings`() {
+        val selection = tserver.game.LobbyMapSelection(tserver.game.LobbyMapType.SKIRMISH, tserver.game.LobbyMapId("catalog-map"))
+        assertNull(Official115LobbySettings.validatedRules(LobbySettingsPatch(map = selection)))
+        assertNull(Official115LobbySettings.validatedRules(LobbySettingsPatch(map = selection, noNukes = false)))
     }
 
     @Test

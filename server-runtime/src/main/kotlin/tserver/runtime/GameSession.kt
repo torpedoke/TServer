@@ -46,6 +46,8 @@ import tserver.game.LobbyMemberPrecondition
 import tserver.game.LobbyMemberReference
 import tserver.game.LobbyOperationKind
 import tserver.runtime.room.LobbyFactsProjector
+import tserver.runtime.room.LobbyActionArguments
+import tserver.runtime.room.LobbyActionProjection
 import tserver.api.room.ConnectionView
 import tserver.runtime.policy.RoomPolicyRuntime
 import tserver.runtime.policy.automaticEndEvidence
@@ -623,7 +625,7 @@ class GameSession(
             }
             if (expected != null && sample?.expected != expected) return lobbyRejected(OperationFailureCode.STALE_FACTS, "STALE_FACTS")
             validateLobbyRequest(request, snapshot)?.let { return it }
-            val intent = if (sample != null) lobbyIntent(request.action, sample.expected) else null
+            val intent = if (sample != null) LobbyActionProjection.intent(request.action, sample.expected) else null
             return gateLobbyWrite(sample, caller, request.actor, intent, authorized) {
                 submission.invoke {
                     if (sample == null) ports.room.applyLobbyAction(request)
@@ -648,7 +650,7 @@ class GameSession(
             }
             if (snapshot.controller != actor.id && !own) return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
         }
-        if (!validLobbyArguments(request.action)) return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
+        if (!LobbyActionArguments.valid(request.action)) return OperationResult.Rejected(RejectReason.INVALID_ARGUMENT)
         (request.action as? LobbyAction.UpdateSettings)?.patch?.let { patch ->
             val rules = snapshot.lobbyRules
             if (patch.revealedMap != null && rules?.revealedMap == null ||
@@ -744,111 +746,10 @@ class GameSession(
 
     private fun lobbyActionFacts(sample: LobbyWriteSample, caller: LobbyCaller, actor: RoomActor,
                                  intent: LobbyActionIntent): LobbyActionFacts? {
-        val expected = sample.expected
-        val settings = expected.settings ?: return null
-        if (settings.map.id.value.isBlank() || settings.startingUnits.value.isBlank() ||
-            !settings.incomeMultiplier.isFinite() || settings.incomeMultiplier <= 0 ||
-            (settings.startingCredits as? StartingCredits.Preset)?.index?.let { it !in 0..8 } == true) return null
-        val rules = expected.rules ?: return null
-        val teamsLocked = expected.teamsLocked ?: return null
-        val fixedTeams = rules.fixedTeams ?: return null
-        val allowSpectators = rules.allowSpectators ?: return null
-        val capacity = rules.capacity?.takeIf { it > 0 } ?: return null
-        val members = expected.members.map { p -> LobbyActionMember(p.publicRef(), p.generation.value, p.connected,
-            p.remoteHuman, p.ai, p.spectator, p.team?.publicTeam()) }
-        val boundActor = when (caller.source) {
-            LobbyActionSource.PLAYER -> {
-                val id = (actor as? RoomActor.Player)?.id ?: return null
-                val p = expected.members.singleOrNull { it.player == id && it.connected && it.remoteHuman && it.ai != true }
-                    ?: return null
-                LobbyActionActor.Player(p.publicRef())
-            }
-            LobbyActionSource.TRUSTED_HOST -> LobbyActionActor.TrustedHost
-            LobbyActionSource.PLUGIN -> LobbyActionActor.Plugin(caller.owner)
-        }
-        val controller = expected.controller?.let { id -> expected.members.singleOrNull { it.player == id }?.publicRef() ?: return null }
+        val prepared = LobbyActionProjection.prepare(sample.expected, caller.source, actor, caller.owner) ?: return null
         val runtime = policyRuntime ?: return null
-        return LobbyActionFacts(runtime.roomRef(), sample.scope, ++gateFactsRevision,
-            runtime.revision(), caller.source, boundActor, intent, members, controller,
-            LobbyActionSettings(settings.map.publicMap(), tserver.api.LobbyAiDifficulty.valueOf(settings.aiDifficulty.name),
-                settings.startingUnits.value, tserver.api.LobbyFogMode.valueOf(settings.fog.name),
-                settings.startingCredits.publicCredits(), settings.incomeMultiplier, settings.noNukes, settings.sharedControl),
-            LobbyActionRules(teamsLocked, fixedTeams, allowSpectators, capacity,
-                rules.revealedMap, rules.roomLocked, rules.unitCap))
-    }
-
-    private fun LobbyMemberPrecondition.publicRef() = LobbyActionMemberRef(player.value, joinSequence, slot)
-    private fun LobbyMemberReference.publicRef() = LobbyActionMemberRef(player.value, joinSequence, slot)
-    private fun LobbyTeam.publicTeam(): LobbyActionTeam = when (this) {
-        LobbyTeam.Auto -> LobbyActionTeam.Auto
-        is LobbyTeam.Fixed -> LobbyActionTeam.Fixed(index)
-    }
-    private fun tserver.game.LobbyMapSelection.publicMap() = tserver.api.LobbyMapSelection(tserver.api.LobbyMapType.valueOf(type.name), id.value)
-    private fun StartingCredits.publicCredits(): tserver.api.LobbyStartingCredits = when (this) {
-        StartingCredits.Default -> tserver.api.LobbyStartingCredits.Default
-        is StartingCredits.Preset -> tserver.api.LobbyStartingCredits.Preset(index)
-    }
-
-    private fun lobbyIntent(action: LobbyAction, expected: LobbyWritePrecondition): LobbyActionIntent {
-        fun ref(player: PlayerId) = expected.members.single { it.player == player && it.connected }.publicRef()
-        return when (action) {
-            LobbyAction.AddAi -> LobbyActionIntent.AddAi
-            is LobbyAction.RemovePlayer -> LobbyActionIntent.RemovePlayer(ref(action.player))
-            is LobbyAction.RemoveAi -> LobbyActionIntent.RemoveAi(action.target.publicRef())
-            is LobbyAction.SwapPlayers -> LobbyActionIntent.SwapPlayers(action.first.publicRef(), action.second.publicRef())
-            is LobbyAction.SetTeam -> LobbyActionIntent.SetTeam(ref(action.player), action.team.publicTeam(),
-                action.expectedSlot, action.expectedJoinSequence, action.selfService)
-            is LobbyAction.MovePlayer -> {
-                val position = when (val p = action.position) {
-                    LobbyPosition.Spectator -> LobbyActionPosition.Spectator
-                    is LobbyPosition.Slot -> LobbyActionPosition.Slot(p.index)
-                }
-                val occupant = (action.position as? LobbyPosition.Slot)?.let { destination ->
-                    expected.members.singleOrNull { it.connected && it.slot == destination.index && it.player != action.player }?.publicRef()
-                }
-                LobbyActionIntent.MovePlayer(ref(action.player), position, action.team?.publicTeam(), action.allowSwap,
-                    occupant, action.expectedSlot, action.expectedJoinSequence, action.selfService)
-            }
-            is LobbyAction.UpdateSettings -> with(action.patch) { LobbyActionIntent.UpdateSettings(LobbyActionSettingsPatch(
-                map?.publicMap(), aiDifficulty?.let { tserver.api.LobbyAiDifficulty.valueOf(it.name) }, startingUnits?.value,
-                fog?.let { tserver.api.LobbyFogMode.valueOf(it.name) }, startingCredits?.publicCredits(), incomeMultiplier,
-                noNukes, sharedControl, teamsLocked, fixedTeams, allowSpectators, revealedMap, roomLocked, unitCap)) }
-        }
-    }
-
-    internal fun validLobbyArguments(action: LobbyAction): Boolean = when (action) {
-        is LobbyAction.UpdateSettings -> with(action.patch) {
-            val selectedMap = map
-            val units = startingUnits
-            val credits = startingCredits
-            val income = incomeMultiplier
-            this != LobbySettingsPatch() &&
-                (selectedMap == null || selectedMap.id.value.isNotBlank()) &&
-                (units == null || units.value.isNotBlank()) &&
-                (credits !is StartingCredits.Preset || credits.index in 0..8) &&
-                (income == null || income.isFinite() && income > 0f) &&
-                (unitCap?.let { it in 1..1_000_000 } ?: true)
-        }
-        is LobbyAction.MovePlayer -> (action.expectedSlot?.let { it >= 0 } ?: true) &&
-            (action.expectedJoinSequence?.let { it >= 0 } ?: true) &&
-            (action.team?.let(::validLobbyTeam) ?: true) && when (val position = action.position) {
-            is LobbyPosition.Slot -> position.index >= 0
-            LobbyPosition.Spectator -> true
-        }
-        is LobbyAction.SetTeam -> (action.expectedSlot?.let { it >= 0 } ?: true) &&
-            (action.expectedJoinSequence?.let { it >= 0 } ?: true) && validLobbyTeam(action.team)
-        is LobbyAction.RemoveAi -> validMemberReference(action.target)
-        is LobbyAction.SwapPlayers -> action.first.player != action.second.player &&
-            action.first.slot != action.second.slot && validMemberReference(action.first) && validMemberReference(action.second)
-        LobbyAction.AddAi, is LobbyAction.RemovePlayer -> true
-    }
-
-    private fun validMemberReference(ref: LobbyMemberReference): Boolean =
-        ref.player.value.isNotBlank() && ref.joinSequence >= 0 && ref.slot >= 0
-
-    private fun validLobbyTeam(team: LobbyTeam): Boolean = when (team) {
-        is LobbyTeam.Fixed -> team.index in 0..99
-        LobbyTeam.Auto -> true
+        // Revision and policy ownership remain here, after the same validation prerequisites.
+        return prepared.facts(runtime.roomRef(), sample.scope, ++gateFactsRevision, runtime.revision(), intent)
     }
 
     /** Compatibility entry; production separates capture/fact delivery from policy execution. */
@@ -930,7 +831,7 @@ class GameSession(
                 return submission.invoke { ports.room.kickPlayer(request) }
             }
             val intent = sample?.let { LobbyActionIntent.KickPlayer(
-                it.expected.members.single { p -> p.player == request.target && p.connected }.publicRef(), request.reason) }
+                LobbyActionProjection.run { it.expected.members.single { p -> p.player == request.target && p.connected }.publicRef() }, request.reason) }
             return gateLobbyWrite(sample, caller, actor, intent, authorized) {
                 submission.invoke {
                     if (sample == null) ports.room.kickPlayer(request)
