@@ -73,6 +73,36 @@ class RoomCompositionPluginHostLifecycleTest {
         } finally { host.close(); native.finishClose(1000); forget(root) }
     }
 
+    @Test fun `task capability runs through the composed room owner and closes with it`(@TempDir root: Path) {
+        fixture(root, HostCapability.TASKS.id)
+        val catalog = acceptedCatalog(root)
+        var now = 0L
+        val native = PluginNativeServices(runtime = tserver.runtime.io.PluginIoRuntime(nanoTime = { now }))
+        native.prepare(catalog)
+        val instance = ref()
+        val host = RoomCompositionPluginHost(root, catalog, RoomCompositionBuilder(), server, StandardRoomTypes.ROOM,
+            roomRef = instance, nativeServices = native,
+            availableHostCapabilities = roomPluginHostCapabilities(nativeServicesAvailable = true))
+        try {
+            assertEquals(RoomResult.Value(instance), host.open())
+            val context = context(root)
+            assertTrue(context.supports(HostCapability.TASKS))
+            val target = (context.io.targets.currentRoom() as CallbackTargetResult.Captured).target
+            context.tasks.register(tserver.api.task.TaskDefinitions.awaitSignal("wait", "done"))
+            val task = (context.tasks.start("root", target, tserver.api.task.TaskSpec("wait")) as tserver.api.task.TaskStart.Accepted).task
+            now += 100_000_000L; native.drain()
+            val snapshot = (context.tasks.snapshot(task) as tserver.api.task.TaskLookup.Found).snapshot
+            context.tasks.signal(snapshot.address, "done")
+            now += 100_000_000L; native.drain()
+            assertEquals(tserver.api.task.TaskStatus.FINISHED, (context.tasks.snapshot(task) as tserver.api.task.TaskLookup.Found).snapshot.status)
+            (context.io as tserver.runtime.io.PluginIoRuntime.Owner).close()
+            assertFalse(context.supports(HostCapability.TASKS), "Native owner revocation must revoke task capability before the outer room lease closes")
+            host.close()
+            assertFalse(context.supports(HostCapability.TASKS))
+            assertEquals(tserver.api.task.TaskLookup.Rejected(tserver.api.task.TaskFailure.OWNER_CLOSED), context.tasks.snapshot(task))
+        } finally { host.close(); native.finishClose(1000); forget(root) }
+    }
+
     @Test fun `preflight promise cannot replace actual capability validation`(@TempDir root: Path) {
         fixture(root, HostCapability.COMMANDS.id)
         val catalog = acceptedCatalog(root)

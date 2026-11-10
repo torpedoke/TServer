@@ -171,6 +171,7 @@ public final class tserver/api/HostCapability : java/lang/Enum {
 	public static final field SERVER Ltserver/api/HostCapability;
 	public static final field SERVICES Ltserver/api/HostCapability;
 	public static final field STORAGE Ltserver/api/HostCapability;
+	public static final field TASKS Ltserver/api/HostCapability;
 	public static final field UNIT_OPERATIONS Ltserver/api/HostCapability;
 	public static final field WEB Ltserver/api/HostCapability;
 	public static fun getEntries ()Lkotlin/enums/EnumEntries;
@@ -901,6 +902,7 @@ public abstract interface class tserver/api/PluginContext {
 	public fun getScheduler ()Ltserver/api/schedule/PluginScheduler;
 	public fun getServices ()Ltserver/api/service/PluginServiceRegistry;
 	public fun getStorage ()Ltserver/api/storage/PluginStorage;
+	public fun getTasks ()Ltserver/api/task/PluginTasks;
 	public fun getUnitOperations ()Ltserver/api/gameplay/PluginUnitOperations;
 	public fun supports (Ltserver/api/HostCapability;)Z
 }
@@ -924,6 +926,7 @@ public final class tserver/api/PluginContext$DefaultImpls {
 	public static fun getScheduler (Ltserver/api/PluginContext;)Ltserver/api/schedule/PluginScheduler;
 	public static fun getServices (Ltserver/api/PluginContext;)Ltserver/api/service/PluginServiceRegistry;
 	public static fun getStorage (Ltserver/api/PluginContext;)Ltserver/api/storage/PluginStorage;
+	public static fun getTasks (Ltserver/api/PluginContext;)Ltserver/api/task/PluginTasks;
 	public static fun getUnitOperations (Ltserver/api/PluginContext;)Ltserver/api/gameplay/PluginUnitOperations;
 	public static fun supports (Ltserver/api/PluginContext;Ltserver/api/HostCapability;)Z
 }
@@ -1523,6 +1526,7 @@ public abstract interface class tserver/api/application/ApplicationPluginContext
 	public fun getServer ()Ltserver/api/application/ServerView;
 	public fun getServices ()Ltserver/api/service/PluginServiceRegistry;
 	public fun getStorage ()Ltserver/api/storage/PluginStorage;
+	public fun getTasks ()Ltserver/api/task/PluginTasks;
 	public fun getWeb ()Ltserver/api/web/PluginWeb;
 	public fun supports (Ltserver/api/HostCapability;)Z
 }
@@ -1534,6 +1538,7 @@ public final class tserver/api/application/ApplicationPluginContext$DefaultImpls
 	public static fun getServer (Ltserver/api/application/ApplicationPluginContext;)Ltserver/api/application/ServerView;
 	public static fun getServices (Ltserver/api/application/ApplicationPluginContext;)Ltserver/api/service/PluginServiceRegistry;
 	public static fun getStorage (Ltserver/api/application/ApplicationPluginContext;)Ltserver/api/storage/PluginStorage;
+	public static fun getTasks (Ltserver/api/application/ApplicationPluginContext;)Ltserver/api/task/PluginTasks;
 	public static fun getWeb (Ltserver/api/application/ApplicationPluginContext;)Ltserver/api/web/PluginWeb;
 	public static fun supports (Ltserver/api/application/ApplicationPluginContext;Ltserver/api/HostCapability;)Z
 }
@@ -2243,8 +2248,74 @@ public final class tserver/api/gameplay/GameplayKt {
 	public static final fun validOperationId (Ljava/lang/String;)Z
 }
 
+public final class tserver/api/gameplay/PlayerResourceQuery {
+	public fun <init> (ILjava/util/Set;Ltserver/api/gameplay/GameplayContext;)V
+	public synthetic fun <init> (ILjava/util/Set;Ltserver/api/gameplay/GameplayContext;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()I
+	public final fun component2 ()Ljava/util/Set;
+	public final fun component3 ()Ltserver/api/gameplay/GameplayContext;
+	public final fun copy (ILjava/util/Set;Ltserver/api/gameplay/GameplayContext;)Ltserver/api/gameplay/PlayerResourceQuery;
+	public static synthetic fun copy$default (Ltserver/api/gameplay/PlayerResourceQuery;ILjava/util/Set;Ltserver/api/gameplay/GameplayContext;ILjava/lang/Object;)Ltserver/api/gameplay/PlayerResourceQuery;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getExpectedContext ()Ltserver/api/gameplay/GameplayContext;
+	public final fun getOwnerSlot ()I
+	public final fun getResourceKeys ()Ljava/util/Set;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+	public final fun valid ()Z
+}
+
+public abstract interface class tserver/api/gameplay/PlayerResourceResult {
+}
+
+public final class tserver/api/gameplay/PlayerResourceResult$Available : tserver/api/gameplay/PlayerResourceResult {
+	public fun <init> (Ltserver/api/gameplay/PlayerResourceSnapshot;)V
+	public final fun component1 ()Ltserver/api/gameplay/PlayerResourceSnapshot;
+	public final fun copy (Ltserver/api/gameplay/PlayerResourceSnapshot;)Ltserver/api/gameplay/PlayerResourceResult$Available;
+	public static synthetic fun copy$default (Ltserver/api/gameplay/PlayerResourceResult$Available;Ltserver/api/gameplay/PlayerResourceSnapshot;ILjava/lang/Object;)Ltserver/api/gameplay/PlayerResourceResult$Available;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getSnapshot ()Ltserver/api/gameplay/PlayerResourceSnapshot;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/gameplay/PlayerResourceResult$Rejected : tserver/api/gameplay/PlayerResourceResult {
+	public fun <init> (Ltserver/api/gameplay/ResourceQueryFailure;Ljava/lang/String;)V
+	public synthetic fun <init> (Ltserver/api/gameplay/ResourceQueryFailure;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ltserver/api/gameplay/ResourceQueryFailure;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun copy (Ltserver/api/gameplay/ResourceQueryFailure;Ljava/lang/String;)Ltserver/api/gameplay/PlayerResourceResult$Rejected;
+	public static synthetic fun copy$default (Ltserver/api/gameplay/PlayerResourceResult$Rejected;Ltserver/api/gameplay/ResourceQueryFailure;Ljava/lang/String;ILjava/lang/Object;)Ltserver/api/gameplay/PlayerResourceResult$Rejected;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getReason ()Ltserver/api/gameplay/ResourceQueryFailure;
+	public final fun getResourceKey ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/gameplay/PlayerResourceSnapshot {
+	public fun <init> (Ltserver/api/gameplay/GameplayContext;JIILjava/util/Map;)V
+	public final fun component1 ()Ltserver/api/gameplay/GameplayContext;
+	public final fun component2 ()J
+	public final fun component3 ()I
+	public final fun component4 ()I
+	public final fun component5 ()Ljava/util/Map;
+	public final fun copy (Ltserver/api/gameplay/GameplayContext;JIILjava/util/Map;)Ltserver/api/gameplay/PlayerResourceSnapshot;
+	public static synthetic fun copy$default (Ltserver/api/gameplay/PlayerResourceSnapshot;Ltserver/api/gameplay/GameplayContext;JIILjava/util/Map;ILjava/lang/Object;)Ltserver/api/gameplay/PlayerResourceSnapshot;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getContext ()Ltserver/api/gameplay/GameplayContext;
+	public final fun getOwnerSlot ()I
+	public final fun getResources ()Ljava/util/Map;
+	public final fun getTeam ()I
+	public final fun getTick ()J
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
 public abstract interface class tserver/api/gameplay/PluginGameplay {
 	public fun readActionRules ()Ltserver/api/gameplay/UnitActionRulesResult;
+	public fun readPlayerResources (Ltserver/api/gameplay/PlayerResourceQuery;)Ltserver/api/gameplay/PlayerResourceResult;
+	public fun readUnitResources (Ltserver/api/gameplay/UnitResourceQuery;)Ltserver/api/gameplay/UnitResourceResult;
 	public abstract fun readUnits (Ltserver/api/gameplay/UnitQuery;)Ltserver/api/gameplay/UnitQueryResult;
 	public static synthetic fun readUnits$default (Ltserver/api/gameplay/PluginGameplay;Ltserver/api/gameplay/UnitQuery;ILjava/lang/Object;)Ltserver/api/gameplay/UnitQueryResult;
 	public fun spawnOperation (Ltserver/api/gameplay/TrackedSpawnId;)Ltserver/api/gameplay/TrackedSpawnLookup;
@@ -2256,6 +2327,8 @@ public abstract interface class tserver/api/gameplay/PluginGameplay {
 
 public final class tserver/api/gameplay/PluginGameplay$DefaultImpls {
 	public static fun readActionRules (Ltserver/api/gameplay/PluginGameplay;)Ltserver/api/gameplay/UnitActionRulesResult;
+	public static fun readPlayerResources (Ltserver/api/gameplay/PluginGameplay;Ltserver/api/gameplay/PlayerResourceQuery;)Ltserver/api/gameplay/PlayerResourceResult;
+	public static fun readUnitResources (Ltserver/api/gameplay/PluginGameplay;Ltserver/api/gameplay/UnitResourceQuery;)Ltserver/api/gameplay/UnitResourceResult;
 	public static synthetic fun readUnits$default (Ltserver/api/gameplay/PluginGameplay;Ltserver/api/gameplay/UnitQuery;ILjava/lang/Object;)Ltserver/api/gameplay/UnitQueryResult;
 	public static fun spawnOperation (Ltserver/api/gameplay/PluginGameplay;Ltserver/api/gameplay/TrackedSpawnId;)Ltserver/api/gameplay/TrackedSpawnLookup;
 	public static fun spawnTracked (Ltserver/api/gameplay/PluginGameplay;Ljava/lang/String;Ltserver/api/gameplay/TrackedUnitSpawnRequest;)Ltserver/api/gameplay/TrackedSpawnSubmission;
@@ -2266,6 +2339,8 @@ public final class tserver/api/gameplay/PluginGameplay$DefaultImpls {
 public final class tserver/api/gameplay/PluginGameplay$Unsupported : tserver/api/gameplay/PluginGameplay {
 	public static final field INSTANCE Ltserver/api/gameplay/PluginGameplay$Unsupported;
 	public fun readActionRules ()Ltserver/api/gameplay/UnitActionRulesResult;
+	public fun readPlayerResources (Ltserver/api/gameplay/PlayerResourceQuery;)Ltserver/api/gameplay/PlayerResourceResult;
+	public fun readUnitResources (Ltserver/api/gameplay/UnitResourceQuery;)Ltserver/api/gameplay/UnitResourceResult;
 	public fun readUnits (Ltserver/api/gameplay/UnitQuery;)Ltserver/api/gameplay/UnitQueryResult;
 	public fun spawnOperation (Ltserver/api/gameplay/TrackedSpawnId;)Ltserver/api/gameplay/TrackedSpawnLookup;
 	public fun spawnTracked (Ljava/lang/String;Ltserver/api/gameplay/TrackedUnitSpawnRequest;)Ltserver/api/gameplay/TrackedSpawnSubmission;
@@ -2288,6 +2363,46 @@ public final class tserver/api/gameplay/PluginUnitOperations$Unsupported : tserv
 	public fun count (Ltserver/api/gameplay/UnitCountQuery;)Ljava/lang/Void;
 	public synthetic fun count (Ltserver/api/gameplay/UnitCountQuery;)Ltserver/api/gameplay/UnitCountResult;
 	public fun whenAvailable (Ltserver/api/io/CallbackTarget;Ltserver/api/gameplay/UnitAvailabilitySpec;Ltserver/api/gameplay/UnitAvailabilityListener;)Ltserver/api/gameplay/AvailabilitySubmission;
+}
+
+public final class tserver/api/gameplay/ResourceAmount {
+	public fun <init> (DLtserver/api/gameplay/ResourceScope;)V
+	public final fun component1 ()D
+	public final fun component2 ()Ltserver/api/gameplay/ResourceScope;
+	public final fun copy (DLtserver/api/gameplay/ResourceScope;)Ltserver/api/gameplay/ResourceAmount;
+	public static synthetic fun copy$default (Ltserver/api/gameplay/ResourceAmount;DLtserver/api/gameplay/ResourceScope;ILjava/lang/Object;)Ltserver/api/gameplay/ResourceAmount;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAmount ()D
+	public final fun getScope ()Ltserver/api/gameplay/ResourceScope;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/gameplay/ResourceQueryFailure : java/lang/Enum {
+	public static final field BUDGET_EXCEEDED Ltserver/api/gameplay/ResourceQueryFailure;
+	public static final field ENGINE_FAILURE Ltserver/api/gameplay/ResourceQueryFailure;
+	public static final field INVALID_ARGUMENT Ltserver/api/gameplay/ResourceQueryFailure;
+	public static final field INVALID_RESOURCE_VALUE Ltserver/api/gameplay/ResourceQueryFailure;
+	public static final field NOT_FOUND Ltserver/api/gameplay/ResourceQueryFailure;
+	public static final field NOT_READY Ltserver/api/gameplay/ResourceQueryFailure;
+	public static final field OWNER_CLOSED Ltserver/api/gameplay/ResourceQueryFailure;
+	public static final field RATE_LIMITED Ltserver/api/gameplay/ResourceQueryFailure;
+	public static final field RESOURCE_SCOPE_MISMATCH Ltserver/api/gameplay/ResourceQueryFailure;
+	public static final field STALE_CONTEXT Ltserver/api/gameplay/ResourceQueryFailure;
+	public static final field UNKNOWN_RESOURCE Ltserver/api/gameplay/ResourceQueryFailure;
+	public static final field UNSUPPORTED Ltserver/api/gameplay/ResourceQueryFailure;
+	public static final field WRONG_THREAD Ltserver/api/gameplay/ResourceQueryFailure;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/gameplay/ResourceQueryFailure;
+	public static fun values ()[Ltserver/api/gameplay/ResourceQueryFailure;
+}
+
+public final class tserver/api/gameplay/ResourceScope : java/lang/Enum {
+	public static final field PLAYER Ltserver/api/gameplay/ResourceScope;
+	public static final field UNIT Ltserver/api/gameplay/ResourceScope;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/gameplay/ResourceScope;
+	public static fun values ()[Ltserver/api/gameplay/ResourceScope;
 }
 
 public final class tserver/api/gameplay/TrackedSpawnFailure : java/lang/Enum {
@@ -2849,6 +2964,73 @@ public final class tserver/api/gameplay/UnitRef {
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getContext ()Ltserver/api/gameplay/GameplayContext;
 	public final fun getId ()J
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/gameplay/UnitResourceQuery {
+	public fun <init> (Ltserver/api/gameplay/UnitRef;Ljava/util/Set;Z)V
+	public synthetic fun <init> (Ltserver/api/gameplay/UnitRef;Ljava/util/Set;ZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ltserver/api/gameplay/UnitRef;
+	public final fun component2 ()Ljava/util/Set;
+	public final fun component3 ()Z
+	public final fun copy (Ltserver/api/gameplay/UnitRef;Ljava/util/Set;Z)Ltserver/api/gameplay/UnitResourceQuery;
+	public static synthetic fun copy$default (Ltserver/api/gameplay/UnitResourceQuery;Ltserver/api/gameplay/UnitRef;Ljava/util/Set;ZILjava/lang/Object;)Ltserver/api/gameplay/UnitResourceQuery;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getIncludeDead ()Z
+	public final fun getResourceKeys ()Ljava/util/Set;
+	public final fun getTarget ()Ltserver/api/gameplay/UnitRef;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+	public final fun valid ()Z
+}
+
+public abstract interface class tserver/api/gameplay/UnitResourceResult {
+}
+
+public final class tserver/api/gameplay/UnitResourceResult$Available : tserver/api/gameplay/UnitResourceResult {
+	public fun <init> (Ltserver/api/gameplay/UnitResourceSnapshot;)V
+	public final fun component1 ()Ltserver/api/gameplay/UnitResourceSnapshot;
+	public final fun copy (Ltserver/api/gameplay/UnitResourceSnapshot;)Ltserver/api/gameplay/UnitResourceResult$Available;
+	public static synthetic fun copy$default (Ltserver/api/gameplay/UnitResourceResult$Available;Ltserver/api/gameplay/UnitResourceSnapshot;ILjava/lang/Object;)Ltserver/api/gameplay/UnitResourceResult$Available;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getSnapshot ()Ltserver/api/gameplay/UnitResourceSnapshot;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/gameplay/UnitResourceResult$Rejected : tserver/api/gameplay/UnitResourceResult {
+	public fun <init> (Ltserver/api/gameplay/ResourceQueryFailure;Ljava/lang/String;)V
+	public synthetic fun <init> (Ltserver/api/gameplay/ResourceQueryFailure;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ltserver/api/gameplay/ResourceQueryFailure;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun copy (Ltserver/api/gameplay/ResourceQueryFailure;Ljava/lang/String;)Ltserver/api/gameplay/UnitResourceResult$Rejected;
+	public static synthetic fun copy$default (Ltserver/api/gameplay/UnitResourceResult$Rejected;Ltserver/api/gameplay/ResourceQueryFailure;Ljava/lang/String;ILjava/lang/Object;)Ltserver/api/gameplay/UnitResourceResult$Rejected;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getReason ()Ltserver/api/gameplay/ResourceQueryFailure;
+	public final fun getResourceKey ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/gameplay/UnitResourceSnapshot {
+	public fun <init> (Ltserver/api/gameplay/UnitRef;JLjava/lang/Integer;Ljava/lang/Integer;ZLjava/util/Map;)V
+	public final fun component1 ()Ltserver/api/gameplay/UnitRef;
+	public final fun component2 ()J
+	public final fun component3 ()Ljava/lang/Integer;
+	public final fun component4 ()Ljava/lang/Integer;
+	public final fun component5 ()Z
+	public final fun component6 ()Ljava/util/Map;
+	public final fun copy (Ltserver/api/gameplay/UnitRef;JLjava/lang/Integer;Ljava/lang/Integer;ZLjava/util/Map;)Ltserver/api/gameplay/UnitResourceSnapshot;
+	public static synthetic fun copy$default (Ltserver/api/gameplay/UnitResourceSnapshot;Ltserver/api/gameplay/UnitRef;JLjava/lang/Integer;Ljava/lang/Integer;ZLjava/util/Map;ILjava/lang/Object;)Ltserver/api/gameplay/UnitResourceSnapshot;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getContext ()Ltserver/api/gameplay/GameplayContext;
+	public final fun getDead ()Z
+	public final fun getOwnerSlot ()Ljava/lang/Integer;
+	public final fun getResources ()Ljava/util/Map;
+	public final fun getTarget ()Ltserver/api/gameplay/UnitRef;
+	public final fun getTeam ()Ljava/lang/Integer;
+	public final fun getTick ()J
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
 }
@@ -5635,6 +5817,567 @@ public final class tserver/api/storage/TransactionStep {
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getCommand ()Ltserver/api/storage/SqlCommand;
 	public final fun getExpect ()Ltserver/api/storage/RowExpectation;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/task/ChildClosePolicy : java/lang/Enum {
+	public static final field CANCEL Ltserver/api/task/ChildClosePolicy;
+	public static final field WAIT Ltserver/api/task/ChildClosePolicy;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/task/ChildClosePolicy;
+	public static fun values ()[Ltserver/api/task/ChildClosePolicy;
+}
+
+public final class tserver/api/task/ChildWaitMode : java/lang/Enum {
+	public static final field ALL Ltserver/api/task/ChildWaitMode;
+	public static final field ANY Ltserver/api/task/ChildWaitMode;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/task/ChildWaitMode;
+	public static fun values ()[Ltserver/api/task/ChildWaitMode;
+}
+
+public abstract interface class tserver/api/task/PluginTasks {
+	public abstract fun cancel (Ltserver/api/task/TaskRef;)Ltserver/api/task/TaskAction;
+	public abstract fun forget (Ltserver/api/task/TaskRef;)Ltserver/api/task/TaskAction;
+	public abstract fun register (Ltserver/api/task/TaskDefinition;)Ltserver/api/task/TaskRegistration;
+	public abstract fun registerPreset (Ltserver/api/task/TaskPreset;)Ltserver/api/task/TaskRegistration;
+	public abstract fun signal (Ltserver/api/task/TaskAddress;Ljava/lang/String;Ltserver/api/io/IoValue;)Ltserver/api/task/TaskAction;
+	public static synthetic fun signal$default (Ltserver/api/task/PluginTasks;Ltserver/api/task/TaskAddress;Ljava/lang/String;Ltserver/api/io/IoValue;ILjava/lang/Object;)Ltserver/api/task/TaskAction;
+	public abstract fun snapshot (Ltserver/api/task/TaskRef;)Ltserver/api/task/TaskLookup;
+	public abstract fun start (Ljava/lang/String;Ltserver/api/io/CallbackTarget;Ltserver/api/task/TaskSpec;)Ltserver/api/task/TaskStart;
+	public abstract fun startPreset (Ljava/lang/String;Ltserver/api/io/CallbackTarget;Ljava/lang/String;Ltserver/api/io/IoValue;)Ltserver/api/task/TaskStart;
+	public static synthetic fun startPreset$default (Ltserver/api/task/PluginTasks;Ljava/lang/String;Ltserver/api/io/CallbackTarget;Ljava/lang/String;Ltserver/api/io/IoValue;ILjava/lang/Object;)Ltserver/api/task/TaskStart;
+}
+
+public final class tserver/api/task/PluginTasks$DefaultImpls {
+	public static synthetic fun signal$default (Ltserver/api/task/PluginTasks;Ltserver/api/task/TaskAddress;Ljava/lang/String;Ltserver/api/io/IoValue;ILjava/lang/Object;)Ltserver/api/task/TaskAction;
+	public static synthetic fun startPreset$default (Ltserver/api/task/PluginTasks;Ljava/lang/String;Ltserver/api/io/CallbackTarget;Ljava/lang/String;Ltserver/api/io/IoValue;ILjava/lang/Object;)Ltserver/api/task/TaskStart;
+}
+
+public final class tserver/api/task/PluginTasks$Unsupported : tserver/api/task/PluginTasks {
+	public static final field INSTANCE Ltserver/api/task/PluginTasks$Unsupported;
+	public fun cancel (Ltserver/api/task/TaskRef;)Ltserver/api/task/TaskAction$Rejected;
+	public synthetic fun cancel (Ltserver/api/task/TaskRef;)Ltserver/api/task/TaskAction;
+	public fun forget (Ltserver/api/task/TaskRef;)Ltserver/api/task/TaskAction$Rejected;
+	public synthetic fun forget (Ltserver/api/task/TaskRef;)Ltserver/api/task/TaskAction;
+	public fun register (Ltserver/api/task/TaskDefinition;)Ltserver/api/task/TaskRegistration$Rejected;
+	public synthetic fun register (Ltserver/api/task/TaskDefinition;)Ltserver/api/task/TaskRegistration;
+	public fun registerPreset (Ltserver/api/task/TaskPreset;)Ltserver/api/task/TaskRegistration$Rejected;
+	public synthetic fun registerPreset (Ltserver/api/task/TaskPreset;)Ltserver/api/task/TaskRegistration;
+	public fun signal (Ltserver/api/task/TaskAddress;Ljava/lang/String;Ltserver/api/io/IoValue;)Ltserver/api/task/TaskAction$Rejected;
+	public synthetic fun signal (Ltserver/api/task/TaskAddress;Ljava/lang/String;Ltserver/api/io/IoValue;)Ltserver/api/task/TaskAction;
+	public fun snapshot (Ltserver/api/task/TaskRef;)Ltserver/api/task/TaskLookup$Rejected;
+	public synthetic fun snapshot (Ltserver/api/task/TaskRef;)Ltserver/api/task/TaskLookup;
+	public fun start (Ljava/lang/String;Ltserver/api/io/CallbackTarget;Ltserver/api/task/TaskSpec;)Ltserver/api/task/TaskStart$Rejected;
+	public synthetic fun start (Ljava/lang/String;Ltserver/api/io/CallbackTarget;Ltserver/api/task/TaskSpec;)Ltserver/api/task/TaskStart;
+	public fun startPreset (Ljava/lang/String;Ltserver/api/io/CallbackTarget;Ljava/lang/String;Ltserver/api/io/IoValue;)Ltserver/api/task/TaskStart$Rejected;
+	public synthetic fun startPreset (Ljava/lang/String;Ltserver/api/io/CallbackTarget;Ljava/lang/String;Ltserver/api/io/IoValue;)Ltserver/api/task/TaskStart;
+}
+
+public abstract interface class tserver/api/task/TaskAction {
+}
+
+public final class tserver/api/task/TaskAction$Accepted : tserver/api/task/TaskAction {
+	public static final field INSTANCE Ltserver/api/task/TaskAction$Accepted;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/task/TaskAction$Rejected : tserver/api/task/TaskAction {
+	public fun <init> (Ltserver/api/task/TaskFailure;)V
+	public final fun component1 ()Ltserver/api/task/TaskFailure;
+	public final fun copy (Ltserver/api/task/TaskFailure;)Ltserver/api/task/TaskAction$Rejected;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskAction$Rejected;Ltserver/api/task/TaskFailure;ILjava/lang/Object;)Ltserver/api/task/TaskAction$Rejected;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getReason ()Ltserver/api/task/TaskFailure;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/task/TaskAddress {
+	public fun <init> (Ltserver/api/task/TaskRef;J)V
+	public final fun component1 ()Ltserver/api/task/TaskRef;
+	public final fun component2 ()J
+	public final fun copy (Ltserver/api/task/TaskRef;J)Ltserver/api/task/TaskAddress;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskAddress;Ltserver/api/task/TaskRef;JILjava/lang/Object;)Ltserver/api/task/TaskAddress;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getStepVersion ()J
+	public final fun getTask ()Ltserver/api/task/TaskRef;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/api/task/TaskCommand {
+}
+
+public final class tserver/api/task/TaskCommand$After : tserver/api/task/TaskCommand {
+	public fun <init> (Ljava/lang/String;JLtserver/api/io/IoValue;)V
+	public synthetic fun <init> (Ljava/lang/String;JLtserver/api/io/IoValue;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()J
+	public final fun component3 ()Ltserver/api/io/IoValue;
+	public final fun copy (Ljava/lang/String;JLtserver/api/io/IoValue;)Ltserver/api/task/TaskCommand$After;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskCommand$After;Ljava/lang/String;JLtserver/api/io/IoValue;ILjava/lang/Object;)Ltserver/api/task/TaskCommand$After;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getDelayMillis ()J
+	public final fun getKey ()Ljava/lang/String;
+	public final fun getValue ()Ltserver/api/io/IoValue;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/task/TaskCommand$AwaitChildren : tserver/api/task/TaskCommand {
+	public fun <init> (Ljava/util/Set;Ltserver/api/task/ChildWaitMode;)V
+	public synthetic fun <init> (Ljava/util/Set;Ltserver/api/task/ChildWaitMode;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun getKeys ()Ljava/util/Set;
+	public final fun getMode ()Ltserver/api/task/ChildWaitMode;
+}
+
+public final class tserver/api/task/TaskCommand$CancelChild : tserver/api/task/TaskCommand {
+	public fun <init> (Ljava/lang/String;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;)Ltserver/api/task/TaskCommand$CancelChild;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskCommand$CancelChild;Ljava/lang/String;ILjava/lang/Object;)Ltserver/api/task/TaskCommand$CancelChild;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getKey ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/task/TaskCommand$Effect : tserver/api/task/TaskCommand {
+	public fun <init> (Ljava/lang/String;Ltserver/api/io/IoValue;)V
+	public synthetic fun <init> (Ljava/lang/String;Ltserver/api/io/IoValue;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ltserver/api/io/IoValue;
+	public final fun copy (Ljava/lang/String;Ltserver/api/io/IoValue;)Ltserver/api/task/TaskCommand$Effect;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskCommand$Effect;Ljava/lang/String;Ltserver/api/io/IoValue;ILjava/lang/Object;)Ltserver/api/task/TaskCommand$Effect;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getKey ()Ljava/lang/String;
+	public final fun getValue ()Ltserver/api/io/IoValue;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/task/TaskCommand$Spawn : tserver/api/task/TaskCommand {
+	public fun <init> (Ljava/lang/String;Ltserver/api/task/TaskSpec;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ltserver/api/task/TaskSpec;
+	public final fun copy (Ljava/lang/String;Ltserver/api/task/TaskSpec;)Ltserver/api/task/TaskCommand$Spawn;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskCommand$Spawn;Ljava/lang/String;Ltserver/api/task/TaskSpec;ILjava/lang/Object;)Ltserver/api/task/TaskCommand$Spawn;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getKey ()Ljava/lang/String;
+	public final fun getTask ()Ltserver/api/task/TaskSpec;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/api/task/TaskDecision {
+}
+
+public final class tserver/api/task/TaskDecision$Finish : tserver/api/task/TaskDecision {
+	public fun <init> (Ltserver/api/task/TaskResult;Ltserver/api/task/ChildClosePolicy;J)V
+	public synthetic fun <init> (Ltserver/api/task/TaskResult;Ltserver/api/task/ChildClosePolicy;JILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ltserver/api/task/TaskResult;
+	public final fun component2 ()Ltserver/api/task/ChildClosePolicy;
+	public final fun component3 ()J
+	public final fun copy (Ltserver/api/task/TaskResult;Ltserver/api/task/ChildClosePolicy;J)Ltserver/api/task/TaskDecision$Finish;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskDecision$Finish;Ltserver/api/task/TaskResult;Ltserver/api/task/ChildClosePolicy;JILjava/lang/Object;)Ltserver/api/task/TaskDecision$Finish;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getChildren ()Ltserver/api/task/ChildClosePolicy;
+	public final fun getGraceMillis ()J
+	public final fun getResult ()Ltserver/api/task/TaskResult;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/task/TaskDecision$Goto : tserver/api/task/TaskDecision {
+	public fun <init> (Ljava/lang/String;Ltserver/api/io/IoValue;Ljava/util/List;)V
+	public synthetic fun <init> (Ljava/lang/String;Ltserver/api/io/IoValue;Ljava/util/List;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun getCommands ()Ljava/util/List;
+	public final fun getPhase ()Ljava/lang/String;
+	public final fun getState ()Ltserver/api/io/IoValue;
+}
+
+public final class tserver/api/task/TaskDecision$Stay : tserver/api/task/TaskDecision {
+	public fun <init> (Ltserver/api/io/IoValue;Ljava/util/List;)V
+	public synthetic fun <init> (Ltserver/api/io/IoValue;Ljava/util/List;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun getCommands ()Ljava/util/List;
+	public final fun getState ()Ltserver/api/io/IoValue;
+}
+
+public final class tserver/api/task/TaskDefinition {
+	public fun <init> (Ljava/lang/String;Ltserver/api/task/TaskReducer;Ljava/lang/String;Ltserver/api/task/TaskEffectHandler;)V
+	public synthetic fun <init> (Ljava/lang/String;Ltserver/api/task/TaskReducer;Ljava/lang/String;Ltserver/api/task/TaskEffectHandler;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun getEffects ()Ltserver/api/task/TaskEffectHandler;
+	public final fun getId ()Ljava/lang/String;
+	public final fun getInitialPhase ()Ljava/lang/String;
+	public final fun getReducer ()Ltserver/api/task/TaskReducer;
+}
+
+public final class tserver/api/task/TaskDefinitions {
+	public static final field INSTANCE Ltserver/api/task/TaskDefinitions;
+	public final fun awaitSignal (Ljava/lang/String;Ljava/lang/String;)Ltserver/api/task/TaskDefinition;
+	public final fun delay (Ljava/lang/String;J)Ltserver/api/task/TaskDefinition;
+	public final fun sequence (Ljava/lang/String;Ljava/util/List;)Ltserver/api/task/TaskDefinition;
+}
+
+public final class tserver/api/task/TaskEffect {
+	public fun <init> (Ltserver/api/task/TaskAddress;Ljava/lang/String;Ltserver/api/io/IoValue;)V
+	public final fun component1 ()Ltserver/api/task/TaskAddress;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ltserver/api/io/IoValue;
+	public final fun copy (Ltserver/api/task/TaskAddress;Ljava/lang/String;Ltserver/api/io/IoValue;)Ltserver/api/task/TaskEffect;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskEffect;Ltserver/api/task/TaskAddress;Ljava/lang/String;Ltserver/api/io/IoValue;ILjava/lang/Object;)Ltserver/api/task/TaskEffect;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAddress ()Ltserver/api/task/TaskAddress;
+	public final fun getKey ()Ljava/lang/String;
+	public final fun getValue ()Ltserver/api/io/IoValue;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/api/task/TaskEffectHandler {
+	public abstract fun execute (Ltserver/api/task/TaskEffect;)V
+}
+
+public abstract interface class tserver/api/task/TaskEvent {
+}
+
+public final class tserver/api/task/TaskEvent$ChildFinished : tserver/api/task/TaskEvent {
+	public fun <init> (Ljava/lang/String;Ltserver/api/task/TaskRef;Ltserver/api/task/TaskResult;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ltserver/api/task/TaskRef;
+	public final fun component3 ()Ltserver/api/task/TaskResult;
+	public final fun copy (Ljava/lang/String;Ltserver/api/task/TaskRef;Ltserver/api/task/TaskResult;)Ltserver/api/task/TaskEvent$ChildFinished;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskEvent$ChildFinished;Ljava/lang/String;Ltserver/api/task/TaskRef;Ltserver/api/task/TaskResult;ILjava/lang/Object;)Ltserver/api/task/TaskEvent$ChildFinished;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getChild ()Ltserver/api/task/TaskRef;
+	public final fun getKey ()Ljava/lang/String;
+	public final fun getResult ()Ltserver/api/task/TaskResult;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/task/TaskEvent$ChildRejected : tserver/api/task/TaskEvent {
+	public fun <init> (Ljava/lang/String;Ltserver/api/task/TaskFailure;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ltserver/api/task/TaskFailure;
+	public final fun copy (Ljava/lang/String;Ltserver/api/task/TaskFailure;)Ltserver/api/task/TaskEvent$ChildRejected;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskEvent$ChildRejected;Ljava/lang/String;Ltserver/api/task/TaskFailure;ILjava/lang/Object;)Ltserver/api/task/TaskEvent$ChildRejected;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getKey ()Ljava/lang/String;
+	public final fun getReason ()Ltserver/api/task/TaskFailure;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/task/TaskEvent$ChildStarted : tserver/api/task/TaskEvent {
+	public fun <init> (Ljava/lang/String;Ltserver/api/task/TaskRef;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ltserver/api/task/TaskRef;
+	public final fun copy (Ljava/lang/String;Ltserver/api/task/TaskRef;)Ltserver/api/task/TaskEvent$ChildStarted;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskEvent$ChildStarted;Ljava/lang/String;Ltserver/api/task/TaskRef;ILjava/lang/Object;)Ltserver/api/task/TaskEvent$ChildStarted;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getChild ()Ltserver/api/task/TaskRef;
+	public final fun getKey ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/task/TaskEvent$ChildrenReady : tserver/api/task/TaskEvent {
+	public fun <init> (Ljava/util/Map;)V
+	public final fun getResults ()Ljava/util/Map;
+}
+
+public final class tserver/api/task/TaskEvent$ChildrenWaitRejected : tserver/api/task/TaskEvent {
+	public fun <init> (Ljava/util/Set;Ltserver/api/task/TaskFailure;)V
+	public final fun getKeys ()Ljava/util/Set;
+	public final fun getReason ()Ltserver/api/task/TaskFailure;
+}
+
+public final class tserver/api/task/TaskEvent$EffectFailed : tserver/api/task/TaskEvent {
+	public fun <init> (Ljava/lang/String;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;)Ltserver/api/task/TaskEvent$EffectFailed;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskEvent$EffectFailed;Ljava/lang/String;ILjava/lang/Object;)Ltserver/api/task/TaskEvent$EffectFailed;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getKey ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/task/TaskEvent$Signal : tserver/api/task/TaskEvent {
+	public fun <init> (Ljava/lang/String;Ltserver/api/io/IoValue;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ltserver/api/io/IoValue;
+	public final fun copy (Ljava/lang/String;Ltserver/api/io/IoValue;)Ltserver/api/task/TaskEvent$Signal;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskEvent$Signal;Ljava/lang/String;Ltserver/api/io/IoValue;ILjava/lang/Object;)Ltserver/api/task/TaskEvent$Signal;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getName ()Ljava/lang/String;
+	public final fun getValue ()Ltserver/api/io/IoValue;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/task/TaskEvent$Started : tserver/api/task/TaskEvent {
+	public static final field INSTANCE Ltserver/api/task/TaskEvent$Started;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/task/TaskEvent$TimedOut : tserver/api/task/TaskEvent {
+	public static final field INSTANCE Ltserver/api/task/TaskEvent$TimedOut;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/task/TaskEvent$Timer : tserver/api/task/TaskEvent {
+	public fun <init> (Ljava/lang/String;Ltserver/api/io/IoValue;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ltserver/api/io/IoValue;
+	public final fun copy (Ljava/lang/String;Ltserver/api/io/IoValue;)Ltserver/api/task/TaskEvent$Timer;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskEvent$Timer;Ljava/lang/String;Ltserver/api/io/IoValue;ILjava/lang/Object;)Ltserver/api/task/TaskEvent$Timer;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getKey ()Ljava/lang/String;
+	public final fun getValue ()Ltserver/api/io/IoValue;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/task/TaskFailure : java/lang/Enum {
+	public static final field CHILDREN_ACTIVE Ltserver/api/task/TaskFailure;
+	public static final field DUPLICATE_DEFINITION Ltserver/api/task/TaskFailure;
+	public static final field INVALID_ARGUMENT Ltserver/api/task/TaskFailure;
+	public static final field KEY_CONFLICT Ltserver/api/task/TaskFailure;
+	public static final field LIMIT_EXCEEDED Ltserver/api/task/TaskFailure;
+	public static final field NOT_FOUND Ltserver/api/task/TaskFailure;
+	public static final field NOT_RUNNING Ltserver/api/task/TaskFailure;
+	public static final field OWNER_CLOSED Ltserver/api/task/TaskFailure;
+	public static final field QUEUE_FULL Ltserver/api/task/TaskFailure;
+	public static final field STALE_STEP Ltserver/api/task/TaskFailure;
+	public static final field STALE_TARGET Ltserver/api/task/TaskFailure;
+	public static final field UNKNOWN_DEFINITION Ltserver/api/task/TaskFailure;
+	public static final field UNSUPPORTED Ltserver/api/task/TaskFailure;
+	public static final field WRONG_THREAD Ltserver/api/task/TaskFailure;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/task/TaskFailure;
+	public static fun values ()[Ltserver/api/task/TaskFailure;
+}
+
+public final class tserver/api/task/TaskInputSource : java/lang/Enum {
+	public static final field FIXED Ltserver/api/task/TaskInputSource;
+	public static final field PREVIOUS Ltserver/api/task/TaskInputSource;
+	public static final field ROOT Ltserver/api/task/TaskInputSource;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/task/TaskInputSource;
+	public static fun values ()[Ltserver/api/task/TaskInputSource;
+}
+
+public abstract interface class tserver/api/task/TaskLookup {
+}
+
+public final class tserver/api/task/TaskLookup$Found : tserver/api/task/TaskLookup {
+	public fun <init> (Ltserver/api/task/TaskSnapshot;)V
+	public final fun component1 ()Ltserver/api/task/TaskSnapshot;
+	public final fun copy (Ltserver/api/task/TaskSnapshot;)Ltserver/api/task/TaskLookup$Found;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskLookup$Found;Ltserver/api/task/TaskSnapshot;ILjava/lang/Object;)Ltserver/api/task/TaskLookup$Found;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getSnapshot ()Ltserver/api/task/TaskSnapshot;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/task/TaskLookup$Rejected : tserver/api/task/TaskLookup {
+	public fun <init> (Ltserver/api/task/TaskFailure;)V
+	public final fun component1 ()Ltserver/api/task/TaskFailure;
+	public final fun copy (Ltserver/api/task/TaskFailure;)Ltserver/api/task/TaskLookup$Rejected;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskLookup$Rejected;Ltserver/api/task/TaskFailure;ILjava/lang/Object;)Ltserver/api/task/TaskLookup$Rejected;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getReason ()Ltserver/api/task/TaskFailure;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/task/TaskPreset {
+	public fun <init> (Ljava/lang/String;Ltserver/api/task/TaskSpec;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ltserver/api/task/TaskSpec;
+	public final fun copy (Ljava/lang/String;Ltserver/api/task/TaskSpec;)Ltserver/api/task/TaskPreset;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskPreset;Ljava/lang/String;Ltserver/api/task/TaskSpec;ILjava/lang/Object;)Ltserver/api/task/TaskPreset;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getId ()Ljava/lang/String;
+	public final fun getTask ()Ltserver/api/task/TaskSpec;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/api/task/TaskReducer {
+	public abstract fun reduce (Ltserver/api/task/TaskTurn;)Ltserver/api/task/TaskDecision;
+}
+
+public final class tserver/api/task/TaskRef {
+	public fun <init> (Ljava/lang/String;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;)Ltserver/api/task/TaskRef;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskRef;Ljava/lang/String;ILjava/lang/Object;)Ltserver/api/task/TaskRef;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getId ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/api/task/TaskRegistration {
+}
+
+public final class tserver/api/task/TaskRegistration$Registered : tserver/api/task/TaskRegistration {
+	public fun <init> (Ltserver/api/Registration;)V
+	public final fun component1 ()Ltserver/api/Registration;
+	public final fun copy (Ltserver/api/Registration;)Ltserver/api/task/TaskRegistration$Registered;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskRegistration$Registered;Ltserver/api/Registration;ILjava/lang/Object;)Ltserver/api/task/TaskRegistration$Registered;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getRegistration ()Ltserver/api/Registration;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/task/TaskRegistration$Rejected : tserver/api/task/TaskRegistration {
+	public fun <init> (Ltserver/api/task/TaskFailure;)V
+	public final fun component1 ()Ltserver/api/task/TaskFailure;
+	public final fun copy (Ltserver/api/task/TaskFailure;)Ltserver/api/task/TaskRegistration$Rejected;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskRegistration$Rejected;Ltserver/api/task/TaskFailure;ILjava/lang/Object;)Ltserver/api/task/TaskRegistration$Rejected;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getReason ()Ltserver/api/task/TaskFailure;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/task/TaskResult {
+	public fun <init> (Ltserver/api/task/TaskResultKind;Ltserver/api/io/IoValue;Ljava/lang/String;)V
+	public synthetic fun <init> (Ltserver/api/task/TaskResultKind;Ltserver/api/io/IoValue;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ltserver/api/task/TaskResultKind;
+	public final fun component2 ()Ltserver/api/io/IoValue;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun copy (Ltserver/api/task/TaskResultKind;Ltserver/api/io/IoValue;Ljava/lang/String;)Ltserver/api/task/TaskResult;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskResult;Ltserver/api/task/TaskResultKind;Ltserver/api/io/IoValue;Ljava/lang/String;ILjava/lang/Object;)Ltserver/api/task/TaskResult;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getKind ()Ltserver/api/task/TaskResultKind;
+	public final fun getReason ()Ljava/lang/String;
+	public final fun getValue ()Ltserver/api/io/IoValue;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/task/TaskResultKind : java/lang/Enum {
+	public static final field CANCELLED Ltserver/api/task/TaskResultKind;
+	public static final field FAILURE Ltserver/api/task/TaskResultKind;
+	public static final field NEEDS_REVIEW Ltserver/api/task/TaskResultKind;
+	public static final field SUCCESS Ltserver/api/task/TaskResultKind;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/task/TaskResultKind;
+	public static fun values ()[Ltserver/api/task/TaskResultKind;
+}
+
+public final class tserver/api/task/TaskSequenceStep {
+	public fun <init> (Ltserver/api/task/TaskSpec;Ltserver/api/task/TaskInputSource;)V
+	public synthetic fun <init> (Ltserver/api/task/TaskSpec;Ltserver/api/task/TaskInputSource;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ltserver/api/task/TaskSpec;
+	public final fun component2 ()Ltserver/api/task/TaskInputSource;
+	public final fun copy (Ltserver/api/task/TaskSpec;Ltserver/api/task/TaskInputSource;)Ltserver/api/task/TaskSequenceStep;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskSequenceStep;Ltserver/api/task/TaskSpec;Ltserver/api/task/TaskInputSource;ILjava/lang/Object;)Ltserver/api/task/TaskSequenceStep;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getInput ()Ltserver/api/task/TaskInputSource;
+	public final fun getTask ()Ltserver/api/task/TaskSpec;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/task/TaskSnapshot {
+	public fun <init> (Ltserver/api/task/TaskRef;Ltserver/api/task/TaskRef;Ljava/lang/String;Ljava/lang/String;JLtserver/api/task/TaskStatus;Ltserver/api/io/IoValue;Ltserver/api/task/TaskResult;Ljava/util/Map;)V
+	public final fun getAddress ()Ltserver/api/task/TaskAddress;
+	public final fun getChildren ()Ljava/util/Map;
+	public final fun getDefinitionId ()Ljava/lang/String;
+	public final fun getParent ()Ltserver/api/task/TaskRef;
+	public final fun getPhase ()Ljava/lang/String;
+	public final fun getRef ()Ltserver/api/task/TaskRef;
+	public final fun getResult ()Ltserver/api/task/TaskResult;
+	public final fun getState ()Ltserver/api/io/IoValue;
+	public final fun getStatus ()Ltserver/api/task/TaskStatus;
+	public final fun getStepVersion ()J
+}
+
+public final class tserver/api/task/TaskSpec {
+	public fun <init> (Ljava/lang/String;Ltserver/api/io/IoValue;J)V
+	public synthetic fun <init> (Ljava/lang/String;Ltserver/api/io/IoValue;JILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ltserver/api/io/IoValue;
+	public final fun component3 ()J
+	public final fun copy (Ljava/lang/String;Ltserver/api/io/IoValue;J)Ltserver/api/task/TaskSpec;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskSpec;Ljava/lang/String;Ltserver/api/io/IoValue;JILjava/lang/Object;)Ltserver/api/task/TaskSpec;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getDefinitionId ()Ljava/lang/String;
+	public final fun getInput ()Ltserver/api/io/IoValue;
+	public final fun getTimeoutMillis ()J
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/api/task/TaskStart {
+}
+
+public final class tserver/api/task/TaskStart$Accepted : tserver/api/task/TaskStart {
+	public fun <init> (Ltserver/api/task/TaskRef;Z)V
+	public synthetic fun <init> (Ltserver/api/task/TaskRef;ZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ltserver/api/task/TaskRef;
+	public final fun component2 ()Z
+	public final fun copy (Ltserver/api/task/TaskRef;Z)Ltserver/api/task/TaskStart$Accepted;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskStart$Accepted;Ltserver/api/task/TaskRef;ZILjava/lang/Object;)Ltserver/api/task/TaskStart$Accepted;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getExisting ()Z
+	public final fun getTask ()Ltserver/api/task/TaskRef;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/task/TaskStart$Rejected : tserver/api/task/TaskStart {
+	public fun <init> (Ltserver/api/task/TaskFailure;)V
+	public final fun component1 ()Ltserver/api/task/TaskFailure;
+	public final fun copy (Ltserver/api/task/TaskFailure;)Ltserver/api/task/TaskStart$Rejected;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskStart$Rejected;Ltserver/api/task/TaskFailure;ILjava/lang/Object;)Ltserver/api/task/TaskStart$Rejected;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getReason ()Ltserver/api/task/TaskFailure;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/task/TaskStatus : java/lang/Enum {
+	public static final field CLOSING Ltserver/api/task/TaskStatus;
+	public static final field FINISHED Ltserver/api/task/TaskStatus;
+	public static final field RUNNING Ltserver/api/task/TaskStatus;
+	public static final field WAITING Ltserver/api/task/TaskStatus;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/task/TaskStatus;
+	public static fun values ()[Ltserver/api/task/TaskStatus;
+}
+
+public final class tserver/api/task/TaskTurn {
+	public fun <init> (Ltserver/api/task/TaskAddress;Ljava/lang/String;Ltserver/api/io/IoValue;Ltserver/api/io/IoValue;Ltserver/api/task/TaskEvent;)V
+	public final fun component1 ()Ltserver/api/task/TaskAddress;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ltserver/api/io/IoValue;
+	public final fun component4 ()Ltserver/api/io/IoValue;
+	public final fun component5 ()Ltserver/api/task/TaskEvent;
+	public final fun copy (Ltserver/api/task/TaskAddress;Ljava/lang/String;Ltserver/api/io/IoValue;Ltserver/api/io/IoValue;Ltserver/api/task/TaskEvent;)Ltserver/api/task/TaskTurn;
+	public static synthetic fun copy$default (Ltserver/api/task/TaskTurn;Ltserver/api/task/TaskAddress;Ljava/lang/String;Ltserver/api/io/IoValue;Ltserver/api/io/IoValue;Ltserver/api/task/TaskEvent;ILjava/lang/Object;)Ltserver/api/task/TaskTurn;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAddress ()Ltserver/api/task/TaskAddress;
+	public final fun getEvent ()Ltserver/api/task/TaskEvent;
+	public final fun getInput ()Ltserver/api/io/IoValue;
+	public final fun getPhase ()Ljava/lang/String;
+	public final fun getState ()Ltserver/api/io/IoValue;
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
 }

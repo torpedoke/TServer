@@ -174,6 +174,13 @@ sealed interface UnitSpawnSubmission {
 }
 
 interface PluginGameplay {
+    /** 只读资源查询，与 readUnits 共用宿主线程/租约和查询限流；不授予资源写入。 */
+    fun readPlayerResources(query: PlayerResourceQuery): PlayerResourceResult =
+        PlayerResourceResult.Rejected(ResourceQueryFailure.UNSUPPORTED)
+
+    fun readUnitResources(query: UnitResourceQuery): UnitResourceResult =
+        UnitResourceResult.Rejected(ResourceQueryFailure.UNSUPPORTED)
+
     /** Read-only host policy and direct-client counters; available in lobby and match, never grants write authority. */
     fun readActionRules(): UnitActionRulesResult = UnitActionRulesResult.Rejected(UnitGameplayFailure.UNSUPPORTED)
 

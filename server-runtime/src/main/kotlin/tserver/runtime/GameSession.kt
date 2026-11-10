@@ -245,6 +245,58 @@ class GameSession(
      * 插件单位读取入口。只在当前对局内同步采样；查询上限由引擎明确拒绝，
      * 本方法不截断结果，也不把捕获的旧快照当作当前状态。
      */
+    /** 只读资源与单位查询共用会话限流、生命周期和采样完成后的上下文校验。 */
+    fun readPlayerResources(query: tserver.game.PlayerResourceQuery): tserver.game.PlayerResourceResult {
+        fun reject(reason: tserver.game.ResourceQueryFailure) = tserver.game.PlayerResourceResult.Rejected(reason)
+        val before = report()
+        if (before.phase != EnginePhase.IN_MATCH || lifecycle.blocksMutations()) return reject(tserver.game.ResourceQueryFailure.NOT_READY)
+        val frozen = query.copy(resourceKeys = query.resourceKeys.toSet())
+        if (!frozen.valid()) return reject(tserver.game.ResourceQueryFailure.INVALID_ARGUMENT)
+        val expected: tserver.game.GameplayContext? = frozen.expectedContext
+        if (expected != null && expected != gameplayContext(before)) return reject(tserver.game.ResourceQueryFailure.STALE_CONTEXT)
+        if (!unitQueryLimiter.acquire()) return reject(tserver.game.ResourceQueryFailure.RATE_LIMITED)
+        val result = try { ports.gameplay.readPlayerResources(frozen) } catch (_: Exception) {
+            return reject(tserver.game.ResourceQueryFailure.ENGINE_FAILURE)
+        }
+        if (result is tserver.game.PlayerResourceResult.Rejected) return result
+        val sample = (result as tserver.game.PlayerResourceResult.Available).snapshot
+        val current = report()
+        return when {
+            current.phase != EnginePhase.IN_MATCH || lifecycle.blocksMutations() -> reject(tserver.game.ResourceQueryFailure.NOT_READY)
+            sample.context != gameplayContext(current) || (expected != null && sample.context != expected) -> reject(tserver.game.ResourceQueryFailure.STALE_CONTEXT)
+            sample.ownerSlot != frozen.ownerSlot || sample.resources.values.any { it.scope != tserver.game.ResourceScope.PLAYER } -> reject(tserver.game.ResourceQueryFailure.ENGINE_FAILURE)
+            sample.tick < 0 || sample.resources.keys != frozen.resourceKeys -> reject(tserver.game.ResourceQueryFailure.ENGINE_FAILURE)
+            sample.resources.values.any { !it.amount.isFinite() } -> reject(tserver.game.ResourceQueryFailure.INVALID_RESOURCE_VALUE)
+            else -> result
+        }
+    }
+
+    /** 只读资源与单位查询共用会话限流、生命周期和采样完成后的上下文校验。 */
+    fun readUnitResources(query: tserver.game.UnitResourceQuery): tserver.game.UnitResourceResult {
+        fun reject(reason: tserver.game.ResourceQueryFailure) = tserver.game.UnitResourceResult.Rejected(reason)
+        val before = report()
+        if (before.phase != EnginePhase.IN_MATCH || lifecycle.blocksMutations()) return reject(tserver.game.ResourceQueryFailure.NOT_READY)
+        val frozen = query.copy(resourceKeys = query.resourceKeys.toSet())
+        if (!frozen.valid()) return reject(tserver.game.ResourceQueryFailure.INVALID_ARGUMENT)
+        val expected: tserver.game.GameplayContext? = frozen.target.context
+        if (expected != null && expected != gameplayContext(before)) return reject(tserver.game.ResourceQueryFailure.STALE_CONTEXT)
+        if (!unitQueryLimiter.acquire()) return reject(tserver.game.ResourceQueryFailure.RATE_LIMITED)
+        val result = try { ports.gameplay.readUnitResources(frozen) } catch (_: Exception) {
+            return reject(tserver.game.ResourceQueryFailure.ENGINE_FAILURE)
+        }
+        if (result is tserver.game.UnitResourceResult.Rejected) return result
+        val sample = (result as tserver.game.UnitResourceResult.Available).snapshot
+        val current = report()
+        return when {
+            current.phase != EnginePhase.IN_MATCH || lifecycle.blocksMutations() -> reject(tserver.game.ResourceQueryFailure.NOT_READY)
+            sample.context != gameplayContext(current) || (expected != null && sample.context != expected) -> reject(tserver.game.ResourceQueryFailure.STALE_CONTEXT)
+            sample.target != frozen.target -> reject(tserver.game.ResourceQueryFailure.ENGINE_FAILURE)
+            sample.tick < 0 || sample.resources.keys != frozen.resourceKeys -> reject(tserver.game.ResourceQueryFailure.ENGINE_FAILURE)
+            sample.resources.values.any { !it.amount.isFinite() } -> reject(tserver.game.ResourceQueryFailure.INVALID_RESOURCE_VALUE)
+            else -> result
+        }
+    }
+
     fun readUnits(query: UnitQuery = UnitQuery()): UnitQueryResult {
         if (report().phase != EnginePhase.IN_MATCH || lifecycle.blocksMutations()) {
             return UnitQueryResult.Rejected(UnitGameplayFailure.NOT_READY)

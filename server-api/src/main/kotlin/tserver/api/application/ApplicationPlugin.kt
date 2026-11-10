@@ -20,6 +20,7 @@ interface ApplicationPluginContext {
     /** Optional host capabilities are queried without throwing from getters. */
     fun supports(capability: tserver.api.HostCapability): Boolean = false
     val scheduler: tserver.api.schedule.PluginScheduler get() = tserver.api.schedule.PluginScheduler.Unsupported
+    val tasks: tserver.api.task.PluginTasks get() = tserver.api.task.PluginTasks.Unsupported
     val io: tserver.api.io.PluginIo get() = tserver.api.io.PluginIo.Unsupported
     val storage: tserver.api.storage.PluginStorage get() = tserver.api.storage.PluginStorage.Unsupported
     /** 应用租约内可发布和发现官方服务；所有发布随本租约撤销。 */

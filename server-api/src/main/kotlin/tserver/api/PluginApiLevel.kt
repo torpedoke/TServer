@@ -2,7 +2,7 @@ package tserver.api
 
 /** Development baseline: hosts load only plugins rebuilt for this exact public API generation. */
 object PluginApiLevel {
-    const val CURRENT: Int = 15
+    const val CURRENT: Int = 17
     const val MINIMUM: Int = CURRENT
 }
 
@@ -23,6 +23,7 @@ enum class HostCapability(val id: String) {
     IO("core.io"),
     STORAGE("core.storage"),
     SCHEDULER("core.scheduler"),
+    TASKS("core.tasks"),
     GAMEPLAY("core.gameplay"),
     UNIT_OPERATIONS("core.gameplay.unit-operations"),
     WEB("core.web"),

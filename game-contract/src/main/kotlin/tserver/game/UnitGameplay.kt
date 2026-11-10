@@ -131,6 +131,13 @@ sealed interface UnitActionSubmission {
 }
 
 interface UnitGameplay {
+    /** 只读资源查询，与 readUnits 共用宿主线程/租约和查询限流；不授予资源写入。 */
+    fun readPlayerResources(query: PlayerResourceQuery): PlayerResourceResult =
+        PlayerResourceResult.Rejected(ResourceQueryFailure.UNSUPPORTED)
+
+    fun readUnitResources(query: UnitResourceQuery): UnitResourceResult =
+        UnitResourceResult.Rejected(ResourceQueryFailure.UNSUPPORTED)
+
     fun readActionRules(): UnitActionRulesResult = UnitActionRulesResult.Rejected(UnitGameplayFailure.UNSUPPORTED)
     fun countUnits(query: UnitCountQuery): UnitCountResult = UnitCountResult.Rejected(UnitGameplayFailure.UNSUPPORTED)
     fun readUnits(query: UnitQuery = UnitQuery()): UnitQueryResult =

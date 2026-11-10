@@ -838,6 +838,32 @@ class Official115Adapter internal constructor(
         tserver.game.GameplayContext(sessionId, generation, epoch)
     }
 
+    override fun readPlayerResources(query: tserver.game.PlayerResourceQuery): tserver.game.PlayerResourceResult {
+        val frozen = query.copy(resourceKeys = query.resourceKeys.toSet())
+        if (!frozen.valid()) return tserver.game.PlayerResourceResult.Rejected(tserver.game.ResourceQueryFailure.INVALID_ARGUMENT)
+        val runtime = engine
+        if (!ready || destroyed || returning || startTransition || runtime == null) {
+            return tserver.game.PlayerResourceResult.Rejected(tserver.game.ResourceQueryFailure.NOT_READY)
+        }
+        return try { runtime.readPlayerResources(frozen, ::gameplayContext) } catch (error: Exception) {
+            handleUnitFailure(error)
+            tserver.game.PlayerResourceResult.Rejected(tserver.game.ResourceQueryFailure.ENGINE_FAILURE)
+        }
+    }
+
+    override fun readUnitResources(query: tserver.game.UnitResourceQuery): tserver.game.UnitResourceResult {
+        val frozen = query.copy(resourceKeys = query.resourceKeys.toSet())
+        if (!frozen.valid()) return tserver.game.UnitResourceResult.Rejected(tserver.game.ResourceQueryFailure.INVALID_ARGUMENT)
+        val runtime = engine
+        if (!ready || destroyed || returning || startTransition || runtime == null) {
+            return tserver.game.UnitResourceResult.Rejected(tserver.game.ResourceQueryFailure.NOT_READY)
+        }
+        return try { runtime.readUnitResources(frozen, ::gameplayContext) } catch (error: Exception) {
+            handleUnitFailure(error)
+            tserver.game.UnitResourceResult.Rejected(tserver.game.ResourceQueryFailure.ENGINE_FAILURE)
+        }
+    }
+
     override fun readUnits(query: tserver.game.UnitQuery): tserver.game.UnitQueryResult {
         if (!query.valid()) return tserver.game.UnitQueryResult.Rejected(tserver.game.UnitGameplayFailure.INVALID_ARGUMENT)
         val runtime = engine

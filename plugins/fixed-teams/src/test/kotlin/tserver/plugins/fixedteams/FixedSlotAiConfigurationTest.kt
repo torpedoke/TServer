@@ -31,7 +31,7 @@ class FixedSlotAiConfigurationTest {
         val descriptor = Properties().apply {
             requireNotNull(FixedTeamsPlugin::class.java.getResourceAsStream("/tserver-plugin.properties")).use { load(it) }
         }
-        assertEquals("14", descriptor.getProperty("api-version"))
+        assertEquals(tserver.api.PluginApiLevel.CURRENT.toString(), descriptor.getProperty("api-version"))
         assertEquals("tserver-fixed-teams:bootstrap-ai", descriptor.getProperty("room.policy.providers.connection_admission"))
         assertEquals("tserver-fixed-teams:fixed-teams", descriptor.getProperty("room.policy.providers.start_gates"))
         assertNull(descriptor.getProperty("room.policy.providers.admission_gates"))

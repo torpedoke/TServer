@@ -45,13 +45,36 @@ class ApplicationCapabilitySupportTest {
 
     private val baseCapabilities = setOf(HostCapability.APPLICATION_CONTEXT, HostCapability.RESOURCES)
     private val nativeCapabilities = setOf(
-        HostCapability.IO, HostCapability.STORAGE, HostCapability.SCHEDULER, HostCapability.SERVICES,
+        HostCapability.IO, HostCapability.STORAGE, HostCapability.SCHEDULER, HostCapability.SERVICES, HostCapability.TASKS,
     )
     private val allApplicationCapabilities = baseCapabilities + nativeCapabilities +
         setOf(HostCapability.WEB, HostCapability.SERVER)
 
     @Test
-    fun `all capabilities follow actual injection during onEnable and after close`() {
+    fun `application task instances execute through the native service boundary`() {
+        val jar = fixture(root, required = setOf(HostCapability.TASKS))
+        val catalog = catalog(root)
+        var now = 0L
+        val native = PluginNativeServices(runtime = PluginIoRuntime(nanoTime = { now }))
+        val host = ApplicationPluginHost(root, catalog, ProbeFactory(), native)
+        try {
+            native.prepare(catalog); host.start()
+            val context = context(jar)
+            val target = (context.io.targets.application() as CallbackTargetResult.Captured).target
+            context.tasks.register(tserver.api.task.TaskDefinitions.awaitSignal("wait", "done"))
+            val ref = (context.tasks.start("root", target, tserver.api.task.TaskSpec("wait")) as tserver.api.task.TaskStart.Accepted).task
+            now += 100_000_000L; native.drain()
+            val snapshot = (context.tasks.snapshot(ref) as tserver.api.task.TaskLookup.Found).snapshot
+            context.tasks.signal(snapshot.address, "done", IoValue.Text("saved"))
+            now += 100_000_000L; native.drain()
+            assertEquals(IoValue.Text("saved"), (context.tasks.snapshot(ref) as tserver.api.task.TaskLookup.Found).snapshot.result?.value)
+            host.close()
+            assertEquals(tserver.api.task.TaskLookup.Rejected(tserver.api.task.TaskFailure.OWNER_CLOSED), context.tasks.snapshot(ref))
+        } finally { host.close(); assertTrue(native.finishClose(2000)) }
+    }
+
+    @Test
+    fun `all capabilities follow actual injection during onEnable and after close`()  {
         for (mode in NativeMode.entries) for (web in listOf(false, true)) for (server in listOf(false, true)) {
             val expected = buildSet {
                 addAll(baseCapabilities)
@@ -85,6 +108,7 @@ class ApplicationCapabilitySupportTest {
                 assertEquals(HostCapability.IO in expected, context.io !== PluginIo.Unsupported)
                 assertEquals(HostCapability.STORAGE in expected, context.storage !== PluginStorage.Unsupported)
                 assertEquals(HostCapability.SCHEDULER in expected, context.scheduler !== PluginScheduler.Unsupported)
+                assertEquals(HostCapability.TASKS in expected, context.tasks !== tserver.api.task.PluginTasks.Unsupported)
                 assertEquals(HostCapability.SERVICES in expected, context.services !== PluginServiceRegistry.Unsupported)
                 val services = factory.created.getValue("probe")
                 assertEquals(1, services.webReads)

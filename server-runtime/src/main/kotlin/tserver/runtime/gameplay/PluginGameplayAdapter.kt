@@ -87,6 +87,46 @@ internal class PluginGameplayAdapter(
         }
     }
 
+    private fun tserver.game.ResourceQueryFailure.toApi() = tserver.api.gameplay.ResourceQueryFailure.valueOf(name)
+    private fun Map<String, tserver.game.ResourceAmount>.resourcesToApi(): Map<String, tserver.api.gameplay.ResourceAmount> =
+        java.util.Collections.unmodifiableMap(mapValues { (_, value) ->
+            tserver.api.gameplay.ResourceAmount(value.amount, tserver.api.gameplay.ResourceScope.valueOf(value.scope.name))
+        })
+
+    override fun readPlayerResources(query: tserver.api.gameplay.PlayerResourceQuery): tserver.api.gameplay.PlayerResourceResult {
+        fun reject(reason: tserver.api.gameplay.ResourceQueryFailure) = tserver.api.gameplay.PlayerResourceResult.Rejected(reason)
+        if (!isActive()) return reject(tserver.api.gameplay.ResourceQueryFailure.OWNER_CLOSED)
+        if (Thread.currentThread() !== ownerThread) return reject(tserver.api.gameplay.ResourceQueryFailure.WRONG_THREAD)
+        val frozen = query.copy(resourceKeys = query.resourceKeys.toSet())
+        if (!frozen.valid()) return reject(tserver.api.gameplay.ResourceQueryFailure.INVALID_ARGUMENT)
+        if (!queryLimiter.acquire()) return reject(tserver.api.gameplay.ResourceQueryFailure.RATE_LIMITED)
+        return when (val result = session.readPlayerResources(tserver.game.PlayerResourceQuery(frozen.ownerSlot, frozen.resourceKeys, frozen.expectedContext?.toGame()))) {
+            is tserver.game.PlayerResourceResult.Rejected -> tserver.api.gameplay.PlayerResourceResult.Rejected(result.reason.toApi(), result.resourceKey)
+            is tserver.game.PlayerResourceResult.Available -> {
+                val sample = result.snapshot
+                tserver.api.gameplay.PlayerResourceResult.Available(tserver.api.gameplay.PlayerResourceSnapshot(
+                    sample.context.toApi(), sample.tick, sample.ownerSlot, sample.team, sample.resources.resourcesToApi()))
+            }
+        }
+    }
+
+    override fun readUnitResources(query: tserver.api.gameplay.UnitResourceQuery): tserver.api.gameplay.UnitResourceResult {
+        fun reject(reason: tserver.api.gameplay.ResourceQueryFailure) = tserver.api.gameplay.UnitResourceResult.Rejected(reason)
+        if (!isActive()) return reject(tserver.api.gameplay.ResourceQueryFailure.OWNER_CLOSED)
+        if (Thread.currentThread() !== ownerThread) return reject(tserver.api.gameplay.ResourceQueryFailure.WRONG_THREAD)
+        val frozen = query.copy(resourceKeys = query.resourceKeys.toSet())
+        if (!frozen.valid()) return reject(tserver.api.gameplay.ResourceQueryFailure.INVALID_ARGUMENT)
+        if (!queryLimiter.acquire()) return reject(tserver.api.gameplay.ResourceQueryFailure.RATE_LIMITED)
+        return when (val result = session.readUnitResources(tserver.game.UnitResourceQuery(frozen.target.toGame(), frozen.resourceKeys, frozen.includeDead))) {
+            is tserver.game.UnitResourceResult.Rejected -> tserver.api.gameplay.UnitResourceResult.Rejected(result.reason.toApi(), result.resourceKey)
+            is tserver.game.UnitResourceResult.Available -> {
+                val sample = result.snapshot
+                tserver.api.gameplay.UnitResourceResult.Available(tserver.api.gameplay.UnitResourceSnapshot(
+                    UnitRef(sample.target.context.toApi(), sample.target.id), sample.tick, sample.ownerSlot, sample.team, sample.dead, sample.resources.resourcesToApi()))
+            }
+        }
+    }
+
     override fun readUnits(query: UnitQuery): UnitQueryResult {
         if (!isActive()) return UnitQueryResult.Rejected(UnitGameplayFailure.OWNER_CLOSED)
         if (Thread.currentThread() !== ownerThread) {

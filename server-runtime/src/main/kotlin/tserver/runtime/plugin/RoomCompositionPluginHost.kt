@@ -48,7 +48,7 @@ fun roomPluginHostCapabilities(
         add(HostCapability.EVENTS); add(HostCapability.ANNOUNCEMENTS); add(HostCapability.PRESENTATION)
     }
     if (nativeServicesAvailable) {
-        add(HostCapability.IO); add(HostCapability.SCHEDULER)
+        add(HostCapability.IO); add(HostCapability.SCHEDULER); add(HostCapability.TASKS)
         add(HostCapability.STORAGE); add(HostCapability.SERVICES)
     }
     if (policiesAvailable) {
@@ -537,6 +537,7 @@ class RoomCompositionPluginHost(
                 return when (capability) {
                     HostCapability.IO -> lease.ioOwner != null
                     HostCapability.SCHEDULER -> lease.ioOwner != null && scheduler !== tserver.api.schedule.PluginScheduler.Unsupported
+                    HostCapability.TASKS -> lease.ioOwner?.activeSafely() == true && tasks !== tserver.api.task.PluginTasks.Unsupported
                     HostCapability.STORAGE -> lease.ioOwner != null && storage !== tserver.api.storage.PluginStorage.Unsupported
                     HostCapability.SERVICES -> services !== PluginServiceRegistry.Unsupported
                     HostCapability.POLICIES -> policies !== PluginPolicies.Unsupported
@@ -648,6 +649,7 @@ class RoomCompositionPluginHost(
             override val resources: PluginResources = resources
             override val io: tserver.api.io.PluginIo get() = lease.ioOwner ?: tserver.api.io.PluginIo.Unsupported
             override val scheduler: tserver.api.schedule.PluginScheduler get() = lease.ioOwner?.scheduler ?: tserver.api.schedule.PluginScheduler.Unsupported
+            override val tasks: tserver.api.task.PluginTasks get() = lease.ioOwner?.taskService ?: tserver.api.task.PluginTasks.Unsupported
             override val storage: tserver.api.storage.PluginStorage = lease.ioOwner?.let { nativeServices?.storage(descriptor, it) }
                 ?: tserver.api.storage.PluginStorage.Unsupported
         }

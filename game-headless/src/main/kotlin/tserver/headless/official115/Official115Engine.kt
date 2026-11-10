@@ -142,6 +142,10 @@ internal interface Official115Engine : AutoCloseable {
     val tick: Long? get() = null
     /** 本机官方网络存档重载次数；只在游戏线程读取。 */
     fun observeResyncCount(await: Boolean, observer: (Int) -> Unit) { observer(0) }
+    fun readPlayerResources(query: tserver.game.PlayerResourceQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.PlayerResourceResult =
+        tserver.game.PlayerResourceResult.Rejected(tserver.game.ResourceQueryFailure.UNSUPPORTED)
+    fun readUnitResources(query: tserver.game.UnitResourceQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitResourceResult =
+        tserver.game.UnitResourceResult.Rejected(tserver.game.ResourceQueryFailure.UNSUPPORTED)
     fun readActionRules(context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitActionRulesResult =
         tserver.game.UnitActionRulesResult.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
     fun readUnits(query: tserver.game.UnitQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitQueryResult =
@@ -214,6 +218,7 @@ internal class Official115EngineRuntime(
     @Volatile override var modExports: List<Official115ModExport>? = null
         private set
     private var engine: Any? = null
+    private val resourceQueries by lazy { Official115ResourceQueries(loader) }
     private val unitGameplay by lazy {
         Official115UnitGameplay(loader, allowedUnitActions.toSet(), allowedSpawnTypes.toSet(), ruleTable = loader.actionRules)
     }
@@ -1442,6 +1447,44 @@ internal class Official115EngineRuntime(
             }
             Official115ClientActions.snapshot(loader, context(resyncCountField.getInt(requireNotNull(network))))
         } }
+
+    override fun readPlayerResources(query: tserver.game.PlayerResourceQuery,
+        context: (Int) -> tserver.game.GameplayContext): tserver.game.PlayerResourceResult = withLoader {
+        val frozen = query.copy(resourceKeys = query.resourceKeys.toSet())
+        onGameThread {
+            fun reject(reason: tserver.game.ResourceQueryFailure) = tserver.game.PlayerResourceResult.Rejected(reason)
+            val net = network ?: return@onGameThread reject(tserver.game.ResourceQueryFailure.NOT_READY)
+            // 与既有查询共享官方线程和 resync->epoch 更新，不从官方锁内调用适配器 monitor。
+            val resync = resyncCountField.getInt(net)
+            val current = context(resync)
+            synchronized(net) { synchronized(memberLock.get(net)) {
+                when {
+                    !inMatch || returnRequested -> reject(tserver.game.ResourceQueryFailure.NOT_READY)
+                    resyncCountField.getInt(net) != resync -> reject(tserver.game.ResourceQueryFailure.STALE_CONTEXT)
+                    else -> resourceQueries.readPlayer(requireNotNull(engine), current, frozen)
+                }
+            } }
+        }
+    }
+
+    override fun readUnitResources(query: tserver.game.UnitResourceQuery,
+        context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitResourceResult = withLoader {
+        val frozen = query.copy(resourceKeys = query.resourceKeys.toSet())
+        onGameThread {
+            fun reject(reason: tserver.game.ResourceQueryFailure) = tserver.game.UnitResourceResult.Rejected(reason)
+            val net = network ?: return@onGameThread reject(tserver.game.ResourceQueryFailure.NOT_READY)
+            // 与既有查询共享官方线程和 resync->epoch 更新，不从官方锁内调用适配器 monitor。
+            val resync = resyncCountField.getInt(net)
+            val current = context(resync)
+            synchronized(net) { synchronized(memberLock.get(net)) {
+                when {
+                    !inMatch || returnRequested -> reject(tserver.game.ResourceQueryFailure.NOT_READY)
+                    resyncCountField.getInt(net) != resync -> reject(tserver.game.ResourceQueryFailure.STALE_CONTEXT)
+                    else -> resourceQueries.readUnit(requireNotNull(engine), current, frozen)
+                }
+            } }
+        }
+    }
 
     override fun readUnits(query: tserver.game.UnitQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitQueryResult =
         withLoader { onGameThread {

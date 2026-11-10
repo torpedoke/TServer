@@ -52,6 +52,44 @@ import java.util.jar.JarOutputStream
 import java.util.jar.JarEntry
 
 class Official115AdapterTest {
+    @Test fun `resource adapter callbacks update epoch for current player samples and reject old unit refs`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        try {
+            assertEquals(OperationResult.Accepted, adapter.startMatch())
+            val session = tserver.runtime.GameSession(adapter.ports())
+            val initial = adapter.report().let { tserver.game.GameplayContext(it.sessionId, it.generation, it.epoch) }
+            engine.beforeResourceSample = { engine.resyncs++ }
+            val player = session.readPlayerResources(tserver.game.PlayerResourceQuery(1, setOf("credits"))) as tserver.game.PlayerResourceResult.Available
+            assertEquals(initial.epoch.value + 1, player.snapshot.context.epoch.value)
+            assertEquals(adapter.report().epoch, player.snapshot.context.epoch)
+            engine.beforeResourceSample = {}
+            assertEquals(tserver.game.UnitResourceResult.Rejected(tserver.game.ResourceQueryFailure.STALE_CONTEXT),
+                session.readUnitResources(tserver.game.UnitResourceQuery(tserver.game.UnitRef(initial, 10), setOf("l_cargo"))))
+            val unit = session.readUnitResources(tserver.game.UnitResourceQuery(tserver.game.UnitRef(player.snapshot.context, 10), setOf("l_cargo"))) as tserver.game.UnitResourceResult.Available
+            assertEquals(1, unit.snapshot.ownerSlot)
+            assertEquals(3.0, unit.snapshot.resources.getValue("l_cargo").amount)
+        } finally { adapter.destroy() }
+    }
+    @Test fun `resource adapter preserves interrupt and never substitutes failure with zero`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        try {
+            assertEquals(OperationResult.Accepted, adapter.startMatch())
+            val context = adapter.report().let { tserver.game.GameplayContext(it.sessionId, it.generation, it.epoch) }
+            engine.resourceFailure = java.io.IOException("read failed")
+            assertEquals(tserver.game.PlayerResourceResult.Rejected(tserver.game.ResourceQueryFailure.ENGINE_FAILURE),
+                adapter.readPlayerResources(tserver.game.PlayerResourceQuery(1, setOf("credits"))))
+            engine.resourceFailure = java.util.concurrent.ExecutionException(InterruptedException("read cancelled"))
+            assertEquals(tserver.game.UnitResourceResult.Rejected(tserver.game.ResourceQueryFailure.ENGINE_FAILURE),
+                adapter.readUnitResources(tserver.game.UnitResourceQuery(tserver.game.UnitRef(context, 10), setOf("l_cargo"))))
+            assertTrue(Thread.currentThread().isInterrupted)
+        } finally { Thread.interrupted(); adapter.destroy() }
+        assertEquals(tserver.game.PlayerResourceResult.Rejected(tserver.game.ResourceQueryFailure.NOT_READY),
+            adapter.readPlayerResources(tserver.game.PlayerResourceQuery(1, setOf("credits"))))
+    }
+
+
     @Test fun `new native quick rules are queued with typed values and invalid input gets a concrete reply`(@TempDir dir: Path) {
         val engine = KickEngine()
         val adapter = kickAdapter(dir, engine)
@@ -1447,6 +1485,25 @@ class Official115AdapterTest {
         override fun startMatchAsControllerResult(connection: Any?): OperationResult =
             super<Official115Engine>.startMatchAsControllerResult(connection).let { detailedStartResult ?: it }
         override var startAttempt: tserver.game.MatchStartAttempt? = null
+        var resourceFailure: Exception? = null
+        var beforeResourceSample: () -> Unit = {}
+        override fun readPlayerResources(query: tserver.game.PlayerResourceQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.PlayerResourceResult {
+            resourceFailure?.let { throw it }
+            beforeResourceSample()
+            if (!inMatch) return tserver.game.PlayerResourceResult.Rejected(tserver.game.ResourceQueryFailure.NOT_READY)
+            val current = context(resyncs)
+            if (query.expectedContext != null && query.expectedContext != current) return tserver.game.PlayerResourceResult.Rejected(tserver.game.ResourceQueryFailure.STALE_CONTEXT)
+            return tserver.game.PlayerResourceResult.Available(tserver.game.PlayerResourceSnapshot(current, 100, query.ownerSlot, 7,
+                query.resourceKeys.associateWith { tserver.game.ResourceAmount(2.0, tserver.game.ResourceScope.PLAYER) }))
+        }
+        override fun readUnitResources(query: tserver.game.UnitResourceQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitResourceResult {
+            resourceFailure?.let { throw it }
+            if (!inMatch) return tserver.game.UnitResourceResult.Rejected(tserver.game.ResourceQueryFailure.NOT_READY)
+            val current = context(resyncs)
+            if (query.target.context != current) return tserver.game.UnitResourceResult.Rejected(tserver.game.ResourceQueryFailure.STALE_CONTEXT)
+            return tserver.game.UnitResourceResult.Available(tserver.game.UnitResourceSnapshot(query.target, 100, 1, 7, false,
+                query.resourceKeys.associateWith { tserver.game.ResourceAmount(3.0, tserver.game.ResourceScope.UNIT) }))
+        }
         var failSpawn = false
         var spawned = 0
         var capacity: Int? = null

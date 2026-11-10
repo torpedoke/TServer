@@ -39,6 +39,8 @@ class PluginIoRuntime(
     @Volatile private var closed = false
     @Volatile private var fatalFailure: Throwable? = null
     private var draining = false
+    private var taskBoundarySerial = 0L
+    private var taskDeliveryBoundary = 0L
     private var lastCallbackOwner = 0L
     private var lastOwner = 0L
     private var nextOwner = 0L
@@ -83,6 +85,22 @@ class PluginIoRuntime(
         @Volatile private var current = IoScope()
         private val targetsByIdentity = IdentityHashMap<CallbackTarget, Target>()
         private val closeListeners = mutableListOf<() -> Unit>()
+        internal val taskService = tserver.runtime.task.PluginTaskRuntime(this, nanoTime)
+
+        internal fun taskPumpIntervalMillis(): Long = MIN_INTERVAL_MILLIS
+        internal fun nextTaskBoundary(): Long = taskBoundarySerial + 1
+        internal fun currentTaskBoundary(): Long = taskDeliveryBoundary
+        internal fun taskLifetimeTarget(): CallbackTargetResult =
+            if (application) targets.application() else targets.currentRoom()
+
+        /** 仅读取 refreshScope 后的缓存；不会在任务协调器回收时递归刷新。 */
+        internal fun taskTargetFailure(target: CallbackTarget): ScheduleFailure? = synchronized(lock) {
+            when {
+                closed || revoked -> ScheduleFailure.OWNER_CLOSED
+                targetsByIdentity[target]?.isCurrent() != true -> ScheduleFailure.STALE_TARGET
+                else -> null
+            }
+        }
         init { refreshScope() }
 
         override val targets: CallbackTargets = object : CallbackTargets() {
@@ -156,6 +174,7 @@ class PluginIoRuntime(
             synchronized(lock) {
                 if (!closed && !revoked && scopeSource === source) current = refreshed
             }
+            taskService.onScopeChanged()
         }
         override fun submit(options: IoOptions, sink: CompletionSink<IoResult>, work: IoWork): IoSubmission =
             submitLane(options, sink, null, work)
@@ -208,6 +227,7 @@ class PluginIoRuntime(
                 lock.notifyAll()
                 closeListeners.toList().also { closeListeners.clear() }
             }
+            taskService.close()
             callbacks.forEach { callback ->
                 try {
                     callback()
@@ -518,6 +538,7 @@ class PluginIoRuntime(
         internal val runtime: PluginIoRuntime,
         internal val io: Set<Long>,
         internal val timers: Set<Long>,
+        internal val serial: Long,
     ) { internal var consumed = false }
 
     internal fun captureBoundary(): DrainBoundary {
@@ -527,7 +548,7 @@ class PluginIoRuntime(
             // Timeouts at the cut are eligible now; timeouts produced by later callbacks are not.
             expire()
             DrainBoundary(this, tasks.values.filter { it.delivery == TaskDelivery.READY }.mapTo(linkedSetOf()) { it.id },
-                scheduled.values.filter { it.state == ScheduledTaskState.SCHEDULED && now - it.due >= 0 }.mapTo(linkedSetOf()) { it.id })
+                scheduled.values.filter { it.state == ScheduledTaskState.SCHEDULED && now - it.due >= 0 }.mapTo(linkedSetOf()) { it.id }, ++taskBoundarySerial)
         }
     }
 
@@ -542,6 +563,7 @@ class PluginIoRuntime(
         fatalFailure?.let { throw it }
         var count = 0
         draining = true
+        taskDeliveryBoundary = boundary.serial
         try {
             // Even a failing clock/allocation after consuming the boundary must release the reentry barrier.
             val started = nanoTime()
@@ -625,7 +647,7 @@ class PluginIoRuntime(
                 deliveredByOwner.merge(task.owner.id, 1, Int::plus)
                 count++
             }
-        } finally { draining = false }
+        } finally { taskDeliveryBoundary = 0; draining = false }
         return count
     }
 
