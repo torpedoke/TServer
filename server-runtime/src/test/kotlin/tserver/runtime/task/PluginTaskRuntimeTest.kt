@@ -4,19 +4,22 @@ import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import tserver.api.io.CallbackTargetResult
 import tserver.api.io.IoValue
+import tserver.api.io.requireLong
 import tserver.api.task.*
 import tserver.runtime.io.IoScope
 import tserver.runtime.io.PluginIoRuntime
 import java.util.concurrent.atomic.AtomicReference
+import java.util.logging.Logger
+import java.util.logging.LogRecord
 
 class PluginTaskRuntimeTest {
-    private class Fixture(val maxRecords: Int = 256, val maxActive: Int = 64, val maxQueue: Int = 128) : AutoCloseable {
+    private class Fixture(val maxRecords: Int = 256, val maxActive: Int = 64, val maxQueue: Int = 128, logger: Logger? = null) : AutoCloseable {
         var now = 0L
         var scope = IoScope("room", 1, 0)
         val io = PluginIoRuntime(nanoTime = { now })
         val owner = io.owner(false, { true }) { scope }
-        val tasks: PluginTasks = if (maxRecords == 256 && maxActive == 64 && maxQueue == 128) owner.taskService
-            else PluginTaskRuntime(owner, { now }, maxRecords, maxActive, maxQueue)
+        val tasks: PluginTasks = if (maxRecords == 256 && maxActive == 64 && maxQueue == 128 && logger == null) owner.taskService
+            else PluginTaskRuntime(owner, { now }, maxRecords, maxActive, maxQueue, logger = logger ?: Logger.getLogger("task-test"))
         val target = (owner.targets.currentMatch() as CallbackTargetResult.Captured).target
         fun tick(times: Int = 1) { repeat(times) { now += 100_000_000L; io.drain(maxCallbacks = 32, maxNanos = Long.MAX_VALUE) } }
         fun define(id: String = "test", reducer: TaskReducer = TaskReducer { TaskDecision.Stay(it.state) },
@@ -352,5 +355,169 @@ class PluginTaskRuntimeTest {
         f.io.drain(old, maxCallbacks = 32, maxNanos = Long.MAX_VALUE)
         assertEquals(listOf(TaskEvent.Started), seen)
         f.tick(); assertTrue(seen.last() is TaskEvent.Signal)
+    }
+
+    @Test fun decisionHelpersDeferEffectsAndPreserveIndependentPayloads() = Fixture().use { f ->
+        val state = IoValue.Number(3.0)
+        val payload = IoValue.Text("target")
+        var calls = 0
+        f.define(reducer = TaskReducer { turn -> when (val event = turn.event) {
+            TaskEvent.Started -> TaskDecisions.enterWithTimer("confirm", state, "poll", 100, payload)
+            is TaskEvent.Timer -> {
+                assertEquals("poll", event.key)
+                TaskDecisions.enterWithEffect("confirm", turn.state, "read-status", event.value)
+            }
+            is TaskEvent.Signal -> TaskDecision.Finish(TaskResult(TaskResultKind.SUCCESS, event.value))
+            else -> TaskDecision.Stay(turn.state)
+        } }, effects = TaskEffectHandler { effect ->
+            calls++
+            assertEquals("read-status", effect.key)
+            assertEquals(payload, effect.value)
+            assertEquals(TaskAction.Accepted, f.tasks.reply(effect, "confirmed", effect.value))
+        })
+        val root = f.start()
+        f.tick(); assertEquals(0, calls); assertEquals(state, f.snapshot(root).state)
+        f.tick(); assertEquals(0, calls) // Timer only schedules a later effect.
+        // Timer 到期也经冻结工作集回投，不承诺固定第几个 drain 执行 effect。
+        repeat(10) { if (calls == 0) f.tick() }
+        assertEquals(1, calls); assertNull(f.snapshot(root).result)
+        f.tick(3); assertEquals(payload, f.snapshot(root).result?.value)
+    }
+
+    @Test fun samePhaseTimerHelperInvalidatesOldRepliesWithoutAutomaticallyRepeatingEffect() = Fixture().use { f ->
+        var captured: TaskEffect? = null
+        var calls = 0
+        f.define(reducer = TaskReducer { turn -> when (turn.event) {
+            TaskEvent.Started -> TaskDecisions.enterWithEffect("poll", turn.input, "inspect")
+            is TaskEvent.Signal -> TaskDecisions.enterWithTimer("poll", turn.state, "wake", 100)
+            else -> TaskDecision.Stay(turn.state) // Business explicitly elects not to act on Timer.
+        } }, effects = TaskEffectHandler { effect ->
+            calls++; captured = effect
+            assertEquals(TaskAction.Accepted, f.tasks.reply(effect, "wait"))
+        })
+        val root = f.start()
+        f.tick(3)
+        assertEquals("poll", f.snapshot(root).phase)
+        assertEquals(2L, f.snapshot(root).stepVersion)
+        assertEquals(TaskAction.Rejected(TaskFailure.STALE_STEP), f.tasks.reply(checkNotNull(captured), "late"))
+        f.tick(4); assertEquals(1, calls); assertNull(f.snapshot(root).result)
+    }
+
+    @Test fun replyHelperExposesBackpressureWithoutRetryOrCancellation() = Fixture(maxQueue = 1).use { f ->
+        f.define(); val root = f.start(); f.tick()
+        val effect = TaskEffect(f.snapshot(root).address, "read", IoValue.Null)
+        assertEquals(TaskAction.Accepted, f.tasks.reply(effect, "one"))
+        assertEquals(TaskAction.Rejected(TaskFailure.QUEUE_FULL), f.tasks.reply(effect, "two"))
+        f.tick(); assertNull(f.snapshot(root).result)
+        assertEquals(TaskAction.Accepted, f.tasks.reply(effect, "three"))
+    }
+
+    @Test fun replyHelperDoesNotMarshalWorkerCallsOntoHostThread() = Fixture().use { f ->
+        f.define(); val root = f.start(); f.tick()
+        val effect = TaskEffect(f.snapshot(root).address, "read", IoValue.Null)
+        val result = AtomicReference<TaskAction>()
+        Thread { result.set(f.tasks.reply(effect, "worker-result")) }.apply { start(); join() }
+        assertEquals(TaskAction.Rejected(TaskFailure.WRONG_THREAD), result.get())
+        assertNull(f.snapshot(root).result)
+    }
+
+    private class CapturedLog : Logger("task-test-captured", null) {
+        val records = mutableListOf<LogRecord>()
+        var fail = false
+        override fun log(record: LogRecord) {
+            if (fail) error("diagnostic sink failure")
+            records += record
+        }
+    }
+
+    @Test fun reducerFieldFailureLogsContextAndCauseWithoutCopyingPayloadIntoDiagnostics() {
+        val log = CapturedLog()
+        Fixture(logger = log).use { f ->
+            f.define(reducer = TaskReducer { it.input.requireLong("interval"); TaskDecision.Stay(it.state) })
+            val root = f.start(input = IoValue.Record(mapOf("private" to IoValue.Text("SECRET_PAYLOAD"))))
+            f.tick()
+            assertEquals("REDUCER_OR_DECISION_FAILED", f.snapshot(root).result?.reason)
+            val record = log.records.single()
+            assertTrue(record.message.contains("definition=test"))
+            assertTrue(record.message.contains("task=${root.id}"))
+            assertTrue(record.message.contains("phase=start step=0"))
+            assertTrue(record.message.contains("owner="))
+            assertFalse(record.message.contains("SECRET_PAYLOAD"))
+            assertTrue(record.thrown is IllegalArgumentException)
+            assertTrue(record.thrown.message!!.contains("interval"))
+            assertFalse(record.thrown.stackTrace.isEmpty())
+        }
+    }
+
+    @Test fun effectFailureLogsOriginalExceptionAndStillDeliversFailureEvent() {
+        val log = CapturedLog()
+        val cause = IllegalStateException("failed operation")
+        Fixture(logger = log).use { f ->
+            val fallback = TaskFallback(TaskResult(TaskResultKind.NEEDS_REVIEW), TaskResult(TaskResultKind.FAILURE),
+                ChildClosePolicy.CANCEL, 0, TaskReducer { TaskDecision.Stay(it.state) })
+            f.define(reducer = TaskReducer { if (it.event == TaskEvent.Started)
+                TaskDecisions.enterWithEffect("work", it.input, "query") else fallback.handle(it) },
+                effects = TaskEffectHandler { throw cause })
+            val root = f.start(); f.tick(3)
+            assertEquals(TaskResultKind.NEEDS_REVIEW, f.snapshot(root).result?.kind)
+            val record = log.records.single()
+            assertTrue(record.message.contains("code=EFFECT_FAILED"))
+            assertTrue(record.message.contains("phase=work step=1 effect=query"))
+            assertSame(cause, record.thrown)
+        }
+    }
+
+    @Test fun invalidDecisionIsDiagnosedBeforeAnyEffectExecutes() {
+        val log = CapturedLog()
+        Fixture(logger = log).use { f ->
+            f.define(reducer = TaskReducer { TaskDecisions.enterWithTimer("wait", it.state, "wake", -1) })
+            val root = f.start(); f.tick()
+            assertEquals(TaskResultKind.FAILURE, f.snapshot(root).result?.kind)
+            assertEquals(1, log.records.size)
+            assertTrue(log.records.single().thrown is IllegalArgumentException)
+        }
+    }
+
+    @Test fun diagnosticSinkFailureDoesNotReplaceOriginalTaskFailureHandling() {
+        val log = CapturedLog().apply { fail = true }
+        Fixture(logger = log).use { f ->
+            f.define("reducer", TaskReducer { error("bad reducer") })
+            val reducer = f.start("reducer", "r"); f.tick()
+            assertEquals("REDUCER_OR_DECISION_FAILED", f.snapshot(reducer).result?.reason)
+            f.define("effect", TaskReducer { when (it.event) {
+                TaskEvent.Started -> TaskDecisions.enterWithEffect("run", it.input)
+                is TaskEvent.EffectFailed -> TaskDecision.Finish(TaskResult(TaskResultKind.NEEDS_REVIEW))
+                else -> TaskDecision.Stay(it.state)
+            } }, TaskEffectHandler { error("bad effect") })
+            val effect = f.start("effect", "e"); f.tick(3)
+            assertEquals(TaskResultKind.NEEDS_REVIEW, f.snapshot(effect).result?.kind)
+        }
+    }
+
+    @Test fun optedInFallbackEndsOnlyTheFailingChild() = Fixture().use { f ->
+        val fallback = TaskFallback(TaskResult(TaskResultKind.NEEDS_REVIEW), TaskResult(TaskResultKind.FAILURE),
+            ChildClosePolicy.CANCEL, 0, TaskReducer { TaskDecision.Stay(it.state) })
+        f.define("bad", TaskReducer { if (it.event == TaskEvent.Started)
+            TaskDecisions.enterWithEffect("run", it.input) else fallback.handle(it) }, TaskEffectHandler { error("child") })
+        f.define("sibling")
+        f.define(reducer = TaskReducer { TaskDecision.Stay(it.state, if (it.event == TaskEvent.Started)
+            listOf(TaskCommand.Spawn("bad", TaskSpec("bad")), TaskCommand.Spawn("sibling", TaskSpec("sibling"))) else emptyList()) })
+        val root = f.start(); f.tick(6)
+        val children = f.snapshot(root).children
+        assertEquals(TaskResultKind.NEEDS_REVIEW, f.snapshot(children.getValue("bad")).result?.kind)
+        assertNull(f.snapshot(children.getValue("sibling")).result)
+        assertNull(f.snapshot(root).result)
+    }
+
+    @Test fun rawDefinitionsDoNotAcquireAnImplicitFallbackPolicy() = Fixture().use { f ->
+        val events = mutableListOf<TaskEvent>()
+        f.define(reducer = TaskReducer { events += it.event; TaskDecision.Stay(it.state,
+            if (it.event == TaskEvent.Started) listOf(TaskCommand.Effect("bad")) else emptyList()) },
+            effects = TaskEffectHandler { error("raw") })
+        val root = (f.tasks.start("raw", f.target, TaskSpec("test", timeoutMillis = 200)) as TaskStart.Accepted).task
+        f.tick(8)
+        assertTrue(events.any { it is TaskEvent.EffectFailed })
+        assertEquals(1, events.count { it == TaskEvent.TimedOut })
+        assertNull(f.snapshot(root).result)
     }
 }

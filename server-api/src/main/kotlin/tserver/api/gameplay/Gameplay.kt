@@ -90,6 +90,8 @@ data class UnitView(
      * 只包含宿主白名单允许、且引擎在该次采样报告为可用的子集；未采样时为 null。
      */
     val actionIds: List<String>? = null,
+    /** 原版当前语言的单位类型显示名；不可用时为 null。不是类型唯一键。 */
+    val displayName: String? = null,
 )
 
 data class UnitSnapshot(val context: GameplayContext, val tick: Long, val units: List<UnitView>)

@@ -94,7 +94,18 @@ class Official115ResourceQueriesTest {
     private fun unitQuery(keys: Set<String>, includeDead: Boolean = false, epoch: Long = 0, id: Long = 10) =
         UnitResourceQuery(UnitRef(context.copy(epoch = SimulationEpoch(epoch)), id), keys, includeDead)
 
-    @Test fun `player globals are isolated from allies and known absent amounts are zero`() = fixture { f ->
+    @Test fun `energy section resolves to its exact player key and reset is a real zero`() = fixture { f ->
+        val energy = f.define("能量", true)
+        f.setGlobal(0, energy, 1.0)
+        val reader = Official115ResourceQueries(f.loader)
+        fun read(slot: Int) = (reader.readPlayer(f.engine, context, PlayerResourceQuery(slot, setOf("g_能量"))) as PlayerResourceResult.Available).snapshot.resources.getValue("g_能量")
+        assertEquals(ResourceAmount(1.0, ResourceScope.PLAYER), read(0))
+        assertEquals(ResourceAmount(0.0, ResourceScope.PLAYER), read(1))
+        f.setGlobal(0, energy, 0.0)
+        assertEquals(ResourceAmount(0.0, ResourceScope.PLAYER), read(0))
+    }
+
+    @Test fun `player globals are isolated from allies and known absent amounts are zero`()  = fixture { f ->
         val reader = Official115ResourceQueries(f.loader)
         val zero = reader.readPlayer(f.engine, context, PlayerResourceQuery(0, setOf("g_坦克", "g_zero", "credits"))) as PlayerResourceResult.Available
         assertEquals(0, zero.snapshot.ownerSlot); assertEquals(7, zero.snapshot.team); assertEquals(42L, zero.snapshot.tick)

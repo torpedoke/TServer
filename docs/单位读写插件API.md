@@ -1,6 +1,6 @@
 # 单位读取与 Mod action 插件 API
 
-普通房间插件通过 `PluginContext.gameplay` 获取 `tserver.api.gameplay.PluginGameplay`，只依赖 `server-api`。提供对局内同步查询、无参数 Mod action 提交，以及 API15 的只读行动准入规则查询和 API16 的玩家／指定单位资源读取。它不提供直接设置 HP、资金、坐标或 Memory 的方法。
+普通房间插件通过 `PluginContext.gameplay` 获取 `tserver.api.gameplay.PluginGameplay`，只依赖 `server-api`。提供对局内同步查询、无参数 Mod action 提交，以及 API15 的只读行动准入规则查询和 API16 的玩家／指定单位资源读取。API18 增加 ResourceKeys.global/local 资源节名键构造与可选 UnitView.displayName；显示名只用于呈现，分组仍使用 typeKey。它不提供直接设置 HP、资金、坐标或 Memory 的方法。
 
 发行包同时附带默认插件 `tserver-unit-commands.jar`，提供 `units [页码]`、`unit show <单位编号>` 和 `unit action <单位编号> <动作ID>`。三者使用独立 `DEBUG` 权限：控制台可用，房主默认无权限；受控调试房间可通过 `debug.allow_room_controller=true` 显式开放给当前房主，详见[调试权限策略](调试权限策略.md)。可在 `plugins.disabled` 中单独禁用 `tserver-unit-commands`。
 

@@ -47,6 +47,7 @@ data class UnitView(
     val memory: Map<String, UnitMemoryValue>?,
     /** 官方真实 ID（显式 c... 或自动编号）；只公开已授权、可执行的无参数 Mod action。 */
     val actionIds: List<String>?,
+    val displayName: String? = null,
 )
 
 data class UnitSnapshot(val context: GameplayContext, val tick: Long, val units: List<UnitView>)

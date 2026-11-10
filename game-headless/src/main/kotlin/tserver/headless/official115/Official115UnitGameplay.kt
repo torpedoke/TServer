@@ -44,6 +44,7 @@ internal class Official115UnitGameplay(
     private val customTypeName = customMetadata.getField("M")
     private val orderType = type("com.corrodinggames.rts.game.units.au")
     private val unitTypeBase = type("com.corrodinggames.rts.game.units.as")
+    private val typeDisplayName = unitTypeBase.getMethod("e")
     private val pointCtor = type("android.graphics.PointF")
         .getConstructor(Float::class.javaPrimitiveType, Float::class.javaPrimitiveType)
     private val spawnOrder = orderType.getMethod(
@@ -72,6 +73,18 @@ internal class Official115UnitGameplay(
     private val enqueue = networkType.getMethod("a", commandType)
 
     private fun typeKey(target: Any): String = unitType.invoke(target).let { it.javaClass.getMethod("i").invoke(it) as String }
+    private fun displayName(target: Any, budget: Official115QueryBudget): String? {
+        // 本地化名称是可选呈现，不影响稳定 typeKey。原版资源未就绪时不伪造名称。
+        val name = try { typeDisplayName.invoke(unitType.invoke(target)) as? String }
+        catch (error: java.lang.reflect.InvocationTargetException) {
+            val cause = error.targetException
+            if (cause is VirtualMachineError || cause is ThreadDeath) throw cause
+            if (cause is InterruptedException) { Thread.currentThread().interrupt(); throw error }
+            null
+        }
+        name?.let(budget::text)
+        return name?.takeIf { it.isNotBlank() }
+    }
     private fun tags(value: Any?, budget: Official115QueryBudget): Set<String> {
         if (value == null) return emptySet()
         val result = linkedSetOf<String>()
@@ -149,7 +162,8 @@ internal class Official115UnitGameplay(
                 if (query.tags && customUnit) tags(target.javaClass.getMethod("de").invoke(target), budget) else null,
                 if (query.tags && customUnit) tags(declaredTags.get(target.javaClass.getField("x").get(target)), budget) else null,
                 if (query.memory) readMemory(target, context, query.memoryKeys, budget) else null,
-                if (query.actions) availableActions(target, budget) else null)
+                if (query.actions) availableActions(target, budget) else null,
+                displayName(target, budget))
         }
         budget.checkpoint()
         val tick = (engine.javaClass.getField("bx").get(engine) as Number).toLong()

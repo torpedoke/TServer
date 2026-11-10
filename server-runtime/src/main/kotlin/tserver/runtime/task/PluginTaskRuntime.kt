@@ -9,6 +9,8 @@ import tserver.runtime.io.IoValues
 import tserver.runtime.io.PluginIoRuntime
 import java.util.ArrayDeque
 import java.util.UUID
+import java.util.logging.Level
+import java.util.logging.Logger
 
 /** 一个插件租约一个实例；只借用既有 scheduler，每个活跃租约最多一个 100ms 唤醒。 */
 internal class PluginTaskRuntime(
@@ -18,6 +20,7 @@ internal class PluginTaskRuntime(
     private val maxActive: Int = 64,
     private val maxQueue: Int = 128,
     private val maxCommands: Int = 16,
+    private val logger: Logger = Logger.getLogger(PluginTaskRuntime::class.java.name),
 ) : PluginTasks, AutoCloseable {
     private val thread = Thread.currentThread()
     private val definitions = linkedMapOf<String, TaskDefinition>()
@@ -256,12 +259,15 @@ internal class PluginTaskRuntime(
 
     private fun deliver(task: Node, work: Work) {
         val definition = task.definition ?: return
+        val deliveredPhase = task.phase
+        val deliveredVersion = task.version
         if (work.effect != null) {
             try {
                 val handler = definition.effects ?: error("Effect handler is not installed")
                 handler.execute(TaskEffect(TaskAddress(task.ref, task.version), work.effect.key, work.effect.value))
             } catch (error: Throwable) {
                 fatal(error)
+                reportFailure(task, deliveredPhase, deliveredVersion, "EFFECT_FAILED", work.effect.key, error)
                 if (!closed && records[task.ref.id] === task) enqueue(task, work.version, TaskEvent.EffectFailed(work.effect.key))
             }
             return
@@ -284,6 +290,7 @@ internal class PluginTaskRuntime(
             }
         } catch (error: Throwable) {
             fatal(error)
+            reportFailure(task, deliveredPhase, deliveredVersion, "REDUCER_OR_DECISION_FAILED", null, error)
             if (!closed) stop(task, TaskResult(TaskResultKind.FAILURE, reason = "REDUCER_OR_DECISION_FAILED"))
         }
     }
@@ -406,6 +413,16 @@ internal class PluginTaskRuntime(
         // 不调用插件代码：游戏/IO 的副作用及任意资源仍由原租约持有。
         records.clear(); definitions.clear(); presets.clear(); queued = 0
     }
+    /** 不记录输入/状态/信号值；日志故障不能阻断原本的错误事件或终止结果。 */
+    private fun reportFailure(task: Node, phase: String, version: Long, code: String, effect: String?, error: Throwable) {
+        try {
+            logger.log(Level.WARNING,
+                "Task failure code=$code owner=${owner.id} definition=${task.spec.definitionId} task=${task.ref.id} phase=$phase step=$version effect=${effect ?: "-"}", error)
+        } catch (loggingError: Throwable) {
+            fatal(loggingError)
+        }
+    }
+
     private fun fatal(error: Throwable) {
         if (error is InterruptedException) Thread.currentThread().interrupt()
         if (error is VirtualMachineError || error is ThreadDeath) throw error

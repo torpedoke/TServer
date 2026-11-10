@@ -362,6 +362,7 @@ internal class PluginGameplayAdapter(
         actionIds = actionIds?.let {
             java.util.Collections.unmodifiableList(ArrayList(it))
         },
+        displayName = displayName,
     )
 
     private fun tserver.game.UnitMemoryValue.toApi(): UnitMemoryValue = when (this) {

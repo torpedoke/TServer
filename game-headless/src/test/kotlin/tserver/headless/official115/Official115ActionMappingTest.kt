@@ -139,6 +139,18 @@ class Official115ActionMappingTest {
         Official115ClassLoader.open(requireNotNull(dir), patchRegistrationChecksum = false).use { loader -> test(Fixture(loader)) }
     }
 
+    @Test fun readsNativeDisplayNameWithoutReplacingTheStableTypeKey() = withFixture { f ->
+        val unit = f.unit("actiontor", 243, emptyList())
+        val metadata = f.base.getMethod("r").invoke(unit)
+        val language = f.type("com.corrodinggames.rts.gameFramework.h.a")
+        metadata.javaClass.getDeclaredField("gj").apply { isAccessible = true }.setInt(metadata, language.getField("c").getInt(null))
+        metadata.javaClass.getDeclaredField("gk").apply { isAccessible = true }.set(metadata, "测试基地车")
+        val result = Official115UnitGameplay(f.loader, emptySet(), queryClock = { 0 }).read(f.engine, context, UnitQuery(unitId = 243))
+        val view = (result as UnitQueryResult.Available).snapshot.units.single()
+        assertEquals("actiontor", view.typeKey)
+        assertEquals("测试基地车", view.displayName)
+    }
+
     @Test fun readsOfficialGeneratedAndExplicitIdsWithoutReimplementingTheGenerator() = withFixture { f ->
         assertEquals(Official115ActionKey("_0", "撤离233666"), Official115ActionKeys.read(f.action("撤离233666")))
         assertEquals(Official115ActionKey("tank_7", "convert"), Official115ActionKeys.read(f.action("convert", 7, "tank")))

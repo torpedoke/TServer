@@ -1130,6 +1130,11 @@ public final class tserver/api/ReplyStatus : java/lang/Enum {
 	public static fun values ()[Ltserver/api/ReplyStatus;
 }
 
+public final class tserver/api/ResourceCleanup {
+	public static final field INSTANCE Ltserver/api/ResourceCleanup;
+	public static final fun closeAll (Ljava/lang/Iterable;)V
+}
+
 public final class tserver/api/ResultParticipant {
 	public fun <init> (Ljava/lang/String;Ljava/lang/String;ILjava/lang/Integer;)V
 	public final fun component1 ()Ljava/lang/String;
@@ -2378,6 +2383,12 @@ public final class tserver/api/gameplay/ResourceAmount {
 	public fun toString ()Ljava/lang/String;
 }
 
+public final class tserver/api/gameplay/ResourceKeys {
+	public static final field INSTANCE Ltserver/api/gameplay/ResourceKeys;
+	public static final fun global (Ljava/lang/String;)Ljava/lang/String;
+	public static final fun local (Ljava/lang/String;)Ljava/lang/String;
+}
+
 public final class tserver/api/gameplay/ResourceQueryFailure : java/lang/Enum {
 	public static final field BUDGET_EXCEEDED Ltserver/api/gameplay/ResourceQueryFailure;
 	public static final field ENGINE_FAILURE Ltserver/api/gameplay/ResourceQueryFailure;
@@ -3083,13 +3094,14 @@ public final class tserver/api/gameplay/UnitSpawnSubmission$Unknown : tserver/ap
 }
 
 public final class tserver/api/gameplay/UnitView {
-	public fun <init> (Ltserver/api/gameplay/UnitRef;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;DDDDZLjava/util/Set;Ljava/util/Set;Ljava/util/Map;Ljava/util/List;)V
-	public synthetic fun <init> (Ltserver/api/gameplay/UnitRef;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;DDDDZLjava/util/Set;Ljava/util/Set;Ljava/util/Map;Ljava/util/List;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun <init> (Ltserver/api/gameplay/UnitRef;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;DDDDZLjava/util/Set;Ljava/util/Set;Ljava/util/Map;Ljava/util/List;Ljava/lang/String;)V
+	public synthetic fun <init> (Ltserver/api/gameplay/UnitRef;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;DDDDZLjava/util/Set;Ljava/util/Set;Ljava/util/Map;Ljava/util/List;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public final fun component1 ()Ltserver/api/gameplay/UnitRef;
 	public final fun component10 ()Ljava/util/Set;
 	public final fun component11 ()Ljava/util/Set;
 	public final fun component12 ()Ljava/util/Map;
 	public final fun component13 ()Ljava/util/List;
+	public final fun component14 ()Ljava/lang/String;
 	public final fun component2 ()Ljava/lang/String;
 	public final fun component3 ()Ljava/lang/Integer;
 	public final fun component4 ()Ljava/lang/Integer;
@@ -3098,12 +3110,13 @@ public final class tserver/api/gameplay/UnitView {
 	public final fun component7 ()D
 	public final fun component8 ()D
 	public final fun component9 ()Z
-	public final fun copy (Ltserver/api/gameplay/UnitRef;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;DDDDZLjava/util/Set;Ljava/util/Set;Ljava/util/Map;Ljava/util/List;)Ltserver/api/gameplay/UnitView;
-	public static synthetic fun copy$default (Ltserver/api/gameplay/UnitView;Ltserver/api/gameplay/UnitRef;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;DDDDZLjava/util/Set;Ljava/util/Set;Ljava/util/Map;Ljava/util/List;ILjava/lang/Object;)Ltserver/api/gameplay/UnitView;
+	public final fun copy (Ltserver/api/gameplay/UnitRef;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;DDDDZLjava/util/Set;Ljava/util/Set;Ljava/util/Map;Ljava/util/List;Ljava/lang/String;)Ltserver/api/gameplay/UnitView;
+	public static synthetic fun copy$default (Ltserver/api/gameplay/UnitView;Ltserver/api/gameplay/UnitRef;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;DDDDZLjava/util/Set;Ljava/util/Set;Ljava/util/Map;Ljava/util/List;Ljava/lang/String;ILjava/lang/Object;)Ltserver/api/gameplay/UnitView;
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getActionIds ()Ljava/util/List;
 	public final fun getDead ()Z
 	public final fun getDeclaredTags ()Ljava/util/Set;
+	public final fun getDisplayName ()Ljava/lang/String;
 	public final fun getHp ()D
 	public final fun getInstanceTags ()Ljava/util/Set;
 	public final fun getMaxHp ()D
@@ -3341,6 +3354,12 @@ public final class tserver/api/io/IoValue$Text : tserver/api/io/IoValue {
 	public final fun getValue ()Ljava/lang/String;
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/io/IoValueFields {
+	public static final fun requireLong (Ltserver/api/io/IoValue;Ljava/lang/String;)J
+	public static final fun requireNumber (Ltserver/api/io/IoValue;Ljava/lang/String;)D
+	public static final fun requireText (Ltserver/api/io/IoValue;Ljava/lang/String;)Ljava/lang/String;
 }
 
 public abstract interface class tserver/api/io/IoWork {
@@ -6007,6 +6026,17 @@ public final class tserver/api/task/TaskDecision$Stay : tserver/api/task/TaskDec
 	public final fun getState ()Ltserver/api/io/IoValue;
 }
 
+public final class tserver/api/task/TaskDecisions {
+	public static final field INSTANCE Ltserver/api/task/TaskDecisions;
+	public static final fun enterWithEffect (Ljava/lang/String;Ltserver/api/io/IoValue;)Ltserver/api/task/TaskDecision$Goto;
+	public static final fun enterWithEffect (Ljava/lang/String;Ltserver/api/io/IoValue;Ljava/lang/String;)Ltserver/api/task/TaskDecision$Goto;
+	public static final fun enterWithEffect (Ljava/lang/String;Ltserver/api/io/IoValue;Ljava/lang/String;Ltserver/api/io/IoValue;)Ltserver/api/task/TaskDecision$Goto;
+	public static synthetic fun enterWithEffect$default (Ljava/lang/String;Ltserver/api/io/IoValue;Ljava/lang/String;Ltserver/api/io/IoValue;ILjava/lang/Object;)Ltserver/api/task/TaskDecision$Goto;
+	public static final fun enterWithTimer (Ljava/lang/String;Ltserver/api/io/IoValue;Ljava/lang/String;J)Ltserver/api/task/TaskDecision$Goto;
+	public static final fun enterWithTimer (Ljava/lang/String;Ltserver/api/io/IoValue;Ljava/lang/String;JLtserver/api/io/IoValue;)Ltserver/api/task/TaskDecision$Goto;
+	public static synthetic fun enterWithTimer$default (Ljava/lang/String;Ltserver/api/io/IoValue;Ljava/lang/String;JLtserver/api/io/IoValue;ILjava/lang/Object;)Ltserver/api/task/TaskDecision$Goto;
+}
+
 public final class tserver/api/task/TaskDefinition {
 	public fun <init> (Ljava/lang/String;Ltserver/api/task/TaskReducer;Ljava/lang/String;Ltserver/api/task/TaskEffectHandler;)V
 	public synthetic fun <init> (Ljava/lang/String;Ltserver/api/task/TaskReducer;Ljava/lang/String;Ltserver/api/task/TaskEffectHandler;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
@@ -6168,6 +6198,11 @@ public final class tserver/api/task/TaskFailure : java/lang/Enum {
 	public static fun values ()[Ltserver/api/task/TaskFailure;
 }
 
+public final class tserver/api/task/TaskFallback {
+	public fun <init> (Ltserver/api/task/TaskResult;Ltserver/api/task/TaskResult;Ltserver/api/task/ChildClosePolicy;JLtserver/api/task/TaskReducer;)V
+	public final fun handle (Ltserver/api/task/TaskTurn;)Ltserver/api/task/TaskDecision;
+}
+
 public final class tserver/api/task/TaskInputSource : java/lang/Enum {
 	public static final field FIXED Ltserver/api/task/TaskInputSource;
 	public static final field PREVIOUS Ltserver/api/task/TaskInputSource;
@@ -6253,6 +6288,12 @@ public final class tserver/api/task/TaskRegistration$Rejected : tserver/api/task
 	public final fun getReason ()Ltserver/api/task/TaskFailure;
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/task/TaskReplies {
+	public static final fun reply (Ltserver/api/task/PluginTasks;Ltserver/api/task/TaskEffect;Ljava/lang/String;)Ltserver/api/task/TaskAction;
+	public static final fun reply (Ltserver/api/task/PluginTasks;Ltserver/api/task/TaskEffect;Ljava/lang/String;Ltserver/api/io/IoValue;)Ltserver/api/task/TaskAction;
+	public static synthetic fun reply$default (Ltserver/api/task/PluginTasks;Ltserver/api/task/TaskEffect;Ljava/lang/String;Ltserver/api/io/IoValue;ILjava/lang/Object;)Ltserver/api/task/TaskAction;
 }
 
 public final class tserver/api/task/TaskResult {
