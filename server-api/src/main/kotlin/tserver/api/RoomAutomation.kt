@@ -105,7 +105,7 @@ interface PluginRoomAutomation {
     val lobbyAutomation: PluginLobbyAutomation get() = PluginLobbyAutomation.Unsupported
 }
 
-/** 大厅编排请求只暴露玩家 ID、队伍和槽位，不泄漏引擎 actor 或协议数字。 */
+/** 大厅编排使用玩家、地图和规则的公共值类型，不泄漏引擎 actor 或协议数字。 */
 interface PluginLobbyAutomation {
     /** API 11: frozen facts of this exact observe callback; never performs directory IO. */
     fun snapshot(snapshot: AutomationSnapshot): LobbyStateResult = LobbyStateResult.Rejected(LobbyPlanCode.UNSUPPORTED)
@@ -140,7 +140,19 @@ interface PluginLobbyAutomation {
     fun movePlayer(snapshot: AutomationSnapshot, playerId: String, slot: Int? = null,
                    team: Int? = null, expectedSlot: Int? = null): LobbyAutomationResult
 
-    fun updateSettings(snapshot: AutomationSnapshot, map: LobbyMapSelection? = null,
+    /**
+     * API 21: select a catalogue map in the current lobby. Requires the selected settings writer.
+     * Use the original snapshot of the current observe callback; no command/IO callback may reuse it.
+     * ACCEPTED means queued only. Drain executions and confirm the next lobby snapshot before starting.
+     * NOT_ALLOWED means this plugin is not the selected room.spec.writers.settings owner.
+     * INVALID_ARGUMENT includes malformed IDs, maps absent from the catalogue and disabled map types.
+     * UNAVAILABLE includes missing catalogue/settings facts and unsupported saved-game selection.
+     * This does not persist a server default: first-lobby and return-to-lobby policy belongs to the plugin.
+     */
+    fun setMap(snapshot: AutomationSnapshot, map: LobbyMapSelection): LobbyAutomationResult
+
+    /** Map selection is separate from rule changes; use [setMap] for maps. */
+    fun updateSettings(snapshot: AutomationSnapshot,
                        aiDifficulty: LobbyAiDifficulty? = null, startingUnits: String? = null,
                        fog: LobbyFogMode? = null, startingCredits: LobbyStartingCredits? = null,
                        incomeMultiplier: Float? = null, noNukes: Boolean? = null,
@@ -157,9 +169,11 @@ interface PluginLobbyAutomation {
                                 team: Int?, expectedSlot: Int?): LobbyAutomationResult =
             LobbyAutomationResult.UNAVAILABLE
 
+        override fun setMap(snapshot: AutomationSnapshot, map: LobbyMapSelection): LobbyAutomationResult =
+            LobbyAutomationResult.UNAVAILABLE
+
         override fun updateSettings(
             snapshot: AutomationSnapshot,
-            map: LobbyMapSelection?,
             aiDifficulty: LobbyAiDifficulty?,
             startingUnits: String?,
             fog: LobbyFogMode?,

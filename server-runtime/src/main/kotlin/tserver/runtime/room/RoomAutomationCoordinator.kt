@@ -351,6 +351,14 @@ internal class RoomAutomationCoordinator(
             return LobbyAutomationResult.CONFLICT
         if (action is LobbyAction.MovePlayer && !LobbyPlanModel.compatibleFixedTeam(raw, action)) return LobbyAutomationResult.CONFLICT
         if (action is LobbyAction.UpdateSettings) {
+            // Map selection must satisfy the same catalogue preflight as a submitted LobbyPlan.
+            if (action.patch.map != null) {
+                when (val failure = validateSettings(raw, action.patch)) {
+                    null -> Unit
+                    LobbyPlanCode.INVALID_ARGUMENT -> return LobbyAutomationResult.INVALID_ARGUMENT
+                    else -> { lease.refused(failure.name); return LobbyAutomationResult.UNAVAILABLE }
+                }
+            }
             if (action.patch.unitCap?.let { it !in 1..1_000_000 } == true) return LobbyAutomationResult.INVALID_ARGUMENT
             if (ordinary(action.patch) && raw.lobbySettings == null || missingNewRuleFacts(raw, action.patch))
                 return LobbyAutomationResult.UNAVAILABLE

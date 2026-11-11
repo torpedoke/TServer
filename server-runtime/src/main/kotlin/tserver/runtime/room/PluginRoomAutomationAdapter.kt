@@ -295,9 +295,19 @@ internal class PluginRoomAutomationAdapter(
             }
         }
 
+        override fun setMap(snapshot: AutomationSnapshot, map: LobbyMapSelection): LobbyAutomationResult {
+            val context = validate(snapshot, null, null)
+            if (context is LobbyValidation.Rejected) return context.result
+            if (map.id.isBlank() || map.id.length > 1024 || map.id.any(Char::isISOControl))
+                return LobbyAutomationResult.INVALID_ARGUMENT
+            val patch = tserver.game.LobbySettingsPatch(map = tserver.game.LobbyMapSelection(
+                tserver.game.LobbyMapType.valueOf(map.type.name), tserver.game.LobbyMapId(map.id)))
+            return coordinator.submitLobby(lease, snapshot.scope,
+                tserver.game.LobbyAction.UpdateSettings(patch), executionGuard(snapshot))
+        }
+
         override fun updateSettings(
             snapshot: AutomationSnapshot,
-            map: LobbyMapSelection?,
             aiDifficulty: LobbyAiDifficulty?,
             startingUnits: String?,
             fog: LobbyFogMode?,
@@ -307,7 +317,7 @@ internal class PluginRoomAutomationAdapter(
             sharedControl: Boolean?,
             teamsLocked: Boolean?,
         ): LobbyAutomationResult {
-            if (map == null && aiDifficulty == null && startingUnits == null && fog == null &&
+            if (aiDifficulty == null && startingUnits == null && fog == null &&
                 startingCredits == null && incomeMultiplier == null && noNukes == null &&
                 sharedControl == null && teamsLocked == null
             ) return LobbyAutomationResult.INVALID_ARGUMENT
@@ -315,12 +325,6 @@ internal class PluginRoomAutomationAdapter(
             if (context is LobbyValidation.Rejected) return context.result
             context as LobbyValidation.Ready
             val patch = tserver.game.LobbySettingsPatch(
-                map = map?.let {
-                    tserver.game.LobbyMapSelection(
-                        tserver.game.LobbyMapType.valueOf(it.type.name),
-                        tserver.game.LobbyMapId(it.id),
-                    )
-                },
                 aiDifficulty = aiDifficulty?.let {
                     tserver.game.AiDifficulty.valueOf(it.name)
                 },

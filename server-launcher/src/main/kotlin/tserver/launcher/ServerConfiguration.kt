@@ -120,7 +120,7 @@ internal data class ServerConfiguration(
             tserver.game.UnitActionRuleTable.compile(actions, serverOnly)
             val spawnTypes = properties.getProperty("gameplay.spawn_units", "")
                 .split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
-            require(spawnTypes.all { it.matches(Regex("[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}")) }) {
+            require(spawnTypes.all { it.matches(Regex("[\\p{L}\\p{N}_][\\p{L}\\p{N}_.:-]{0,127}")) }) {
                 "gameplay.spawn_units 必须为 typeKey，以逗号分隔"
             }
             require(spawnTypes.isEmpty() || mods.isNotEmpty()) { "服务器生成单位要求显式启用 Mod" }

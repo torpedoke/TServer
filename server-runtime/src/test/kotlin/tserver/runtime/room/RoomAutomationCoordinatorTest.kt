@@ -43,7 +43,7 @@ class RoomAutomationCoordinatorTest {
                         }
                         is LobbyAction.UpdateSettings -> {
                             lock = action.patch.teamsLocked ?: lock
-                            settings = settings.copy(noNukes = action.patch.noNukes ?: settings.noNukes)
+                            settings = settings.copy(map = action.patch.map ?: settings.map, noNukes = action.patch.noNukes ?: settings.noNukes)
                         }
                         else -> Unit
                     }
@@ -61,6 +61,92 @@ class RoomAutomationCoordinatorTest {
                 coordinator.executeLobby()
                 coordinator.executeLifecycle()
             } finally { if (!coordinator.idle) coordinator.abort() }
+        }
+    }
+
+    private fun mapFixture(): Fixture = Fixture().also { f ->
+        f.game.catalog = LobbyCatalog(f.game.generation, listOf(
+            LobbyMapOption(f.settings.map, "Old map"),
+            LobbyMapOption(tserver.game.LobbyMapSelection(tserver.game.LobbyMapType.CUSTOM,
+                LobbyMapId("基础-锈迹峡谷.tmx")), "Canyon")), emptyList())
+        f.session.lobbyCatalog() // production open warms this cache before the first observation
+    }
+    private val canyon get() = tserver.api.LobbyMapSelection(tserver.api.LobbyMapType.CUSTOM, "基础-锈迹峡谷.tmx")
+
+    @Test fun mapSelectionRequiresSettingsWriterAndConfirmsEffectAfterObservation() {
+        val f = mapFixture()
+        val writer = f.adapter("settings")
+        val rival = f.adapter("writer")
+        val old = f.settings.map
+        var retained: AutomationSnapshot? = null
+        rival.subscribe { assertEquals(LobbyAutomationResult.NOT_ALLOWED, rival.lobbyAutomation.setMap(it, canyon)) }
+        writer.subscribe {
+            retained = it
+            assertEquals(LobbyAutomationResult.STALE, writer.lobbyAutomation.setMap(it.copy(), canyon))
+            assertEquals(LobbyAutomationResult.ACCEPTED, writer.lobbyAutomation.setMap(it, canyon))
+            assertEquals(old, f.settings.map, "queued is not applied inside the callback")
+        }
+        f.run(rival, writer)
+        assertEquals(canyon.id, f.settings.map.id.value)
+        assertEquals(1, f.actions.size)
+        assertEquals(AutomationExecutionState.CONFIRMED, writer.drainExecutions().results.single().state)
+        assertEquals(LobbyAutomationResult.STALE, writer.lobbyAutomation.setMap(retained!!, canyon))
+    }
+
+    @Test fun mapSelectionRejectsInvalidDisabledMissingAndStaleCataloguesBeforeWriting() {
+        for (case in listOf("blank", "control", "too-long", "missing", "saved", "disabled", "no-catalog", "stale-catalog")) {
+            val f = mapFixture()
+            var selection = canyon
+            val expected = when (case) {
+                "blank" -> { selection = canyon.copy(id = " "); LobbyAutomationResult.INVALID_ARGUMENT }
+                "control" -> { selection = canyon.copy(id = "bad\nmap"); LobbyAutomationResult.INVALID_ARGUMENT }
+                "too-long" -> { selection = canyon.copy(id = "a".repeat(1025)); LobbyAutomationResult.INVALID_ARGUMENT }
+                "missing" -> { selection = canyon.copy(id = "missing.tmx"); LobbyAutomationResult.INVALID_ARGUMENT }
+                "saved" -> { selection = canyon.copy(type = tserver.api.LobbyMapType.SAVED_GAME); LobbyAutomationResult.UNAVAILABLE }
+                "disabled" -> {
+                    f.game.catalog = f.game.catalog!!.copy(disabledMapTypes = setOf(tserver.game.LobbyMapType.CUSTOM))
+                    LobbyAutomationResult.INVALID_ARGUMENT
+                }
+                "no-catalog" -> { f.game.catalog = null; LobbyAutomationResult.UNAVAILABLE }
+                else -> { f.game.catalog = f.game.catalog!!.copy(generation = MatchGeneration(999)); LobbyAutomationResult.UNAVAILABLE }
+            }
+            f.session.lobbyCatalog()
+            val writer = f.adapter("settings")
+            writer.subscribe { assertEquals(expected, writer.lobbyAutomation.setMap(it, selection), case) }
+            f.run(writer)
+            assertTrue(f.actions.isEmpty(), case)
+        }
+    }
+
+    @Test fun mapSelectionNeverClaimsConfirmationOrStartsAfterAnUnobservedEffect() {
+        val f = mapFixture()
+        f.onAction = { OperationResult.Accepted }
+        val writer = f.adapter("settings")
+        val starter = f.adapter("starter")
+        writer.subscribe { assertEquals(LobbyAutomationResult.ACCEPTED, writer.lobbyAutomation.setMap(it, canyon)) }
+        starter.subscribe { assertEquals(RoomStartResult.ACCEPTED, starter.requestStart(it)) }
+        f.run(writer, starter)
+        assertEquals(AutomationExecutionState.UNKNOWN, writer.drainExecutions().results.single().state)
+        assertEquals(0, f.game.startCalls)
+        assertEquals(1, f.actions.size, "unconfirmed write executes only once")
+    }
+
+    @Test fun mapSelectionRechecksLeaseAndFactsBeforeEngineMutation() {
+        for (case in listOf("lease", "generation", "map")) {
+            val f = mapFixture()
+            var active = true
+            val writer = f.adapter("settings") { active }
+            writer.subscribe { assertEquals(LobbyAutomationResult.ACCEPTED, writer.lobbyAutomation.setMap(it, canyon)) }
+            f.coordinator.begin(f.session.snapshot())
+            writer.observe(f.session.snapshot())
+            when (case) {
+                "lease" -> active = false
+                "generation" -> f.game.generation = MatchGeneration(999)
+                else -> f.settings = f.settings.copy(map = f.settings.map.copy(id = LobbyMapId("host-choice")))
+            }
+            f.coordinator.executeLobby(); f.coordinator.executeLifecycle()
+            assertTrue(f.actions.isEmpty(), case)
+            assertEquals(AutomationExecutionState.REJECTED, writer.drainExecutions().results.single().state)
         }
     }
 

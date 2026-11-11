@@ -343,7 +343,8 @@ class FixedSlotAiBootstrapTest {
                 override fun players(snapshot: AutomationSnapshot): LobbyPlayersResult = error("use snapshot")
                 override fun setTeam(snapshot: AutomationSnapshot, playerId: String, team: Int, expectedSlot: Int?): LobbyAutomationResult = error("use plan")
                 override fun movePlayer(snapshot: AutomationSnapshot, playerId: String, slot: Int?, team: Int?, expectedSlot: Int?): LobbyAutomationResult = error("use plan")
-                override fun updateSettings(snapshot: AutomationSnapshot, map: LobbyMapSelection?, aiDifficulty: LobbyAiDifficulty?,
+                override fun setMap(snapshot: AutomationSnapshot, map: LobbyMapSelection): LobbyAutomationResult = error("use plan")
+                override fun updateSettings(snapshot: AutomationSnapshot, aiDifficulty: LobbyAiDifficulty?,
                     startingUnits: String?, fog: LobbyFogMode?, startingCredits: LobbyStartingCredits?, incomeMultiplier: Float?,
                     noNukes: Boolean?, sharedControl: Boolean?, teamsLocked: Boolean?): LobbyAutomationResult = error("use plan")
             }

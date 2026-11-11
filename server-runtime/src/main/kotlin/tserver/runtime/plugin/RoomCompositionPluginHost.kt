@@ -618,9 +618,12 @@ class RoomCompositionPluginHost(
                             checkActive(lease)
                             return base.roomAutomation.lobbyAutomation.movePlayer(snapshot, playerId, slot, team, expectedSlot)
                         }
+                        override fun setMap(snapshot: AutomationSnapshot, map: LobbyMapSelection): LobbyAutomationResult {
+                            checkActive(lease)
+                            return base.roomAutomation.lobbyAutomation.setMap(snapshot, map)
+                        }
                         override fun updateSettings(
                             snapshot: AutomationSnapshot,
-                            map: LobbyMapSelection?,
                             aiDifficulty: LobbyAiDifficulty?,
                             startingUnits: String?,
                             fog: LobbyFogMode?,
@@ -632,7 +635,7 @@ class RoomCompositionPluginHost(
                         ): LobbyAutomationResult {
                             checkActive(lease)
                             return base.roomAutomation.lobbyAutomation.updateSettings(
-                                snapshot, map, aiDifficulty, startingUnits, fog, startingCredits,
+                                snapshot, aiDifficulty, startingUnits, fog, startingCredits,
                                 incomeMultiplier, noNukes, sharedControl, teamsLocked,
                             )
                         }

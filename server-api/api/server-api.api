@@ -954,12 +954,13 @@ public abstract interface class tserver/api/PluginLobbyAutomation {
 	public static synthetic fun movePlayer$default (Ltserver/api/PluginLobbyAutomation;Ltserver/api/AutomationSnapshot;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;Ljava/lang/Integer;ILjava/lang/Object;)Ltserver/api/LobbyAutomationResult;
 	public fun operation (Ltserver/api/LobbyOperationId;)Ltserver/api/LobbyPlanLookup;
 	public abstract fun players (Ltserver/api/AutomationSnapshot;)Ltserver/api/LobbyPlayersResult;
+	public abstract fun setMap (Ltserver/api/AutomationSnapshot;Ltserver/api/LobbyMapSelection;)Ltserver/api/LobbyAutomationResult;
 	public abstract fun setTeam (Ltserver/api/AutomationSnapshot;Ljava/lang/String;ILjava/lang/Integer;)Ltserver/api/LobbyAutomationResult;
 	public static synthetic fun setTeam$default (Ltserver/api/PluginLobbyAutomation;Ltserver/api/AutomationSnapshot;Ljava/lang/String;ILjava/lang/Integer;ILjava/lang/Object;)Ltserver/api/LobbyAutomationResult;
 	public fun snapshot (Ltserver/api/AutomationSnapshot;)Ltserver/api/LobbyStateResult;
 	public fun submit (Ltserver/api/AutomationSnapshot;Ljava/lang/String;Ltserver/api/LobbyPlan;)Ltserver/api/LobbyPlanSubmission;
-	public abstract fun updateSettings (Ltserver/api/AutomationSnapshot;Ltserver/api/LobbyMapSelection;Ltserver/api/LobbyAiDifficulty;Ljava/lang/String;Ltserver/api/LobbyFogMode;Ltserver/api/LobbyStartingCredits;Ljava/lang/Float;Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;)Ltserver/api/LobbyAutomationResult;
-	public static synthetic fun updateSettings$default (Ltserver/api/PluginLobbyAutomation;Ltserver/api/AutomationSnapshot;Ltserver/api/LobbyMapSelection;Ltserver/api/LobbyAiDifficulty;Ljava/lang/String;Ltserver/api/LobbyFogMode;Ltserver/api/LobbyStartingCredits;Ljava/lang/Float;Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;ILjava/lang/Object;)Ltserver/api/LobbyAutomationResult;
+	public abstract fun updateSettings (Ltserver/api/AutomationSnapshot;Ltserver/api/LobbyAiDifficulty;Ljava/lang/String;Ltserver/api/LobbyFogMode;Ltserver/api/LobbyStartingCredits;Ljava/lang/Float;Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;)Ltserver/api/LobbyAutomationResult;
+	public static synthetic fun updateSettings$default (Ltserver/api/PluginLobbyAutomation;Ltserver/api/AutomationSnapshot;Ltserver/api/LobbyAiDifficulty;Ljava/lang/String;Ltserver/api/LobbyFogMode;Ltserver/api/LobbyStartingCredits;Ljava/lang/Float;Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;ILjava/lang/Object;)Ltserver/api/LobbyAutomationResult;
 }
 
 public final class tserver/api/PluginLobbyAutomation$DefaultImpls {
@@ -969,7 +970,7 @@ public final class tserver/api/PluginLobbyAutomation$DefaultImpls {
 	public static synthetic fun setTeam$default (Ltserver/api/PluginLobbyAutomation;Ltserver/api/AutomationSnapshot;Ljava/lang/String;ILjava/lang/Integer;ILjava/lang/Object;)Ltserver/api/LobbyAutomationResult;
 	public static fun snapshot (Ltserver/api/PluginLobbyAutomation;Ltserver/api/AutomationSnapshot;)Ltserver/api/LobbyStateResult;
 	public static fun submit (Ltserver/api/PluginLobbyAutomation;Ltserver/api/AutomationSnapshot;Ljava/lang/String;Ltserver/api/LobbyPlan;)Ltserver/api/LobbyPlanSubmission;
-	public static synthetic fun updateSettings$default (Ltserver/api/PluginLobbyAutomation;Ltserver/api/AutomationSnapshot;Ltserver/api/LobbyMapSelection;Ltserver/api/LobbyAiDifficulty;Ljava/lang/String;Ltserver/api/LobbyFogMode;Ltserver/api/LobbyStartingCredits;Ljava/lang/Float;Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;ILjava/lang/Object;)Ltserver/api/LobbyAutomationResult;
+	public static synthetic fun updateSettings$default (Ltserver/api/PluginLobbyAutomation;Ltserver/api/AutomationSnapshot;Ltserver/api/LobbyAiDifficulty;Ljava/lang/String;Ltserver/api/LobbyFogMode;Ltserver/api/LobbyStartingCredits;Ljava/lang/Float;Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;ILjava/lang/Object;)Ltserver/api/LobbyAutomationResult;
 }
 
 public final class tserver/api/PluginLobbyAutomation$Unsupported : tserver/api/PluginLobbyAutomation {
@@ -978,10 +979,11 @@ public final class tserver/api/PluginLobbyAutomation$Unsupported : tserver/api/P
 	public fun movePlayer (Ltserver/api/AutomationSnapshot;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;Ljava/lang/Integer;)Ltserver/api/LobbyAutomationResult;
 	public fun operation (Ltserver/api/LobbyOperationId;)Ltserver/api/LobbyPlanLookup;
 	public fun players (Ltserver/api/AutomationSnapshot;)Ltserver/api/LobbyPlayersResult;
+	public fun setMap (Ltserver/api/AutomationSnapshot;Ltserver/api/LobbyMapSelection;)Ltserver/api/LobbyAutomationResult;
 	public fun setTeam (Ltserver/api/AutomationSnapshot;Ljava/lang/String;ILjava/lang/Integer;)Ltserver/api/LobbyAutomationResult;
 	public fun snapshot (Ltserver/api/AutomationSnapshot;)Ltserver/api/LobbyStateResult;
 	public fun submit (Ltserver/api/AutomationSnapshot;Ljava/lang/String;Ltserver/api/LobbyPlan;)Ltserver/api/LobbyPlanSubmission;
-	public fun updateSettings (Ltserver/api/AutomationSnapshot;Ltserver/api/LobbyMapSelection;Ltserver/api/LobbyAiDifficulty;Ljava/lang/String;Ltserver/api/LobbyFogMode;Ltserver/api/LobbyStartingCredits;Ljava/lang/Float;Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;)Ltserver/api/LobbyAutomationResult;
+	public fun updateSettings (Ltserver/api/AutomationSnapshot;Ltserver/api/LobbyAiDifficulty;Ljava/lang/String;Ltserver/api/LobbyFogMode;Ltserver/api/LobbyStartingCredits;Ljava/lang/Float;Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;)Ltserver/api/LobbyAutomationResult;
 }
 
 public final class tserver/api/PluginMessageFailure : java/lang/Enum {
