@@ -3,6 +3,7 @@ package tserver.launcher
 import java.nio.file.Files
 import java.nio.file.Path
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -211,6 +212,17 @@ class ServerConfigurationTest {
     }
 
     @Test
+    fun `standalone server capacity is optional strict and passed to the engine`(@TempDir root: Path) {
+        assertNull(ServerConfiguration.load(root).capacity)
+        write(root, "server.capacity=12\n")
+        assertEquals(12, ServerConfiguration.load(root).capacity)
+        for (value in listOf("0", "101", "-1", "abc", "", "1.2")) {
+            write(root, "server.capacity=$value\n")
+            assertThrows(IllegalArgumentException::class.java) { ServerConfiguration.load(root) }
+        }
+    }
+
+    @Test
     fun `invalid server port values are rejected`(@TempDir root: Path) {
         listOf("0", "65536", "-1", "abc", "", "51 23", "5123.0", "1e3").forEach { value ->
             write(root, "server.port=$value\n")
@@ -298,6 +310,16 @@ class ServerConfigurationTest {
         assertTrue(directOnly.enabled)
         assertFalse(directOnly.httpEnabled)
         assertEquals(5123, directOnly.port)
+    }
+
+    @Test
+    fun nativeModSpawnKeysRetainVariantPunctuationButRejectPathsAndWhitespace(@TempDir root: Path) {
+        write(root, "mods.enabled=dark-forest\ngameplay.spawn_units=玩具坦克<飞行>,独角仙(地下),轻型坦克\n")
+        assertEquals(setOf("玩具坦克<飞行>", "独角仙(地下)", "轻型坦克"), ServerConfiguration.load(root).allowedSpawnTypes)
+        for (bad in listOf("a/b", "a b", "a;b", "[a]", "a|b")) {
+            write(root, "mods.enabled=dark-forest\ngameplay.spawn_units=" + bad + "\n")
+            assertThrows(IllegalArgumentException::class.java) { ServerConfiguration.load(root) }
+        }
     }
 
     @Test

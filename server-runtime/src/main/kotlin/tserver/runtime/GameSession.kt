@@ -203,7 +203,8 @@ class GameSession(
         val scope = MessageScope(report.sessionId.value, room.instanceId, report.generation.value, phase)
         val connections = snapshot.players.filter { it.connected && it.generation == snapshot.generation }.map { p ->
             ConnectionView(p.id.value, null, p.name, p.slot, (p.team as? LobbyTeam.Fixed)?.index,
-                p.id == snapshot.controller, p.remoteHuman, p.ai, p.spectator, p.participantId?.value)
+                p.id == snapshot.controller, p.remoteHuman, p.ai, p.spectator, p.participantId?.value,
+                authenticatedAccount = p.authenticatedAccount.toApiAuthenticatedAccount())
         }
         GateSample(report, snapshot, tserver.api.room.RoomViewSnapshot(scope, ++gateFactsRevision, snapshot.tick,
             connections, null, null, snapshot.teamsLocked))
@@ -836,7 +837,8 @@ class GameSession(
         ports.room.dispatchRequestNotifications()
         if (pollEndLifecycle) pollLifecycle() else warmLobbyCatalog()
         return RoomInputBatch(ports.room.drainStartRequests().toList(), ports.room.drainLobbyRequests().toList(),
-            ports.room.drainKickRequests().toList(), if (captureText) ports.room.drainTextCommands().toList() else emptyList())
+            ports.room.drainKickRequests().toList(), if (captureText) (if (ports.room.supportsPlayerTextInputs()) ports.room.drainPlayerTextInputs()
+                else ports.room.drainTextCommands()).toList() else emptyList())
     }
 
     internal fun processCapturedRoomRequests(input: RoomInputBatch): RoomProcessingResult {
@@ -932,6 +934,7 @@ class GameSession(
             val connections = snapshot.players.filter { it.connected && it.generation == snapshot.generation }.map { p -> ConnectionView(
                 p.id.value, null, p.name, p.slot, (p.team as? LobbyTeam.Fixed)?.index,
                 p.id == snapshot.controller, p.remoteHuman, p.ai, p.spectator, p.participantId?.value,
+                authenticatedAccount = p.authenticatedAccount.toApiAuthenticatedAccount(),
             ) }
             runtime.evaluateController(scope, connections, snapshot.controller?.value) {
                 hostPolicy.select(snapshot)?.let { ControllerDecision.Assign(it.value) } ?: ControllerDecision.NoController

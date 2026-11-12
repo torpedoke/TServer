@@ -14,6 +14,41 @@ import tserver.runtime.message.SessionMessages
 import tserver.api.*
 
 class SessionCommandsTest {
+    @Test fun `command actor account is a host projection not a name or fingerprint fallback`() {
+        val game = FakeGame().apply { phase = EnginePhase.LOBBY }
+        val id = PlayerId("player")
+        val account = AuthenticatedPlayerAccount("account", "host", "subject")
+        val player = PlayerView(id, game.generation, 0, true, true, 1, name = "claimed-name",
+            clientFingerprint = "claimed-fingerprint", authenticatedAccount = account)
+        game.players = listOf(player)
+        SessionCommands(GameSession(game.ports())).use { commands ->
+            val actors = mutableListOf<CommandActor?>()
+            commands.pluginCommands("account-probe") { true }.register(PluginCommand(
+                name = "who-am-i", description = "Read host identity", access = CommandAccess.EVERYONE,
+                phases = setOf(RoomPhase.LOBBY),
+            ), PluginCommandHandler { call ->
+                actors += call.actor
+                CommandResponse(ReplyStatus.SUCCESS, "ok")
+            }).use {
+                fun execute(source: CommandSource) {
+                    val replies = mutableListOf<CommandMessage>()
+                    commands.dispatcher.submit("who-am-i", CommandInvocation(source,
+                        CommandScope(game.report().sessionId, game.generation), CommandReply { replies += it }))
+                    commands.dispatcher.drain()
+                    assertEquals(CommandStatus.SUCCESS, replies.last().status)
+                }
+                execute(CommandSource.Player(id))
+                assertEquals(AuthenticatedAccount("account", "host", "subject"), actors.last()!!.authenticatedAccount)
+                game.players = listOf(player.copy(authenticatedAccount = null))
+                execute(CommandSource.Player(id))
+                assertNull(actors.last()!!.authenticatedAccount)
+                assertEquals("claimed-fingerprint", actors.last()!!.clientFingerprint)
+                execute(CommandSource.Console)
+                assertNull(actors.last())
+            }
+        }
+    }
+
     @Test
     fun c2CommandDefaultsSurviveCallerArgumentReplacement() {
         assertC2DefaultSnapshot { arguments ->

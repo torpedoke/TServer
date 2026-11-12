@@ -26,10 +26,11 @@ data class PlayerView(
     val participantId: MatchParticipantId? = null,
     /**
      * packet 110 携带的客户端指纹（客户端 preferences 里的 networkClientId）。
-     * 只用作**账号标识**：同机重装会变，改过的客户端也能伪造，不能当作认证凭据或权限依据。
+     * 仅是客户端声明的重连线索：会变化且可伪造，不能作为认证凭据、资产归属或权限依据。
      * AI、内部宿主、旧客户端或未采样时为 null。
      */
     val clientFingerprint: String? = null,
+    val authenticatedAccount: AuthenticatedPlayerAccount? = null,
 )
 
 /** 单次游戏线程采样的玩家结果字段，不包含任何官方引擎对象。 */

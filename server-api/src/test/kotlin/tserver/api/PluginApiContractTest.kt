@@ -14,7 +14,7 @@ import tserver.api.room.MatchRoster
 class PluginApiContractTest {
     @Test
     fun `development plugins target only the current baseline`() {
-        assertEquals(21, PluginApiLevel.CURRENT)
+        assertEquals(25, PluginApiLevel.CURRENT)
         assertEquals(PluginApiLevel.CURRENT, PluginApiLevel.MINIMUM)
     }
 
@@ -53,6 +53,7 @@ class PluginApiContractTest {
                 Boolean::class.javaPrimitiveType,
                 String::class.java,
                 String::class.java,
+                AuthenticatedAccount::class.java,
             ),
             parameters.toList(),
         )

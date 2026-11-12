@@ -25,6 +25,7 @@ class Official115ChatPacketCodecTest {
             val codec = Official115ChatPacketCodec(loader, connectionType)
             assertPacket(codec, "plain text", null, -1)
             assertPacket(codec, "server text", "SERVER", 10)
+            assertPacket(codec, "资金 +50,000", "领取成功", 3)
         }
     }
 

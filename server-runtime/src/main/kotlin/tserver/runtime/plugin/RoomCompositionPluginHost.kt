@@ -399,8 +399,9 @@ class RoomCompositionPluginHost(
                         }
                     }
                     owned.contribution = invokePlugin {
-                        builder.registerContributor(descriptor.id, boundedContributor,
-                            componentGrants[descriptor.id]?.provide.orEmpty()) { owned.active }
+                        builder.registerContributorWithGrants(descriptor.id, boundedContributor,
+                            componentGrants[descriptor.id]?.provide.orEmpty(),
+                            componentGrants[descriptor.id]?.consume.orEmpty()) { owned.active }
                     }
                 }
             } catch (error: Throwable) {
@@ -559,6 +560,11 @@ class RoomCompositionPluginHost(
                 }
             }
             override val commands: PluginCommands = if (base.commands === PluginCommands.Unsupported) base.commands else object : PluginCommands {
+                override fun observePlayerInput(listener: PlayerCommandInputListener): Registration = own(lease) {
+                    base.commands.observePlayerInput(PlayerCommandInputListener { input ->
+                        if (lease.active) listener.onInput(input)
+                    })
+                }
                 override fun register(command: PluginCommand, handler: PluginCommandHandler): Registration = own(lease) { base.commands.register(command, handler) }
             }
             override val announcements: PluginAnnouncements = if (base.announcements === PluginAnnouncements.Unsupported) base.announcements else PluginAnnouncements {

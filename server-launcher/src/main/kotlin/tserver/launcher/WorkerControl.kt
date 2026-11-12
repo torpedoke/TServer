@@ -16,7 +16,10 @@ internal class WorkerControl internal constructor(val ref: RoomRef, private val 
     private val token: String, port: Int, private val joinInMatch: Boolean = false,
     connectionAdmissionRequired: Boolean = false,
     archivePath: java.nio.file.Path? = null,
+    authenticationRequired: Boolean = false,
+    private val reconnectInMatch: Boolean = false,
 ) : AutoCloseable {
+    val authentication = if (authenticationRequired) AuthenticatedGameAdmission() else null
     val configuredCapacity = capacity
     val ledger = RoomAdmissionLedger(ref, spec.compatibility, endpoint, capacity, mode = AdmissionMode.OPEN)
     private val startAdmissionGuard = StartAdmissionGuard(ledger)
@@ -28,6 +31,7 @@ internal class WorkerControl internal constructor(val ref: RoomRef, private val 
     private var connectionAdmission: ConnectionAdmissionRuntime? = null
     private var advanceConnectionAdmission = true
     fun prepareNewRoomSession() {
+        authentication?.reset()
         ledger.resetAfterConfirmedRoomRelease()
         reserves.resetAfterConfirmedRoomRelease()
         connectionAdmission = null
@@ -111,6 +115,29 @@ internal class WorkerControl internal constructor(val ref: RoomRef, private val 
                     addProperty("sampleRemainingNanos", (freshness.toNanos() - (System.nanoTime() - sample.at)).coerceAtLeast(0))
                 })
             } ?: RoomWire.ok(RoomWire.obj("ready" to false).apply { management.wire()?.let { add("management", it) } })
+            "auth-ticket", "auth-probe" -> {
+                val authority = authentication ?: return RoomWire.reject(RoomFailure.UNSUPPORTED)
+                val account = try {
+                    AuthenticatedPlayerAccount(o.str("accountId"), o.str("provider"), o.str("subject"))
+                } catch (_: RuntimeException) { return RoomWire.reject(RoomFailure.NOT_AUTHORIZED) }
+                val identity = try {
+                    ConnectionIdentity(o.str("name"), o.get("fingerprint")?.takeUnless { it.isJsonNull }?.asString)
+                } catch (_: RuntimeException) { return RoomWire.reject(RoomFailure.NOT_AUTHORIZED) }
+                if (account.accountId.isBlank() || account.accountId.length > 128 ||
+                    account.provider.isBlank() || account.provider.length > 128 ||
+                    account.subject.isBlank() || account.subject.length > 256 ||
+                    identity.name.isBlank() || identity.name.length > 80 || (identity.clientFingerprint?.length ?: 0) > 256)
+                    return RoomWire.reject(RoomFailure.NOT_AUTHORIZED)
+                synchronized(authority) {
+                    val probe = o.str("op") == "auth-probe"
+                    val value = if (probe) {
+                        authority.routeKind(account, identity)
+                            ?: if (authority.hasParticipation(account.accountId)) "BOUND" else null
+                    } else authority.issue(account, identity)
+                    if (value == null) RoomWire.reject(if (authority.isReady()) RoomFailure.NOT_AUTHORIZED else RoomFailure.NOT_READY)
+                    else RoomWire.ok(RoomWire.obj((if (probe) "kind" else "ticket") to value))
+                }
+            }
             "reserve" -> {
                 if (entry) return RoomWire.reject(RoomFailure.INVALID_STATE)
                 val r = ReservationRequest(TransferId(o.str("transfer")), RoomWire.connection(o.getAsJsonObject("source")), ref,
@@ -167,6 +194,7 @@ internal class WorkerControl internal constructor(val ref: RoomRef, private val 
     private var samplingFailed = false
 
     fun sampleFailure(error: Exception) {
+        authentication?.invalidate()
         ledger.invalidatePublication()
         connectionAdmission?.invalidateFacts()
         snapshot.set(null)
@@ -179,12 +207,13 @@ internal class WorkerControl internal constructor(val ref: RoomRef, private val 
         if (parentPid != null) {
             val parent = ProcessHandle.of(parentPid).orElse(null)
             if (parent?.isAlive != true || parent.info().startInstant().orElse(null)?.toString() != System.getenv("TSERVER_PARENT_STARTED")) {
-                ledger.publish(false, 0); stop(); return
+                authentication?.invalidate(); ledger.publish(false, 0); stop(); return
             }
         }
         ledger.maintain()
         archive.capture(ledger.snapshots())
         if (session == null) {
+            authentication?.invalidate()
             ledger.invalidatePublication(); connectionAdmission?.invalidateFacts(); snapshot.set(null)
             repeat(8) {
                 val request = queue.poll() ?: return@repeat
@@ -206,8 +235,8 @@ internal class WorkerControl internal constructor(val ref: RoomRef, private val 
         val lobby = !startFailed && report.phase == EnginePhase.LOBBY
         if (sawMatch && lobby) { ledger.endStart(); sawMatch = false }
         if (!startFailed && report.phase == EnginePhase.IN_MATCH) sawMatch = true
-        // joinInMatch：开局门控只保护开局过渡本身；对局中要解除，否则原玩家重连会被 NOT_READY 拒绝。
-        if (!startFailed && report.phase == EnginePhase.IN_MATCH && joinInMatch) ledger.endStart()
+        // Release the start barrier only for explicitly enabled in-match admission routes.
+        if (!startFailed && report.phase == EnginePhase.IN_MATCH && (joinInMatch || reconnectInMatch)) ledger.endStart()
         wasMatch = !startFailed && report.phase == EnginePhase.IN_MATCH
         val transport = SessionConnectionTransport(ref, session)
         // Stable transport identity is retained separately below.
@@ -230,9 +259,13 @@ internal class WorkerControl internal constructor(val ref: RoomRef, private val 
         val gameSnapshot = session.snapshot()
         val connections = requireNotNull(current.snapshot()) { "Connection snapshot unavailable" }
         require(gameSnapshot.sessionId == report.sessionId && gameSnapshot.generation == report.generation) { "Stale game snapshot" }
+        // Authentication is proof, not admission policy. A ready room may deny both route kinds.
+        val factsReady = !startFailed && (lobby || wasMatch && !entry) && !draining && admissionOpen && session.admissionPolicyAllows()
+        val admitting = factsReady && (lobby || joinInMatch || reconnectInMatch)
+        authentication?.publish(gameSnapshot, lobby, factsReady,
+            joinInMatch = joinInMatch, reconnectInMatch = reconnectInMatch, publishedAtNanos = sampleStarted)
+        // Recompute after policy evaluation and authority publication; neither extends the sample deadline.
         val remaining = freshness.toNanos() - (System.nanoTime() - sampleStarted)
-        // joinInMatch：对局中也开放准入，由引擎决定是否为原玩家重连；默认仍只在大厅接纳。
-        val admitting = !startFailed && (lobby || joinInMatch && !entry) && !draining && admissionOpen && session.admissionPolicyAllows()
         if (remaining > 0) ledger.publish(admitting, gameSnapshot.players.count { it.ai == true }, Duration.ofNanos(remaining), occupancyRevision)
         else ledger.invalidatePublication()
         if (advanceConnectionAdmission) connectionAdmission?.step()
@@ -241,7 +274,7 @@ internal class WorkerControl internal constructor(val ref: RoomRef, private val 
             val request = queue.poll() ?: return@repeat
             val result = try {
                 when (request.str("op")) {
-                    "stop" -> { draining = true; ledger.publish(false, 0); stop(); RoomWire.ok() }
+                    "stop" -> { draining = true; authentication?.invalidate(); ledger.publish(false, 0); stop(); RoomWire.ok() }
                     "message" -> when (val r = current.message(RoomWire.connection(request.getAsJsonObject("source")), request.str("text"))) {
                         is RoomResult.Value -> RoomWire.ok()
                         is RoomResult.Rejected -> RoomWire.reject(r.reason)
@@ -297,7 +330,9 @@ internal class WorkerControl internal constructor(val ref: RoomRef, private val 
             return WorkerControl(ref, spec, RoomWire.endpoint(o.getAsJsonObject("endpoint")),
                 o.getAsJsonArray("pools").map { PoolId(it.asString) }.toSet(), o.get("capacity").asInt,
                 System.getenv("TSERVER_WORKER_TOKEN"), o.get("controlPort").asInt,
-                o.get("joinInMatch")?.asBoolean ?: false, connectionAdmissionRequired)
+                o.get("joinInMatch")?.asBoolean ?: false, connectionAdmissionRequired,
+                authenticationRequired = o.get("authenticationRequired")?.asBoolean ?: false,
+                reconnectInMatch = o.get("reconnectInMatch")?.asBoolean ?: false)
         }
     }
 }

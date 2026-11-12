@@ -45,6 +45,34 @@ class SessionNotificationsTest {
         }
     }
 
+    @Test fun `room members retain verified account through join match start and disconnect`() {
+        val harness = Harness()
+        val account = AuthenticatedPlayerAccount("account", "host", "subject")
+        val expected = tserver.api.AuthenticatedAccount("account", "host", "subject")
+        val events = mutableListOf<RoomEvent>()
+        harness.notifications.pluginServices("account-probe", MessageGrants()) { true }.events.subscribe { events += it }
+        harness.notifications.use {
+            harness.observe()
+            harness.game.players = listOf(player("alice").copy(authenticatedAccount = account, clientFingerprint = "claim"))
+            harness.observe()
+            assertEquals(expected, events.filterIsInstance<RoomEvent.PlayerJoined>().single().player.authenticatedAccount)
+            harness.game.phase = EnginePhase.IN_MATCH
+            harness.observe()
+            assertEquals(expected, events.filterIsInstance<RoomEvent.MatchStarted>().single().players.single().authenticatedAccount)
+            harness.game.players = emptyList()
+            // A single missing roster sample is not a disconnect; deliver the real close fact.
+            harness.game.pendingConnectionEvents += ConnectionEvent(harness.game.report().sessionId,
+                harness.game.messageInstanceId, PlayerId("alice"), ConnectionEvent.Kind.CLOSED, harness.game.generation)
+            harness.observe()
+            val left = events.filterIsInstance<RoomEvent.PlayerLeft>().single()
+            assertEquals(RoomEventOrigin.OFFICIAL_CALLBACK, left.origin)
+            assertEquals(expected, left.player.authenticatedAccount)
+            harness.game.players = listOf(player("replacement").copy(name = "alice", clientFingerprint = "claim"))
+            harness.observe()
+            assertNull(events.filterIsInstance<RoomEvent.PlayerJoined>().last().player.authenticatedAccount)
+        }
+    }
+
     private class Harness(phase: EnginePhase = EnginePhase.LOBBY) {
         val game = FakeGame().apply { this.phase = phase }
         val session = GameSession(game.ports())

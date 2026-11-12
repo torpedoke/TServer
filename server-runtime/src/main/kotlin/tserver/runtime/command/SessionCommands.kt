@@ -1,5 +1,7 @@
 package tserver.runtime.command
 
+import tserver.runtime.toApiAuthenticatedAccount
+
 import tserver.game.EnginePhase
 import tserver.game.LobbyOperationKind
 import tserver.game.MessageAppearance
@@ -143,13 +145,55 @@ class SessionCommands private constructor(
     }
     val dispatcher = CommandDispatcher(registry, permissions, guard, CommandRateLimit())
 
-    fun submitPlayer(input: tserver.game.PlayerTextCommand): CommandMessage =
-        dispatcher.submit(input.text, playerInvocation(input))
+    private class InputObserver(val owner: String, val active: () -> Boolean,
+        val listener: tserver.api.PlayerCommandInputListener)
+    private val inputObservers = mutableListOf<InputObserver>()
+    private val inputThread = Thread.currentThread()
+    private var inputSequence = 0L
 
-    internal fun submitPlayer(input: tserver.game.PlayerTextCommand, boundary: CommandDispatcher.Boundary): CommandMessage =
-        dispatcher.submitCaptured(input.text, playerInvocation(input), boundary)
+    private fun observeInput(input: tserver.game.PlayerTextCommand): Long {
+        check(Thread.currentThread() === inputThread)
+        val sequence = ++inputSequence
+        if (input.rawText.length > 1024) return sequence
+        val snapshot = session.snapshot()
+        if (input.sessionId != snapshot.sessionId || input.generation != snapshot.generation) return sequence
+        val player = snapshot.players.singleOrNull { it.id == input.player && it.connected && it.remoteHuman && it.ai != true }
+            ?: return sequence
+        // Input is a connection fact; requiring an account is the consumer business policy.
+        val account = player.authenticatedAccount.toApiAuthenticatedAccount()
+        val target = session.messageSnapshot()?.recipients?.singleOrNull { it.player == player.id }?.let {
+            tserver.api.MessageTarget(it.sessionId.value, it.instanceId, it.player.value)
+        } ?: return sequence
+        val actor = tserver.api.CommandActor(player.id.value, player.name.orEmpty(), player.slot,
+            (player.team as? tserver.game.LobbyTeam.Fixed)?.index, snapshot.controller == player.id, target,
+            player.participantId?.value, player.clientFingerprint, account)
+        val event = tserver.api.PlayerCommandInput(actor, input.rawText, sequence, input.historyComplete)
+        inputObservers.toList().forEach { observer ->
+            if (observer in inputObservers && observer.active()) try {
+                callbackTiming.measure("plugin "+observer.owner+" raw input") { observer.listener.onInput(event) }
+            } catch (error: Exception) { logger.log(java.util.logging.Level.WARNING, "Plugin raw input observer failed: "+observer.owner, error) }
+        }
+        return sequence
+    }
 
-    private fun playerInvocation(input: tserver.game.PlayerTextCommand): CommandInvocation {
+    fun submitPlayer(input: tserver.game.PlayerTextCommand): CommandMessage {
+        val sequence = observeInput(input)
+        if (!input.dispatchCommand) {
+            return CommandMessage(CommandStatus.SUCCESS, "")
+        }
+        return dispatcher.submit(input.text, playerInvocation(input, sequence))
+    }
+
+    internal fun submitPlayer(input: tserver.game.PlayerTextCommand, boundary: CommandDispatcher.Boundary): CommandMessage {
+        val sequence = observeInput(input)
+        if (!input.dispatchCommand) {
+            session.completeTextCommand(input, tserver.game.RoomRequestResult.Accepted)
+            return CommandMessage(CommandStatus.SUCCESS, "")
+        }
+        return dispatcher.submitCaptured(input.text, playerInvocation(input, sequence), boundary)
+    }
+
+    private fun playerInvocation(input: tserver.game.PlayerTextCommand, sequence: Long): CommandInvocation {
         // Capture the currently authenticated connection at acceptance time. A reply may cross
         // match generations, but can never be redirected to a later reconnect.
         val recipients = session.messageSnapshot()?.recipients.orEmpty()
@@ -177,7 +221,7 @@ class SessionCommands private constructor(
                     else -> tserver.game.RoomRequestResult.Rejected(tserver.game.RejectReason.INVALID_STATE)
                 })
                 if (target != null && sender != null) enqueueReply(sender, target, message.text)
-            },
+            }, rawText = input.rawText, inputSequence = sequence,
         )
     }
 
@@ -185,7 +229,14 @@ class SessionCommands private constructor(
     fun flushMessages(maxFrames: Int = 24): Int = if (ownsMessages) messages.drain(maxFrames) else 0
 
     private fun enqueueReply(sender: MessageSender, target: MessageConnectionRef, text: String) {
-        when (val submission = sender.send(target, text, MessageAppearance.ServerLabel())) {
+        // 异步插件以空回执完成命令接收，稍后通过私信返回结果。
+        if (text.isBlank()) return
+        if (text.startsWith("命令帮助 ") && text.contains('\n')) {
+            sender.send(target, text.substringBefore('\n'), MessageAppearance.ServerLabel(tserver.game.ChatColor.CYAN))
+            enqueueReply(sender, target, text.substringAfter('\n'))
+            return
+        }
+        when (val submission = sender.send(target, text, MessageAppearance.ServerLabel(tserver.game.ChatColor.WHITE))) {
             is tserver.runtime.message.MessageSubmission.Rejected -> logger.warning("命令回执入队失败：${submission.reason}")
             is tserver.runtime.message.MessageSubmission.Accepted -> submission.completion.whenComplete { report, error ->
                 if (error != null) logger.warning("命令回执发送失败：${error.javaClass.simpleName}")
@@ -255,6 +306,16 @@ class SessionCommands private constructor(
     /** 归属由加载器绑定；插件无法选择其他插件或核心的命名空间。 */
     internal fun pluginCommands(owner: String, active: () -> Boolean): tserver.api.PluginCommands =
         object : tserver.api.PluginCommands {
+            override fun observePlayerInput(listener: tserver.api.PlayerCommandInputListener): tserver.api.Registration {
+                check(Thread.currentThread() === inputThread && active())
+                require(inputObservers.size < 128 && inputObservers.count { it.owner == owner } < 8)
+                val observer = InputObserver(owner, active, listener)
+                inputObservers.add(observer)
+                return tserver.api.Registration {
+                    check(Thread.currentThread() === inputThread)
+                    inputObservers.remove(observer)
+                }
+            }
             override fun register(command: tserver.api.PluginCommand, handler: tserver.api.PluginCommandHandler): tserver.api.Registration {
                 val spec = command
                 check(active()) { "插件已停用" }
@@ -312,6 +373,8 @@ class SessionCommands private constructor(
                         val executionThread = Thread.currentThread()
                         var callActive = true
                         val call = object : tserver.api.CommandCall {
+                            override val rawText get() = context.invocation.rawText
+                            override val inputSequence get() = context.invocation.inputSequence
                             override fun argument(name: String): String? = arguments[name]?.let { context[it] }
                                 ?: defaults[name]
                             override val actor: tserver.api.CommandActor? = when (val source = context.invocation.source) {
@@ -341,6 +404,7 @@ class SessionCommands private constructor(
                                             target = target,
                                             participantId = it.participantId?.value,
                                             clientFingerprint = it.clientFingerprint,
+                                            authenticatedAccount = it.authenticatedAccount.toApiAuthenticatedAccount(),
                                         )
                                     }
                                 }
@@ -398,6 +462,7 @@ class SessionCommands private constructor(
     override fun close() {
         automation.forEach { it.close() }
         automation.clear()
+        inputObservers.clear()
         dispatcher.close()
         registry.unregisterOwner("tserver")
         connectionReplies.values.filter { it !== replies }.distinct().forEach { it.close() }

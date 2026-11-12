@@ -80,6 +80,11 @@ interface RoomControl {
     /** 非阻塞取走有界文字输入队列；具体命令解析在 runtime。 */
     fun drainTextCommands(): List<PlayerTextCommand> = emptyList()
 
+    /** Commands plus untracked raw observations in one frozen adapter cut. Legacy command receipts stay unchanged. */
+    fun drainPlayerTextInputs(): List<PlayerTextCommand> = drainTextCommands()
+    /** Explicit opt-in avoids bypassing legacy RoomControl decorators that override only drainTextCommands. */
+    fun supportsPlayerTextInputs(): Boolean = false
+
     /** 非阻塞取走官方注册完成／关闭事实；空列表不是“没有人在线”。 */
     fun drainConnectionEvents(): List<ConnectionEvent> = emptyList()
 

@@ -68,7 +68,7 @@ private fun runServer(): Int {
     try { configuration.validateConnectionAdmissionBackend("OFFICIAL", deferredBackendSupported = true) }
     catch (error: IllegalArgumentException) { System.err.println("准入配置无效：" + error.message); return 1 }
     val workerControl = WorkerControl.fromEnvironment()
-    println(effectiveConfiguration(configuration, serverDir, workerControl?.configuredCapacity))
+    println(effectiveConfiguration(configuration, serverDir, workerControl?.configuredCapacity ?: configuration.capacity))
     val sharedDir = System.getenv("TSERVER_SHARED_HOME")?.let(java.nio.file.Path::of) ?: serverDir
     // Web 配置独立于官方引擎配置；非法值在启动前明确失败，且不回显 token。
     val webConfiguration = try { WebConfiguration.load(if (System.getenv("TSERVER_ROOM_WORKER") != null) null else serverDir) } catch (error: Exception) {
@@ -161,7 +161,8 @@ private fun runServer(): Int {
                     commandPrefixes, listenPort = configuration.listenPort,
                     modsDir = sharedDir?.resolve("mods"), enabledMods = configuration.enabledMods,
                     allowedUnitActions = configuration.allowedUnitActions, serverOnlyActions = configuration.serverOnlyUnitActions,
-                    spawnUnitTypes = configuration.allowedSpawnTypes, requestedCapacity = workerControl?.configuredCapacity)
+                    spawnUnitTypes = configuration.allowedSpawnTypes, requestedCapacity = workerControl?.configuredCapacity ?: configuration.capacity,
+                    serverNamespace = System.getenv("TSERVER_SERVER_NAMESPACE"))
                 activeAdapter = adapter
                 workerControl?.attachRegistrationCapacity(adapter::registrationCapacity)
                 modSync?.let { sync -> adapter.setDirectModSync(object : tserver.headless.official115.Official115DirectModSyncHandler {
@@ -176,7 +177,7 @@ private fun runServer(): Int {
                     tserver.room.RedirectEndpoint("127.0.0.1", configuration.listenPort), capacity = 0,
                     mode = tserver.room.AdmissionMode.OPEN)
                 modSync?.attachAdmission(ledger)
-                val registration = tserver.runtime.room.LedgerRegistrationAdmission(ledger, admissionRuntime)
+                val registration = tserver.runtime.room.LedgerRegistrationAdmission(ledger, admissionRuntime, authentication = workerControl?.authentication)
                 adapter.setRegistrationAdmission(object : tserver.game.DeferredRegistrationAdmission {
                     override fun enqueue(attempt: tserver.game.RegistrationAttempt): tserver.game.DeferredRegistrationTicket {
                         val ticket = registration.enqueue(attempt)
@@ -192,6 +193,9 @@ private fun runServer(): Int {
                         if (!composed.acceptsRegistration) "Room is not ready" else registration.beforeRegister(connection, query)
                     override fun registered(connection: tserver.room.ConnectionId): Boolean =
                         composed.acceptsRegistration && registration.registered(connection)
+                    override fun registeredSlot(connection: tserver.room.ConnectionId, slot: Int?): Boolean =
+                        composed.acceptsRegistration && registration.registeredSlot(connection, slot)
+                    override fun authenticatedAccount(connection: tserver.room.ConnectionId) = registration.authenticatedAccount(connection)
                     override fun closed(connection: tserver.room.ConnectionId) { registration.closed(connection) }
                     override fun addExistingSlot(action: () -> Boolean): Boolean = registration.addExistingSlot(action)
                 })

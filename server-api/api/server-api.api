@@ -1,3 +1,18 @@
+public final class tserver/api/AuthenticatedAccount {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ltserver/api/AuthenticatedAccount;
+	public static synthetic fun copy$default (Ltserver/api/AuthenticatedAccount;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Ltserver/api/AuthenticatedAccount;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAccountId ()Ljava/lang/String;
+	public final fun getProvider ()Ljava/lang/String;
+	public final fun getSubject ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
 public final class tserver/api/AutomationExecutionBatch {
 	public fun <init> ()V
 	public fun <init> (Ljava/util/List;Ljava/lang/Long;Z)V
@@ -101,8 +116,8 @@ public final class tserver/api/CommandAccess : java/lang/Enum {
 }
 
 public final class tserver/api/CommandActor {
-	public fun <init> (Ljava/lang/String;Ljava/lang/String;ILjava/lang/Integer;ZLtserver/api/MessageTarget;Ljava/lang/String;Ljava/lang/String;)V
-	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;ILjava/lang/Integer;ZLtserver/api/MessageTarget;Ljava/lang/String;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;ILjava/lang/Integer;ZLtserver/api/MessageTarget;Ljava/lang/String;Ljava/lang/String;Ltserver/api/AuthenticatedAccount;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;ILjava/lang/Integer;ZLtserver/api/MessageTarget;Ljava/lang/String;Ljava/lang/String;Ltserver/api/AuthenticatedAccount;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public final fun component1 ()Ljava/lang/String;
 	public final fun component2 ()Ljava/lang/String;
 	public final fun component3 ()I
@@ -111,9 +126,11 @@ public final class tserver/api/CommandActor {
 	public final fun component6 ()Ltserver/api/MessageTarget;
 	public final fun component7 ()Ljava/lang/String;
 	public final fun component8 ()Ljava/lang/String;
-	public final fun copy (Ljava/lang/String;Ljava/lang/String;ILjava/lang/Integer;ZLtserver/api/MessageTarget;Ljava/lang/String;Ljava/lang/String;)Ltserver/api/CommandActor;
-	public static synthetic fun copy$default (Ltserver/api/CommandActor;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Integer;ZLtserver/api/MessageTarget;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Ltserver/api/CommandActor;
+	public final fun component9 ()Ltserver/api/AuthenticatedAccount;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;ILjava/lang/Integer;ZLtserver/api/MessageTarget;Ljava/lang/String;Ljava/lang/String;Ltserver/api/AuthenticatedAccount;)Ltserver/api/CommandActor;
+	public static synthetic fun copy$default (Ltserver/api/CommandActor;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Integer;ZLtserver/api/MessageTarget;Ljava/lang/String;Ljava/lang/String;Ltserver/api/AuthenticatedAccount;ILjava/lang/Object;)Ltserver/api/CommandActor;
 	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAuthenticatedAccount ()Ltserver/api/AuthenticatedAccount;
 	public final fun getClientFingerprint ()Ljava/lang/String;
 	public final fun getController ()Z
 	public final fun getName ()Ljava/lang/String;
@@ -129,11 +146,15 @@ public final class tserver/api/CommandActor {
 public abstract interface class tserver/api/CommandCall {
 	public abstract fun argument (Ljava/lang/String;)Ljava/lang/String;
 	public fun getActor ()Ltserver/api/CommandActor;
+	public fun getInputSequence ()Ljava/lang/Long;
+	public fun getRawText ()Ljava/lang/String;
 	public abstract fun getRoom ()Ltserver/api/RoomActions;
 }
 
 public final class tserver/api/CommandCall$DefaultImpls {
 	public static fun getActor (Ltserver/api/CommandCall;)Ltserver/api/CommandActor;
+	public static fun getInputSequence (Ltserver/api/CommandCall;)Ljava/lang/Long;
+	public static fun getRawText (Ltserver/api/CommandCall;)Ljava/lang/String;
 }
 
 public final class tserver/api/CommandResponse {
@@ -820,6 +841,28 @@ public final class tserver/api/MessageTarget {
 	public fun toString ()Ljava/lang/String;
 }
 
+public final class tserver/api/PlayerCommandInput {
+	public fun <init> (Ltserver/api/CommandActor;Ljava/lang/String;JZ)V
+	public synthetic fun <init> (Ltserver/api/CommandActor;Ljava/lang/String;JZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ltserver/api/CommandActor;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()J
+	public final fun component4 ()Z
+	public final fun copy (Ltserver/api/CommandActor;Ljava/lang/String;JZ)Ltserver/api/PlayerCommandInput;
+	public static synthetic fun copy$default (Ltserver/api/PlayerCommandInput;Ltserver/api/CommandActor;Ljava/lang/String;JZILjava/lang/Object;)Ltserver/api/PlayerCommandInput;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getActor ()Ltserver/api/CommandActor;
+	public final fun getHistoryComplete ()Z
+	public final fun getRawText ()Ljava/lang/String;
+	public final fun getSequence ()J
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/api/PlayerCommandInputListener {
+	public abstract fun onInput (Ltserver/api/PlayerCommandInput;)V
+}
+
 public abstract interface class tserver/api/Plugin {
 	public fun onDisable ()V
 	public abstract fun onEnable (Ltserver/api/PluginContext;)V
@@ -873,11 +916,17 @@ public abstract interface class tserver/api/PluginCommandHandler {
 }
 
 public abstract interface class tserver/api/PluginCommands {
+	public fun observePlayerInput (Ltserver/api/PlayerCommandInputListener;)Ltserver/api/Registration;
 	public abstract fun register (Ltserver/api/PluginCommand;Ltserver/api/PluginCommandHandler;)Ltserver/api/Registration;
+}
+
+public final class tserver/api/PluginCommands$DefaultImpls {
+	public static fun observePlayerInput (Ltserver/api/PluginCommands;Ltserver/api/PlayerCommandInputListener;)Ltserver/api/Registration;
 }
 
 public final class tserver/api/PluginCommands$Unsupported : tserver/api/PluginCommands {
 	public static final field INSTANCE Ltserver/api/PluginCommands$Unsupported;
+	public fun observePlayerInput (Ltserver/api/PlayerCommandInputListener;)Ltserver/api/Registration;
 	public fun register (Ltserver/api/PluginCommand;Ltserver/api/PluginCommandHandler;)Ltserver/api/Registration;
 }
 
@@ -1297,8 +1346,8 @@ public final class tserver/api/RoomEventOrigin : java/lang/Enum {
 }
 
 public final class tserver/api/RoomMember {
-	public fun <init> (Ltserver/api/MessageTarget;Ljava/lang/String;ILjava/lang/Integer;ZLjava/lang/String;Ljava/lang/String;)V
-	public synthetic fun <init> (Ltserver/api/MessageTarget;Ljava/lang/String;ILjava/lang/Integer;ZLjava/lang/String;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun <init> (Ltserver/api/MessageTarget;Ljava/lang/String;ILjava/lang/Integer;ZLjava/lang/String;Ljava/lang/String;Ltserver/api/AuthenticatedAccount;)V
+	public synthetic fun <init> (Ltserver/api/MessageTarget;Ljava/lang/String;ILjava/lang/Integer;ZLjava/lang/String;Ljava/lang/String;Ltserver/api/AuthenticatedAccount;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public final fun component1 ()Ltserver/api/MessageTarget;
 	public final fun component2 ()Ljava/lang/String;
 	public final fun component3 ()I
@@ -1306,9 +1355,11 @@ public final class tserver/api/RoomMember {
 	public final fun component5 ()Z
 	public final fun component6 ()Ljava/lang/String;
 	public final fun component7 ()Ljava/lang/String;
-	public final fun copy (Ltserver/api/MessageTarget;Ljava/lang/String;ILjava/lang/Integer;ZLjava/lang/String;Ljava/lang/String;)Ltserver/api/RoomMember;
-	public static synthetic fun copy$default (Ltserver/api/RoomMember;Ltserver/api/MessageTarget;Ljava/lang/String;ILjava/lang/Integer;ZLjava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Ltserver/api/RoomMember;
+	public final fun component8 ()Ltserver/api/AuthenticatedAccount;
+	public final fun copy (Ltserver/api/MessageTarget;Ljava/lang/String;ILjava/lang/Integer;ZLjava/lang/String;Ljava/lang/String;Ltserver/api/AuthenticatedAccount;)Ltserver/api/RoomMember;
+	public static synthetic fun copy$default (Ltserver/api/RoomMember;Ltserver/api/MessageTarget;Ljava/lang/String;ILjava/lang/Integer;ZLjava/lang/String;Ljava/lang/String;Ltserver/api/AuthenticatedAccount;ILjava/lang/Object;)Ltserver/api/RoomMember;
 	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAuthenticatedAccount ()Ltserver/api/AuthenticatedAccount;
 	public final fun getClientFingerprint ()Ljava/lang/String;
 	public final fun getController ()Z
 	public final fun getName ()Ljava/lang/String;
@@ -1321,16 +1372,18 @@ public final class tserver/api/RoomMember {
 }
 
 public final class tserver/api/RoomMessage {
-	public fun <init> (Ljava/lang/String;Ltserver/api/MessageScope;Ltserver/api/MessageColor;)V
-	public synthetic fun <init> (Ljava/lang/String;Ltserver/api/MessageScope;Ltserver/api/MessageColor;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun <init> (Ljava/lang/String;Ltserver/api/MessageScope;Ltserver/api/MessageColor;Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;Ltserver/api/MessageScope;Ltserver/api/MessageColor;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public final fun component1 ()Ljava/lang/String;
 	public final fun component2 ()Ltserver/api/MessageScope;
 	public final fun component3 ()Ltserver/api/MessageColor;
-	public final fun copy (Ljava/lang/String;Ltserver/api/MessageScope;Ltserver/api/MessageColor;)Ltserver/api/RoomMessage;
-	public static synthetic fun copy$default (Ltserver/api/RoomMessage;Ljava/lang/String;Ltserver/api/MessageScope;Ltserver/api/MessageColor;ILjava/lang/Object;)Ltserver/api/RoomMessage;
+	public final fun component4 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;Ltserver/api/MessageScope;Ltserver/api/MessageColor;Ljava/lang/String;)Ltserver/api/RoomMessage;
+	public static synthetic fun copy$default (Ltserver/api/RoomMessage;Ljava/lang/String;Ltserver/api/MessageScope;Ltserver/api/MessageColor;Ljava/lang/String;ILjava/lang/Object;)Ltserver/api/RoomMessage;
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getColor ()Ltserver/api/MessageColor;
 	public final fun getScope ()Ltserver/api/MessageScope;
+	public final fun getSenderLabel ()Ljava/lang/String;
 	public final fun getText ()Ljava/lang/String;
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
@@ -4845,9 +4898,11 @@ public final class tserver/api/presentation/ReturnPresentationState : java/lang/
 }
 
 public final class tserver/api/room/ConnectionView {
-	public fun <init> (Ljava/lang/String;Ltserver/api/MessageTarget;Ljava/lang/String;ILjava/lang/Integer;ZZLjava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/String;)V
+	public fun <init> (Ljava/lang/String;Ltserver/api/MessageTarget;Ljava/lang/String;ILjava/lang/Integer;ZZLjava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/String;Ltserver/api/AuthenticatedAccount;)V
+	public synthetic fun <init> (Ljava/lang/String;Ltserver/api/MessageTarget;Ljava/lang/String;ILjava/lang/Integer;ZZLjava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/String;Ltserver/api/AuthenticatedAccount;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public final fun component1 ()Ljava/lang/String;
 	public final fun component10 ()Ljava/lang/String;
+	public final fun component11 ()Ltserver/api/AuthenticatedAccount;
 	public final fun component2 ()Ltserver/api/MessageTarget;
 	public final fun component3 ()Ljava/lang/String;
 	public final fun component4 ()I
@@ -4856,10 +4911,11 @@ public final class tserver/api/room/ConnectionView {
 	public final fun component7 ()Z
 	public final fun component8 ()Ljava/lang/Boolean;
 	public final fun component9 ()Ljava/lang/Boolean;
-	public final fun copy (Ljava/lang/String;Ltserver/api/MessageTarget;Ljava/lang/String;ILjava/lang/Integer;ZZLjava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/String;)Ltserver/api/room/ConnectionView;
-	public static synthetic fun copy$default (Ltserver/api/room/ConnectionView;Ljava/lang/String;Ltserver/api/MessageTarget;Ljava/lang/String;ILjava/lang/Integer;ZZLjava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/String;ILjava/lang/Object;)Ltserver/api/room/ConnectionView;
+	public final fun copy (Ljava/lang/String;Ltserver/api/MessageTarget;Ljava/lang/String;ILjava/lang/Integer;ZZLjava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/String;Ltserver/api/AuthenticatedAccount;)Ltserver/api/room/ConnectionView;
+	public static synthetic fun copy$default (Ltserver/api/room/ConnectionView;Ljava/lang/String;Ltserver/api/MessageTarget;Ljava/lang/String;ILjava/lang/Integer;ZZLjava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/String;Ltserver/api/AuthenticatedAccount;ILjava/lang/Object;)Ltserver/api/room/ConnectionView;
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getAi ()Ljava/lang/Boolean;
+	public final fun getAuthenticatedAccount ()Ltserver/api/AuthenticatedAccount;
 	public final fun getController ()Z
 	public final fun getName ()Ljava/lang/String;
 	public final fun getParticipantId ()Ljava/lang/String;
@@ -4883,7 +4939,8 @@ public final class tserver/api/room/MatchRoster {
 }
 
 public final class tserver/api/room/MatchRosterEntry {
-	public fun <init> (Ljava/lang/String;Ljava/lang/String;ILjava/lang/Integer;ZLjava/lang/Boolean;Ljava/lang/Boolean;Ltserver/api/MessageTarget;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;ILjava/lang/Integer;ZLjava/lang/Boolean;Ljava/lang/Boolean;Ltserver/api/MessageTarget;Ltserver/api/AuthenticatedAccount;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;ILjava/lang/Integer;ZLjava/lang/Boolean;Ljava/lang/Boolean;Ltserver/api/MessageTarget;Ltserver/api/AuthenticatedAccount;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public final fun component1 ()Ljava/lang/String;
 	public final fun component2 ()Ljava/lang/String;
 	public final fun component3 ()I
@@ -4892,10 +4949,12 @@ public final class tserver/api/room/MatchRosterEntry {
 	public final fun component6 ()Ljava/lang/Boolean;
 	public final fun component7 ()Ljava/lang/Boolean;
 	public final fun component8 ()Ltserver/api/MessageTarget;
-	public final fun copy (Ljava/lang/String;Ljava/lang/String;ILjava/lang/Integer;ZLjava/lang/Boolean;Ljava/lang/Boolean;Ltserver/api/MessageTarget;)Ltserver/api/room/MatchRosterEntry;
-	public static synthetic fun copy$default (Ltserver/api/room/MatchRosterEntry;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Integer;ZLjava/lang/Boolean;Ljava/lang/Boolean;Ltserver/api/MessageTarget;ILjava/lang/Object;)Ltserver/api/room/MatchRosterEntry;
+	public final fun component9 ()Ltserver/api/AuthenticatedAccount;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;ILjava/lang/Integer;ZLjava/lang/Boolean;Ljava/lang/Boolean;Ltserver/api/MessageTarget;Ltserver/api/AuthenticatedAccount;)Ltserver/api/room/MatchRosterEntry;
+	public static synthetic fun copy$default (Ltserver/api/room/MatchRosterEntry;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Integer;ZLjava/lang/Boolean;Ljava/lang/Boolean;Ltserver/api/MessageTarget;Ltserver/api/AuthenticatedAccount;ILjava/lang/Object;)Ltserver/api/room/MatchRosterEntry;
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getAi ()Ljava/lang/Boolean;
+	public final fun getAuthenticatedAccount ()Ltserver/api/AuthenticatedAccount;
 	public final fun getConnectionAtStart ()Ltserver/api/MessageTarget;
 	public final fun getNameAtStart ()Ljava/lang/String;
 	public final fun getParticipantId ()Ljava/lang/String;
@@ -4950,6 +5009,12 @@ public final class tserver/api/room/RoomAnswerLimits {
 	public final fun getMaxUtf8Bytes ()I
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/api/room/RoomAuthenticationCapability {
+	public abstract fun account (Ltserver/room/ConnectionRef;)Ltserver/api/AuthenticatedAccount;
+	public abstract fun authenticate (Ltserver/room/ConnectionRef;Ltserver/api/AuthenticatedAccount;)Ltserver/room/RoomResult;
+	public abstract fun forget (Ltserver/room/ConnectionRef;)V
 }
 
 public abstract interface class tserver/api/room/RoomAuthoritativeGameCapability {
@@ -5077,6 +5142,10 @@ public abstract interface class tserver/api/room/RoomConnectionCapability {
 	public abstract fun disconnect (Ltserver/room/ConnectionRef;Ltserver/api/room/RoomDisconnectReason;)Ltserver/room/RoomResult;
 }
 
+public abstract interface class tserver/api/room/RoomConnectionIdentityCapability {
+	public abstract fun identity (Ltserver/room/ConnectionRef;)Ltserver/room/ConnectionIdentity;
+}
+
 public final class tserver/api/room/RoomDisconnectReason : java/lang/Enum {
 	public static final field CANCELLED Ltserver/api/room/RoomDisconnectReason;
 	public static final field EXPIRED Ltserver/api/room/RoomDisconnectReason;
@@ -5085,6 +5154,59 @@ public final class tserver/api/room/RoomDisconnectReason : java/lang/Enum {
 	public static fun getEntries ()Lkotlin/enums/EnumEntries;
 	public static fun valueOf (Ljava/lang/String;)Ltserver/api/room/RoomDisconnectReason;
 	public static fun values ()[Ltserver/api/room/RoomDisconnectReason;
+}
+
+public abstract interface class tserver/api/room/RoomEntryRouteState {
+}
+
+public final class tserver/api/room/RoomEntryRouteState$Idle : tserver/api/room/RoomEntryRouteState {
+	public static final field INSTANCE Ltserver/api/room/RoomEntryRouteState$Idle;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/room/RoomEntryRouteState$InFlight : tserver/api/room/RoomEntryRouteState {
+	public static final field INSTANCE Ltserver/api/room/RoomEntryRouteState$InFlight;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/room/RoomEntryRouteState$Redirected : tserver/api/room/RoomEntryRouteState {
+	public static final field INSTANCE Ltserver/api/room/RoomEntryRouteState$Redirected;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/room/RoomEntryRouteState$Rejected : tserver/api/room/RoomEntryRouteState {
+	public fun <init> (Ltserver/room/RoomFailure;)V
+	public final fun component1 ()Ltserver/room/RoomFailure;
+	public final fun copy (Ltserver/room/RoomFailure;)Ltserver/api/room/RoomEntryRouteState$Rejected;
+	public static synthetic fun copy$default (Ltserver/api/room/RoomEntryRouteState$Rejected;Ltserver/room/RoomFailure;ILjava/lang/Object;)Ltserver/api/room/RoomEntryRouteState$Rejected;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getFailure ()Ltserver/room/RoomFailure;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/room/RoomEntryRouteState$Unknown : tserver/api/room/RoomEntryRouteState {
+	public static final field INSTANCE Ltserver/api/room/RoomEntryRouteState$Unknown;
+	public fun equals (Ljava/lang/Object;)Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class tserver/api/room/RoomEntryRoutingCapability {
+	public abstract fun forget (Ltserver/room/ConnectionRef;)V
+	public abstract fun route-waQdDME (Ltserver/room/ConnectionRef;Ljava/lang/String;)Ltserver/api/room/RoomEntryRouteState;
+	public fun routePool (Ltserver/room/ConnectionRef;Ljava/lang/String;)Ltserver/api/room/RoomEntryRouteState;
+	public abstract fun state (Ltserver/room/ConnectionRef;)Ltserver/api/room/RoomEntryRouteState;
+}
+
+public final class tserver/api/room/RoomEntryRoutingCapability$DefaultImpls {
+	public static fun routePool (Ltserver/api/room/RoomEntryRoutingCapability;Ltserver/room/ConnectionRef;Ljava/lang/String;)Ltserver/api/room/RoomEntryRouteState;
 }
 
 public abstract interface class tserver/api/room/RoomGameEngineCapability {
@@ -5321,11 +5443,14 @@ public final class tserver/api/room/RosterState : java/lang/Enum {
 
 public final class tserver/api/room/StandardRoomCapabilityContracts {
 	public static final field INSTANCE Ltserver/api/room/StandardRoomCapabilityContracts;
+	public final fun getAUTHENTICATION ()Ltserver/api/room/RoomCapabilityKey;
 	public final fun getAUTHORITATIVE_GAME ()Ltserver/api/room/RoomCapabilityKey;
 	public final fun getBATTLEROOM ()Ltserver/api/room/RoomCapabilityKey;
 	public final fun getBindings ()Ljava/util/Map;
 	public final fun getCOMMANDS ()Ltserver/api/room/RoomCapabilityKey;
 	public final fun getCONNECTION ()Ltserver/api/room/RoomCapabilityKey;
+	public final fun getCONNECTION_IDENTITY ()Ltserver/api/room/RoomCapabilityKey;
+	public final fun getENTRY_ROUTING ()Ltserver/api/room/RoomCapabilityKey;
 	public final fun getGAME_ENGINE ()Ltserver/api/room/RoomCapabilityKey;
 	public final fun getMAPS ()Ltserver/api/room/RoomCapabilityKey;
 	public final fun getNATIVE_UI_ACTIONS ()Ltserver/api/room/RoomCapabilityKey;
@@ -5336,6 +5461,7 @@ public final class tserver/api/room/StandardRoomCapabilityContracts {
 	public final fun getROSTER ()Ltserver/api/room/RoomCapabilityKey;
 	public final fun getSERVER_MESSAGES ()Ltserver/api/room/RoomCapabilityKey;
 	public final fun getSTART_GAME ()Ltserver/api/room/RoomCapabilityKey;
+	public final fun requiresExplicitConsumeGrant (Ltserver/room/RoomCapabilityId;)Z
 	public final fun standardContractFor (Ltserver/room/RoomCapabilityId;)Ltserver/api/room/RoomCapabilityKey;
 }
 

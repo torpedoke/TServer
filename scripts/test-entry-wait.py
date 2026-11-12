@@ -20,7 +20,7 @@ def connect(entry):
     client.settimeout(20)
     client.sendall(d.frame(160, d.utf("com.corrodinggames.rts") + struct.pack(">i", 4)))
     assert d.receive(client)[0] == 161
-    client.sendall(d.frame(110))
+    client.sendall(d.registration_frame())
     return client
 
 

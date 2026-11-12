@@ -156,6 +156,9 @@ object StandardRoomCapabilityContracts {
     val CONNECTION = key<RoomConnectionCapability>("core.connection")
     val QUESTION = key<RoomQuestionCapability>("core.question")
     val REDIRECT = key<RoomRedirectCapability>("core.redirect")
+    val CONNECTION_IDENTITY = key<RoomConnectionIdentityCapability>("core.connection.identity")
+    val AUTHENTICATION = key<RoomAuthenticationCapability>("core.connection.authentication")
+    val ENTRY_ROUTING = key<RoomEntryRoutingCapability>("core.entry.routing")
     val GAME_ENGINE = key<RoomGameEngineCapability>("core.game.engine")
     val AUTHORITATIVE_GAME = key<RoomAuthoritativeGameCapability>("core.game.authoritative")
     val START_GAME = key<RoomStartGameCapability>("core.game.start")
@@ -169,12 +172,15 @@ object StandardRoomCapabilityContracts {
     val MAPS = key<RoomMapsCapability>("core.maps")
 
     val bindings: Map<RoomCapabilityId, RoomCapabilityKey<*>> = Collections.unmodifiableMap(listOf(
-        CONNECTION, QUESTION, REDIRECT, GAME_ENGINE, AUTHORITATIVE_GAME, START_GAME, BATTLEROOM,
+        CONNECTION, QUESTION, REDIRECT, CONNECTION_IDENTITY, AUTHENTICATION, ENTRY_ROUTING, GAME_ENGINE, AUTHORITATIVE_GAME, START_GAME, BATTLEROOM,
         ROSTER, PLAYER_CHAT, SERVER_MESSAGES, COMMANDS, NATIVE_UI_ACTIONS, ROOM_OPTIONS, MAPS,
     ).associateByTo(linkedMapOf()) { it.id })
 
     /** 标准能力 ID 必须使用这里绑定的契约；返回 null 表示自定义能力，不受限。 */
     fun standardContractFor(id: RoomCapabilityId): RoomCapabilityKey<*>? = bindings[id]
+
+    /** Component dependencies need the same explicit consume grant as direct plugin lookups. */
+    fun requiresExplicitConsumeGrant(id: RoomCapabilityId): Boolean = id == AUTHENTICATION.id || id == ENTRY_ROUTING.id
 
     private inline fun <reified T : Any> key(id: String): RoomCapabilityKey<T> =
         RoomCapabilityKey(RoomCapabilityId(id), T::class.java)

@@ -6,7 +6,12 @@ import java.util.Collections
 import java.util.IdentityHashMap
 
 /** Host-copied connection identities, never a callback into the adapter while holding official locks. */
-internal data class Official115StartIdentity(val connection: Any, val id: PlayerId, val joinSequence: Long)
+internal data class Official115StartIdentity(
+    val connection: Any,
+    val id: PlayerId,
+    val joinSequence: Long,
+    val authenticatedAccount: AuthenticatedPlayerAccount? = null,
+)
 
 internal class Official115StartContext(val generation: MatchGeneration, identities: List<Official115StartIdentity>) {
     val identities: List<Official115StartIdentity> = Collections.unmodifiableList(ArrayList(identities))
@@ -114,6 +119,7 @@ internal class Official115StartRoster(
                 spectator = watching,
                 participantId = MatchParticipantId("official-115-${origin.matchId}-slot-$index"),
                 clientFingerprint = if (ai) null else (fingerprint.get(player) as? String)?.takeIf { it.isNotBlank() },
+                authenticatedAccount = if (ai) null else identity?.authenticatedAccount,
             )
         }
         return Collections.unmodifiableList(result)

@@ -117,6 +117,7 @@ internal class ModSyncService(
     private val roomKey = "sid:$serverId"
     private val advertiseHost = configuration.advertiseHost.ifBlank(::detectAdvertiseHost)
     private val gameEndpoint = endpoint(advertiseHost, gamePort)
+    private val connectEndpoint = endpoint(advertiseHost, configuration.connectPort ?: gamePort)
     private val packer = Executors.newSingleThreadExecutor { task ->
         Thread(task, "tserver-modsync-pack").apply { isDaemon = true }
     }
@@ -507,6 +508,7 @@ internal class ModSyncService(
             "server_id" to serverId,
             "room_key" to roomKey,
             "game_endpoint" to gameEndpoint,
+            "connect_endpoint" to connectEndpoint,
             "room_name" to configuration.roomName,
             "status" to current?.status,
             "lobby" to current?.lobby,
@@ -713,7 +715,7 @@ internal class ModSyncService(
         val entries = if (current == null || !current.lobby) emptyList() else listOf(
             linkedMapOf(
                 "name" to configuration.roomName,
-                "ip" to gameEndpoint,
+                "ip" to connectEndpoint,
                 "needpass" to false,
                 "mapname" to "",
                 "roomtype" to if (current.mods.isEmpty() && current.pendingNames.isEmpty()) "默认" else "模组同步",

@@ -1,5 +1,7 @@
 package tserver.runtime.notification
 
+import tserver.runtime.toApiAuthenticatedAccount
+
 import tserver.api.MessageScope
 import tserver.api.MessageTarget
 import tserver.api.Registration
@@ -108,7 +110,8 @@ internal class SessionRoomView(
             .filter { it.connected && it.remoteHuman && it.generation == snapshot.generation }
             .map { player ->
                 ConnectionView(player.id.value, refs[player.id]?.let(::target), player.name, player.slot, team(player), snapshot.controller == player.id,
-                    player.remoteHuman, player.ai, player.spectator, player.participantId?.value)
+                    player.remoteHuman, player.ai, player.spectator, player.participantId?.value,
+                    authenticatedAccount = player.authenticatedAccount.toApiAuthenticatedAccount())
             }.sortedBy { it.playerId }.toList()
 
         if (scope.phase == RoomPhase.IN_MATCH) {
@@ -218,13 +221,14 @@ internal class SessionRoomView(
     private fun entry(player: PlayerView, ref: MessageConnectionRef?): MatchRosterEntry? =
         player.participantId?.value?.takeIf { it.isNotBlank() }?.let {
             MatchRosterEntry(it, player.name, player.slot, team(player), player.remoteHuman, player.ai, player.spectator,
-                ref?.let(::target))
+                ref?.let(::target), authenticatedAccount = player.authenticatedAccount.toApiAuthenticatedAccount())
         }
 
     private fun target(ref: MessageConnectionRef) = MessageTarget(ref.sessionId.value, ref.instanceId, ref.player.value)
     private fun team(player: PlayerView) = (player.team as? LobbyTeam.Fixed)?.index
     private fun identityFields(entry: MatchRosterEntry) =
-        listOf(entry.participantId, entry.slotAtStart, entry.teamAtStart, entry.remoteHuman, entry.ai, entry.spectator)
+        listOf(entry.participantId, entry.slotAtStart, entry.teamAtStart, entry.remoteHuman, entry.ai, entry.spectator,
+            entry.authenticatedAccount)
     private fun isActive(listener: Listener): Boolean = try { listener.active() } catch (_: Exception) { false }
 
     override fun close() {

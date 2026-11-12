@@ -51,17 +51,20 @@ class RoomComponentRegistry(private val maxComponents: Int = 256, private val ma
         owner: String,
         ownerActive: () -> Boolean,
         grantedProvides: Set<RoomCapabilityId>,
+        grantedConsumes: Set<RoomCapabilityId> = emptySet(),
     ): PluginRoomComponentRegistrar {
         thread.check()
         check(!sealed) { "Component registration is closed" }
         require(owner.matches(Regex("[a-z][a-z0-9_-]{0,63}")) && owner != "core") { "Invalid or reserved plugin ID" }
         val grants = grantedProvides.toSet()
+        val consumeGrants = grantedConsumes.toSet()
         return object : PluginRoomComponentRegistrar {
             override fun register(definition: RoomComponentDefinition, factory: RoomComponentFactory): Registration {
                 thread.check()
                 check(ownerActive()) { "Plugin lease is inactive" }
                 require(definition.id.value.startsWith("$owner.")) { "Component must use its plugin namespace" }
                 require(definition.provides.all { it.id in grants }) { "Capability provider not granted" }
+                require(definition.requires.none { StandardRoomCapabilityContracts.requiresExplicitConsumeGrant(it.id) && it.id !in consumeGrants }) { "Privileged capability consumer not granted" }
                 check(entries.values.count { it.owner == owner && it.active() } < maxPerPlugin) { "Plugin component limit reached" }
                 return register(definition, factory, owner, ownerActive)
             }

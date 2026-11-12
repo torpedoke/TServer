@@ -71,29 +71,32 @@ class Official115Adapter internal constructor(
     private val serverOnlyActions: Set<String> = emptySet(),
     private val requestedRegistrationCapacity: Int? = null,
     private val actionRules: tserver.game.UnitActionRuleTable = tserver.game.UnitActionRuleTable.compile(emptySet(), serverOnlyActions),
+    private val serverNamespace: String? = null,
     private val createEngine: (Official115ClassLoader, Official115Bindings) -> Official115Engine,
 ) :
     //主机生命周期    // 观察匹配
     HostLifecycle, MatchObservation,
     // 锁步提交器      // 房间控制
     LockstepSubmitter, RoomControl, tserver.game.UnitGameplay {
-    /** @param listenPort 官方房主监听端口；TCP 与 UDP 共用，校验后才交给运行时。 */
+    /** @param listenPort 官方房主监听端口；TCP 与 UDP 共用，校验后才交给运行时。
+     * @param serverNamespace 部署持久化的 packet 161 server UUID；应与 Entry 一致，null 保留官方默认。 */
     constructor(gameDir: Path? = null, publicInfoQueryEnabled: Boolean = false, customMapsDir: Path? = null,
         officialMapsEnabled: Boolean = true,
         commandPrefixes: List<String> = listOf(".", "/"), listenPort: Int = 5123,
         modsDir: Path? = null, enabledMods: Set<String> = emptySet(), allowedUnitActions: Set<String> = emptySet(),
         serverOnlyActions: Set<String> = allowedUnitActions,
         spawnUnitTypes: Set<String> = emptySet(),
-        requestedCapacity: Int? = null) : this(
+        requestedCapacity: Int? = null, serverNamespace: String? = null) : this(
         gameDir, customMapsDir, officialMapsEnabled, commandPrefixes, modsDir, enabledMods, serverOnlyActions, requestedCapacity,
-        tserver.game.UnitActionRuleTable.compile(allowedUnitActions, serverOnlyActions), { loader, checked ->
+        tserver.game.UnitActionRuleTable.compile(allowedUnitActions, serverOnlyActions), serverNamespace, { loader, checked ->
             Official115EngineRuntime(loader, checked, requireNotNull(gameDir).toAbsolutePath().normalize(),
                 publicInfoQueryEnabled, customMapsDir, listenPort,
                 Official115Mods(loader, checked, modsDir, enabledMods), allowedUnitActions, spawnUnitTypes,
-                requestedCapacity)
+                requestedCapacity, serverNamespace)
         }) {
         Official115ListenPorts.requireValid(listenPort)
         require(requestedCapacity == null || requestedCapacity > 0) { "requestedCapacity 必须为正数" }
+        Official115ServerNamespace.requireValid(serverNamespace)
     }
 
     @Volatile
@@ -114,6 +117,9 @@ class Official115Adapter internal constructor(
     @Volatile
     private var ready = false
     private val roomInput = Official115RoomInputInbox()
+    private val rawInputs = java.util.concurrent.ArrayBlockingQueue<tserver.game.PlayerTextCommand>(64)
+    private val rawInputGap = java.util.concurrent.atomic.AtomicBoolean()
+    private val textCaptureSequence = java.util.concurrent.atomic.AtomicLong()
     private data class PendingConnectionEvent(
         val kind: tserver.game.ConnectionEvent.Kind,
         val connection: Any,
@@ -162,6 +168,8 @@ class Official115Adapter internal constructor(
     @Volatile private var directModSync: Official115DirectModSyncHandler? = null
     @Volatile private var registrationAdmission: tserver.game.RegistrationAdmission? = null
     private val admissionConnections = IdentityHashMap<Any, tserver.room.ConnectionId>()
+    /** Guarded by admissionConnections; populated only after this exact connection commits admission. */
+    private val admissionAccounts = IdentityHashMap<Any, tserver.game.AuthenticatedPlayerAccount?>()
     @Volatile private var matchStartEnabled = true
     @Volatile private var entryChat: ((PlayerId, String) -> Unit)? = null
 
@@ -180,6 +188,13 @@ class Official115Adapter internal constructor(
         admissionConnections[connection] ?: if (admissionConnections.size >= 512) null else
             tserver.room.ConnectionId(UUID.randomUUID().toString()).also { admissionConnections[connection] = it }
     }
+
+    /** Called inside the official registered callback, after c.z has been bound/restored.
+     * Do not sample connections() here: it waits for the game thread under official locks. */
+    private fun registrationSlot(connection: Any): Int? = try {
+        val player = connection.javaClass.getField("z").get(connection)
+        player?.javaClass?.getField("k")?.getInt(player)?.takeIf { it >= 0 }
+    } catch (_: Exception) { null }
 
     /** Ordinary registration slot ceiling, not total spectator capacity. Null before load/after close.
      * Caller should construct a fail-closed local ledger only after a successful load. */
@@ -279,6 +294,7 @@ class Official115Adapter internal constructor(
         val start = observation?.start?.takeIf { matching && it.facts?.generation == generation }
         val records = observation?.connections.orEmpty()
         reconcileIdentities(records)
+        val accounts = synchronized(admissionConnections) { IdentityHashMap(admissionAccounts) }
         val players = synchronized(identities) {
             records.mapNotNull { record ->
                 val identity = identities[record.connection] ?: return@mapNotNull null
@@ -296,6 +312,8 @@ class Official115Adapter internal constructor(
                     spectator = record.spectator,
                     matchState = record.matchState,
                     clientFingerprint = record.fingerprint,
+                    authenticatedAccount = if (record.connected && record.remoteHuman && !record.ai)
+                        accounts[record.connection] else null,
                 )
             }
         }
@@ -318,8 +336,10 @@ class Official115Adapter internal constructor(
                 records.forEach { record ->
                     if (record.player == null || record.slot < 0) return@forEach
                     val state = record.matchState ?: return@forEach
-                    val identity = synchronized(identities) { identities[record.connection] }
-                        ?: matchParticipants[record.slot]?.let {
+                    val connectionIdentity = synchronized(identities) { identities[record.connection] }
+                    val previous = matchParticipants[record.slot]
+                    val identity = connectionIdentity
+                        ?: previous?.let {
                             PlayerIdentity(it.id, it.joinSequence, generation, record.slot)
                         }
                         ?: PlayerIdentity(PlayerId("offline-${generation.value}-slot-${record.slot}"), 0L,
@@ -343,6 +363,18 @@ class Official115Adapter internal constructor(
                         matchState = state,
                         participantId = participantId,
                         clientFingerprint = record.fingerprint,
+                        // Offline outcome samples retain entrant identity. A new live connection
+                        // must bring its own admission principal; slot/name/fingerprint cannot grant it.
+                        authenticatedAccount = when {
+                            !record.connected || connectionIdentity == null -> previous?.authenticatedAccount
+                            !record.remoteHuman || record.ai -> null
+                            accounts.containsKey(record.connection) -> accounts[record.connection]
+                            else -> previous?.takeIf {
+                                // A close callback can precede the next official offline sample.
+                                // Only the same connection PlayerId may retain its copied principal.
+                                it.id == connectionIdentity.id
+                            }?.authenticatedAccount
+                        },
                     )
                 }
                 matchParticipants.values.toList()
@@ -393,6 +425,7 @@ class Official115Adapter internal constructor(
         return try {
             val loader = Official115ClassLoader.open(dir, requestedCapacity = requestedRegistrationCapacity, serverOnlyActions = serverOnlyActions, actionRules = actionRules,
                 registrationSuspensionEnabled = registrationAdmission is tserver.game.DeferredRegistrationAdmission,
+                serverNamespace = serverNamespace,
                 retirementSerializationEnabled = true)
             // 先登记所有权，后续任一步失败都由 releaseResources() 清理。
             gameLoader = loader
@@ -450,15 +483,27 @@ class Official115Adapter internal constructor(
                 if (player != null && second != null && second.length <= 256) handler(player, second)
                 return false
             }
+            val capturedRaw = Official115RawChatCapture.take(connection, second)
+            val rawText = capturedRaw.text
+            if (!capturedRaw.complete || rawText != null && rawText.length > 1024) offerLobby(connection) { identity ->
+                if (!rawInputs.offer(tserver.game.PlayerTextCommand(identity.id, sessionId, identity.generation, "", "",
+                    dispatchCommand = false, captureSequence = textCaptureSequence.incrementAndGet(), historyComplete = false))) rawInputGap.set(true)
+            }
             // 官方 ad 的调用点：ac.a(connection, player.v, message)；第一个字符串是玩家名。
-            if (SAMPLING) println("[采样/聊天] name=[$first] text=[$second]")
-            val route = Official115ChatRouting.route(second, chatPrefixes)
+            if (SAMPLING) println("[采样/聊天] name=[$first] text=[$rawText]")
+            val route = Official115ChatRouting.route(rawText, chatPrefixes)
             if (route is Official115ChatRouting.Route.HostCommand) {
                 // Authentication and non-blocking submission stay with the adapter.
                 if (route.text.length <= 1024) offerLobby(connection) { identity ->
-                    offerRoomRequest(identity, tserver.game.PlayerTextCommand(identity.id, sessionId, identity.generation, route.text))
+                    offerRoomRequest(identity, tserver.game.PlayerTextCommand(identity.id, sessionId, identity.generation, route.text, rawText.orEmpty(),
+                        captureSequence = textCaptureSequence.incrementAndGet()))
                 }
                 return false
+            }
+            // Native/ordinary input must also be observable, without executing it as a host command.
+            if (capturedRaw.complete && rawText != null && rawText.length <= 1024) offerLobby(connection) { identity ->
+                if (!rawInputs.offer(tserver.game.PlayerTextCommand(identity.id, sessionId, identity.generation,
+                    "", rawText, dispatchCommand = false, captureSequence = textCaptureSequence.incrementAndGet()))) rawInputGap.set(true)
             }
             if (route is Official115ChatRouting.Route.Chat) return true
             route as Official115ChatRouting.Route.NativeCommand
@@ -642,24 +687,51 @@ class Official115Adapter internal constructor(
                 runtime.rejectRegistration(connection); return
             }
             val policy = registrationAdmission
+            var admittedId: tserver.room.ConnectionId? = null
+            var account: tserver.game.AuthenticatedPlayerAccount? = null
             if (policy != null && connection != null) {
-                val id = synchronized(admissionConnections) { admissionConnections[connection] }
-                val accepted = try { id != null && policy.registered(id) } catch (_: Exception) { false }
+                val accepted = synchronized(admissionConnections) {
+                    val id = admissionConnections[connection] ?: return@synchronized false
+                    try {
+                        if (!policy.registeredSlot(id, registrationSlot(connection))) return@synchronized false
+                        // registeredSlot may consume the ticket. Copy only the post-commit principal,
+                        // before closed can remove it; never recover it from a client assertion.
+                        account = policy.authenticatedAccount(id)
+                        admittedId = id
+                        true
+                    } catch (_: Exception) { false }
+                }
                 if (!accepted) { runtime.rejectRegistration(connection); return }
             }
+            // Never take the deferred bridge monitor while holding admissionConnections:
+            // the bridge also calls registrationConnectionId while holding its own monitor.
             if (connection != null && !runtime.deferredRegistrationSucceeded(connection)) {
                 runtime.rejectRegistration(connection); return
             }
-            offerConnectionEvent(connection, tserver.game.ConnectionEvent.Kind.REGISTERED, previousName)
+            val published = synchronized(admissionConnections) {
+                if (admittedId != null && admissionConnections[connection] != admittedId) false
+                else {
+                    if (connection != null) {
+                        admissionAccounts[connection] = account
+                    }
+                    offerConnectionEvent(connection, tserver.game.ConnectionEvent.Kind.REGISTERED, previousName)
+                    true
+                }
+            }
+            if (!published && connection != null) runtime.rejectRegistration(connection)
         }
         override fun connectionClosed(connection: Any?, name: String?) {
             if (connection != null) {
                 runtime.deferredConnectionClosed(connection)
-                val id = synchronized(admissionConnections) { admissionConnections.remove(connection) }
-                if (id != null) registrationAdmission?.closed(id)
+                synchronized(admissionConnections) {
+                    val id = admissionConnections.remove(connection)
+                    admissionAccounts.remove(connection)
+                    // Same monitor as registeredSlot + principal capture, so close cannot interleave.
+                    try { if (id != null) registrationAdmission?.closed(id) }
+                    finally { offerConnectionEvent(connection, tserver.game.ConnectionEvent.Kind.CLOSED) }
+                }
             }
             if (connection != null) checksumAdmission?.connectionClosed(connection)
-            offerConnectionEvent(connection, tserver.game.ConnectionEvent.Kind.CLOSED)
         }
     }
 
@@ -789,7 +861,7 @@ class Official115Adapter internal constructor(
         participantMatchId = null
         participantGeneration = null
         val staleAdmissionIds = synchronized(admissionConnections) {
-            admissionConnections.values.toList().also { admissionConnections.clear() }
+            admissionConnections.values.toList().also { admissionConnections.clear(); admissionAccounts.clear() }
         }
         staleAdmissionIds.forEach { id -> runCatching { registrationAdmission?.closed(id) } }
         // 官方线程与初始化线程都退出后，才能关闭类加载器。
@@ -1005,7 +1077,10 @@ class Official115Adapter internal constructor(
         if (target.sessionId != sessionId || target.instanceId != instanceId) {
             return ChatSendResult.Rejected(ChatSendFailure.STALE_TARGET)
         }
-        if (!validChatText(frame.text)) return ChatSendResult.Rejected(ChatSendFailure.INVALID_CONTENT)
+        val messageAppearance = frame.appearance
+        if (!validChatText(frame.text) || (messageAppearance is MessageAppearance.ServerLabel &&
+                !tserver.game.validMessageLabel(messageAppearance.label))
+        ) return ChatSendResult.Rejected(ChatSendFailure.INVALID_CONTENT)
         val connection = synchronized(identities) {
             identities.entries.firstOrNull { it.value.id == target.player }?.key
         } ?: return ChatSendResult.Rejected(ChatSendFailure.STALE_TARGET)
@@ -1013,7 +1088,7 @@ class Official115Adapter internal constructor(
         // 不在每一帧前额外采样整张名册，避免消息分段放大跨线程往返。
         val (sender, colorIndex) = when (val appearance = frame.appearance) {
             MessageAppearance.Plain -> null to -1
-            is MessageAppearance.ServerLabel -> "SERVER" to officialChatColorIndex(appearance.color)
+            is MessageAppearance.ServerLabel -> appearance.label to officialChatColorIndex(appearance.color)
         }
         val runtime = engine ?: return ChatSendResult.Rejected(ChatSendFailure.NOT_READY)
         val submitted = try {
@@ -1040,6 +1115,19 @@ class Official115Adapter internal constructor(
 
     override fun drainTextCommands(): List<tserver.game.PlayerTextCommand> {
         return roomInput.drainText()
+    }
+
+    override fun supportsPlayerTextInputs(): Boolean = true
+
+    override fun drainPlayerTextInputs(): List<tserver.game.PlayerTextCommand> = synchronized(identities) {
+        val inputs = arrayListOf<tserver.game.PlayerTextCommand>()
+        inputs.addAll(roomInput.drainText())
+        rawInputs.drainTo(inputs)
+        if (rawInputGap.getAndSet(false)) identities.values.distinctBy { it.id }.forEach { identity ->
+            inputs.add(tserver.game.PlayerTextCommand(identity.id, sessionId, identity.generation, "", "",
+                dispatchCommand = false, captureSequence = textCaptureSequence.incrementAndGet(), historyComplete = false))
+        }
+        inputs.sortedBy { it.captureSequence }
     }
 
     override fun completeStartRequest(request: ControllerStartRequest, result: RoomRequestResult): RoomRequestReceipt? =
@@ -1175,9 +1263,10 @@ class Official115Adapter internal constructor(
         // Freeze only host-copied identities before entering the game thread. No capture callback
         // takes identities while official locks are held. Acceptance still advances generation once.
         val nextGeneration = MatchGeneration(generation.value + 1)
+        val accounts = synchronized(admissionConnections) { IdentityHashMap(admissionAccounts) }
         val startIdentities = synchronized(identities) {
             identities.entries.filter { it.key !in callbackClosed }.map {
-                Official115StartIdentity(it.key, it.value.id, it.value.joinSequence)
+                Official115StartIdentity(it.key, it.value.id, it.value.joinSequence, accounts[it.key])
             }
         }
         runtime.prepareMatchStart(Official115StartContext(nextGeneration, startIdentities))
@@ -1556,8 +1645,10 @@ class Official115Adapter internal constructor(
 
     override fun dispatchRequestNotifications() = roomInput.dispatchNotifications(::sendMessage)
 
-    private fun invalidateRoomRequests(currentGeneration: MatchGeneration? = null) = roomInput.invalidateScope(currentGeneration)
-    private fun closeRoomRequests() = roomInput.close()
+    private fun invalidateRoomRequests(currentGeneration: MatchGeneration? = null) {
+        rawInputs.clear();rawInputGap.set(false);roomInput.invalidateScope(currentGeneration)
+    }
+    private fun closeRoomRequests() { rawInputs.clear();rawInputGap.set(false);roomInput.close() }
     private fun invalidateRoomConnection(player: PlayerId) = roomInput.invalidateConnection(MessageConnectionRef(sessionId, instanceId, player))
 
     /** 官方锁内只做非阻塞入队；身份表、插件、名册采样和跨线程等待一律不进入回调。 */

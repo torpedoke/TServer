@@ -9,10 +9,11 @@ data class RoomMember(
     /** 本代次参赛身份；大厅尚未分配时为 null。跨重连是否稳定由宿主身份策略决定。 */
     val participantId: String? = null,
     /**
-     * 客户端指纹（packet 110 的 networkClientId）。只能用作用户账号标识，
+     * 客户端指纹（packet 110）；仅可作客户端声明的重连线索，不能代替 authenticatedAccount，
      * 不是认证凭据：同机重装会变，改过的客户端也能伪造。AI 或旧客户端为 null。
      */
     val clientFingerprint: String? = null,
+    val authenticatedAccount: AuthenticatedAccount? = null,
 )
 
 enum class RoomEventOrigin { OFFICIAL_CALLBACK, SNAPSHOT_DIFF, RECONCILED_SNAPSHOT }

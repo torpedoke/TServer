@@ -13,15 +13,25 @@ import java.util.UUID
 import java.util.concurrent.*
 import java.util.concurrent.atomic.*
 import tserver.api.application.*
+import tserver.api.room.*
+import tserver.runtime.room.entry.EntryAuthenticationSessions
 import tserver.runtime.application.*
 import tserver.runtime.plugin.PluginCatalog
 
 /** Persistent application process; each official engine has its own JVM, CWD, token and control port. */
 internal class DeploymentRuntime(private val config: DeploymentConfiguration, private val root: Path) : AutoCloseable {
+    private val serverNamespace = deploymentServerNamespace(root)
     private val modSyncPorts = deploymentModSyncPorts(config.rooms, config.port)
     private inner class Worker(val template: DeployedRoom, val slot: Int) : AutoCloseable {
         val ref = RoomRef(config.server, RoomInstanceId(UUID.randomUUID().toString()))
         val specId = "${template.id}-$slot"
+        val authenticationTarget: AuthenticatedRouteTarget = object : AuthenticatedRouteTarget {
+            override val room: RoomRef get() = ref
+            override val endpoint: RedirectEndpoint get() = RedirectEndpoint(config.publicHost, port)
+            override fun available(): Boolean = workers.values.any { it === this@Worker } && descriptor(System.nanoTime()) != null
+            override fun request(operation: String, body: JsonObject): CompletableFuture<JsonObject> =
+                rpc.call(operation, target().apply { body.entrySet().forEach { add(it.key, it.value) } })
+        }
         val management = RemoteRoomManagement(ref, specId)
         val port = template.port + slot
         val token = UUID.randomUUID().toString() + UUID.randomUUID().toString()
@@ -81,17 +91,21 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
                 val configurationRoot = data.takeIf { Files.exists(it.resolve("config/server.properties")) } ?: root
                 val entryConfiguration = ServerConfiguration.load(configurationRoot)
                 val resolved = entryConfiguration.resolveRoomSpec(catalog, specId,
-                    type = StandardRoomTypes.ENTRY, components = setOf(StandardRoomComponents.ENTRY_FLOW),
-                    builtinComponents = setOf(StandardRoomComponents.ENTRY_PROTOCOL, StandardRoomComponents.ENTRY_FLOW),
+                    type = StandardRoomTypes.ENTRY, components = if (config.authenticationRequired) setOf(StandardRoomComponents.ENTRY_SERVICES) else setOf(StandardRoomComponents.ENTRY_FLOW),
+                    builtinComponents = setOf(StandardRoomComponents.ENTRY_PROTOCOL, StandardRoomComponents.ENTRY_FLOW, StandardRoomComponents.ENTRY_SERVICES),
                     supportedTypes = setOf(StandardRoomTypes.ENTRY, StandardRoomTypes.ROOM),
                     connectionAdmissionSupported = false,
                 )
                 resolved.requireProtocolPlacement()
+                if (config.authenticationRequired) {
+                    require(StandardRoomComponents.ENTRY_FLOW !in resolved.components && StandardRoomComponents.ENTRY_SERVICES in resolved.components) { "Authenticated entry requires services and an external flow, not the built-in EntryFlow" }
+                    require(resolved.requiredPlugins.any { StandardRoomCapabilityContracts.AUTHENTICATION.id in resolved.authorizations[it]?.consume.orEmpty() }) { "Authenticated entry requires an explicitly authorized required credential provider" }
+                }
                 entrySpec = resolved
                 val builder = RoomCompositionBuilder(resolved.limits.maxComponents, resolved.limits.maxComponentsPerPlugin)
                     .also { entryBuilder = it }
                 builder.registerHostComponent(ProtocolEntryBackend.DEFINITION) {
-                    ProtocolEntryBackend(port, template.capacity).also { protocol = it }
+                    ProtocolEntryBackend(port, template.capacity, serverNamespace = serverNamespace).also { protocol = it }
                 }
                 val targetCluster = template.routeCluster ?: config.server.cluster
                 fun rooms() = clusterAgent?.rooms ?: directory.rooms()
@@ -114,8 +128,36 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
                         else -> PoolAvailability.Busy
                     }
                 }, transport = { protocol?.transport })
-                builder.registerHostComponent(EntryFlowComponent.DEFINITION) {
-                    EntryFlowComponent(EntryFlowConfig(template.routePool?.let(::PoolId), template.entryStrategy), routing)
+                if (config.authenticationRequired) {
+                    val sessions = EntryAuthenticationSessions(ref,
+                        connections = { protocol?.transport?.snapshot()?.map { it.ref } },
+                        identities = { protocol?.identity(it) })
+                    val transfer = AuthenticatedEntryTransfer(ref,
+                        targets = { pool -> workers.values.filter {
+                            it.template.role == RoomRole.GAME && pool in it.template.pools && it.template.compatibility == template.compatibility
+                        }.map { it.authenticationTarget } },
+                        accounts = sessions::account, identities = { protocol?.identity(it) }, transport = { protocol?.transport })
+                    builder.registerHostComponent(ENTRY_SERVICES_DEFINITION) {
+                        object : RoomComponent {
+                            override fun start(context: RoomComponentContext) {
+                                context.publish(StandardRoomCapabilityContracts.AUTHENTICATION, sessions)
+                                context.publish(StandardRoomCapabilityContracts.ENTRY_ROUTING, transfer)
+                            }
+                            private var known = emptySet<ConnectionRef>()
+                            override fun step() {
+                                protocol?.transport?.snapshot()?.mapTo(linkedSetOf()) { it.ref }?.let { live ->
+                                    (known - live).forEach { transfer.forget(it) }
+                                    known = live
+                                }
+                                sessions.prune()
+                            }
+                            override fun close(context: RoomCleanupContext) { transfer.close(); sessions.close() }
+                        }
+                    }
+                } else {
+                    builder.registerHostComponent(EntryFlowComponent.DEFINITION) {
+                        EntryFlowComponent(EntryFlowConfig(template.routePool?.let(::PoolId), template.entryStrategy), routing)
+                    }
                 }
                 val host = resolved.createPluginHost(data.resolve("plugins"), catalog, builder, config.server, ref,
                     nativeServices = nativeServices)
@@ -136,6 +178,8 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
                 addProperty("spec", specId); addProperty("role", template.role.name); addProperty("mode", template.mode.name)
                 addProperty("protocol", template.compatibility.protocol); addProperty("content", template.compatibility.content)
                 addProperty("capacity", template.capacity); addProperty("controlPort", controlPort)
+                if (config.authenticationRequired) addProperty("authenticationRequired", true)
+                if (template.reconnectInMatch) addProperty("reconnectInMatch", true)
                 if (template.joinInMatch) addProperty("joinInMatch", true)
                 add("pools", RoomWire.gson.toJsonTree(template.pools.map { it.value }))
                 add("endpoint", RoomWire.endpoint(RedirectEndpoint(config.publicHost, port)))
@@ -145,6 +189,8 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
                 .directory(home.toFile()).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(data.resolve("worker.log").toFile()))
             builder.environment().apply {
                 remove("TSERVER_DEPLOYMENT"); remove("TSERVER_COORDINATOR"); remove("TSERVER_ONCE"); remove("TSERVER_LOG_FILE")
+                remove("TSERVER_AUTH_NAMESPACE")
+                put("TSERVER_SERVER_NAMESPACE", serverNamespace)
                 put("TSERVER_ENGINE_WORKER", "1"); put("TSERVER_HOME", data.toString())
                 put(EngineDirectory.ENV_OVERRIDE, requireNotNull(EngineDirectory.resolve()).toAbsolutePath().toString())
                 put("TSERVER_ROOM_WORKER", RoomWire.gson.toJson(envelope)); put("TSERVER_WORKER_TOKEN", token)
@@ -789,6 +835,11 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
         cleanup.finish(primary)
     }
     companion object {
+        private val ENTRY_SERVICES_DEFINITION = RoomComponentDefinition(StandardRoomComponents.ENTRY_SERVICES,
+            setOf(StandardRoomCapabilityContracts.AUTHENTICATION, StandardRoomCapabilityContracts.ENTRY_ROUTING),
+            setOf(StandardRoomCapabilityContracts.CONNECTION, StandardRoomCapabilityContracts.CONNECTION_IDENTITY),
+            admissionCritical = true)
+
         fun run(path: Path): Int = try {
             val configuration = DeploymentConfiguration.load(path.toAbsolutePath())
             val root = requireNotNull(ServerDirectory.resolve()) { "Set TSERVER_HOME" }
@@ -804,6 +855,7 @@ internal fun roomDiagnosticsResponse(report: RoomDiagnosticsReport, specId: Stri
     if (backend != "PROTOCOL") return RoomWire.reject(RoomFailure.UNSUPPORTED)
     return RoomWire.ok(roomDiagnosticsJson(RoomDiagnosticsReport(report.availability,
         report.rooms.filter { it.configuration?.specId == specId })))
+
 }
 
 internal fun localProtocolDiagnostics(supported: Boolean, snapshots: List<RoomDiagnosticsSnapshot>): RoomDiagnosticsReport =

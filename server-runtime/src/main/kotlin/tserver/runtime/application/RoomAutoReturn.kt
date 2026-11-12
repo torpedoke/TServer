@@ -1,5 +1,7 @@
 package tserver.runtime.application
 
+import tserver.runtime.toApiAuthenticatedAccount
+
 import tserver.api.MessageScope
 import tserver.api.RoomPhase
 import tserver.api.RoomResultSource
@@ -229,7 +231,8 @@ internal class RoomAutoReturn(
         .filter { it.connected && it.generation == generation }
         .map { player -> ConnectionView(player.id.value, null, player.name, player.slot,
             (player.team as? LobbyTeam.Fixed)?.index, player.id == controller, player.remoteHuman, player.ai,
-            player.spectator, player.participantId?.value) }.toList()
+            player.spectator, player.participantId?.value,
+            authenticatedAccount = player.authenticatedAccount.toApiAuthenticatedAccount()) }.toList()
 
     private fun MatchSnapshot.hasOnlineHuman(): Boolean = players.any { it.connected && it.remoteHuman && it.generation == generation }
 

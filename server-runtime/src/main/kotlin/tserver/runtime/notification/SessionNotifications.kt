@@ -1,5 +1,7 @@
 package tserver.runtime.notification
 
+import tserver.runtime.toApiAuthenticatedAccount
+
 import tserver.api.MessageScope
 import tserver.api.MessageTarget
 import tserver.api.PluginEvents
@@ -433,6 +435,7 @@ class SessionNotifications(
             controller = snapshot.controller == player.id,
             participantId = player.participantId?.value,
             clientFingerprint = player.clientFingerprint,
+            authenticatedAccount = player.authenticatedAccount.toApiAuthenticatedAccount(),
         )
 
     private fun matchMembers(

@@ -109,12 +109,23 @@ data class CommandActor(
     val participantId: String?,
     /** 客户端指纹（packet 110 的 networkClientId）；控制台、AI 或旧宿主为 null。 */
     val clientFingerprint: String? = null,
+    val authenticatedAccount: AuthenticatedAccount? = null,
 )
 
 /** 宿主线程短回调，不在 execute 中等待数据库、文件或网络；写操作仍由宿主重新校验。 */
 fun interface PluginCommandHandler { fun execute(call: CommandCall): CommandResponse }
 
+/** Immutable host-bound raw input (account may be absent), published on the room thread before command execution. */
+data class PlayerCommandInput(val actor: CommandActor, val rawText: String, val sequence: Long,
+    /** False means bounded input observation overflow; consumers must cancel unsafe pending intents. */
+    val historyComplete: Boolean = true)
+fun interface PlayerCommandInputListener { fun onInput(input: PlayerCommandInput) }
+
 interface PluginCommands {
+    /** Includes blank, ordinary chat and unknown commands; subscription is owner/room leased. */
+    fun observePlayerInput(listener: PlayerCommandInputListener): Registration =
+        throw UnsupportedCapabilityException(HostCapability.COMMANDS)
+
     fun register(command: PluginCommand, handler: PluginCommandHandler): Registration
 
     object Unsupported : PluginCommands {
@@ -125,6 +136,10 @@ interface PluginCommands {
 
 /** 宿主建立的本次调用上下文；room 绑定真实来源、代次、插件有效期和执行线程。 */
 interface CommandCall {
+    /** Exact input and host sequence; null for console/older hosts. */
+    val rawText: String? get() = null
+    val inputSequence: Long? get() = null
+
     fun argument(name: String): String?
     val room: RoomActions
 

@@ -20,6 +20,8 @@ data class RoomMessage(
     val text: String,
     val scope: MessageScope?,
     val color: MessageColor = MessageColor.DEFAULT,
+    /** Display label only; not an authenticated player or system identity. */
+    val senderLabel: String = "SERVER",
 )
 
 enum class PluginMessageFailure {

@@ -24,6 +24,8 @@ internal data class ModSyncConfiguration(
     val maxTotalBytes: Long = 256L * 1024 * 1024,
     /** Direct 使用游戏 TCP 端口；关闭本项只关闭旧 relaymod HTTP/列表端口。 */
     val httpEnabled: Boolean = true,
+    /** Public player connection port (Entry). Null keeps the actual game port; Direct remains on gamePort. */
+    val connectPort: Int? = null,
 ) {
     companion object {
         fun defaultPort(gamePort: Int): Int = when {
@@ -67,11 +69,13 @@ internal data class ModSyncConfiguration(
                 "mods.sync.server_id 只能包含字母、数字、点、下划线、冒号和连字符，长度 1..128"
             }
             val publicList = bool("mods.sync.public_list", true)
+            val connectPort = if (p.containsKey("mods.sync.connect_port"))
+                number("mods.sync.connect_port", gamePort.toLong(), 65_535).toInt() else null
             val maxMod = number("mods.sync.max_mod_bytes", 128L * 1024 * 1024, 512L * 1024 * 1024)
             val maxTotal = number("mods.sync.max_total_bytes", 256L * 1024 * 1024, 1024L * 1024 * 1024)
             require(maxTotal >= maxMod) { "mods.sync.max_total_bytes 不能小于 max_mod_bytes" }
             return ModSyncConfiguration(
-                enabled, bind, port, advertise, roomName, serverId, publicList, maxMod, maxTotal, httpEnabled,
+                enabled, bind, port, advertise, roomName, serverId, publicList, maxMod, maxTotal, httpEnabled, connectPort,
             )
         }
     }

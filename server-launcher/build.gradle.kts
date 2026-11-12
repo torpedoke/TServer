@@ -1,3 +1,5 @@
+import java.security.MessageDigest
+
 plugins {
     id("tserver.application")
 }
@@ -21,4 +23,35 @@ tasks.withType<Test>().configureEach {
     val testTmp = layout.buildDirectory.dir("test-tmp")
     systemProperty("java.io.tmpdir", testTmp.get().asFile.absolutePath)
     doFirst { testTmp.get().asFile.mkdirs() }
+}
+
+// Explicit external credential-provider consumer fixture; not part of ordinary host regression.
+tasks.named<Test>("test") {
+    useJUnitPlatform { excludeTags("external-entry-provider") }
+}
+val externalEntryProviderTest by tasks.registering(Test::class) {
+    group = "verification"
+    description = "Load an explicitly fingerprinted name-password-entry consumer through the real isolated host."
+    testClassesDirs = sourceSets["test"].output.classesDirs
+    classpath = sourceSets["test"].runtimeClasspath
+    useJUnitPlatform { includeTags("external-entry-provider") }
+    filter { includeTestsMatching("tserver.launcher.ExternalEntryProviderIntegrationTest"); isFailOnNoMatchingTests = true }
+    val providerJar = providers.gradleProperty("entryProviderJar").orElse(providers.environmentVariable("ENTRY_PROVIDER_JAR"))
+    val providerSha = providers.gradleProperty("entryProviderSha256").orElse(providers.environmentVariable("ENTRY_PROVIDER_SHA256"))
+    inputs.property("entryProviderJar", providerJar.orElse(""))
+    inputs.property("entryProviderSha256", providerSha.orElse(""))
+    outputs.upToDateWhen { false }
+    outputs.cacheIf { false }
+    doFirst {
+        val location = providerJar.orNull ?: error("Provide -PentryProviderJar and -PentryProviderSha256 explicitly")
+        val expected = providerSha.orNull ?: error("Provide the confirmed entryProviderSha256 explicitly")
+        require(expected.matches(Regex("[0-9a-fA-F]{64}"))) { "Invalid entryProviderSha256" }
+        val artifact = file(location)
+        require(artifact.isFile) { "Entry provider artifact is absent" }
+        val actual = MessageDigest.getInstance("SHA-256").digest(artifact.readBytes())
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        require(actual.equals(expected, ignoreCase = true)) { "Entry provider SHA-256 mismatch" }
+        systemProperty("entryProviderJar", artifact.absolutePath)
+        systemProperty("entryProviderSha256", expected.lowercase())
+    }
 }

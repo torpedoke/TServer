@@ -70,7 +70,7 @@ def main():
             client.settimeout(25)
             client.sendall(d.frame(160, d.utf("com.corrodinggames.rts") + struct.pack(">i", 4)))
             assert d.receive(client)[0] == 161
-            client.sendall(d.frame(110))
+            client.sendall(d.registration_frame())
             assert d.receive(client)[0] == 178
         transfer = d.wait(lambda: next((t for t in d.rpc(a, "transfers")["value"] if t["state"] == "AWAITING_ADMISSION"), None), 10)
         transfer_id = transfer["transfer"]
