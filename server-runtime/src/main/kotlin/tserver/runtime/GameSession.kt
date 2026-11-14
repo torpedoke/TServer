@@ -1062,6 +1062,13 @@ class GameSession(
     }
 
     /** 插件命令使用的应用入口；权限由当前真实连接与控制者事实再次确认。 */
+    fun requestGamePause(actor: RoomActor, generation: MatchGeneration, paused: Boolean): tserver.game.GamePauseResult {
+        val current = report()
+        if (generation != current.generation) return tserver.game.GamePauseResult.STALE
+        if (current.phase != EnginePhase.IN_MATCH) return tserver.game.GamePauseResult.WRONG_PHASE
+        return ports.room.setGamePaused(tserver.game.GamePauseRequest(actor, current.sessionId, generation, paused))
+    }
+
     fun requestReturnToLobby(actor: RoomActor, generation: MatchGeneration, delaySeconds: Int = 0): OperationResult {
         val report = report()
         if (generation != report.generation) return OperationResult.Rejected(RejectReason.STALE_GENERATION)

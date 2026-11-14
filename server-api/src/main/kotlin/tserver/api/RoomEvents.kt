@@ -47,6 +47,14 @@ sealed interface RoomEvent {
         /** 开局时已确认的真人参赛者快照，供插件建立业务身份映射。 */
         val players: List<RoomMember> = emptyList(),
     ) : RoomEvent
+    /** 官方全灭字段的首次采样事实，而非胜负结论；每代每参赛者最多一次，不回放。
+     * tick 是采样 tick，不保证等于字段实际变化时刻；离线与 AI 参赛者也可能出现。
+     */
+    data class PlayerWipedOut(
+        override val scope: MessageScope,
+        val participant: ResultParticipant,
+        val sampledTick: Long,
+    ) : RoomEvent
     data class MatchFinished(
         override val scope: MessageScope,
         val number: Long,

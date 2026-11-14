@@ -157,6 +157,29 @@ class SessionNotificationsTest {
     )
 
     @Test
+    fun `wipe observation reaches plugin once per participant and excludes stale context`() {
+        val h = Harness(EnginePhase.IN_MATCH)
+        val seen = mutableListOf<RoomEvent>()
+        h.notifications.pluginServices("wipe-probe", MessageGrants()) { true }.events.subscribe { seen += it }
+        h.notifications.use {
+            val id = h.game.report().sessionId
+            val gen = h.game.generation
+            val participant = MatchParticipant(MatchParticipantId("offline-ai"), "AI", 2, LobbyTeam.Fixed(2))
+            val event = MatchEvent.PlayerState(MatchEventContext(id, gen, 42), participant, tserver.runtime.PlayerMatchEventKind.WIPED_OUT)
+            h.observe(listOf(event.copy(context = event.context.copy(sessionId = SessionId("stale")))))
+            h.observe(listOf(event.copy(kind = tserver.runtime.PlayerMatchEventKind.TECH_DEFEATED)))
+            assertTrue(seen.filterIsInstance<RoomEvent.PlayerWipedOut>().isEmpty())
+            h.observe(listOf(event))
+            h.observe(listOf(event))
+            val delivered = seen.filterIsInstance<RoomEvent.PlayerWipedOut>().single()
+            assertEquals("offline-ai", delivered.participant.participantId)
+            assertEquals(2, delivered.participant.slot)
+            assertEquals(42L, delivered.sampledTick)
+            assertEquals(gen.value, delivered.scope.generation)
+        }
+    }
+
+    @Test
     fun `players join once spectators included and reconnect becomes a new connection`() {
         val harness = Harness()
         val seen = mutableListOf<RoomEvent>()

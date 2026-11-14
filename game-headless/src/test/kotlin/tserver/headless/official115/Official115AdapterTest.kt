@@ -1459,6 +1459,25 @@ class Official115AdapterTest {
         } finally { adapter.destroy() }
     }
 
+    @Test fun `pause is match scoped and preserves request outcome`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        try {
+            var report = adapter.report()
+            val lobby = tserver.game.GamePauseRequest(RoomActor.Server, report.sessionId, report.generation, true)
+            assertEquals(tserver.game.GamePauseResult.WRONG_PHASE, adapter.setGamePaused(lobby))
+            assertEquals(OperationResult.Accepted, adapter.startMatch())
+            report = adapter.report()
+            val request = tserver.game.GamePauseRequest(RoomActor.Server, report.sessionId, report.generation, true)
+            assertEquals(tserver.game.GamePauseResult.STALE, adapter.setGamePaused(request.copy(generation = MatchGeneration(report.generation.value + 1))))
+            assertEquals(tserver.game.GamePauseResult.APPLIED, adapter.setGamePaused(request))
+            assertEquals(tserver.game.GamePauseResult.APPLIED, adapter.setGamePaused(request.copy(paused = false)))
+            assertEquals(listOf(true, false), engine.pauseRequests)
+            engine.pauseResult = tserver.game.GamePauseResult.UNKNOWN
+            assertEquals(tserver.game.GamePauseResult.UNKNOWN, adapter.setGamePaused(request))
+        } finally { adapter.destroy() }
+    }
+
     private fun kickAdapter(dir: Path, engine: KickEngine): Official115Adapter {
         prepareDirectory(dir)
         val adapter = Official115Adapter(dir) { _, _ -> engine }
@@ -1476,6 +1495,13 @@ class Official115AdapterTest {
     }
 
     private class KickEngine : Official115Engine {
+        val pauseRequests = mutableListOf<Boolean>()
+        var pauseResult = tserver.game.GamePauseResult.APPLIED
+        override fun setGamePaused(paused: Boolean, actor: Any?): tserver.game.GamePauseResult {
+            pauseRequests += paused
+            return pauseResult
+        }
+
         val targetedMessages = mutableListOf<Pair<Any, String>>()
         override fun sendTargetedChat(connection: Any, text: String, sender: String?, colorIndex: Int): Boolean {
             targetedMessages += connection to text

@@ -17,7 +17,13 @@ data class ConnectionRedirectRequest(
     val endpoint: tserver.room.RedirectEndpoint,
 )
 
+enum class GamePauseResult { APPLIED, WRONG_PHASE, NOT_ALLOWED, STALE, UNSUPPORTED, UNKNOWN }
+data class GamePauseRequest(val actor: RoomActor, val sessionId: SessionId, val generation: MatchGeneration, val paused: Boolean)
+
 interface RoomControl {
+    /** 执行边界再次校验连接、权限、代次；UNKNOWN 不代表没有副作用。 */
+    fun setGamePaused(request: GamePauseRequest): GamePauseResult = GamePauseResult.UNSUPPORTED
+
     /** Only actually implemented guarded operations may be advertised. */
     fun lobbyOperationSupport(): Set<LobbyOperationKind> = emptySet()
 

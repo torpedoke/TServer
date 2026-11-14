@@ -410,6 +410,23 @@ class SessionCommands private constructor(
                                 }
                             }
                             override val room = object : tserver.api.RoomActions {
+                                override fun setGamePaused(paused: Boolean): tserver.api.RoomPauseResult {
+                                    if (!callActive || !active() || Thread.currentThread() !== executionThread) return tserver.api.RoomPauseResult.STALE
+                                    val scope = context.invocation.scope ?: return tserver.api.RoomPauseResult.STALE
+                                    if (scope.sessionId != session.report().sessionId) return tserver.api.RoomPauseResult.STALE
+                                    val actor = when (val source = context.invocation.source) {
+                                        CommandSource.Console -> tserver.game.RoomActor.Server
+                                        is CommandSource.Player -> tserver.game.RoomActor.Player(source.id)
+                                    }
+                                    return when (session.requestGamePause(actor, scope.generation, paused)) {
+                                        tserver.game.GamePauseResult.APPLIED -> tserver.api.RoomPauseResult.APPLIED
+                                        tserver.game.GamePauseResult.WRONG_PHASE -> tserver.api.RoomPauseResult.WRONG_PHASE
+                                        tserver.game.GamePauseResult.NOT_ALLOWED -> tserver.api.RoomPauseResult.NOT_ALLOWED
+                                        tserver.game.GamePauseResult.STALE -> tserver.api.RoomPauseResult.STALE
+                                        tserver.game.GamePauseResult.UNSUPPORTED -> tserver.api.RoomPauseResult.UNAVAILABLE
+                                        tserver.game.GamePauseResult.UNKNOWN -> tserver.api.RoomPauseResult.UNKNOWN
+                                    }
+                                }
                                 override fun requestReturnToLobby(delaySeconds: Int): tserver.api.RoomReturnResult {
                                     if (!callActive || !active() || Thread.currentThread() !== executionThread) return tserver.api.RoomReturnResult.STALE
                                     val scope = context.invocation.scope ?: return tserver.api.RoomReturnResult.STALE

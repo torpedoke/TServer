@@ -55,6 +55,8 @@ public final class tserver/api/AutomationExecutionState : java/lang/Enum {
 
 public final class tserver/api/AutomationOperationKind : java/lang/Enum {
 	public static final field MOVE_PLAYER Ltserver/api/AutomationOperationKind;
+	public static final field PAUSE Ltserver/api/AutomationOperationKind;
+	public static final field RESUME Ltserver/api/AutomationOperationKind;
 	public static final field RETURN_TO_LOBBY Ltserver/api/AutomationOperationKind;
 	public static final field SET_TEAM Ltserver/api/AutomationOperationKind;
 	public static final field START Ltserver/api/AutomationOperationKind;
@@ -1140,6 +1142,7 @@ public final class tserver/api/PluginMessages$Unsupported : tserver/api/PluginMe
 public abstract interface class tserver/api/PluginRoomAutomation {
 	public fun drainExecutions ()Ltserver/api/AutomationExecutionBatch;
 	public fun getLobbyAutomation ()Ltserver/api/PluginLobbyAutomation;
+	public fun requestGamePause (Ltserver/api/AutomationSnapshot;Z)Ltserver/api/RoomStartResult;
 	public fun requestObservation ()Z
 	public fun requestReturnToLobby (Ltserver/api/AutomationSnapshot;I)Ltserver/api/RoomReturnResult;
 	public static synthetic fun requestReturnToLobby$default (Ltserver/api/PluginRoomAutomation;Ltserver/api/AutomationSnapshot;IILjava/lang/Object;)Ltserver/api/RoomReturnResult;
@@ -1151,6 +1154,7 @@ public abstract interface class tserver/api/PluginRoomAutomation {
 public final class tserver/api/PluginRoomAutomation$DefaultImpls {
 	public static fun drainExecutions (Ltserver/api/PluginRoomAutomation;)Ltserver/api/AutomationExecutionBatch;
 	public static fun getLobbyAutomation (Ltserver/api/PluginRoomAutomation;)Ltserver/api/PluginLobbyAutomation;
+	public static fun requestGamePause (Ltserver/api/PluginRoomAutomation;Ltserver/api/AutomationSnapshot;Z)Ltserver/api/RoomStartResult;
 	public static fun requestObservation (Ltserver/api/PluginRoomAutomation;)Z
 	public static fun requestReturnToLobby (Ltserver/api/PluginRoomAutomation;Ltserver/api/AutomationSnapshot;I)Ltserver/api/RoomReturnResult;
 	public static synthetic fun requestReturnToLobby$default (Ltserver/api/PluginRoomAutomation;Ltserver/api/AutomationSnapshot;IILjava/lang/Object;)Ltserver/api/RoomReturnResult;
@@ -1161,6 +1165,7 @@ public final class tserver/api/PluginRoomAutomation$Unsupported : tserver/api/Pl
 	public static final field INSTANCE Ltserver/api/PluginRoomAutomation$Unsupported;
 	public fun drainExecutions ()Ltserver/api/AutomationExecutionBatch;
 	public fun getLobbyAutomation ()Ltserver/api/PluginLobbyAutomation;
+	public fun requestGamePause (Ltserver/api/AutomationSnapshot;Z)Ltserver/api/RoomStartResult;
 	public fun requestObservation ()Z
 	public fun requestReturnToLobby (Ltserver/api/AutomationSnapshot;I)Ltserver/api/RoomReturnResult;
 	public fun requestStart (Ltserver/api/AutomationSnapshot;)Ltserver/api/RoomStartResult;
@@ -1206,10 +1211,12 @@ public final class tserver/api/ResultParticipant {
 public abstract interface class tserver/api/RoomActions {
 	public abstract fun requestReturnToLobby (I)Ltserver/api/RoomReturnResult;
 	public static synthetic fun requestReturnToLobby$default (Ltserver/api/RoomActions;IILjava/lang/Object;)Ltserver/api/RoomReturnResult;
+	public fun setGamePaused (Z)Ltserver/api/RoomPauseResult;
 }
 
 public final class tserver/api/RoomActions$DefaultImpls {
 	public static synthetic fun requestReturnToLobby$default (Ltserver/api/RoomActions;IILjava/lang/Object;)Ltserver/api/RoomReturnResult;
+	public static fun setGamePaused (Ltserver/api/RoomActions;Z)Ltserver/api/RoomPauseResult;
 }
 
 public abstract interface class tserver/api/RoomAutomationListener {
@@ -1284,6 +1291,21 @@ public final class tserver/api/RoomEvent$PlayerLeft : tserver/api/RoomEvent {
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getOrigin ()Ltserver/api/RoomEventOrigin;
 	public final fun getPlayer ()Ltserver/api/RoomMember;
+	public fun getScope ()Ltserver/api/MessageScope;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/RoomEvent$PlayerWipedOut : tserver/api/RoomEvent {
+	public fun <init> (Ltserver/api/MessageScope;Ltserver/api/ResultParticipant;J)V
+	public final fun component1 ()Ltserver/api/MessageScope;
+	public final fun component2 ()Ltserver/api/ResultParticipant;
+	public final fun component3 ()J
+	public final fun copy (Ltserver/api/MessageScope;Ltserver/api/ResultParticipant;J)Ltserver/api/RoomEvent$PlayerWipedOut;
+	public static synthetic fun copy$default (Ltserver/api/RoomEvent$PlayerWipedOut;Ltserver/api/MessageScope;Ltserver/api/ResultParticipant;JILjava/lang/Object;)Ltserver/api/RoomEvent$PlayerWipedOut;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getParticipant ()Ltserver/api/ResultParticipant;
+	public final fun getSampledTick ()J
 	public fun getScope ()Ltserver/api/MessageScope;
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
@@ -1387,6 +1409,18 @@ public final class tserver/api/RoomMessage {
 	public final fun getText ()Ljava/lang/String;
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
+}
+
+public final class tserver/api/RoomPauseResult : java/lang/Enum {
+	public static final field APPLIED Ltserver/api/RoomPauseResult;
+	public static final field NOT_ALLOWED Ltserver/api/RoomPauseResult;
+	public static final field STALE Ltserver/api/RoomPauseResult;
+	public static final field UNAVAILABLE Ltserver/api/RoomPauseResult;
+	public static final field UNKNOWN Ltserver/api/RoomPauseResult;
+	public static final field WRONG_PHASE Ltserver/api/RoomPauseResult;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Ltserver/api/RoomPauseResult;
+	public static fun values ()[Ltserver/api/RoomPauseResult;
 }
 
 public final class tserver/api/RoomPhase : java/lang/Enum {

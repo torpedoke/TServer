@@ -789,6 +789,19 @@ class Official115Adapter internal constructor(
         engine?.setReturnAnnouncementsManaged(enabled)
     }
 
+    @Synchronized
+    override fun setGamePaused(request: tserver.game.GamePauseRequest): tserver.game.GamePauseResult {
+        if (request.sessionId != sessionId || request.generation != generation) return tserver.game.GamePauseResult.STALE
+        if (destroyed || returning || report().phase != EnginePhase.IN_MATCH) return tserver.game.GamePauseResult.WRONG_PHASE
+        val actor = request.actor
+        val connection = if (actor is RoomActor.Player) synchronized(identities) {
+            identities.entries.singleOrNull { it.value.id == actor.id && it.value.generation == request.generation &&
+                it.value.connected && it.value.remoteHuman && !it.value.ai && it.key !in callbackClosed }?.key
+        } else null
+        if (actor is RoomActor.Player && connection == null) return tserver.game.GamePauseResult.NOT_ALLOWED
+        return engine?.setGamePaused(request.paused, connection) ?: tserver.game.GamePauseResult.UNSUPPORTED
+    }
+
     /** 只请求官方返厅；完成由 pollLifecycle 核对并推进代次。 */
     @Synchronized
     override fun returnToLobby(delaySeconds: Int): OperationResult {

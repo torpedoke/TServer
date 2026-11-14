@@ -377,6 +377,10 @@ internal class RoomAutomationCoordinator(
     fun submitStart(lease: Lease, scope: MessageScope, current: () -> Boolean): RoomStartResult =
         if (enqueue(lease, scope, AutomationOperationKind.START, null, null, current)) RoomStartResult.ACCEPTED else RoomStartResult.FAILED
 
+    fun submitGamePause(lease: Lease, scope: MessageScope, paused: Boolean, current: () -> Boolean): RoomStartResult =
+        if (enqueue(lease, scope, if (paused) AutomationOperationKind.PAUSE else AutomationOperationKind.RESUME, null, null, current))
+            RoomStartResult.ACCEPTED else RoomStartResult.FAILED
+
     fun submitReturn(lease: Lease, scope: MessageScope, delay: Int, current: () -> Boolean): RoomReturnResult {
         if (delay !in 0..3600) return RoomReturnResult.INVALID_ARGUMENT
         val existing = requests.firstOrNull { !it.done && it.lease === lease && it.kind == AutomationOperationKind.RETURN_TO_LOBBY && it.scope == scope }
@@ -488,6 +492,21 @@ internal class RoomAutomationCoordinator(
             if (lifecycleBefore == null) live.forEach { reject(it, if (lobbyFailure) "LOBBY_WRITES_NOT_CONFIRMED" else "STALE_FACTS") }
             else {
                 val first = live.first()
+                if (first.kind == AutomationOperationKind.PAUSE || first.kind == AutomationOperationKind.RESUME) {
+                    first.started = true
+                    val outcome = try {
+                        session.requestGamePause(RoomActor.Server, MatchGeneration(first.scope.generation), first.kind == AutomationOperationKind.PAUSE)
+                    } catch (error: Throwable) {
+                        rethrowFatalPluginError(error); GamePauseResult.UNKNOWN
+                    }
+                    when (outcome) {
+                        GamePauseResult.APPLIED -> finish(first, AutomationExecutionState.SUBMITTED, "PAUSE_ENGINE_APPLIED")
+                        GamePauseResult.UNKNOWN -> unknown(first, "PAUSE_EXECUTION_UNKNOWN")
+                        else -> reject(first, outcome.name)
+                    }
+                    end()
+                    return
+                }
                 val result = try {
                     if (first.kind == AutomationOperationKind.START) session.startMatch {
                         live.any { it.lease.live() && it.current() } && lifecycleCurrent(lifecycleBefore)

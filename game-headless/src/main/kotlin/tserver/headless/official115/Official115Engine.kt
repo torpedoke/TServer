@@ -57,6 +57,7 @@ internal interface Official115Engine : AutoCloseable {
     fun startMatchAsControllerResult(connection: Any?): tserver.game.OperationResult =
         if (startMatchAsController(connection)) tserver.game.OperationResult.Accepted
         else tserver.game.OperationResult.Rejected(tserver.game.RejectReason.INVALID_STATE)
+    fun setGamePaused(paused: Boolean, actor: Any?): tserver.game.GamePauseResult = tserver.game.GamePauseResult.UNSUPPORTED
     fun returnToLobby(delaySeconds: Int = 0): Boolean = false
     fun pollReturnToLobby(): Boolean = false
     /**
@@ -469,6 +470,7 @@ internal class Official115EngineRuntime(
     private val startFailedMethod = networkType.getMethod("af")
     private val broadcastTeamList = networkType.getMethod("Q")
     private val broadcastServerInfo = networkType.getMethod("L")
+    private val setOfficialPause = networkType.getMethod("e", Boolean::class.javaPrimitiveType)
     private val scheduleReturn = networkType.getMethod("d", Float::class.javaPrimitiveType)
     private val returnTimerPending = networkType.getDeclaredField("aZ").apply { check(trySetAccessible()) }
     private val returnLocalPending = networkType.getDeclaredField("aY").apply { check(trySetAccessible()) }
@@ -477,6 +479,22 @@ internal class Official115EngineRuntime(
 
     override fun setReturnAnnouncementsManaged(enabled: Boolean) {
         returnAnnouncementsManaged = enabled
+    }
+
+    override fun setGamePaused(paused: Boolean, actor: Any?): tserver.game.GamePauseResult = try {
+        withLoader { onGameThread {
+            val net = network ?: return@onGameThread tserver.game.GamePauseResult.WRONG_PHASE
+            if (!inMatch || startPending || returnRequested || !serverFlagField.getBoolean(net))
+                return@onGameThread tserver.game.GamePauseResult.WRONG_PHASE
+            if (actor != null && (!connectionType.isInstance(actor) || !isInNetworkConnections(net, actor) ||
+                    !isOnline(actor) || !isControllerActor(actor, true)))
+                return@onGameThread tserver.game.GamePauseResult.NOT_ALLOWED
+            setOfficialPause.invoke(net, paused)
+            tserver.game.GamePauseResult.APPLIED
+        } }
+    } catch (e: Exception) {
+        if (e is InterruptedException) Thread.currentThread().interrupt()
+        tserver.game.GamePauseResult.UNKNOWN
     }
 
     override fun returnToLobby(delaySeconds: Int): Boolean = withLoader {

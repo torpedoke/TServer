@@ -150,7 +150,12 @@ interface CommandCall {
 enum class RoomReturnResult { ACCEPTED, WRONG_PHASE, NOT_ALLOWED, STALE, INVALID_ARGUMENT, UNAVAILABLE, FAILED }
 
 
+enum class RoomPauseResult { APPLIED, WRONG_PHASE, NOT_ALLOWED, STALE, UNAVAILABLE, UNKNOWN }
+
 interface RoomActions {
+    /** 设置而非切换；APPLIED 仅表示引擎已调用，不证明客户端已停稳。UNKNOWN 禁止盲目重试。 */
+    fun setGamePaused(paused: Boolean): RoomPauseResult = RoomPauseResult.UNAVAILABLE
+
     /** delaySeconds 为 0–3600 的整数秒；0 立即处理。ACCEPTED 不代表已完成。 */
     fun requestReturnToLobby(delaySeconds: Int = 0): RoomReturnResult
 
