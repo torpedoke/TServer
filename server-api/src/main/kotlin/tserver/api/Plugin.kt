@@ -21,6 +21,7 @@ interface PluginContext {
     val resources: tserver.api.application.PluginResources get() = tserver.api.application.PluginResources.Unsupported
     val roomView: tserver.api.room.PluginRoomView get() = tserver.api.room.PluginRoomView.Unsupported
     val scheduler: tserver.api.schedule.PluginScheduler get() = tserver.api.schedule.PluginScheduler.Unsupported
+    val tasks: tserver.api.task.PluginTasks get() = tserver.api.task.PluginTasks.Unsupported
     val unitOperations: tserver.api.gameplay.PluginUnitOperations get() = tserver.api.gameplay.PluginUnitOperations.Unsupported
     val io: tserver.api.io.PluginIo get() = tserver.api.io.PluginIo.Unsupported
     val storage: tserver.api.storage.PluginStorage get() = tserver.api.storage.PluginStorage.Unsupported
@@ -108,12 +109,23 @@ data class CommandActor(
     val participantId: String?,
     /** 客户端指纹（packet 110 的 networkClientId）；控制台、AI 或旧宿主为 null。 */
     val clientFingerprint: String? = null,
+    val authenticatedAccount: AuthenticatedAccount? = null,
 )
 
 /** 宿主线程短回调，不在 execute 中等待数据库、文件或网络；写操作仍由宿主重新校验。 */
 fun interface PluginCommandHandler { fun execute(call: CommandCall): CommandResponse }
 
+/** Immutable host-bound raw input (account may be absent), published on the room thread before command execution. */
+data class PlayerCommandInput(val actor: CommandActor, val rawText: String, val sequence: Long,
+    /** False means bounded input observation overflow; consumers must cancel unsafe pending intents. */
+    val historyComplete: Boolean = true)
+fun interface PlayerCommandInputListener { fun onInput(input: PlayerCommandInput) }
+
 interface PluginCommands {
+    /** Includes blank, ordinary chat and unknown commands; subscription is owner/room leased. */
+    fun observePlayerInput(listener: PlayerCommandInputListener): Registration =
+        throw UnsupportedCapabilityException(HostCapability.COMMANDS)
+
     fun register(command: PluginCommand, handler: PluginCommandHandler): Registration
 
     object Unsupported : PluginCommands {
@@ -124,6 +136,10 @@ interface PluginCommands {
 
 /** 宿主建立的本次调用上下文；room 绑定真实来源、代次、插件有效期和执行线程。 */
 interface CommandCall {
+    /** Exact input and host sequence; null for console/older hosts. */
+    val rawText: String? get() = null
+    val inputSequence: Long? get() = null
+
     fun argument(name: String): String?
     val room: RoomActions
 
@@ -134,7 +150,12 @@ interface CommandCall {
 enum class RoomReturnResult { ACCEPTED, WRONG_PHASE, NOT_ALLOWED, STALE, INVALID_ARGUMENT, UNAVAILABLE, FAILED }
 
 
+enum class RoomPauseResult { APPLIED, WRONG_PHASE, NOT_ALLOWED, STALE, UNAVAILABLE, UNKNOWN }
+
 interface RoomActions {
+    /** 设置而非切换；APPLIED 仅表示引擎已调用，不证明客户端已停稳。UNKNOWN 禁止盲目重试。 */
+    fun setGamePaused(paused: Boolean): RoomPauseResult = RoomPauseResult.UNAVAILABLE
+
     /** delaySeconds 为 0–3600 的整数秒；0 立即处理。ACCEPTED 不代表已完成。 */
     fun requestReturnToLobby(delaySeconds: Int = 0): RoomReturnResult
 

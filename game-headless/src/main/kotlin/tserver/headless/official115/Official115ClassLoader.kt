@@ -18,10 +18,11 @@ internal class Official115ClassLoader private constructor(
     parent: ClassLoader,
     private val patchRegistrationChecksum: Boolean,
     private val patchQueryLogs: Boolean,
-    private val serverOnlyActions: Set<String>,
+    val actionRules: tserver.game.UnitActionRuleTable,
     val registrationSuspensionEnabled: Boolean,
     private val requestedCapacity: Int?,
     val retirementSerializationEnabled: Boolean,
+    val serverNamespace: String?,
 ) : URLClassLoader(urls, parent) {
 
     override fun findClass(name: String): Class<*> {
@@ -39,8 +40,9 @@ internal class Official115ClassLoader private constructor(
         if (name == Official115NetworkEnginePatch.TARGET) {
             patched = Official115NetworkEnginePatch.patch(patched)
             requestedCapacity?.let { patched = Official115HostingCapacityPatch.patch(patched, it) }
+            serverNamespace?.let { patched = Official115ServerNamespacePatch.patch(patched, it) }
             if (patchQueryLogs) patched = Official115QueryLogPatch.patch(patched)
-            patched = Official115ClientActionPatch.patch(patched, required = serverOnlyActions.isNotEmpty())
+            patched = Official115ClientActionPatch.patch(patched, required = actionRules.hasClientRestrictions)
         }
         if (patchRegistrationChecksum && name == Official115ChecksumAdmissionPatch.TARGET) {
             patched = Official115ChecksumAdmissionPatch.patch(patched)
@@ -82,7 +84,10 @@ internal class Official115ClassLoader private constructor(
             requestedCapacity: Int? = null,
             retirementSerializationEnabled: Boolean = false,
             patchQueryLogs: Boolean = true,
+            actionRules: tserver.game.UnitActionRuleTable = tserver.game.UnitActionRuleTable.compile(emptySet(), serverOnlyActions),
+            serverNamespace: String? = null,
         ): Official115ClassLoader {
+            Official115ServerNamespace.requireValid(serverNamespace)
             require(requestedCapacity == null || requestedCapacity in 1..100) { "Official capacity must be in 1..100" }
             val directory = gameDir.toAbsolutePath().normalize()
             val gameJar = directory.resolve("game-lib.jar")
@@ -103,12 +108,13 @@ internal class Official115ClassLoader private constructor(
                 parent,
                 patchRegistrationChecksum,
                 patchQueryLogs,
-                serverOnlyActions.toSet(),
+                actionRules,
                 registrationSuspensionEnabled,
                 requestedCapacity,
                 retirementSerializationEnabled,
+                serverNamespace,
             ).also {
-                Official115ClientActions.register(it, serverOnlyActions)
+                Official115ClientActions.register(it, actionRules)
             }
         }
     }

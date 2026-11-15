@@ -65,6 +65,28 @@ class PluginMessageBridgeTest {
     }
 
     @Test
+    fun `custom labels propagate to every frame and malformed labels are rejected`() {
+        val transport = FakeTransport(room())
+        val service = SessionMessages(transport, MessageLimits(maxFrameLength = 3))
+        val bridge = PluginMessageBridge(service.sender("labels", MessageGrants(direct = true, broadcast = true)),
+            MessageGrants(direct = true, broadcast = true), { scope() }) { true }
+        try {
+            val direct = accepted(bridge.toPlayer(MessageTarget(session.value, instance, "p1"),
+                RoomMessage("abcdef", null, MessageColor.GREEN, "领取成功")))
+            val broadcast = accepted(bridge.toRoom(RoomMessage("xyz", null, senderLabel = "公告")))
+            for (bad in listOf("", "   ", "a\nb", "a\u202Eb", "x".repeat(65), "\uD800")) {
+                assertEquals(PluginMessageFailure.INVALID_CONTENT,
+                    (bridge.toRoom(RoomMessage("body", null, senderLabel = bad)) as PluginMessageSubmission.Rejected).reason)
+            }
+            service.drain()
+            assertEquals(listOf("领取成功", "领取成功", "公告"),
+                transport.sent.map { (it.frame.appearance as MessageAppearance.ServerLabel).label })
+            assertEquals(PluginMessageStatus.SUBMITTED, completion(direct.completion).status)
+            assertEquals(PluginMessageStatus.SUBMITTED, completion(broadcast.completion).status)
+        } finally { bridge.close(); service.close() }
+    }
+
+    @Test
     fun `metadata grants default to none and reject unknown or empty items`() {
         assertEquals(MessageGrants(), PluginMessageAccess.parse(null))
         assertEquals(MessageGrants(), PluginMessageAccess.parse("  "))

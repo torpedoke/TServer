@@ -237,6 +237,7 @@ class ApplicationPluginHost(
             override val io get() = ioOwner ?: PluginIo.Unsupported
             override val storage get() = pluginStorage
             override val scheduler get() = ioOwner?.scheduler ?: PluginScheduler.Unsupported
+            override val tasks get() = ioOwner?.taskService ?: tserver.api.task.PluginTasks.Unsupported
 
             override fun supports(capability: HostCapability): Boolean {
                 // onEnable 内租约已有效，不依赖 enableSucceeded；撤销后连清理重试期也不再宣称可用。
@@ -249,6 +250,7 @@ class ApplicationPluginHost(
                     HostCapability.IO -> nativeActive
                     HostCapability.STORAGE -> nativeActive && pluginStorage !== PluginStorage.Unsupported
                     HostCapability.SCHEDULER -> nativeActive && scheduler !== PluginScheduler.Unsupported
+                    HostCapability.TASKS -> nativeActive && tasks !== tserver.api.task.PluginTasks.Unsupported
                     HostCapability.SERVICES -> nativeActive && serviceRegistry !== PluginServiceRegistry.Unsupported
                     HostCapability.WEB -> pluginWeb != null && pluginWeb !== PluginWeb.Unsupported
                     HostCapability.SERVER -> serverView != null && serverView !== ServerView.Unsupported

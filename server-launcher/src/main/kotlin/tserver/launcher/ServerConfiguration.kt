@@ -36,6 +36,8 @@ internal data class ServerConfiguration(
     ),
     val policySelection: tserver.api.policy.PolicySelection = tserver.api.policy.PolicySelection(),
     val connectionAdmissionSelection: tserver.api.policy.ConnectionAdmissionSelection = tserver.api.policy.ConnectionAdmissionSelection(),
+    /** 独立单房模式下向官方引擎申请扩容的普通玩家槽位上限；null 表示沿用引擎默认。 */
+    val capacity: Int? = null,
     val roomSpecInput: RoomSpecInput = RoomSpecInput.EMPTY,
 ) {
     /** Call before backend/socket creation. A room-wide boolean gate is not this capability. */
@@ -76,6 +78,7 @@ internal data class ServerConfiguration(
                     "mods.sync.enabled=true\nmods.sync.http.enabled=true\nmods.sync.bind=0.0.0.0\n" +
                     "# mods.sync.advertise_host=192.168.1.2\n" +
                     "# mods.sync.port=5125\n" +
+                    "# mods.sync.connect_port=5123  # Optional public Entry port; Direct uses server.port\n" +
                     "# mods.sync.server_id=\nmods.sync.public_list=true\n",
                 Charsets.UTF_8, StandardOpenOption.CREATE_NEW)
             val properties = Properties().apply { Files.newBufferedReader(file, Charsets.UTF_8).use(::load) }
@@ -106,19 +109,21 @@ internal data class ServerConfiguration(
             val mods = properties.getProperty("mods.enabled", "").split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
             require(mods.all { it.matches(Regex("[a-z][a-z0-9_-]{0,63}")) }) { "mods.enabled 包含无效 Mod ID" }
             val actions = properties.getProperty("gameplay.unit_actions", "").split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
-            require(actions.all { it.matches(Regex("[A-Za-z0-9_][A-Za-z0-9_.:-]*/c[A-Za-z0-9_.:-]{1,128}")) }) {
-                "gameplay.unit_actions 必须为 typeKey/cActionId，以逗号分隔"
+            require(actions.all(tserver.game.UnitActionSelector::validQualified)) {
+                "gameplay.unit_actions 必须为 typeKey/原生ID 或 typeKey/action:行动名称，以逗号分隔"
             }
             require(actions.isEmpty() || mods.isNotEmpty()) { "action 写入要求显式启用 Mod" }
             val serverOnly = properties.getProperty("gameplay.server_only_actions")?.split(',')?.map { it.trim() }
                 ?.filter { it.isNotEmpty() }?.toSet() ?: actions
-            require(serverOnly.all { it.matches(Regex("[A-Za-z0-9_][A-Za-z0-9_.:-]*/c[A-Za-z0-9_.:-]{1,128}")) }) {
-                "gameplay.server_only_actions 必须为 typeKey/cActionId"
+            require(serverOnly.all(tserver.game.UnitActionSelector::validQualified)) {
+                "gameplay.server_only_actions 必须为 typeKey/原生ID 或 typeKey/action:行动名称"
             }
             require(serverOnly.isEmpty() || mods.isNotEmpty()) { "服务器专用 action 要求显式启用 Mod" }
+            // Compile once here for bounded/conflict validation before any worker/socket is created.
+            tserver.game.UnitActionRuleTable.compile(actions, serverOnly)
             val spawnTypes = properties.getProperty("gameplay.spawn_units", "")
                 .split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
-            require(spawnTypes.all { it.matches(Regex("[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}")) }) {
+            require(spawnTypes.all { it.matches(Regex("[\\p{L}\\p{N}_][\\p{L}\\p{N}_.:<>():-]{0,127}")) }) {
                 "gameplay.spawn_units 必须为 typeKey，以逗号分隔"
             }
             require(spawnTypes.isEmpty() || mods.isNotEmpty()) { "服务器生成单位要求显式启用 Mod" }
@@ -135,6 +140,10 @@ internal data class ServerConfiguration(
                 else -> throw IllegalArgumentException("debug.allow_room_controller 必须是 true 或 false，实际为：$value")
             }
             val gamePort = listenPort(properties)
+            val capacity = properties.getProperty("server.capacity")?.trim()?.let { text ->
+                require(text.matches(Regex("[0-9]{1,3}"))) { "server.capacity 必须是 1..100 的整数，实际为：$text" }
+                text.toInt().also { require(it in 1..100) { "server.capacity 必须是 1..100 的整数，实际为：$text" } }
+            }
             val sync = tserver.launcher.modsync.ModSyncConfiguration.load(properties, gamePort)
             val resultPolicy = when (val value = properties.getProperty("room.return.result_policy", "auto").trim()) {
                 "auto" -> if (mods.isEmpty()) ResultReturnPolicy.STANDARD_ELIMINATION else ResultReturnPolicy.OFFICIAL_ONLY
@@ -160,6 +169,7 @@ internal data class ServerConfiguration(
                 modSync = sync, requiredPlugins = required, serverOnlyUnitActions = serverOnly, allowedSpawnTypes = spawnTypes,
                 autoReturnPolicy = autoReturn, policySelection = policySelection(properties),
                 connectionAdmissionSelection = connectionAdmissionSelection(properties),
+                capacity = capacity,
                 roomSpecInput = RoomSpecConfiguration.parse(properties))
         }
 

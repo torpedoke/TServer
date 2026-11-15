@@ -36,6 +36,8 @@ data class CommandInvocation(
     val source: CommandSource,
     val scope: CommandScope?,
     val reply: CommandReply,
+    val rawText: String? = null,
+    val inputSequence: Long? = null,
 )
 
 /** 两次调用：接收前、执行前。实现者必须检查实时权限与来源是否仍有效。 */

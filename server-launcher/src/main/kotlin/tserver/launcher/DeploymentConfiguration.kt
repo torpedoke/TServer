@@ -15,6 +15,8 @@ internal data class DeployedRoom(
     val joinInMatch: Boolean = false,
     /** Base HTTP port per worker; 0 disables synchronization, null uses single-room automatic selection. */
     val modSyncPort: Int? = null,
+    /** Restore an authenticated original participant; independent from allowing new entrants. */
+    val reconnectInMatch: Boolean = false,
 )
 internal data class ControlPeer(val server: ServerRef, val uri: URI, val token: String)
 { override fun toString() = "ControlPeer(server=$server, uri=$uri, token=<redacted>)" }
@@ -24,6 +26,7 @@ internal data class DeploymentConfiguration(
     val coordinator: CoordinatorLink? = null,
     /** JVM 参数，逐项传给每个 room worker；用于给每个引擎进程固定堆上限。 */
     val workerJvmArgs: List<String> = emptyList(),
+    val authenticationRequired: Boolean = false,
 ) {
     override fun toString() = "DeploymentConfiguration(server=$server, rooms=${rooms.size}, token=<redacted>)"
     companion object {
@@ -44,7 +47,8 @@ internal data class DeploymentConfiguration(
                     r.get("min")?.asInt ?: 1, r.get("max")?.asInt ?: 1,
                     r.get("routeCluster")?.asString?.let(::ClusterId),
                     tserver.runtime.room.entry.EntryWaitStrategy.valueOf(r.get("entryStrategy")?.asString ?: "AUTO_REDIRECT"),
-                    r.get("joinInMatch")?.asBoolean ?: false, r.get("modSyncPort")?.asInt)
+                    r.get("joinInMatch")?.asBoolean ?: false, r.get("modSyncPort")?.asInt,
+                    r.get("reconnectInMatch")?.asBoolean ?: false)
             }
             require(rooms.isNotEmpty() && rooms.size <= 64 && rooms.map { it.id }.distinct().size == rooms.size)
             require(rooms.all { it.min in 0..it.max && it.max in 1..32 && it.port in 1..65535 && it.port + it.max - 1 <= 65535 })
@@ -74,7 +78,23 @@ internal data class DeploymentConfiguration(
                     "workerJvmArgs 只接受 -X 开头的单个参数，实际为：$it"
                 }
             }
-            return DeploymentConfiguration(server, bind, port, publicHost, token, rooms, peers, coordinator, jvmArgs)
+            require(!o.has("testNamePassword")) {
+                "testNamePassword was removed: configure authenticationRequired and an explicitly granted entry provider"
+            }
+            val authentication = o.get("authenticationRequired")?.asBoolean ?: false
+            require(rooms.none { it.reconnectInMatch && (!authentication || it.role != RoomRole.GAME) }) {
+                "reconnectInMatch requires an authenticated GAME placement"
+            }
+            if (authentication) {
+                // Current authority transport is local; reject unsupported remote trust propagation explicitly.
+                require(peers.isEmpty() && coordinator == null && rooms.all { it.routeCluster == null || it.routeCluster == server.cluster }) {
+                    "Authenticated transfers currently support local authority transport only"
+                }
+                require(rooms.any { it.role == RoomRole.GAME && it.backend == "OFFICIAL" }) {
+                    "Authentication requires at least one compatible official game authority"
+                }
+            }
+            return DeploymentConfiguration(server, bind, port, publicHost, token, rooms, peers, coordinator, jvmArgs, authentication)
         }
     }
 }

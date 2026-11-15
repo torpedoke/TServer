@@ -40,6 +40,9 @@ object StandardRoomCapabilities {
     val CONNECTION = RoomCapabilityId("core.connection")
     val QUESTION = RoomCapabilityId("core.question")
     val REDIRECT = RoomCapabilityId("core.redirect")
+    val CONNECTION_IDENTITY = RoomCapabilityId("core.connection.identity")
+    val AUTHENTICATION = RoomCapabilityId("core.connection.authentication")
+    val ENTRY_ROUTING = RoomCapabilityId("core.entry.routing")
     val GAME_ENGINE = RoomCapabilityId("core.game.engine")
     val AUTHORITATIVE_GAME = RoomCapabilityId("core.game.authoritative")
     val START_GAME = RoomCapabilityId("core.game.start")
@@ -60,6 +63,8 @@ object StandardRoomComponents {
     val OFFICIAL_LOBBY = RoomComponentId("core.game.official-lobby")
     /** 入口等待/选房流程；只消费连接、问答能力，可被插件流程替换。 */
     val ENTRY_FLOW = RoomComponentId("core.entry.flow")
+    /** Host authentication session and controlled transfer capabilities; no login business flow. */
+    val ENTRY_SERVICES = RoomComponentId("core.entry.services")
 }
 
 private val ID_PATTERN = Regex("[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*")

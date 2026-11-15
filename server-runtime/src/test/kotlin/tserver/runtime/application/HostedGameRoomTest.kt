@@ -444,4 +444,35 @@ class HostedGameRoomTest {
         room.step()
         assertEquals(2, game.unitQueries.size)
     }
+    @Test fun sameScopeDisplayCacheUsesObservationCutAndReflectsNativeMutationOnNextBoundary() {
+        val game = FakeGame()
+        val player = tserver.game.PlayerId("one")
+        val roomControl = object : tserver.game.RoomControl by game {
+            override fun applyLobbyAction(request: tserver.game.LobbyRequest): OperationResult {
+                game.applyLobbyAction(request)
+                game.players = game.players.map { if (it.id == player) it.copy(slot = 20, spectator = true) else it }
+                return OperationResult.Accepted
+            }
+        }
+        val room = HostedGameRoom(GameSession(game.ports().copy(room = roomControl)), null, null)
+        assertEquals(OperationResult.Accepted, room.open())
+        try {
+            game.players = listOf(tserver.game.PlayerView(player, game.generation, 0, true, true, 1,
+                team = tserver.game.LobbyTeam.Fixed(0), ai = false, spectator = false))
+            game.pendingLobbyRequests += tserver.game.LobbyRequest(tserver.game.RoomActor.Player(player), game.generation,
+                tserver.game.LobbyAction.MovePlayer(player, tserver.game.LobbyPosition.Spectator))
+            room.step()
+            assertEquals(1, game.lobbyActions.size)
+            assertTrue(game.players.single().spectator == true, "The native request executed within this boundary")
+            val first = requireNotNull(room.roomSnapshot())
+            assertFalse(first.players.single().spectator, "Display cache is the published observation cut, not live readback")
+            room.step()
+            val next = requireNotNull(room.roomSnapshot())
+            assertEquals(first.context, next.context)
+            assertTrue(next.players.single().spectator)
+            assertEquals(1, game.lobbyActions.size, "Displaying the next cut must not replay the action")
+        } finally { room.close() }
+    }
+
+
 }

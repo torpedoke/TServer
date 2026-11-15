@@ -7,10 +7,10 @@ import tserver.game.StartingCredits
 import tserver.game.StartingUnitsId
 
 /**
- * 原版 Game Options 的聊天命令翻译层。
+ * 原版 Game Options 的纯校验与翻译层。
  *
  * 客户端把界面上的每一项改动发成一条 `-qc` 命令（实测原文：`-qc -credits 200000`、
- * `-qc -nukes false`、`-qc -fog off` 等）。这里只做**类型翻译**，不写引擎：
+ * `-qc -nukes false`、`-qc -fog off` 等）。这里只做**补丁校验与类型翻译**，不写引擎：
  * 写到官方字段、回播客户端、权限与代次校验都在适配器与引擎层。
  *
  * 语义取值对照旧 Server 的 `RoomRuleQuickCommands`；其中两条容易写错：
@@ -92,11 +92,20 @@ internal object Official115LobbySettings {
     }
 
     /**
-     * 契约补丁 → 官方房间规则键值（键名沿用旧 Server 的稳定 snake_case）。
-     * 一次补丁里的字段会作为**一批**写入，只回播一次。地图不在此层，
-     * 需要目录翻译为地图选择，再交给引擎更新地图类型与两处路径。
+     * 整批校验后生成官方规则键值（沿用稳定的 snake_case 键名及插入顺序）。
+     * 非法、空或含地图的补丁返回 null；null 字段不修改，false 字段仍投影。
+     * 地图目录解析、权限、最终 guard、引擎写入与回执仍由调用方负责。
      */
-    fun rules(patch: LobbySettingsPatch): Map<String, String> {
+    fun validatedRules(patch: LobbySettingsPatch): Map<String, String>? {
+        val credits = patch.startingCredits
+        val units = patch.startingUnits
+        val income = patch.incomeMultiplier
+        if (patch.map != null ||
+            (credits is StartingCredits.Preset && credits.index !in 0..8) ||
+            (units != null && units.value.toIntOrNull()?.let { it in 0..255 } != true) ||
+            (income != null && (!income.isFinite() || income <= 0f)) ||
+            patch.unitCap?.let { it !in 1..1_000_000 } == true) return null
+
         val rules = LinkedHashMap<String, String>()
         patch.startingCredits?.let { credits ->
             rules["starting_credits"] = when (credits) {
@@ -116,7 +125,7 @@ internal object Official115LobbySettings {
         patch.revealedMap?.let { rules["revealed_map"] = it.toString() }
         patch.roomLocked?.let { rules["room_lock"] = it.toString() }
         patch.unitCap?.let { rules["unit_cap"] = it.toString() }
-        return rules
+        return rules.takeIf { it.isNotEmpty() }
     }
 
     fun fogValue(mode: FogMode): Int = when (mode) {

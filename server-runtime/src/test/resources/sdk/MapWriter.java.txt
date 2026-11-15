@@ -1,0 +1,29 @@
+package example.sdk;
+import tserver.api.*;
+import java.nio.file.*;
+import java.nio.charset.StandardCharsets;
+public final class MapWriter implements Plugin {
+    private Registration observation;
+    private boolean submitted;
+    @Override public void onEnable(PluginContext context) {
+        PluginRoomAutomation automation = context.getRoomAutomation();
+        Path log = context.getDataDirectory().resolve("results.txt");
+        observation = automation.subscribe(snapshot -> {
+            if (submitted) return;
+            PluginLobbyAutomation lobby = automation.getLobbyAutomation();
+            LobbyStateResult before = lobby.snapshot(snapshot);
+            if (!(before instanceof LobbyStateResult.Available)) throw new AssertionError("Lobby facts missing");
+            LobbyState state = ((LobbyStateResult.Available)before).getState();
+            if (state.getCatalog() == null) throw new AssertionError("Production open must warm catalogue");
+            LobbyMapSelection map = state.getCatalog().getMaps().get(0).getSelection();
+            LobbyAutomationResult result = lobby.setMap(snapshot, map);
+            LobbyState after = ((LobbyStateResult.Available)lobby.snapshot(snapshot)).getState();
+            try {
+                Files.writeString(log, result.name()+":"+state.getSettings().getMap().getId()+":"+
+                    after.getSettings().getMap().getId()+"\n", StandardCharsets.UTF_8);
+            } catch (Exception e) { throw new RuntimeException(e); }
+            submitted = true;
+        });
+    }
+    @Override public void onDisable() { if (observation != null) observation.close(); }
+}

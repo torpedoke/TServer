@@ -1,5 +1,7 @@
 package tserver.runtime.notification
 
+import tserver.runtime.toApiAuthenticatedAccount
+
 import tserver.api.MessageScope
 import tserver.api.MessageTarget
 import tserver.api.PluginEvents
@@ -123,6 +125,7 @@ class SessionNotifications(
     private var matchNumber = 0L
     private var startedGeneration: MatchGeneration? = null
     private val finishedGenerations = LinkedHashSet<Long>()
+    private val wipedParticipants = mutableSetOf<String>()
     private val returnStarted = LinkedHashSet<Long>()
     private val returnedToLobby = LinkedHashSet<Long>()
     private val returnFailed = LinkedHashSet<Long>()
@@ -163,7 +166,7 @@ class SessionNotifications(
     }
 
     /**
-     * 发布本轮新增事实。[matchEvents] 只消费当前会话与代次的 [MatchEvent.Finished]，
+     * 发布本轮新增事实。[matchEvents] 消费当前会话与代次的全灭采样和 [MatchEvent.Finished]，
      * 相同事实不会在后续轮次或后续对局重播。[lifecycle] 默认取当前结束操作状态。
      */
     fun observe(
@@ -214,6 +217,7 @@ class SessionNotifications(
             matchNumber = 0L
             startedGeneration = null
             finishedGenerations.clear()
+            wipedParticipants.clear()
             returnStarted.clear()
             returnedToLobby.clear()
             returnFailed.clear()
@@ -255,6 +259,7 @@ class SessionNotifications(
         }
         if (observedGeneration != snapshot.generation) {
             observedGeneration = snapshot.generation
+            wipedParticipants.clear()
             // 旧代次未完成资料补全的注册不得在新阶段重放；在线连接身份仍跨代次保留。
             pendingRegistrations.clear()
         }
@@ -278,7 +283,19 @@ class SessionNotifications(
             pending += RoomEvent.MatchStarted(scope, matchNumber, members)
         }
         declared.forEach { event ->
-            if (event is MatchEvent.Finished) observeFinished(event, snapshot, scope, pending)
+            when (event) {
+                is MatchEvent.Finished -> observeFinished(event, snapshot, scope, pending)
+                is MatchEvent.PlayerState -> {
+                    if (scope.phase == RoomPhase.IN_MATCH &&
+                        event.context.sessionId.value == scope.sessionId &&
+                        event.context.generation == snapshot.generation && event.context.tick >= 0 &&
+                        event.kind == tserver.runtime.PlayerMatchEventKind.WIPED_OUT &&
+                        wipedParticipants.add(event.participant.id.value)
+                    ) {
+                        pending += RoomEvent.PlayerWipedOut(scope, immutableParticipants(listOf(event.participant)).single(), event.context.tick)
+                    }
+                }
+            }
         }
         lifecycle?.let { observeLifecycle(it, snapshot, scope, pending) }
         pending.forEach { presentation?.enqueue(it) }
@@ -433,6 +450,7 @@ class SessionNotifications(
             controller = snapshot.controller == player.id,
             participantId = player.participantId?.value,
             clientFingerprint = player.clientFingerprint,
+            authenticatedAccount = player.authenticatedAccount.toApiAuthenticatedAccount(),
         )
 
     private fun matchMembers(

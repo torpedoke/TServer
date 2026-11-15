@@ -110,7 +110,7 @@ internal class PluginMessageBridge(
         MessageRequest(
             text = message.text,
             audience = audience,
-            appearance = MessageAppearance.ServerLabel(message.color.toChatColor()),
+            appearance = MessageAppearance.ServerLabel(message.color.toChatColor(), message.senderLabel),
             lifetime = if (message.scope == null) MessageLifetime.Connection else MessageLifetime.Stage(scope),
         )
 

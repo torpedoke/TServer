@@ -8,6 +8,16 @@ class Official115SpawnSubmissionTest {
     private val context = GameplayContext(SessionId("spawn"), MatchGeneration(1), SimulationEpoch(1))
 
     @Test
+    fun `wipe alone does not block spawn but other terminal checks remain`() {
+        val active = PlayerMatchState(victory = false, defeatedByTech = false, wipedOut = false)
+        assertFalse(spawnBlockedByPlayerState(active))
+        assertFalse(spawnBlockedByPlayerState(active.copy(wipedOut = true)))
+        assertTrue(spawnBlockedByPlayerState(active.copy(wipedOut = true, victory = true)))
+        assertTrue(spawnBlockedByPlayerState(active.copy(defeatedByTech = true)))
+        assertTrue(spawnBlockedByPlayerState(active.copy(surrendered = true)))
+    }
+
+    @Test
     fun `preparation failure rejects without submitting a command`() {
         var submissions = 0
         val result = submitSpawnCommand(context, { error("cannot encode") }, { submissions++ }, { 42 })

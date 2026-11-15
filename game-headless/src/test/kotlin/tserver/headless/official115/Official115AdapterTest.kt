@@ -4,11 +4,20 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import tserver.game.AiDifficulty
+import tserver.game.FogMode
+import tserver.game.LobbySettings
+import tserver.game.LobbyRulesObservation
+import tserver.game.LobbyWritePrecondition
+import tserver.game.StartingCredits
+import tserver.game.StartingUnitsId
+import tserver.game.operationRejectionDetail
 import tserver.game.ControllerStartRequest
 import tserver.game.ConnectionEvent
 import tserver.game.ChatColor
@@ -44,6 +53,44 @@ import java.util.jar.JarOutputStream
 import java.util.jar.JarEntry
 
 class Official115AdapterTest {
+    @Test fun `resource adapter callbacks update epoch for current player samples and reject old unit refs`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        try {
+            assertEquals(OperationResult.Accepted, adapter.startMatch())
+            val session = tserver.runtime.GameSession(adapter.ports())
+            val initial = adapter.report().let { tserver.game.GameplayContext(it.sessionId, it.generation, it.epoch) }
+            engine.beforeResourceSample = { engine.resyncs++ }
+            val player = session.readPlayerResources(tserver.game.PlayerResourceQuery(1, setOf("credits"))) as tserver.game.PlayerResourceResult.Available
+            assertEquals(initial.epoch.value + 1, player.snapshot.context.epoch.value)
+            assertEquals(adapter.report().epoch, player.snapshot.context.epoch)
+            engine.beforeResourceSample = {}
+            assertEquals(tserver.game.UnitResourceResult.Rejected(tserver.game.ResourceQueryFailure.STALE_CONTEXT),
+                session.readUnitResources(tserver.game.UnitResourceQuery(tserver.game.UnitRef(initial, 10), setOf("l_cargo"))))
+            val unit = session.readUnitResources(tserver.game.UnitResourceQuery(tserver.game.UnitRef(player.snapshot.context, 10), setOf("l_cargo"))) as tserver.game.UnitResourceResult.Available
+            assertEquals(1, unit.snapshot.ownerSlot)
+            assertEquals(3.0, unit.snapshot.resources.getValue("l_cargo").amount)
+        } finally { adapter.destroy() }
+    }
+    @Test fun `resource adapter preserves interrupt and never substitutes failure with zero`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        try {
+            assertEquals(OperationResult.Accepted, adapter.startMatch())
+            val context = adapter.report().let { tserver.game.GameplayContext(it.sessionId, it.generation, it.epoch) }
+            engine.resourceFailure = java.io.IOException("read failed")
+            assertEquals(tserver.game.PlayerResourceResult.Rejected(tserver.game.ResourceQueryFailure.ENGINE_FAILURE),
+                adapter.readPlayerResources(tserver.game.PlayerResourceQuery(1, setOf("credits"))))
+            engine.resourceFailure = java.util.concurrent.ExecutionException(InterruptedException("read cancelled"))
+            assertEquals(tserver.game.UnitResourceResult.Rejected(tserver.game.ResourceQueryFailure.ENGINE_FAILURE),
+                adapter.readUnitResources(tserver.game.UnitResourceQuery(tserver.game.UnitRef(context, 10), setOf("l_cargo"))))
+            assertTrue(Thread.currentThread().isInterrupted)
+        } finally { Thread.interrupted(); adapter.destroy() }
+        assertEquals(tserver.game.PlayerResourceResult.Rejected(tserver.game.ResourceQueryFailure.NOT_READY),
+            adapter.readPlayerResources(tserver.game.PlayerResourceQuery(1, setOf("credits"))))
+    }
+
+
     @Test fun `new native quick rules are queued with typed values and invalid input gets a concrete reply`(@TempDir dir: Path) {
         val engine = KickEngine()
         val adapter = kickAdapter(dir, engine)
@@ -1412,6 +1459,25 @@ class Official115AdapterTest {
         } finally { adapter.destroy() }
     }
 
+    @Test fun `pause is match scoped and preserves request outcome`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        try {
+            var report = adapter.report()
+            val lobby = tserver.game.GamePauseRequest(RoomActor.Server, report.sessionId, report.generation, true)
+            assertEquals(tserver.game.GamePauseResult.WRONG_PHASE, adapter.setGamePaused(lobby))
+            assertEquals(OperationResult.Accepted, adapter.startMatch())
+            report = adapter.report()
+            val request = tserver.game.GamePauseRequest(RoomActor.Server, report.sessionId, report.generation, true)
+            assertEquals(tserver.game.GamePauseResult.STALE, adapter.setGamePaused(request.copy(generation = MatchGeneration(report.generation.value + 1))))
+            assertEquals(tserver.game.GamePauseResult.APPLIED, adapter.setGamePaused(request))
+            assertEquals(tserver.game.GamePauseResult.APPLIED, adapter.setGamePaused(request.copy(paused = false)))
+            assertEquals(listOf(true, false), engine.pauseRequests)
+            engine.pauseResult = tserver.game.GamePauseResult.UNKNOWN
+            assertEquals(tserver.game.GamePauseResult.UNKNOWN, adapter.setGamePaused(request))
+        } finally { adapter.destroy() }
+    }
+
     private fun kickAdapter(dir: Path, engine: KickEngine): Official115Adapter {
         prepareDirectory(dir)
         val adapter = Official115Adapter(dir) { _, _ -> engine }
@@ -1429,6 +1495,13 @@ class Official115AdapterTest {
     }
 
     private class KickEngine : Official115Engine {
+        val pauseRequests = mutableListOf<Boolean>()
+        var pauseResult = tserver.game.GamePauseResult.APPLIED
+        override fun setGamePaused(paused: Boolean, actor: Any?): tserver.game.GamePauseResult {
+            pauseRequests += paused
+            return pauseResult
+        }
+
         val targetedMessages = mutableListOf<Pair<Any, String>>()
         override fun sendTargetedChat(connection: Any, text: String, sender: String?, colorIndex: Int): Boolean {
             targetedMessages += connection to text
@@ -1439,6 +1512,25 @@ class Official115AdapterTest {
         override fun startMatchAsControllerResult(connection: Any?): OperationResult =
             super<Official115Engine>.startMatchAsControllerResult(connection).let { detailedStartResult ?: it }
         override var startAttempt: tserver.game.MatchStartAttempt? = null
+        var resourceFailure: Exception? = null
+        var beforeResourceSample: () -> Unit = {}
+        override fun readPlayerResources(query: tserver.game.PlayerResourceQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.PlayerResourceResult {
+            resourceFailure?.let { throw it }
+            beforeResourceSample()
+            if (!inMatch) return tserver.game.PlayerResourceResult.Rejected(tserver.game.ResourceQueryFailure.NOT_READY)
+            val current = context(resyncs)
+            if (query.expectedContext != null && query.expectedContext != current) return tserver.game.PlayerResourceResult.Rejected(tserver.game.ResourceQueryFailure.STALE_CONTEXT)
+            return tserver.game.PlayerResourceResult.Available(tserver.game.PlayerResourceSnapshot(current, 100, query.ownerSlot, 7,
+                query.resourceKeys.associateWith { tserver.game.ResourceAmount(2.0, tserver.game.ResourceScope.PLAYER) }))
+        }
+        override fun readUnitResources(query: tserver.game.UnitResourceQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitResourceResult {
+            resourceFailure?.let { throw it }
+            if (!inMatch) return tserver.game.UnitResourceResult.Rejected(tserver.game.ResourceQueryFailure.NOT_READY)
+            val current = context(resyncs)
+            if (query.target.context != current) return tserver.game.UnitResourceResult.Rejected(tserver.game.ResourceQueryFailure.STALE_CONTEXT)
+            return tserver.game.UnitResourceResult.Available(tserver.game.UnitResourceSnapshot(query.target, 100, 1, 7, false,
+                query.resourceKeys.associateWith { tserver.game.ResourceAmount(3.0, tserver.game.ResourceScope.UNIT) }))
+        }
         var failSpawn = false
         var spawned = 0
         var capacity: Int? = null
@@ -2150,6 +2242,11 @@ class Official115AdapterTest {
             ))
             assertEquals(Triple(original, "SERVER", index), sent.last())
         }
+        assertEquals(ChatSendResult.Submitted, adapter.sendMessage(originalRef,
+            ChatFrame("到账", MessageAppearance.ServerLabel(ChatColor.GREEN, "领取成功"))))
+        assertEquals(Triple(original, "领取成功", 0), sent.last())
+        assertEquals(ChatSendResult.Rejected(ChatSendFailure.INVALID_CONTENT), adapter.sendMessage(originalRef,
+            ChatFrame("到账", MessageAppearance.ServerLabel(label = "bad\nname"))))
         assertEquals(ChatSendResult.Rejected(ChatSendFailure.INVALID_CONTENT),
             adapter.sendMessage(originalRef, ChatFrame("x".repeat(181))))
         assertEquals(ChatSendResult.Rejected(ChatSendFailure.INVALID_CONTENT),
@@ -2253,6 +2350,188 @@ class Official115AdapterTest {
         writeEngineJar(dir)
         assertEquals(OperationResult.Accepted, adapter.load())
         assertEquals(OperationResult.Accepted, adapter.destroy())
+    }
+
+    @Test fun `configured server namespace reaches the loader before engine construction`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        val namespace = "1483ed31-1ef4-4219-b5b4-70ce4c930e4a"
+        val adapter = Official115Adapter(dir, serverNamespace = namespace) { loader, _ ->
+            assertEquals(namespace, loader.serverNamespace)
+            object : Official115Engine {
+                override fun start() {}
+                override fun close() {}
+            }
+        }
+        try { assertEquals(OperationResult.Accepted, adapter.load()) }
+        finally { adapter.destroy() }
+    }
+
+    class RegistrationPlayer(@JvmField var k: Int)
+    class RegistrationConnection(@JvmField var z: RegistrationPlayer?)
+
+    @Test fun `admission principal binds actual connection and survives only offline participant retention`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        val account = tserver.game.AuthenticatedPlayerAccount("account-1", "host", "subject-1")
+        val otherAccount = account.copy(accountId = "account-2", subject = "subject-2")
+        val first = RegistrationConnection(RegistrationPlayer(2))
+        var records = listOf(Official115Connection(first, first.z, 2, true, true, name = "claimed",
+            ai = false, spectator = false, teamIndex = 0, fingerprint = "claimed-fingerprint"))
+        lateinit var callbacks: Official115CallbackSink
+        var matching = false
+        var startContext: Official115StartContext? = null
+        var reject = 0
+        var succeed: (Any) -> Boolean = { true }
+        val ids = mutableListOf<tserver.room.ConnectionId>()
+        val accounts = mutableMapOf<tserver.room.ConnectionId, tserver.game.AuthenticatedPlayerAccount>()
+        val admitted = mutableSetOf<tserver.room.ConnectionId>()
+        var nextAccount: tserver.game.AuthenticatedPlayerAccount? = account
+        var allow = true
+        val slots = mutableListOf<Int?>()
+        val order = mutableListOf<String>()
+        val adapter = Official115Adapter(dir) { _, _ -> object : Official115Engine {
+            override val lobbyOpen get() = !matching
+            override val inMatch get() = matching
+            override fun start() {}
+            override fun installCallbacks(sink: Official115CallbackSink) { callbacks = sink }
+            override fun connections() = records
+            override fun prepareMatchStart(context: Official115StartContext?) { startContext = context }
+            override fun startMatch(): Boolean { matching = true; return true }
+            override fun deferredRegistrationSucceeded(connection: Any) = succeed(connection)
+            override fun rejectRegistration(connection: Any) { reject++ }
+            override fun close() {}
+        } }
+        adapter.setRegistrationAdmission(object : tserver.game.RegistrationAdmission {
+            override fun beforeRegister(connection: tserver.room.ConnectionId, query: String?): String? {
+                ids += connection
+                nextAccount?.let { accounts[connection] = it }
+                return null
+            }
+            override fun registered(connection: tserver.room.ConnectionId): Boolean = error("slot-aware callback required")
+            override fun registeredSlot(connection: tserver.room.ConnectionId, slot: Int?): Boolean {
+                order += "registered"
+                slots += slot
+                if (allow) admitted += connection
+                return allow
+            }
+            override fun authenticatedAccount(connection: tserver.room.ConnectionId): tserver.game.AuthenticatedPlayerAccount? {
+                assertTrue(connection in admitted)
+                order += "account"
+                return accounts[connection]
+            }
+            override fun closed(connection: tserver.room.ConnectionId) {
+                order += "closed"
+                admitted -= connection
+                accounts.remove(connection)
+            }
+        })
+        try {
+            assertEquals(OperationResult.Accepted, adapter.load())
+            assertNull(adapter.snapshot().players.single().authenticatedAccount)
+            assertNull(callbacks.beforeRegistration(first, null))
+            assertNull(adapter.snapshot().players.single().authenticatedAccount, "pre-admission claims are not principals")
+            callbacks.playerRegistered(first, "claimed", null)
+            assertEquals(listOf(2), slots)
+            assertEquals(listOf("registered", "account"), order)
+            assertEquals(account, adapter.snapshot().players.single().authenticatedAccount)
+            assertEquals(OperationResult.Accepted, adapter.startMatch())
+            assertEquals(account, startContext!!.identities.single().authenticatedAccount)
+            records = records.map { it.copy(matchState = tserver.game.PlayerMatchState(false, false, false, sampledTick = 0)) }
+            val participant = adapter.snapshot().participants.single()
+            callbacks.connectionClosed(first, "claimed")
+            assertEquals(account, adapter.snapshot().participants.single().authenticatedAccount,
+                "close may arrive before the official offline sample")
+            adapter.drainConnectionEvents()
+            assertEquals(account, adapter.snapshot().participants.single().authenticatedAccount)
+            records = records.map { it.copy(connection = Any(), connected = false, remoteHuman = false) }
+            assertEquals(account, adapter.snapshot().participants.single().authenticatedAccount)
+            assertTrue(accounts.isEmpty())
+
+            val replacement = RegistrationConnection(RegistrationPlayer(2))
+            records = records.map { it.copy(connection = replacement, player = replacement.z, connected = true, remoteHuman = true) }
+            assertNull(adapter.snapshot().players.single().authenticatedAccount, "matching slot and fingerprint cannot authenticate")
+            assertNull(adapter.snapshot().participants.single().authenticatedAccount)
+            nextAccount = otherAccount
+            assertNull(callbacks.beforeRegistration(replacement, null))
+            callbacks.playerRegistered(replacement, "claimed", null)
+            assertNotEquals(ids.first(), ids.last())
+            val reconnected = adapter.snapshot()
+            assertEquals(otherAccount, reconnected.players.single().authenticatedAccount)
+            assertEquals(otherAccount, reconnected.participants.single().authenticatedAccount)
+            assertEquals(participant.participantId, reconnected.participants.single().participantId)
+
+            callbacks.connectionClosed(replacement, "claimed")
+            adapter.drainConnectionEvents()
+            val anonymous = RegistrationConnection(RegistrationPlayer(2))
+            records = records.map { it.copy(connection = anonymous, player = anonymous.z) }
+            nextAccount = null
+            assertNull(callbacks.beforeRegistration(anonymous, null))
+            callbacks.playerRegistered(anonymous, "claimed", null)
+            assertNull(adapter.snapshot().players.single().authenticatedAccount)
+
+            val denied = RegistrationConnection(RegistrationPlayer(9))
+            records = records.map { it.copy(connection = denied, player = denied.z, slot = 9) }
+            nextAccount = account; allow = false
+            assertNull(callbacks.beforeRegistration(denied, null))
+            callbacks.playerRegistered(denied, "claimed", null)
+            assertEquals(9, slots.last())
+            assertEquals(1, reject)
+            assertNull(adapter.snapshot().players.single().authenticatedAccount)
+
+            val missingSlot = Any()
+            allow = true
+            assertNull(callbacks.beforeRegistration(missingSlot, null))
+            succeed = { connection -> callbacks.connectionClosed(connection, "claimed"); true }
+            callbacks.playerRegistered(missingSlot, "claimed", null)
+            assertNull(slots.last())
+            assertEquals(2, reject, "close between commit and publication must invalidate the copied principal")
+            assertEquals(listOf("registered", "account", "closed"), order.takeLast(3))
+            assertEquals(listOf(tserver.game.ConnectionEvent.Kind.REGISTERED),
+                adapter.drainConnectionEvents().map { it.kind }, "only the earlier anonymous registration may remain queued")
+        } finally { adapter.destroy() }
+    }
+
+    @Test fun `registered principal capture is serialized before concurrent admission close`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        lateinit var callbacks: Official115CallbackSink
+        val connection = RegistrationConnection(RegistrationPlayer(3))
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val closeEntered = java.util.concurrent.CountDownLatch(1)
+        val account = tserver.game.AuthenticatedPlayerAccount("account", "host", "subject")
+        val order = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val executor = java.util.concurrent.Executors.newFixedThreadPool(2)
+        val adapter = Official115Adapter(dir) { _, _ -> object : Official115Engine {
+            override fun start() {}
+            override fun installCallbacks(sink: Official115CallbackSink) { callbacks = sink }
+            override fun deferredConnectionClosed(connection: Any) { closeEntered.countDown() }
+            override fun connections() = listOf(Official115Connection(connection, connection.z, 3, true, true))
+            override fun close() {}
+        } }
+        adapter.setRegistrationAdmission(object : tserver.game.RegistrationAdmission {
+            override fun beforeRegister(connection: tserver.room.ConnectionId, query: String?): String? = null
+            override fun registered(connection: tserver.room.ConnectionId): Boolean {
+                order += "registered"; entered.countDown()
+                check(release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                return true
+            }
+            override fun authenticatedAccount(connection: tserver.room.ConnectionId): tserver.game.AuthenticatedPlayerAccount {
+                order += "account"; return account
+            }
+            override fun closed(connection: tserver.room.ConnectionId) { order += "closed" }
+        })
+        try {
+            assertEquals(OperationResult.Accepted, adapter.load())
+            assertNull(callbacks.beforeRegistration(connection, null))
+            val registered = executor.submit { callbacks.playerRegistered(connection, "name", null) }
+            assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            val closed = executor.submit { callbacks.connectionClosed(connection, "name") }
+            assertTrue(closeEntered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            release.countDown()
+            registered.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            closed.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            assertEquals(listOf("registered", "account", "closed"), order)
+            assertNull(adapter.snapshot().players.singleOrNull()?.authenticatedAccount)
+        } finally { release.countDown(); executor.shutdownNow(); adapter.destroy() }
     }
 
     private fun prepareDirectory(dir: Path) {
@@ -2601,6 +2880,240 @@ class Official115AdapterTest {
         assertEquals(OperationResult.Accepted, adapter.destroy())
     }
     @Test
+    fun `lobby settings reject invalid or empty batches without entering either writer`(@TempDir dir: Path) {
+        val engine = LobbySettingsEngine()
+        val adapter = lobbySettingsAdapter(dir, engine)
+        try {
+            val expected = lobbySettingsGuard(adapter)
+            val invalid = buildList {
+                add(LobbySettingsPatch())
+                for (index in listOf(-1, 9, 4000, Int.MAX_VALUE))
+                    add(LobbySettingsPatch(startingCredits = StartingCredits.Preset(index), sharedControl = true))
+                for (units in listOf("-1", "256", "2147483648", "", " 1 ", "1.0", "abc"))
+                    add(LobbySettingsPatch(startingUnits = StartingUnitsId(units), sharedControl = true))
+                for (income in listOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, 0f, -0f, -1f))
+                    add(LobbySettingsPatch(incomeMultiplier = income, sharedControl = true))
+                for (cap in listOf(-1, 0, 1_000_001, Int.MAX_VALUE))
+                    add(LobbySettingsPatch(unitCap = cap, sharedControl = true))
+            }
+            for (patch in invalid) {
+                val request = LobbyRequest(RoomActor.Server, expected.generation, LobbyAction.UpdateSettings(patch))
+                assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT), adapter.applyLobbyAction(request), patch.toString())
+                assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE, operationRejectionDetail(
+                    OperationFailureCode.POLICY_DENIED, "lobby-guard", mapOf(EXECUTION_NOT_STARTED to "true"))),
+                    adapter.applyGuardedLobbyAction(request, expected), patch.toString())
+                assertTrue(engine.applied.isEmpty(), "A rejected batch must not partially write: $patch")
+                assertEquals(0, engine.guardCalls, "Validation must finish before the final-lock operation: $patch")
+            }
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `lobby settings preserve boundaries raw unit ids and ordered single batch writes`(@TempDir dir: Path) {
+        val engine = LobbySettingsEngine()
+        val adapter = lobbySettingsAdapter(dir, engine)
+        try {
+            val expected = lobbySettingsGuard(adapter)
+            val cases = buildList<Pair<LobbySettingsPatch, Map<String, String>>> {
+                add(LobbySettingsPatch(startingCredits = StartingCredits.Default) to mapOf("starting_credits" to "0"))
+                for (index in listOf(0, 8))
+                    add(LobbySettingsPatch(startingCredits = StartingCredits.Preset(index)) to mapOf("starting_credits" to "$index"))
+                for (units in listOf("0", "255", "+1", "01", "-0"))
+                    add(LobbySettingsPatch(startingUnits = StartingUnitsId(units)) to mapOf("starting_units" to units))
+                for (income in listOf(Float.MIN_VALUE, 1f, Float.MAX_VALUE))
+                    add(LobbySettingsPatch(incomeMultiplier = income) to mapOf("income_multiplier" to income.toString()))
+                for (cap in listOf(1, 1_000_000))
+                    add(LobbySettingsPatch(unitCap = cap) to mapOf("unit_cap" to cap.toString()))
+                add(LobbySettingsPatch(startingCredits = StartingCredits.Preset(8), fog = FogMode.LINE_OF_SIGHT,
+                    aiDifficulty = AiDifficulty.VERY_EASY, startingUnits = StartingUnitsId("01"), incomeMultiplier = 2.5f,
+                    noNukes = false, sharedControl = false, teamsLocked = false, fixedTeams = false,
+                    allowSpectators = false, revealedMap = false, roomLocked = false, unitCap = 1_000_000) to linkedMapOf(
+                    "starting_credits" to "8", "fog" to "2", "ai_difficulty" to "-2", "starting_units" to "01",
+                    "income_multiplier" to "2.5", "no_nukes" to "false", "shared_control" to "false",
+                    "team_lock" to "false", "fixed_ally_teams" to "false", "allow_spectators" to "false",
+                    "revealed_map" to "false", "room_lock" to "false", "unit_cap" to "1000000"))
+            }
+            for ((patch, rules) in cases) {
+                engine.applied.clear()
+                engine.guardCalls = 0
+                val request = LobbyRequest(RoomActor.Server, expected.generation, LobbyAction.UpdateSettings(patch))
+                assertEquals(OperationResult.Accepted, adapter.applyLobbyAction(request), patch.toString())
+                assertEquals(listOf(rules.entries.toList()), engine.applied.map { it.entries.toList() })
+                assertEquals(0, engine.guardCalls)
+                assertEquals(OperationResult.Accepted, adapter.applyGuardedLobbyAction(request, expected), patch.toString())
+                assertEquals(listOf(rules.entries.toList(), rules.entries.toList()), engine.applied.map { it.entries.toList() })
+                assertEquals(1, engine.guardCalls, "The guarded path must enter the final lock exactly once")
+            }
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `lobby settings keep ordinary and guarded unconfirmed writer receipts distinct`(@TempDir dir: Path) {
+        val engine = LobbySettingsEngine().apply { rulesResult = false }
+        val adapter = lobbySettingsAdapter(dir, engine)
+        try {
+            val expected = lobbySettingsGuard(adapter)
+            val request = LobbyRequest(RoomActor.Server, expected.generation,
+                LobbyAction.UpdateSettings(LobbySettingsPatch(noNukes = false)))
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE), adapter.applyLobbyAction(request))
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE, operationRejectionDetail(
+                OperationFailureCode.ENGINE_OPERATION_UNCONFIRMED, "lobby-settings")),
+                adapter.applyGuardedLobbyAction(request, expected))
+            assertEquals(listOf(mapOf("no_nukes" to "false"), mapOf("no_nukes" to "false")), engine.applied)
+            assertEquals(1, engine.guardCalls)
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `lobby settings do not recast ordinary exceptions or retry uncertain guarded writes`(@TempDir dir: Path) {
+        val engine = LobbySettingsEngine()
+        val adapter = lobbySettingsAdapter(dir, engine)
+        try {
+            val expected = lobbySettingsGuard(adapter)
+            val request = LobbyRequest(RoomActor.Server, expected.generation,
+                LobbyAction.UpdateSettings(LobbySettingsPatch(unitCap = 500)))
+            val ordinaryFailure = java.io.IOException("writer receipt lost")
+            engine.ruleFailure = ordinaryFailure
+            assertSame(ordinaryFailure, assertThrows(java.io.IOException::class.java) { adapter.applyLobbyAction(request) })
+            assertEquals(1, engine.applied.size)
+            assertEquals(0, engine.guardCalls)
+            for (failure in listOf(java.io.IOException("broadcast receipt lost"), InterruptedException("cancelled"))) {
+                assertFalse(Thread.currentThread().isInterrupted)
+                engine.ruleFailure = failure
+                val before = engine.applied.size
+                try {
+                    assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE, operationRejectionDetail(
+                        OperationFailureCode.ENGINE_OPERATION_UNCONFIRMED, "lobby-guard",
+                        mapOf("failure" to failure.javaClass.simpleName))), adapter.applyGuardedLobbyAction(request, expected))
+                    assertEquals(before + 1, engine.applied.size, "Unconfirmed writes must not retry")
+                    assertEquals(failure is InterruptedException, Thread.currentThread().isInterrupted)
+                } finally { Thread.interrupted() }
+            }
+            assertEquals(2, engine.guardCalls)
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `lobby settings preserve final guard refusals and uncertain guard failures without fallback`(@TempDir dir: Path) {
+        val engine = LobbySettingsEngine()
+        val adapter = lobbySettingsAdapter(dir, engine)
+        try {
+            val expected = lobbySettingsGuard(adapter)
+            val request = LobbyRequest(RoomActor.Server, expected.generation,
+                LobbyAction.UpdateSettings(LobbySettingsPatch(sharedControl = false)))
+            val refusal = OperationResult.Rejected(RejectReason.INVALID_STATE, operationRejectionDetail(
+                OperationFailureCode.STALE_FACTS, "lobby-guard", mapOf(EXECUTION_NOT_STARTED to "true")))
+            engine.guardResult = refusal
+            assertSame(refusal, adapter.applyGuardedLobbyAction(request, expected))
+            engine.guardResult = null
+            engine.guardFailure = java.io.IOException("final lock failed")
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE, operationRejectionDetail(
+                OperationFailureCode.ENGINE_OPERATION_UNCONFIRMED, "lobby-guard", mapOf("failure" to "IOException"))),
+                adapter.applyGuardedLobbyAction(request, expected))
+            assertTrue(engine.applied.isEmpty())
+            assertEquals(2, engine.guardCalls)
+        } finally { adapter.destroy() }
+    }
+
+    @Test
+    fun `lobby settings map routing keeps unsupported and unknown outcomes ahead of rule validation`(@TempDir dir: Path) {
+        val engine = LobbySettingsEngine()
+        val adapter = lobbySettingsAdapter(dir, engine)
+        try {
+            val expected = lobbySettingsGuard(adapter)
+            val map = LobbyMapSelection(LobbyMapType.SKIRMISH, LobbyMapId("maps/skirmish/x.tmx"))
+            for (patch in listOf(LobbySettingsPatch(map = map, noNukes = false),
+                LobbySettingsPatch(map = map, unitCap = 0),
+                LobbySettingsPatch(map = LobbyMapSelection(LobbyMapType.SAVED_GAME, LobbyMapId("save"))))) {
+                val request = LobbyRequest(RoomActor.Server, expected.generation, LobbyAction.UpdateSettings(patch))
+                assertEquals(OperationResult.Rejected(RejectReason.UNSUPPORTED), adapter.applyLobbyAction(request))
+                assertEquals(OperationResult.Rejected(RejectReason.UNSUPPORTED), adapter.applyGuardedLobbyAction(request, expected))
+            }
+            val unknown = LobbyRequest(RoomActor.Server, expected.generation,
+                LobbyAction.UpdateSettings(LobbySettingsPatch(map = LobbyMapSelection(LobbyMapType.CUSTOM, LobbyMapId("missing")))))
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_ARGUMENT), adapter.applyLobbyAction(unknown))
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE, operationRejectionDetail(
+                OperationFailureCode.MAP_NOT_SELECTED, "lobby-guard", mapOf(EXECUTION_NOT_STARTED to "true"))),
+                adapter.applyGuardedLobbyAction(unknown, expected))
+            assertEquals(0, engine.guardCalls)
+            assertTrue(engine.applied.isEmpty())
+            assertTrue(engine.selected.isEmpty())
+            val known = LobbyRequest(RoomActor.Server, expected.generation, LobbyAction.UpdateSettings(LobbySettingsPatch(map = map)))
+            assertEquals(OperationResult.Accepted, adapter.applyLobbyAction(known))
+            assertEquals(OperationResult.Accepted, adapter.applyGuardedLobbyAction(known, expected))
+            assertEquals(listOf(map, map), engine.selected.map { it.selection() })
+            assertEquals(1, engine.guardCalls)
+            assertTrue(engine.applied.isEmpty())
+        } finally { adapter.destroy() }
+    }
+
+    private fun lobbySettingsAdapter(dir: Path, engine: LobbySettingsEngine): Official115Adapter {
+        prepareDirectory(dir)
+        Files.createDirectories(dir.resolve("assets/maps/skirmish"))
+        Files.writeString(dir.resolve("assets/maps/skirmish/x.tmx"), "", java.nio.charset.StandardCharsets.UTF_8)
+        val adapter = Official115Adapter(dir) { _, _ -> engine }
+        try {
+            assertEquals(OperationResult.Accepted, adapter.load())
+            assertEquals(OperationResult.Accepted, adapter.openLobby())
+            return adapter
+        } catch (failure: Throwable) {
+            adapter.destroy()
+            throw failure
+        }
+    }
+
+    private fun lobbySettingsGuard(adapter: Official115Adapter): LobbyWritePrecondition {
+        val roster = adapter.snapshot()
+        assertTrue(roster.players.isEmpty())
+        return LobbyWritePrecondition(roster.sessionId, requireNotNull(adapter.messageSnapshot()).instanceId, roster.generation,
+            roster.controller, emptyList(), roster.lobbySettings, roster.teamsLocked, roster.lobbyRules)
+    }
+
+    private class LobbySettingsEngine : Official115Engine {
+        private var hosting = false
+        override val lobbyOpen get() = hosting
+        override val guardedLobbySupported get() = true
+        override val teamsLocked get() = false
+        override val lobbySettings = LobbySettings(
+            LobbyMapSelection(LobbyMapType.SKIRMISH, LobbyMapId("maps/skirmish/x.tmx")),
+            AiDifficulty.NORMAL, StartingUnitsId("1"), FogMode.BASIC, StartingCredits.Default, 1f, false, false)
+        private val rules = LobbyRulesObservation(fixedTeams = false, allowSpectators = true, capacity = 10)
+        override fun observe(resyncObserver: (Int) -> Unit) =
+            super<Official115Engine>.observe(resyncObserver).copy(lobbyRules = rules)
+        val applied = mutableListOf<Map<String, String>>()
+        val selected = mutableListOf<Official115MapEntry>()
+        var guardCalls = 0
+        var rulesResult = true
+        var ruleFailure: Exception? = null
+        var guardResult: OperationResult? = null
+        var guardFailure: Exception? = null
+        override fun start() {}
+        override fun openLobby(): Boolean { hosting = true; return true }
+        override fun applyRoomRules(rules: Map<String, String>): Boolean {
+            applied += LinkedHashMap(rules)
+            ruleFailure?.let { throw it }
+            return rulesResult
+        }
+        override fun selectMap(entry: Official115MapEntry, connection: Any?): Boolean {
+            assertNull(connection)
+            selected += entry
+            return true
+        }
+        override fun guardedLobbyOperation(expected: Official115LobbyGuard, op: () -> OperationResult): OperationResult {
+            guardCalls++
+            assertTrue(expected.members.isEmpty())
+            assertNull(expected.controller)
+            assertEquals(lobbySettings, expected.settings)
+            assertEquals(teamsLocked, expected.teamsLocked)
+            assertEquals(rules, expected.rules)
+            guardResult?.let { return it }
+            guardFailure?.let { throw it }
+            return op()
+        }
+        override fun close() { hosting = false }
+    }
+
+    @Test
     fun `room rules and catalog map reach the engine while unknown maps are rejected`(@TempDir dir: Path) {
         prepareDirectory(dir)
         Files.createDirectories(dir.resolve("assets/maps/skirmish"))
@@ -2719,6 +3232,10 @@ class Official115AdapterTest {
         val player = adapter.snapshot().players.single().id
         assertTrue(callbacks.chat(human, "ignored", "start"))
         assertTrue(adapter.drainStartRequests().isEmpty())
+        val observed = adapter.drainPlayerTextInputs().single()
+        assertFalse(observed.dispatchCommand)
+        assertEquals("start", observed.rawText)
+        assertTrue(adapter.roomRequestReceipts().isEmpty(), "ordinary input must not acquire command receipts")
         assertEquals(false, callbacks.chat(Any(), "spoofed", ".help"))
         assertTrue(adapter.drainTextCommands().isEmpty())
         assertEquals(false, callbacks.chat(human, "spoofed", "..help"))
@@ -2727,6 +3244,11 @@ class Official115AdapterTest {
         assertEquals("help", input.text)
         repeat(20) { callbacks.chat(human, "ignored", "/status") }
         assertEquals(8, adapter.drainTextCommands().size)
+        repeat(70) { callbacks.chat(human, "ignored", " ") }
+        val overflowInputs = adapter.drainPlayerTextInputs()
+        assertEquals(64, overflowInputs.count { it.historyComplete })
+        assertTrue(overflowInputs.all { !it.dispatchCommand })
+        assertTrue(overflowInputs.any { !it.historyComplete }, "overflow must conservatively invalidate pending intents")
         assertEquals(OperationResult.Accepted, adapter.sendPrivateChat(player, input.generation, "only you"))
         assertEquals(listOf(human to "only you"), sent)
         assertEquals(OperationResult.Rejected(RejectReason.STALE_GENERATION),

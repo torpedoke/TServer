@@ -48,7 +48,7 @@ fun roomPluginHostCapabilities(
         add(HostCapability.EVENTS); add(HostCapability.ANNOUNCEMENTS); add(HostCapability.PRESENTATION)
     }
     if (nativeServicesAvailable) {
-        add(HostCapability.IO); add(HostCapability.SCHEDULER)
+        add(HostCapability.IO); add(HostCapability.SCHEDULER); add(HostCapability.TASKS)
         add(HostCapability.STORAGE); add(HostCapability.SERVICES)
     }
     if (policiesAvailable) {
@@ -399,8 +399,9 @@ class RoomCompositionPluginHost(
                         }
                     }
                     owned.contribution = invokePlugin {
-                        builder.registerContributor(descriptor.id, boundedContributor,
-                            componentGrants[descriptor.id]?.provide.orEmpty()) { owned.active }
+                        builder.registerContributorWithGrants(descriptor.id, boundedContributor,
+                            componentGrants[descriptor.id]?.provide.orEmpty(),
+                            componentGrants[descriptor.id]?.consume.orEmpty()) { owned.active }
                     }
                 }
             } catch (error: Throwable) {
@@ -537,6 +538,7 @@ class RoomCompositionPluginHost(
                 return when (capability) {
                     HostCapability.IO -> lease.ioOwner != null
                     HostCapability.SCHEDULER -> lease.ioOwner != null && scheduler !== tserver.api.schedule.PluginScheduler.Unsupported
+                    HostCapability.TASKS -> lease.ioOwner?.activeSafely() == true && tasks !== tserver.api.task.PluginTasks.Unsupported
                     HostCapability.STORAGE -> lease.ioOwner != null && storage !== tserver.api.storage.PluginStorage.Unsupported
                     HostCapability.SERVICES -> services !== PluginServiceRegistry.Unsupported
                     HostCapability.POLICIES -> policies !== PluginPolicies.Unsupported
@@ -558,6 +560,11 @@ class RoomCompositionPluginHost(
                 }
             }
             override val commands: PluginCommands = if (base.commands === PluginCommands.Unsupported) base.commands else object : PluginCommands {
+                override fun observePlayerInput(listener: PlayerCommandInputListener): Registration = own(lease) {
+                    base.commands.observePlayerInput(PlayerCommandInputListener { input ->
+                        if (lease.active) listener.onInput(input)
+                    })
+                }
                 override fun register(command: PluginCommand, handler: PluginCommandHandler): Registration = own(lease) { base.commands.register(command, handler) }
             }
             override val announcements: PluginAnnouncements = if (base.announcements === PluginAnnouncements.Unsupported) base.announcements else PluginAnnouncements {
@@ -617,9 +624,12 @@ class RoomCompositionPluginHost(
                             checkActive(lease)
                             return base.roomAutomation.lobbyAutomation.movePlayer(snapshot, playerId, slot, team, expectedSlot)
                         }
+                        override fun setMap(snapshot: AutomationSnapshot, map: LobbyMapSelection): LobbyAutomationResult {
+                            checkActive(lease)
+                            return base.roomAutomation.lobbyAutomation.setMap(snapshot, map)
+                        }
                         override fun updateSettings(
                             snapshot: AutomationSnapshot,
-                            map: LobbyMapSelection?,
                             aiDifficulty: LobbyAiDifficulty?,
                             startingUnits: String?,
                             fog: LobbyFogMode?,
@@ -631,7 +641,7 @@ class RoomCompositionPluginHost(
                         ): LobbyAutomationResult {
                             checkActive(lease)
                             return base.roomAutomation.lobbyAutomation.updateSettings(
-                                snapshot, map, aiDifficulty, startingUnits, fog, startingCredits,
+                                snapshot, aiDifficulty, startingUnits, fog, startingCredits,
                                 incomeMultiplier, noNukes, sharedControl, teamsLocked,
                             )
                         }
@@ -648,6 +658,7 @@ class RoomCompositionPluginHost(
             override val resources: PluginResources = resources
             override val io: tserver.api.io.PluginIo get() = lease.ioOwner ?: tserver.api.io.PluginIo.Unsupported
             override val scheduler: tserver.api.schedule.PluginScheduler get() = lease.ioOwner?.scheduler ?: tserver.api.schedule.PluginScheduler.Unsupported
+            override val tasks: tserver.api.task.PluginTasks get() = lease.ioOwner?.taskService ?: tserver.api.task.PluginTasks.Unsupported
             override val storage: tserver.api.storage.PluginStorage = lease.ioOwner?.let { nativeServices?.storage(descriptor, it) }
                 ?: tserver.api.storage.PluginStorage.Unsupported
         }

@@ -17,7 +17,13 @@ data class ConnectionRedirectRequest(
     val endpoint: tserver.room.RedirectEndpoint,
 )
 
+enum class GamePauseResult { APPLIED, WRONG_PHASE, NOT_ALLOWED, STALE, UNSUPPORTED, UNKNOWN }
+data class GamePauseRequest(val actor: RoomActor, val sessionId: SessionId, val generation: MatchGeneration, val paused: Boolean)
+
 interface RoomControl {
+    /** 执行边界再次校验连接、权限、代次；UNKNOWN 不代表没有副作用。 */
+    fun setGamePaused(request: GamePauseRequest): GamePauseResult = GamePauseResult.UNSUPPORTED
+
     /** Only actually implemented guarded operations may be advertised. */
     fun lobbyOperationSupport(): Set<LobbyOperationKind> = emptySet()
 
@@ -79,6 +85,11 @@ interface RoomControl {
 
     /** 非阻塞取走有界文字输入队列；具体命令解析在 runtime。 */
     fun drainTextCommands(): List<PlayerTextCommand> = emptyList()
+
+    /** Commands plus untracked raw observations in one frozen adapter cut. Legacy command receipts stay unchanged. */
+    fun drainPlayerTextInputs(): List<PlayerTextCommand> = drainTextCommands()
+    /** Explicit opt-in avoids bypassing legacy RoomControl decorators that override only drainTextCommands. */
+    fun supportsPlayerTextInputs(): Boolean = false
 
     /** 非阻塞取走官方注册完成／关闭事实；空列表不是“没有人在线”。 */
     fun drainConnectionEvents(): List<ConnectionEvent> = emptyList()

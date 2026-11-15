@@ -698,6 +698,26 @@ class PluginRoomAutomationAdapterTest {
     }
 
     @Test
+    fun `map selection rejects non-lobby phase wrong thread and revoked lease`() {
+        val game = game().apply { phase = EnginePhase.IN_MATCH }
+        var active = true
+        val adapter = PluginRoomAutomationAdapter(selected(GameSession(game.ports()))) { active }
+        val map = LobbyMapSelection(LobbyMapType.CUSTOM, "map.tmx")
+        val results = mutableListOf<LobbyAutomationResult>()
+        adapter.subscribe { snapshot ->
+            results += adapter.lobbyAutomation.setMap(snapshot, map)
+            val threaded = AtomicReference<LobbyAutomationResult>()
+            Thread { threaded.set(adapter.lobbyAutomation.setMap(snapshot, map)) }.apply { start(); join() }
+            results += threaded.get()
+            active = false
+            results += adapter.lobbyAutomation.setMap(snapshot, map)
+        }
+        adapter.observe(game.snapshot())
+        assertEquals(listOf(LobbyAutomationResult.WRONG_PHASE, LobbyAutomationResult.STALE, LobbyAutomationResult.STALE), results)
+        assertTrue(adapter.drainExecutions().results.isEmpty())
+    }
+
+    @Test
     fun `lobby automation maps engine outcomes and validates settings arguments`() {
         for ((reason, expected) in listOf(
             tserver.game.RejectReason.NOT_AUTHORIZED to LobbyAutomationResult.NOT_ALLOWED,

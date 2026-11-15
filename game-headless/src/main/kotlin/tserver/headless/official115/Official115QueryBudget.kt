@@ -7,8 +7,9 @@ internal data class Official115QueryLimits(
     val actions: Int = 8192,
     val outputBytes: Int = 4 * 1024 * 1024,
     val elapsedNanos: Long = 20_000_000,
+    val resourceEntries: Int = 8192,
 ) {
-    init { require(scannedObjects > 0 && memoryEntries > 0 && tags > 0 && actions > 0 && outputBytes > 0 && elapsedNanos > 0) }
+    init { require(scannedObjects > 0 && memoryEntries > 0 && tags > 0 && actions > 0 && outputBytes > 0 && elapsedNanos > 0 && resourceEntries > 0) }
 }
 
 internal class Official115QueryBudgetExceeded : RuntimeException(null, null, false, false)
@@ -20,12 +21,14 @@ internal class Official115QueryBudget(
 ) {
     private val started = clock()
     private var scanned = 0
+    private var resourceEntries = 0
     private var entries = 0
     private var tags = 0
     private var actions = 0
     private var bytes = 0L
     fun checkpoint() { if (clock() - started > limits.elapsedNanos) throw Official115QueryBudgetExceeded() }
     fun scan() { checkpoint(); if (++scanned > limits.scannedObjects) throw Official115QueryBudgetExceeded() }
+    fun resourceEntry() { checkpoint(); if (++resourceEntries > limits.resourceEntries) throw Official115QueryBudgetExceeded(); bytes(32) }
     fun memoryEntry() { checkpoint(); if (++entries > limits.memoryEntries) throw Official115QueryBudgetExceeded(); bytes(32) }
     fun tag() { checkpoint(); if (++tags > limits.tags) throw Official115QueryBudgetExceeded() }
     fun action() { checkpoint(); if (++actions > limits.actions) throw Official115QueryBudgetExceeded() }

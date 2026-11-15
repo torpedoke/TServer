@@ -83,6 +83,7 @@ class RoomMessagesPlugin : Plugin {
         when (event) {
             is RoomEvent.PlayerJoined -> joined(event, dispatcher)
             is RoomEvent.PlayerLeft -> left(event, dispatcher)
+            is RoomEvent.PlayerWipedOut -> Unit
             is RoomEvent.MatchStarted -> {
                 if (!markOnce(announcedMatches, event.number)) return
                 dispatcher.room(
@@ -224,6 +225,7 @@ class RoomMessagesPlugin : Plugin {
     private fun RoomEvent.describe(): String = when (this) {
         is RoomEvent.PlayerJoined -> "玩家加入"
         is RoomEvent.PlayerLeft -> "玩家离开"
+        is RoomEvent.PlayerWipedOut -> "单位全灭"
         is RoomEvent.MatchStarted -> "开局"
         is RoomEvent.MatchFinished -> "结果"
         is RoomEvent.ReturnStarted -> "开始返厅"

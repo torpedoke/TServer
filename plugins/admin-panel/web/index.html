@@ -68,15 +68,25 @@
         <section class="panel status-panel" aria-labelledby="status-title">
           <div class="panel-heading">
             <div class="panel-title"><i data-lucide="activity"></i><h3 id="status-title">运行状态</h3></div>
-            <span id="application-state" class="status-badge">读取中</span>
+            <span id="application-state" class="status-badge neutral" role="status">未连接</span>
           </div>
-          <div class="room-summary">
-            <div id="room-icon" class="room-icon"><i data-lucide="door-open"></i></div>
-            <div>
-              <span class="field-label">当前房间</span>
-              <p id="room-name">尚未创建</p>
-              <span id="room-state" class="muted">服务器已就绪，可以创建房间</span>
+          <div id="room-summary" class="room-summary" data-tone="neutral">
+            <div class="room-summary-heading">
+              <div id="room-icon" class="room-icon" data-icon="door-closed" aria-hidden="true"><i data-lucide="door-closed"></i></div>
+              <div class="room-identity">
+                <span class="field-label">当前房间</span>
+                <p id="room-name">尚未创建</p>
+              </div>
+              <span id="room-phase" class="status-badge neutral" role="status"><i data-lucide="door-closed"></i><span>未创建</span></span>
             </div>
+            <p id="room-state" class="room-description">尚未连接。</p>
+            <dl id="room-stats" class="room-stats" hidden>
+              <div><dt><span id="room-primary-icon" data-icon="users"><i data-lucide="users"></i></span><span id="room-primary-label">房间成员</span></dt><dd id="room-primary-count">—</dd></div>
+              <div><dt><span id="room-secondary-icon" data-icon="eye"><i data-lucide="eye"></i></span><span id="room-secondary-label">其中观战</span></dt><dd id="room-secondary-count">—</dd></div>
+              <div id="room-units-stat" hidden><dt><i data-lucide="boxes"></i><span>单位数</span></dt><dd id="room-units-count">—</dd></div>
+              <div id="room-tick-stat" hidden><dt><i data-lucide="activity"></i><span>模拟帧</span></dt><dd id="room-tick">—</dd></div>
+            </dl>
+            <p id="room-sample-note" class="room-sample-note" role="status" hidden><i data-lucide="triangle-alert"></i><span id="room-sample-text"></span></p>
           </div>
           <dl class="details-list">
             <div><dt>应用 ID</dt><dd id="application-id" class="mono">-</dd></div>
@@ -96,8 +106,8 @@
           </div>
           <div id="room-actions" class="room-actions">
             <button id="open" class="button button-primary" type="button" disabled><i data-lucide="plus"></i><span>创建房间</span></button>
-            <button id="restart" class="button button-secondary" type="button" disabled><i data-lucide="rotate-ccw"></i><span>重建房间</span></button>
-            <button id="close" class="button button-danger" type="button" disabled><i data-lucide="square"></i><span>关闭房间</span></button>
+            <button id="restart" class="button button-secondary" type="button" title="关闭并重新创建房间；当前玩家需要重新连接" disabled><i data-lucide="hammer"></i><span>重建房间</span></button>
+            <button id="close" class="button button-danger" type="button" disabled><i data-lucide="power"></i><span>关闭房间</span></button>
           </div>
           <div id="return-control" class="return-control" hidden>
             <div class="return-heading">

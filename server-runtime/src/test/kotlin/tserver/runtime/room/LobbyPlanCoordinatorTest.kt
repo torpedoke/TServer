@@ -34,7 +34,8 @@ class LobbyPlanCoordinatorTest {
             override fun snapshot() = raw()
             override fun lobbyCatalog(): LobbyCatalog? { catalogReads++; return game.catalog }
         }
-        fun raw() = game.snapshot().copy(lobbySettings = settings, teamsLocked = lock, lobbyRules = rules)
+        var rawTransform: (MatchSnapshot) -> MatchSnapshot = { it }
+        fun raw() = rawTransform(game.snapshot().copy(lobbySettings = settings, teamsLocked = lock, lobbyRules = rules))
         fun scope() = MessageScope(game.report().sessionId.value, game.messageInstanceId, game.generation.value, RoomPhase.LOBBY)
         private fun stale() = OperationResult.Rejected(RejectReason.INVALID_STATE,
             OperationRejectionDetail(OperationFailureCode.STALE_FACTS, "test-guard", mapOf(EXECUTION_NOT_STARTED to "true")))
@@ -851,4 +852,187 @@ class LobbyPlanCoordinatorTest {
         assertEquals(OperationResult.Accepted, f.session.requestStartMatch(PlayerId("one"), f.game.generation))
         assertEquals(1, f.game.startCalls)
     }
+
+    @Test fun purePlanSimulationLeavesBackendUntouchedAndDispatchResolvesOnlyConfirmedReferences() {
+        val f = Fixture()
+        f.rules = f.rules!!.copy(fixedTeams = true)
+        f.game.players += f.ai()
+        val original = f.raw()
+        val one = LobbyMemberRef("one", 1, 0)
+        val ai = LobbyMemberRef("ai", 2, 1)
+        val c = f.coordinator
+        val lease = c.lease("writer") { true }
+        c.begin(original)
+        try {
+            val facts = (c.snapshot(lease, f.scope()) as LobbyStateResult.Available).state
+            val id = accepted(c.submitPlan(lease, f.scope(), "pure-simulation", LobbyPlan(facts.revision, listOf(
+                LobbyChange.SettingsPatch(fixedTeams = false), LobbyChange.Move(one, 3),
+                LobbyChange.SetTeam(one, 2), LobbyChange.SwapPlayers(one, ai)))) { true })
+            assertEquals(original, f.raw(), "Preflight must not mutate backend facts")
+            assertTrue(f.actions.isEmpty())
+            assertEquals(4, c.diagnosticSnapshot().pending)
+            c.executeLobby(); c.executeLifecycle()
+            val operation = (c.operation(lease, id) as LobbyPlanLookup.Available).operation
+            assertEquals(LobbyPlanStatus.CONFIRMED, operation.status)
+            assertEquals(List(4) { LobbyChangeStatus.CONFIRMED }, operation.changes.map { it.status })
+            assertEquals(listOf(LobbyAction.UpdateSettings(LobbySettingsPatch(fixedTeams = false)),
+                LobbyAction.MovePlayer(PlayerId("one"), LobbyPosition.Slot(3), expectedSlot = 0,
+                    allowSwap = false, expectedJoinSequence = 1),
+                LobbyAction.SetTeam(PlayerId("one"), LobbyTeam.Fixed(2), expectedSlot = 3, expectedJoinSequence = 1),
+                LobbyAction.SwapPlayers(LobbyMemberReference(PlayerId("one"), 1, 3),
+                    LobbyMemberReference(PlayerId("ai"), 2, 1))), f.actions)
+            assertEquals(listOf(1, 3), f.game.players.map { it.slot })
+            assertEquals(listOf("one", "ai"), operation.changes.last().affectedMembers.map { it.id })
+            assertEquals(listOf(1, 3), operation.changes.last().affectedMembers.map { it.slot })
+        } finally { if (!c.idle) c.abort(); lease.revoke() }
+    }
+
+    @Test fun preflightDoesNotInventAiOrSpectatorSlotAvailabilityAndRejectedKeysRemainUnused() {
+        for (first in listOf<LobbyChange>(LobbyChange.AddAi, LobbyChange.Move(LobbyMemberRef("one", 1, 0)))) {
+            val f = Fixture()
+            val original = f.raw()
+            val c = f.coordinator
+            val lease = c.lease("writer") { true }
+            c.begin(original)
+            try {
+                val facts = (c.snapshot(lease, f.scope()) as LobbyStateResult.Available).state
+                val rejected = c.submitPlan(lease, f.scope(), "unknown-slot", LobbyPlan(facts.revision,
+                    listOf(first, LobbyChange.Move(facts.members.single().ref, 3)))) { true } as LobbyPlanSubmission.Rejected
+                assertEquals(LobbyPlanCode.CONFLICT, rejected.reason)
+                assertEquals(1, rejected.changeIndex)
+                assertEquals(0, c.diagnosticSnapshot().pending)
+                assertEquals(0, c.diagnosticSnapshot().retainedKeys)
+                assertEquals(0, c.diagnosticSnapshot().retainedOperations)
+                assertEquals(original, f.raw())
+                assertTrue(f.actions.isEmpty())
+                val id = accepted(c.submitPlan(lease, f.scope(), "unknown-slot", LobbyPlan(facts.revision,
+                    listOf(LobbyChange.SetTeam(facts.members.single().ref, 1)))) { true })
+                c.executeLobby(); c.executeLifecycle()
+                assertEquals(LobbyPlanStatus.CONFIRMED, (c.operation(lease, id) as LobbyPlanLookup.Available).operation.status)
+                assertEquals(1, f.actions.size)
+            } finally { if (!c.idle) c.abort(); lease.revoke() }
+        }
+    }
+
+    @Test fun sameLobbyFactsIgnoreDisplayNoiseAndDefaultCreditsButRetainStartEvidenceAndIncarnation() {
+        val f = Fixture()
+        f.game.players += f.ai()
+        val attempt = MatchStartAttempt(1, f.game.generation, MatchStartState.LOADING, "map")
+        f.rawTransform = { it.copy(startAttempt = attempt) }
+        val before = f.raw()
+        val c = f.coordinator
+        c.begin(before)
+        try {
+            f.rawTransform = { raw -> raw.copy(tick = 999, startAttempt = attempt,
+                lobbySettings = raw.lobbySettings!!.copy(startingCredits = StartingCredits.Preset(0)),
+                players = raw.players.reversed().map { it.copy(name = "display-only", pingMillis = 500,
+                    participantId = MatchParticipantId("unrelated-match-identity"), clientFingerprint = "display-fingerprint",
+                    matchState = PlayerMatchState(false, false, false, sampledTick = 999)) }) }
+            assertTrue(c.originalFactsCurrent(), "Presentation noise and Default/Preset(0) encoding are not lobby fact changes")
+            val mutations = listOf<Pair<String, (MatchSnapshot) -> MatchSnapshot>>(
+                "session" to { it.copy(sessionId = SessionId("other-session")) },
+                "generation" to { it.copy(generation = MatchGeneration(it.generation.value + 1)) },
+                "controller" to { it.copy(controller = PlayerId("one")) },
+                "settings" to { it.copy(lobbySettings = it.lobbySettings!!.copy(incomeMultiplier = 2f)) },
+                "unknown-settings" to { it.copy(lobbySettings = null) },
+                "team-lock" to { it.copy(teamsLocked = true) },
+                "rules" to { it.copy(lobbyRules = it.lobbyRules!!.copy(allowSpectators = false)) },
+                "missing-start-evidence" to { it.copy(startAttempt = null) },
+                "start-attempt" to { it.copy(startAttempt = attempt.copy(attemptId = 2)) },
+                "member-id" to { it.copy(players = it.players.map { p -> if (p.slot == 0) p.copy(id = PlayerId("replacement")) else p }) },
+                "join" to { it.copy(players = it.players.map { p -> if (p.slot == 0) p.copy(joinSequence = 99) else p }) },
+                "member-generation" to { it.copy(players = it.players.map { p -> if (p.slot == 0) p.copy(generation = MatchGeneration(99)) else p }) },
+                "slot" to { it.copy(players = it.players.map { p -> if (p.slot == 0) p.copy(slot = 3) else p }) },
+                "connected" to { it.copy(players = it.players.map { p -> if (p.slot == 0) p.copy(connected = false) else p }) },
+                "human" to { it.copy(players = it.players.map { p -> if (p.slot == 0) p.copy(remoteHuman = false) else p }) },
+                "unknown-ai" to { it.copy(players = it.players.map { p -> if (p.slot == 0) p.copy(ai = null) else p }) },
+                "spectator" to { it.copy(players = it.players.map { p -> if (p.slot == 0) p.copy(spectator = true) else p }) },
+                "team" to { it.copy(players = it.players.map { p -> if (p.slot == 0) p.copy(team = LobbyTeam.Fixed(2)) else p }) },
+            )
+            for ((label, mutate) in mutations) {
+                f.rawTransform = { raw -> mutate(raw.copy(startAttempt = attempt)) }
+                assertFalse(c.originalFactsCurrent(), label)
+            }
+        } finally { c.abort() }
+    }
+
+    @Test fun confirmationIgnoresPresentationNoiseButQuarantinesUnrelatedFactChanges() {
+        for (label in listOf("noise", "rules", "controller", "incarnation", "start-evidence")) {
+            val f = Fixture()
+            f.game.players += f.ai()
+            val c = f.coordinator
+            val lease = c.lease("writer") { true }
+            f.afterAction = {
+                f.afterAction = null
+                when (label) {
+                    "noise" -> {
+                        f.game.players = f.game.players.reversed().map { it.copy(name = "presentation", pingMillis = 500) }
+                        f.rawTransform = { it.copy(tick = 999) }
+                    }
+                    "rules" -> f.rules = f.rules!!.copy(capacity = 9)
+                    "controller" -> f.game.controller = PlayerId("one")
+                    "incarnation" -> f.game.players = f.game.players.map { if (it.id == PlayerId("one")) it.copy(joinSequence = 99) else it }
+                    "start-evidence" -> f.rawTransform = { it.copy(startAttempt = MatchStartAttempt(1,
+                        f.game.generation, MatchStartState.LOADING, "map")) }
+                }
+            }
+            c.begin(f.raw())
+            try {
+                val facts = (c.snapshot(lease, f.scope()) as LobbyStateResult.Available).state
+                val id = accepted(c.submitPlan(lease, f.scope(), "confirmation-$label", LobbyPlan(facts.revision,
+                    listOf(LobbyChange.SetTeam(facts.members.first().ref, 2), LobbyChange.AddAi))) { true })
+                c.executeLobby(); c.executeLifecycle()
+                val operation = (c.operation(lease, id) as LobbyPlanLookup.Available).operation
+                if (label == "noise") {
+                    assertEquals(LobbyPlanStatus.CONFIRMED, operation.status)
+                    assertEquals(2, f.actions.size)
+                    assertFalse(c.diagnosticSnapshot().unknownScope)
+                } else {
+                    assertEquals(LobbyPlanStatus.UNKNOWN, operation.status, label)
+                    assertEquals(listOf(LobbyChangeStatus.UNKNOWN, LobbyChangeStatus.REJECTED), operation.changes.map { it.status }, label)
+                    assertEquals("LOBBY_EFFECT_UNCONFIRMED", operation.changes.first().code, label)
+                    assertTrue(operation.changes.first().affectedMembers.isEmpty(), label)
+                    assertEquals(1, f.actions.size, "An unrelated fact change must not authorize the tail: $label")
+                    assertTrue(c.diagnosticSnapshot().unknownScope, label)
+                }
+            } finally { if (!c.idle) c.abort(); lease.revoke() }
+        }
+    }
+
+    @Test fun aiConfirmationCannotSynthesizeMemberEvidenceFromAcceptanceOrInvalidAddedRows() {
+        for (label in listOf("missing", "two-ai", "human", "reused-id", "occupied-slot", "wrong-generation", "unknown-spectator")) {
+            val f = Fixture()
+            val c = f.coordinator
+            val lease = c.lease("writer") { true }
+            f.onAction = {
+                val added = f.ai("new-ai", 3, 20)
+                f.game.players = when (label) {
+                    "missing" -> f.game.players
+                    "two-ai" -> f.game.players + added + f.ai("another-ai", 4, 21)
+                    "human" -> f.game.players + added.copy(ai = false, remoteHuman = true)
+                    "reused-id" -> f.game.players + added.copy(id = PlayerId("one"))
+                    "occupied-slot" -> f.game.players + added.copy(slot = 0)
+                    "wrong-generation" -> f.game.players + added.copy(generation = MatchGeneration(99))
+                    else -> f.game.players + added.copy(spectator = null)
+                }
+                OperationResult.Accepted
+            }
+            c.begin(f.raw())
+            try {
+                val facts = (c.snapshot(lease, f.scope()) as LobbyStateResult.Available).state
+                val id = accepted(c.submitPlan(lease, f.scope(), "invalid-ai-$label", LobbyPlan(facts.revision,
+                    listOf(LobbyChange.AddAi, LobbyChange.SettingsPatch(noNukes = true)))) { true })
+                c.executeLobby(); c.executeLifecycle()
+                val operation = (c.operation(lease, id) as LobbyPlanLookup.Available).operation
+                assertEquals(LobbyPlanStatus.UNKNOWN, operation.status, label)
+                assertEquals(listOf(LobbyChangeStatus.UNKNOWN, LobbyChangeStatus.REJECTED), operation.changes.map { it.status }, label)
+                assertEquals("LOBBY_EFFECT_UNCONFIRMED", operation.changes.first().code, label)
+                assertTrue(operation.changes.first().affectedMembers.isEmpty(), label)
+                assertEquals(listOf(LobbyAction.AddAi), f.actions)
+                assertTrue(c.diagnosticSnapshot().unknownScope, label)
+            } finally { if (!c.idle) c.abort(); lease.revoke() }
+        }
+    }
+
+
 }

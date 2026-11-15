@@ -25,6 +25,31 @@ class SessionRoomViewTest {
 
     private fun SessionRoomView.Lease.current() = (snapshot() as RoomViewResult.Available).snapshot
 
+    @Test fun `live account changes do not rewrite the frozen start account`() {
+        val account = AuthenticatedPlayerAccount("account", "host", "subject")
+        val expected = tserver.api.AuthenticatedAccount("account", "host", "subject")
+        val alice = player("alice", 0).copy(authenticatedAccount = account, clientFingerprint = "claim")
+        val view = SessionRoomView(id = { "match" })
+        val lease = view.lease { true }
+        try {
+            view.observe(snapshot(listOf(alice), start = listOf(alice)), scope, emptyList())
+            val first = lease.current()
+            assertEquals(expected, first.connections.single().authenticatedAccount)
+            assertEquals(expected, first.roster!!.entries.single().authenticatedAccount)
+            val anonymous = alice.copy(id = PlayerId("reconnected"), authenticatedAccount = null)
+            view.observe(snapshot(listOf(anonymous)), scope, emptyList())
+            assertNull(lease.current().connections.single().authenticatedAccount)
+            assertEquals(expected, lease.current().roster!!.entries.single().authenticatedAccount)
+            assertEquals(RosterState.READY, lease.current().roster!!.state)
+            view.observe(snapshot(emptyList(), listOf(alice.copy(connected = false))), scope, emptyList())
+            assertEquals(expected, lease.current().roster!!.entries.single().authenticatedAccount)
+            view.observe(snapshot(listOf(anonymous), start = listOf(anonymous)), scope, emptyList())
+            assertEquals(RosterState.CONFLICT, lease.current().roster!!.state,
+                "changed authoritative start authentication must not silently replace frozen proof")
+            assertEquals(expected, lease.current().roster!!.entries.single().authenticatedAccount)
+        } finally { view.close() }
+    }
+
     @Test
     fun `partial roster retains offline participants without fabricating a message target`() {
         var now = 0L

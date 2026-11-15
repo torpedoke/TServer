@@ -46,6 +46,24 @@ class Official115StartRosterTest {
         assertTrue(frozen.single().connected)
     }
 
+    @Test fun `start account is copied only from the exact admitted connection`() {
+        StartRosterPlayer.reset()
+        val player = StartRosterHuman(0).apply { v = "account-name"; O = "spoofable-fingerprint" }
+        val connection = Any()
+        val account = AuthenticatedPlayerAccount("account-1", "host", "subject-1")
+        val identity = Official115StartIdentity(connection, PlayerId("admitted"), 7, account)
+        val record = Official115Connection(connection, player, 0, true, true, ai = false, spectator = false)
+        val context = Official115StartContext(this.context.generation, listOf(identity))
+        val frozen = requireNotNull(fixture().freeze(context, origin, listOf(record)))
+        assertEquals(account, frozen.single().authenticatedAccount)
+        assertNull(requireNotNull(fixture().freeze(context, origin, listOf(record.copy(connection = Any()))))
+            .single().authenticatedAccount)
+        assertNull(requireNotNull(fixture().freeze(context, origin, emptyList())).single().authenticatedAccount)
+        player.v = "renamed"; player.O = "changed"
+        assertEquals(account, frozen.single().authenticatedAccount)
+        StartRosterPlayer.reset()
+    }
+
     @Test fun `unknown type unresolved team duplicate slot missing enumeration and empty table fail closed`() {
         StartRosterPlayer.reset()
         val read = fixture()

@@ -86,10 +86,12 @@ data class UnitView(
     /** null 表示未采样；不存在的键由 get 返回 null。 */
     val memory: Map<String, UnitMemoryValue>? = null,
     /**
-     * 当时可执行的 Mod action ID（含真实 `c` 前缀）。
+     * 当时可执行的 Mod action 原生 ID（显式 `c...` 或引擎自动编号，例如 `_0`）。
      * 只包含宿主白名单允许、且引擎在该次采样报告为可用的子集；未采样时为 null。
      */
     val actionIds: List<String>? = null,
+    /** 原版当前语言的单位类型显示名；不可用时为 null。不是类型唯一键。 */
+    val displayName: String? = null,
 )
 
 data class UnitSnapshot(val context: GameplayContext, val tick: Long, val units: List<UnitView>)
@@ -174,8 +176,19 @@ sealed interface UnitSpawnSubmission {
 }
 
 interface PluginGameplay {
+    /** 只读资源查询，与 readUnits 共用宿主线程/租约和查询限流；不授予资源写入。 */
+    fun readPlayerResources(query: PlayerResourceQuery): PlayerResourceResult =
+        PlayerResourceResult.Rejected(ResourceQueryFailure.UNSUPPORTED)
+
+    fun readUnitResources(query: UnitResourceQuery): UnitResourceResult =
+        UnitResourceResult.Rejected(ResourceQueryFailure.UNSUPPORTED)
+
+    /** Read-only host policy and direct-client counters; available in lobby and match, never grants write authority. */
+    fun readActionRules(): UnitActionRulesResult = UnitActionRulesResult.Rejected(UnitGameplayFailure.UNSUPPORTED)
+
     fun readUnits(query: UnitQuery = UnitQuery()): UnitQueryResult
 
+    /** actionId accepts a native ID or action:<section suffix>; the core resolves/authorizes it per unit. */
     fun submit(operationId: String, target: UnitRef, actionId: String): UnitActionSubmission
 
     /**

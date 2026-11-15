@@ -3,6 +3,7 @@ package tserver.runtime.room
 import tserver.api.*
 import tserver.game.*
 import tserver.runtime.GameSession
+import tserver.runtime.room.LobbyPlanModel.Execution
 import tserver.runtime.plugin.rethrowFatalPluginError
 import java.util.ArrayDeque
 import java.util.Collections
@@ -180,7 +181,7 @@ internal class RoomAutomationCoordinator(
     fun observationFacts(): ObservationFacts {
         checkThread(); check(collecting)
         return boundaryObservationFacts ?: requireNotNull(base).let { raw ->
-            ObservationFacts(raw.controller, members(raw), raw.lobbySettings, raw.teamsLocked, raw.lobbyRules,
+            ObservationFacts(raw.controller, LobbyPlanModel.members(raw), raw.lobbySettings, raw.teamsLocked, raw.lobbyRules,
                 boundaryCatalog, boundarySupport, boundaryFactsAvailable, boundarySupportAvailable, raw.startAttempt)
         }.also { boundaryObservationFacts = it }
     }
@@ -213,7 +214,7 @@ internal class RoomAutomationCoordinator(
                     lifecycleBlocksPlan() -> "LIFECYCLE_INTERRUPTED"
                     scopeUncertain(record.scope) -> "SCOPE_EXECUTION_UNCERTAIN"
                     !contextLive(record.lease, first.current) -> "CONTEXT_REVOKED"
-                    !sameFacts(record.expected, raw) -> "PLAN_PRECONDITION_CHANGED"
+                    !LobbyPlanModel.sameFacts(record.expected, raw) -> "PLAN_PRECONDITION_CHANGED"
                     else -> preflight(record.lease, raw, pending.map { record.plan.changes[it.index] }, record.baseline)?.reason?.name
                 }
             } catch (error: Throwable) { rethrowFatalPluginError(error); "FACTS_UNAVAILABLE" }
@@ -228,7 +229,7 @@ internal class RoomAutomationCoordinator(
     }
 
     fun originalFactsCurrent(): Boolean = collecting && try {
-        base?.let { sameFacts(it, session.snapshot()) } == true
+        base?.let { LobbyPlanModel.sameFacts(it, session.snapshot()) } == true
     } catch (error: Throwable) { rethrowFatalPluginError(error); false }
 
     fun snapshot(lease: Lease, scope: MessageScope): LobbyStateResult {
@@ -241,7 +242,7 @@ internal class RoomAutomationCoordinator(
         if (scope != currentScope) return LobbyStateResult.Rejected(LobbyPlanCode.STALE)
         if (!boundaryFactsAvailable) return LobbyStateResult.Rejected(LobbyPlanCode.FACTS_UNAVAILABLE)
         return try {
-            val changed = revisionScope != scope || revisionFacts?.let { !sameFacts(it, raw) } != false ||
+            val changed = revisionScope != scope || revisionFacts?.let { !LobbyPlanModel.sameFacts(it, raw) } != false ||
                 revisionCatalog != boundaryCatalog || revisionSupport != boundarySupport || revisionFacts?.lobbySettings != raw.lobbySettings
             val revision = if (changed) factsRevision + 1 else factsRevision
             val state = LobbyFactsProjector.project(scope, raw, boundaryCatalog, boundarySupport, revision)
@@ -336,7 +337,7 @@ internal class RoomAutomationCoordinator(
         if (!collecting || !lease.live() || lease in blocked) return LobbyAutomationResult.STALE
         if (scopeUncertain(scope)) { lease.refused("SCOPE_EXECUTION_UNCERTAIN"); return LobbyAutomationResult.CONFLICT }
         if (!owns(lease, action)) { lease.refused("WRITE_DOMAIN_NOT_OWNER"); return LobbyAutomationResult.NOT_ALLOWED }
-        if (!session.validLobbyArguments(action)) return LobbyAutomationResult.INVALID_ARGUMENT
+        if (!LobbyActionArguments.valid(action)) return LobbyAutomationResult.INVALID_ARGUMENT
         val raw = base ?: return LobbyAutomationResult.STALE
         val target = when (action) {
             is LobbyAction.SetTeam -> action.player
@@ -348,8 +349,16 @@ internal class RoomAutomationCoordinator(
         if (destination != null && raw.players.any { it.id != target && it.slot == destination.index }) return LobbyAutomationResult.CONFLICT
         if (action is LobbyAction.SetTeam && (member?.spectator == true || raw.lobbyRules?.fixedTeams == true))
             return LobbyAutomationResult.CONFLICT
-        if (action is LobbyAction.MovePlayer && !compatibleFixedTeam(raw, action)) return LobbyAutomationResult.CONFLICT
+        if (action is LobbyAction.MovePlayer && !LobbyPlanModel.compatibleFixedTeam(raw, action)) return LobbyAutomationResult.CONFLICT
         if (action is LobbyAction.UpdateSettings) {
+            // Map selection must satisfy the same catalogue preflight as a submitted LobbyPlan.
+            if (action.patch.map != null) {
+                when (val failure = validateSettings(raw, action.patch)) {
+                    null -> Unit
+                    LobbyPlanCode.INVALID_ARGUMENT -> return LobbyAutomationResult.INVALID_ARGUMENT
+                    else -> { lease.refused(failure.name); return LobbyAutomationResult.UNAVAILABLE }
+                }
+            }
             if (action.patch.unitCap?.let { it !in 1..1_000_000 } == true) return LobbyAutomationResult.INVALID_ARGUMENT
             if (ordinary(action.patch) && raw.lobbySettings == null || missingNewRuleFacts(raw, action.patch))
                 return LobbyAutomationResult.UNAVAILABLE
@@ -367,6 +376,10 @@ internal class RoomAutomationCoordinator(
 
     fun submitStart(lease: Lease, scope: MessageScope, current: () -> Boolean): RoomStartResult =
         if (enqueue(lease, scope, AutomationOperationKind.START, null, null, current)) RoomStartResult.ACCEPTED else RoomStartResult.FAILED
+
+    fun submitGamePause(lease: Lease, scope: MessageScope, paused: Boolean, current: () -> Boolean): RoomStartResult =
+        if (enqueue(lease, scope, if (paused) AutomationOperationKind.PAUSE else AutomationOperationKind.RESUME, null, null, current))
+            RoomStartResult.ACCEPTED else RoomStartResult.FAILED
 
     fun submitReturn(lease: Lease, scope: MessageScope, delay: Int, current: () -> Boolean): RoomReturnResult {
         if (delay !in 0..3600) return RoomReturnResult.INVALID_ARGUMENT
@@ -420,7 +433,7 @@ internal class RoomAutomationCoordinator(
             if (!canExecute(request)) continue
             if (!fresh()) { reject(request, "STALE_FACTS"); continue }
             val before = requireNotNull(expected)
-            if (request.plan?.let { !sameFacts(it.expected, before) } == true) {
+            if (request.plan?.let { !LobbyPlanModel.sameFacts(it.expected, before) } == true) {
                 reject(request, "PLAN_PRECONDITION_CHANGED"); continue
             }
             val change = request.plan?.plan?.changes?.get(request.index)
@@ -429,8 +442,8 @@ internal class RoomAutomationCoordinator(
                 if (failure != null) { reject(request, failure.name); continue }
             }
             val execution = if (change == null) Execution(requireNotNull(request.action), null) else
-                resolve(change, before, request.scope)
-            if (execution == null || !preconditionsHold(before, execution)) { reject(request, "REQUEST_PRECONDITION_CHANGED"); continue }
+                LobbyPlanModel.resolve(change, before, request.scope)
+            if (execution == null || !LobbyPlanModel.preconditionsHold(before, execution)) { reject(request, "REQUEST_PRECONDITION_CHANGED"); continue }
             attempted = true
             request.started = true
             request.plan?.update(request.index, Step(LobbyChangeStatus.RUNNING, "EXECUTING"))
@@ -452,10 +465,10 @@ internal class RoomAutomationCoordinator(
                 unknown(request, "CONFIRMATION_UNAVAILABLE"); rethrowFatalPluginError(error); continue
             }
             val sameScope = executionContextCurrent(request)
-            if (sameScope && confirmed(before, observed, execution)) {
+            if (sameScope && LobbyPlanModel.confirmed(before, observed, execution)) {
                 expected = observed
                 request.plan?.expected = observed
-                finish(request, AutomationExecutionState.CONFIRMED, "LOBBY_EFFECT_OBSERVED", affected(before, observed, execution))
+                finish(request, AutomationExecutionState.CONFIRMED, "LOBBY_EFFECT_OBSERVED", LobbyPlanModel.affected(before, observed, execution))
             } else unknown(request, "LOBBY_EFFECT_UNCONFIRMED")
         }
     }
@@ -479,6 +492,21 @@ internal class RoomAutomationCoordinator(
             if (lifecycleBefore == null) live.forEach { reject(it, if (lobbyFailure) "LOBBY_WRITES_NOT_CONFIRMED" else "STALE_FACTS") }
             else {
                 val first = live.first()
+                if (first.kind == AutomationOperationKind.PAUSE || first.kind == AutomationOperationKind.RESUME) {
+                    first.started = true
+                    val outcome = try {
+                        session.requestGamePause(RoomActor.Server, MatchGeneration(first.scope.generation), first.kind == AutomationOperationKind.PAUSE)
+                    } catch (error: Throwable) {
+                        rethrowFatalPluginError(error); GamePauseResult.UNKNOWN
+                    }
+                    when (outcome) {
+                        GamePauseResult.APPLIED -> finish(first, AutomationExecutionState.SUBMITTED, "PAUSE_ENGINE_APPLIED")
+                        GamePauseResult.UNKNOWN -> unknown(first, "PAUSE_EXECUTION_UNKNOWN")
+                        else -> reject(first, outcome.name)
+                    }
+                    end()
+                    return
+                }
                 val result = try {
                     if (first.kind == AutomationOperationKind.START) session.startMatch {
                         live.any { it.lease.live() && it.current() } && lifecycleCurrent(lifecycleBefore)
@@ -561,17 +589,17 @@ internal class RoomAutomationCoordinator(
         it.sessionId == scope.sessionId && it.generation == scope.generation && it.phase == scope.phase
     } == true
 
-    private fun fresh(): Boolean = try { expected?.let { sameFacts(it, session.snapshot()) } == true }
+    private fun fresh(): Boolean = try { expected?.let { LobbyPlanModel.sameFacts(it, session.snapshot()) } == true }
         catch (error: Throwable) { rethrowFatalPluginError(error); false }
 
     /** Nullable lobby facts remain valid legacy facts; only write plans require a complete guard. */
     private fun lifecycleSample(): MatchSnapshot? = try {
         val sampled = freeze(session.snapshot())
-        sampled.takeIf { expected?.let { before -> sameFacts(before.copy(controller = sampled.controller), sampled) } == true }
+        sampled.takeIf { expected?.let { before -> LobbyPlanModel.sameFacts(before.copy(controller = sampled.controller), sampled) } == true }
     } catch (error: Throwable) { rethrowFatalPluginError(error); null }
 
     /** Once StartGate begins, even controller changes must be detected, not adopted a second time. */
-    private fun lifecycleCurrent(before: MatchSnapshot): Boolean = try { sameFacts(before, session.snapshot()) }
+    private fun lifecycleCurrent(before: MatchSnapshot): Boolean = try { LobbyPlanModel.sameFacts(before, session.snapshot()) }
         catch (error: Throwable) { rethrowFatalPluginError(error); false }
 
     private fun reject(request: Request, code: String) {
@@ -683,7 +711,7 @@ internal class RoomAutomationCoordinator(
             if (slotBecameUnknown && change is LobbyChange.Move && change.slot != null) return PreflightFailure(index, LobbyPlanCode.CONFLICT)
             validateChange(simulated, referenceBaseline, change, additionalAi)?.let { return PreflightFailure(index, it) }
             if (change is LobbyChange.Move && change.slot == null) slotBecameUnknown = true
-            if (change == LobbyChange.AddAi) additionalAi++ else simulated = simulate(simulated, change)
+            if (change == LobbyChange.AddAi) additionalAi++ else simulated = LobbyPlanModel.simulate(simulated, change)
         }
         return null
     }
@@ -697,20 +725,16 @@ internal class RoomAutomationCoordinator(
         else -> emptyList()
     }
 
-    private fun member(raw: MatchSnapshot, ref: LobbyMemberRef): PlayerView? = raw.players.singleOrNull {
-        it.id.value == ref.id && it.joinSequence == ref.joinSequence && it.generation == raw.generation
-    }
-
     private fun validateChange(raw: MatchSnapshot, initial: MatchSnapshot, change: LobbyChange, additionalAi: Int = 0): LobbyPlanCode? {
         for (ref in references(change)) {
             if (ref.id.length !in 1..256 || ref.joinSequence < 0 || ref.slot < 0) return LobbyPlanCode.INVALID_ARGUMENT
-            val original = member(initial, ref) ?: return LobbyPlanCode.STALE
-            if (original.slot != ref.slot || member(raw, ref) == null) return LobbyPlanCode.STALE
+            val original = LobbyPlanModel.member(initial, ref) ?: return LobbyPlanCode.STALE
+            if (original.slot != ref.slot || LobbyPlanModel.member(raw, ref) == null) return LobbyPlanCode.STALE
         }
         val rules = raw.lobbyRules
         return when (change) {
             is LobbyChange.SetTeam -> {
-                val target = requireNotNull(member(raw, change.member))
+                val target = requireNotNull(LobbyPlanModel.member(raw, change.member))
                 when {
                     change.team !in 0..99 -> LobbyPlanCode.INVALID_ARGUMENT
                     !target.connected -> LobbyPlanCode.CONFLICT
@@ -720,7 +744,7 @@ internal class RoomAutomationCoordinator(
                 }
             }
             is LobbyChange.Move -> {
-                val target = requireNotNull(member(raw, change.member))
+                val target = requireNotNull(LobbyPlanModel.member(raw, change.member))
                 val capacity = rules?.capacity
                 val slot = change.slot
                 val team = change.team
@@ -748,7 +772,7 @@ internal class RoomAutomationCoordinator(
                 }
             }
             is LobbyChange.RemoveAi -> {
-                val target = requireNotNull(member(raw, change.member))
+                val target = requireNotNull(LobbyPlanModel.member(raw, change.member))
                 when {
                     target.ai == null -> LobbyPlanCode.FACTS_UNAVAILABLE
                     target.ai != true || target.remoteHuman -> LobbyPlanCode.CONFLICT
@@ -756,7 +780,7 @@ internal class RoomAutomationCoordinator(
                 }
             }
             is LobbyChange.KickPlayer -> {
-                val target = requireNotNull(member(raw, change.member))
+                val target = requireNotNull(LobbyPlanModel.member(raw, change.member))
                 when {
                     !validKickReason(change.reason) -> LobbyPlanCode.INVALID_ARGUMENT
                     target.ai == null -> LobbyPlanCode.FACTS_UNAVAILABLE
@@ -766,7 +790,7 @@ internal class RoomAutomationCoordinator(
                 }
             }
             is LobbyChange.SwapPlayers -> {
-                val first = requireNotNull(member(raw, change.first)); val second = requireNotNull(member(raw, change.second))
+                val first = requireNotNull(LobbyPlanModel.member(raw, change.first)); val second = requireNotNull(LobbyPlanModel.member(raw, change.second))
                 when {
                     first.id == second.id || first.slot == second.slot -> LobbyPlanCode.INVALID_ARGUMENT
                     !first.connected || !second.connected -> LobbyPlanCode.CONFLICT
@@ -784,7 +808,7 @@ internal class RoomAutomationCoordinator(
         if (patch.map?.id?.value?.length?.let { it !in 1..1024 } == true ||
             patch.startingUnits?.value?.length?.let { it !in 1..256 } == true ||
             patch.unitCap?.let { it !in 1..1_000_000 } == true) return LobbyPlanCode.INVALID_ARGUMENT
-        if (!session.validLobbyArguments(LobbyAction.UpdateSettings(patch))) return LobbyPlanCode.INVALID_ARGUMENT
+        if (!LobbyActionArguments.valid(LobbyAction.UpdateSettings(patch))) return LobbyPlanCode.INVALID_ARGUMENT
         if (patch.map != null && patch.copy(map = null) != LobbySettingsPatch()) return LobbyPlanCode.UNSUPPORTED
         if (ordinary(patch) && raw.lobbySettings == null || patch.teamsLocked != null && raw.teamsLocked == null ||
             patch.fixedTeams != null && raw.lobbyRules?.fixedTeams == null ||
@@ -809,166 +833,6 @@ internal class RoomAutomationCoordinator(
             patch.roomLocked != null && raw.lobbyRules?.roomLocked == null ||
             patch.unitCap != null && raw.lobbyRules?.unitCap?.let { it in 1..1_000_000 } != true
 
-    private fun simulate(raw: MatchSnapshot, change: LobbyChange): MatchSnapshot = when (change) {
-        is LobbyChange.SetTeam -> raw.copy(players = raw.players.map {
-            if (it.id.value == change.member.id) it.copy(team = LobbyTeam.Fixed(change.team)) else it
-        })
-        is LobbyChange.Move -> raw.copy(players = raw.players.map {
-            val slot = change.slot
-            if (it.id.value != change.member.id) it else it.copy(slot = slot ?: it.slot,
-                spectator = slot == null,
-                team = when {
-                    slot == null -> null
-                    raw.lobbyRules?.fixedTeams == true -> LobbyTeam.Fixed(slot % 2)
-                    change.team != null -> LobbyTeam.Fixed(requireNotNull(change.team))
-                    it.spectator == true -> LobbyTeam.Fixed(slot % 2)
-                    else -> it.team
-                })
-        })
-        is LobbyChange.SettingsPatch -> patched(raw, LobbyFactsProjector.settingsPatch(change))
-        is LobbyChange.RemoveAi -> raw.copy(players = raw.players.filterNot { it.id.value == change.member.id })
-        is LobbyChange.KickPlayer -> raw.copy(players = raw.players.filterNot { it.id.value == change.member.id })
-        is LobbyChange.SwapPlayers -> {
-            val first = requireNotNull(member(raw, change.first)); val second = requireNotNull(member(raw, change.second))
-            raw.copy(players = raw.players.map {
-                when (it.id) { first.id -> it.copy(slot = second.slot); second.id -> it.copy(slot = first.slot); else -> it }
-            })
-        }
-        LobbyChange.AddAi -> raw
-    }
-
-    private fun resolve(change: LobbyChange, raw: MatchSnapshot, scope: MessageScope?): Execution? {
-        fun ref(value: LobbyMemberRef): LobbyMemberReference? = member(raw, value)?.let {
-            LobbyMemberReference(it.id, it.joinSequence, it.slot)
-        }
-        return when (change) {
-            is LobbyChange.SetTeam -> ref(change.member)?.let { Execution(LobbyAction.SetTeam(it.player,
-                LobbyTeam.Fixed(change.team), it.slot, it.joinSequence), null) }
-            is LobbyChange.Move -> ref(change.member)?.let { Execution(LobbyAction.MovePlayer(it.player,
-                change.slot?.let { LobbyPosition.Slot(it) } ?: LobbyPosition.Spectator,
-                change.team?.let(LobbyTeam::Fixed), it.slot, allowSwap = false, expectedJoinSequence = it.joinSequence), null) }
-            is LobbyChange.SettingsPatch -> Execution(LobbyAction.UpdateSettings(LobbyFactsProjector.settingsPatch(change)), null)
-            LobbyChange.AddAi -> Execution(LobbyAction.AddAi, null)
-            is LobbyChange.RemoveAi -> ref(change.member)?.let { Execution(LobbyAction.RemoveAi(it), null) }
-            is LobbyChange.KickPlayer -> if (scope == null) null else ref(change.member)?.let { Execution(null,
-                PlayerKickRequest(RoomActor.Server, raw.sessionId, raw.generation, it.player, change.reason)) }
-            is LobbyChange.SwapPlayers -> {
-                val first = ref(change.first) ?: return null; val second = ref(change.second) ?: return null
-                Execution(LobbyAction.SwapPlayers(first, second), null)
-            }
-        }
-    }
-
-    private fun compatibleFixedTeam(raw: MatchSnapshot, action: LobbyAction.MovePlayer): Boolean {
-        val destination = action.position as? LobbyPosition.Slot ?: return true
-        return raw.lobbyRules?.fixedTeams != true || action.team == null || action.team == LobbyTeam.Fixed(destination.index % 2)
-    }
-
-    private fun preconditionsHold(raw: MatchSnapshot, execution: Execution): Boolean {
-        fun matches(id: PlayerId, slot: Int?, join: Long?): Boolean = raw.players.singleOrNull {
-            it.id == id && it.generation == raw.generation && it.connected &&
-                (slot == null || it.slot == slot) && (join == null || it.joinSequence == join)
-        } != null
-        return when (val action = execution.action) {
-            is LobbyAction.SetTeam -> matches(action.player, action.expectedSlot, action.expectedJoinSequence) && raw.lobbyRules?.fixedTeams != true
-            is LobbyAction.MovePlayer -> matches(action.player, action.expectedSlot, action.expectedJoinSequence) && compatibleFixedTeam(raw, action) &&
-                ((action.position as? LobbyPosition.Slot)?.let { dest -> raw.players.none { it.id != action.player && it.slot == dest.index } } ?: true)
-            is LobbyAction.RemoveAi -> raw.players.singleOrNull {
-                it.id == action.target.player && it.slot == action.target.slot && it.joinSequence == action.target.joinSequence &&
-                    it.ai == true && !it.remoteHuman && it.generation == raw.generation
-            } != null
-            is LobbyAction.SwapPlayers -> matches(action.first.player, action.first.slot, action.first.joinSequence) &&
-                matches(action.second.player, action.second.slot, action.second.joinSequence)
-            is LobbyAction.RemovePlayer -> false
-            else -> execution.kick?.let { kick -> raw.players.singleOrNull {
-                it.id == kick.target && it.connected && it.remoteHuman && it.ai == false
-            } != null } ?: true
-        }
-    }
-
-    private fun confirmed(before: MatchSnapshot, after: MatchSnapshot, execution: Execution): Boolean {
-        if (before.sessionId != after.sessionId || before.generation != after.generation) return false
-        execution.kick?.let { return removed(before, after, it.target, false) }
-        return when (val action = execution.action) {
-            is LobbyAction.SetTeam -> sameFacts(before.copy(players = before.players.map {
-                if (it.id == action.player) it.copy(team = action.team) else it
-            }), after)
-            is LobbyAction.MovePlayer -> {
-                val original = before.players.singleOrNull { it.id == action.player } ?: return false
-                val moved = after.players.singleOrNull { it.id == action.player && it.joinSequence == original.joinSequence } ?: return false
-                val destination = action.position as? LobbyPosition.Slot
-                val locationMatches = if (destination == null) moved.spectator == true
-                    else moved.slot == destination.index && moved.spectator == false
-                val teamMatches = destination == null || action.team == null || moved.team == action.team
-                locationMatches && teamMatches && sameFacts(before.copy(players = before.players.map {
-                    if (it.id == action.player) it.copy(slot = moved.slot, team = moved.team, spectator = moved.spectator) else it
-                }), after)
-            }
-            is LobbyAction.UpdateSettings -> sameFacts(patched(before, action.patch), after)
-            LobbyAction.AddAi -> {
-                val added = after.players.filter { next -> before.players.none { it.id == next.id && it.joinSequence == next.joinSequence } }
-                val ai = added.singleOrNull() ?: return false
-                val capacity = before.lobbyRules?.capacity ?: return false
-                ai.ai == true && !ai.remoteHuman && ai.connected && ai.spectator == false &&
-                    ai.generation == before.generation && ai.slot in 0 until capacity &&
-                    before.players.none { it.id == ai.id || it.slot == ai.slot } &&
-                    sameFacts(before.copy(players = before.players + ai), after)
-            }
-            is LobbyAction.RemoveAi -> removed(before, after, action.target.player, true)
-            is LobbyAction.SwapPlayers -> sameFacts(before.copy(players = before.players.map {
-                when (it.id) { action.first.player -> it.copy(slot = action.second.slot)
-                    action.second.player -> it.copy(slot = action.first.slot); else -> it }
-            }), after)
-            else -> false
-        }
-    }
-
-    private fun removed(before: MatchSnapshot, after: MatchSnapshot, id: PlayerId, ai: Boolean): Boolean {
-        val target = before.players.singleOrNull { it.id == id } ?: return false
-        if (target.ai != ai) return false
-        if (ai) return after.players.none { it.id == id } &&
-            sameFacts(before.copy(players = before.players.filterNot { it.id == id }), after)
-        val remaining = after.players.singleOrNull { it.id == id }
-        return if (remaining == null) sameFacts(before.copy(players = before.players.filterNot { it.id == id }), after)
-        else !remaining.connected && remaining.joinSequence == target.joinSequence &&
-            sameFacts(before.copy(players = before.players.map {
-                // Official observations make remoteHuman false while this same connection is disconnecting.
-                // Only this connection-state-derived flag may change; slot/join/type/team and all other facts remain guarded.
-                if (it.id == id) it.copy(connected = false, remoteHuman = remaining.remoteHuman) else it
-            }), after)
-    }
-
-    private fun affected(before: MatchSnapshot, after: MatchSnapshot, execution: Execution): List<LobbyMemberRef> {
-        fun public(player: PlayerView) = LobbyMemberRef(player.id.value, player.joinSequence, player.slot)
-        return when (val action = execution.action) {
-            LobbyAction.AddAi -> after.players.filter { next -> before.players.none { it.id == next.id && it.joinSequence == next.joinSequence } }.map(::public)
-            is LobbyAction.SetTeam -> after.players.filter { it.id == action.player }.map(::public)
-            is LobbyAction.MovePlayer -> after.players.filter { it.id == action.player }.map(::public)
-            is LobbyAction.SwapPlayers -> listOfNotNull(after.players.singleOrNull { it.id == action.first.player },
-                after.players.singleOrNull { it.id == action.second.player }).map(::public)
-            is LobbyAction.RemoveAi -> before.players.filter { it.id == action.target.player }.map(::public)
-            else -> execution.kick?.let { kick -> before.players.filter { it.id == kick.target }.map(::public) } ?: emptyList()
-        }
-    }
-
-    private fun patched(before: MatchSnapshot, patch: LobbySettingsPatch): MatchSnapshot {
-        val settings = before.lobbySettings?.let { old -> old.copy(
-            map = patch.map ?: old.map, aiDifficulty = patch.aiDifficulty ?: old.aiDifficulty,
-            startingUnits = patch.startingUnits ?: old.startingUnits, fog = patch.fog ?: old.fog,
-            startingCredits = when (patch.startingCredits) {
-                StartingCredits.Default -> StartingCredits.Preset(0)
-                else -> patch.startingCredits ?: old.startingCredits
-            },
-            incomeMultiplier = patch.incomeMultiplier ?: old.incomeMultiplier,
-            noNukes = patch.noNukes ?: old.noNukes, sharedControl = patch.sharedControl ?: old.sharedControl,
-        ) }
-        val rules = before.lobbyRules?.let { old -> old.copy(fixedTeams = patch.fixedTeams ?: old.fixedTeams,
-            allowSpectators = patch.allowSpectators ?: old.allowSpectators,
-            revealedMap = patch.revealedMap ?: old.revealedMap, roomLocked = patch.roomLocked ?: old.roomLocked,
-            unitCap = patch.unitCap ?: old.unitCap) }
-        return before.copy(lobbySettings = settings, teamsLocked = patch.teamsLocked ?: before.teamsLocked, lobbyRules = rules)
-    }
-
     private fun ordinary(patch: LobbySettingsPatch): Boolean =
         patch.copy(teamsLocked = null, fixedTeams = null, allowSpectators = null) != LobbySettingsPatch()
 
@@ -991,20 +855,10 @@ internal class RoomAutomationCoordinator(
         return catalog.copy(maps = catalog.maps.sortedWith(compareBy({ it.selection.type.ordinal }, { it.selection.id.value })),
             startingUnits = catalog.startingUnits.sortedBy { it.id.value }, disabledMapTypes = catalog.disabledMapTypes.toSet())
     }
-    private fun sameFacts(a: MatchSnapshot, b: MatchSnapshot): Boolean = a.sessionId == b.sessionId && a.generation == b.generation &&
-        a.controller == b.controller && normalizedSettings(a.lobbySettings) == normalizedSettings(b.lobbySettings) &&
-        a.teamsLocked == b.teamsLocked && a.lobbyRules == b.lobbyRules && a.startAttempt == b.startAttempt && members(a) == members(b)
-    private fun normalizedSettings(settings: LobbySettings?) = settings?.let {
-        if (it.startingCredits == StartingCredits.Default) it.copy(startingCredits = StartingCredits.Preset(0)) else it
-    }
-    private fun members(snapshot: MatchSnapshot) = snapshot.players.map {
-        LobbyMemberPrecondition(it.id, it.generation, it.joinSequence, it.slot, it.connected, it.remoteHuman, it.ai, it.spectator, it.team)
-    }.sortedWith(compareBy({ it.player.value }, { it.joinSequence }, { it.slot }))
     private fun checkThread() { check(Thread.currentThread() === thread) { "Automation coordinator requires the room owner thread" } }
 
     internal data class ScopedKey(val scope: MessageScope, val key: String)
     private data class PreflightFailure(val index: Int, val reason: LobbyPlanCode)
-    private data class Execution(val action: LobbyAction?, val kick: PlayerKickRequest?)
     private data class Step(val status: LobbyChangeStatus, val code: String, val affected: List<LobbyMemberRef> = emptyList())
 
     private class PlanRecord(val id: LobbyOperationId, val lease: Lease, val scope: MessageScope,

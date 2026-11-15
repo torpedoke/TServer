@@ -15,6 +15,60 @@ import java.time.Instant
 import java.util.logging.Logger
 
 class FixedSlotAiBootstrapTest {
+    private fun rejectBeforeExecution(h: Harness, code: String = "PLAN_PRECONDITION_CHANGED") {
+        val id = h.results.keys.last()
+        val old = h.results.getValue(id)
+        h.results[id] = LobbyPlanResult(id, old.scope, old.expectedRevision, LobbyPlanStatus.REJECTED,
+            old.changes.map { LobbyChangeResult(it.index, LobbyChangeStatus.REJECTED, code) })
+        h.revision++
+    }
+
+    @Test fun mapChangeBeforeAddCanReplanWithoutDuplicateAi(@TempDir dir: Path) {
+        val h = Harness(dir)
+        h.autoExecute = false
+        h.observe(); h.observe()
+        rejectBeforeExecution(h)
+        h.observe()
+        assertTrue(h.status().contains("PRECONDITION_REPLAN"), h.status())
+        assertTrue(h.members.isEmpty())
+        h.autoExecute = true
+        h.settle()
+        assertEquals(2, h.addCount(), "First plan was rejected without executing any change")
+        assertEquals(1, h.members.size)
+        assertEquals(1, h.members.single().slot)
+        assertEquals(h.operationKeys.size, h.operationKeys.distinct().size, "Replan must not reuse rejected operation key")
+    }
+
+    @Test fun repeatedPreconditionChangesHaveBoundedRetries(@TempDir dir: Path) {
+        val h = Harness(dir); h.autoExecute = false
+        h.observe(); h.observe()
+        repeat(4) { index ->
+            rejectBeforeExecution(h); h.observe()
+            if (index < 3) h.observe()
+        }
+        repeat(5) { h.observe() }
+        assertEquals(4, h.addCount())
+        assertTrue(h.status().contains("AI初始化=BLOCKED"), h.status())
+        assertTrue(h.members.isEmpty())
+    }
+
+    @Test fun otherRejectionsAndIncompleteReceiptsNeverReplan(@TempDir dir: Path) {
+        for (kind in listOf("denied", "incomplete", "affected")) {
+            val h = Harness(dir.resolve(kind)); h.autoExecute = false
+            h.observe(); h.observe()
+            rejectBeforeExecution(h, if (kind == "denied") "NOT_ALLOWED" else "PLAN_PRECONDITION_CHANGED")
+            val id = h.results.keys.last(); val result = h.results.getValue(id)
+            if (kind != "denied") h.results[id] = LobbyPlanResult(id, result.scope, result.expectedRevision,
+                result.status, if (kind == "incomplete") result.changes.take(1) else result.changes.map {
+                    LobbyChangeResult(it.index, it.status, it.code, listOf(ai("unexpected", 0).ref))
+                })
+            repeat(6) { h.observe() }
+            assertEquals(1, h.addCount())
+            assertTrue(h.status().contains("AI初始化=BLOCKED"), h.status())
+        }
+    }
+
+
     @Test fun emptyHostYieldsOnceThenAddsMovesAndReadsBackMapping(@TempDir dir: Path) {
         val h = Harness(dir)
         assertTrue(h.plans.isEmpty(), "onEnable only registers")
@@ -279,6 +333,7 @@ class FixedSlotAiBootstrapTest {
         var receipts = AutomationExecutionBatch()
         private var sequence = 100L
         val plans = mutableListOf<LobbyPlan>()
+        val operationKeys = mutableListOf<String>()
         val results = linkedMapOf<LobbyOperationId, LobbyPlanResult>()
         private val handlers = mutableMapOf<String, PluginCommandHandler>()
         private val room = RoomRef(ServerRef(ClusterId("test"), ServerId("fixed-ai")), RoomInstanceId("room"))
@@ -326,6 +381,7 @@ class FixedSlotAiBootstrapTest {
                     if (deniedWriter == "members" && plan.changes.any { it == LobbyChange.AddAi } ||
                         deniedWriter == "teams" && plan.changes.any { it is LobbyChange.SettingsPatch || it is LobbyChange.Move || it is LobbyChange.SetTeam })
                         return LobbyPlanSubmission.Rejected(LobbyPlanCode.NOT_ALLOWED)
+                    operationKeys += operationKey
                     plans += plan
                     val id = LobbyOperationId("plan-${plans.size}")
                     val changes = plan.changes.mapIndexed { index, change ->
@@ -343,7 +399,8 @@ class FixedSlotAiBootstrapTest {
                 override fun players(snapshot: AutomationSnapshot): LobbyPlayersResult = error("use snapshot")
                 override fun setTeam(snapshot: AutomationSnapshot, playerId: String, team: Int, expectedSlot: Int?): LobbyAutomationResult = error("use plan")
                 override fun movePlayer(snapshot: AutomationSnapshot, playerId: String, slot: Int?, team: Int?, expectedSlot: Int?): LobbyAutomationResult = error("use plan")
-                override fun updateSettings(snapshot: AutomationSnapshot, map: LobbyMapSelection?, aiDifficulty: LobbyAiDifficulty?,
+                override fun setMap(snapshot: AutomationSnapshot, map: LobbyMapSelection): LobbyAutomationResult = error("use plan")
+                override fun updateSettings(snapshot: AutomationSnapshot, aiDifficulty: LobbyAiDifficulty?,
                     startingUnits: String?, fog: LobbyFogMode?, startingCredits: LobbyStartingCredits?, incomeMultiplier: Float?,
                     noNukes: Boolean?, sharedControl: Boolean?, teamsLocked: Boolean?): LobbyAutomationResult = error("use plan")
             }

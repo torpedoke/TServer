@@ -39,6 +39,14 @@ class UnitCommandsPlugin : Plugin {
         operationSequence.set(0)
         val active = requireNotNull(gameplay)
         context.commands.register(PluginCommand(
+            name = "unit rules",
+            description = "只读：查看宿主行动准入规则及客户端拦截计数",
+            access = CommandAccess.DEBUG,
+            phases = setOf(RoomPhase.LOBBY, RoomPhase.IN_MATCH),
+            aliases = listOf("行动规则"),
+            examples = listOf("unit rules"),
+        )) { showRules(active) }
+        context.commands.register(PluginCommand(
             name = "units",
             description = "列出当前对局单位快照，每页 5 个",
             access = CommandAccess.DEBUG,
@@ -96,6 +104,28 @@ class UnitCommandsPlugin : Plugin {
     override fun onDisable() {
         gameplay = null
         logger = null
+    }
+
+    private fun showRules(active: PluginGameplay): CommandResponse = when (val result = active.readActionRules()) {
+        is tserver.api.gameplay.UnitActionRulesResult.Rejected -> rejected("行动规则读取失败：${result.reason}")
+        is tserver.api.gameplay.UnitActionRulesResult.Available -> {
+            val snapshot = result.snapshot
+            val shown = snapshot.rules.take(32)
+            val text = buildString {
+                append("行动规则 revision=${snapshot.revision}（运行中冻结），共 ${snapshot.rules.size} 条")
+                append("\n客户端主动命令：规则拒绝=${snapshot.deniedClientCommands}，校验失败=${snapshot.failedClientChecks}")
+                for (rule in shown) {
+                    append("\n${rule.typeKey}/${rule.actionSelector}：插件提交=")
+                    append(if (rule.serverAllowed) "宿主已授权（仍需原版检查）" else "未授权")
+                    append("，客户端=").append(if (rule.clientDenied) "拒绝" else "原版校验")
+                    if (rule.clientDenied && rule.clientScope == tserver.api.gameplay.UnitActionClientScope.LEGACY_GLOBAL_ID)
+                        append("（旧 c ID 全局保留）")
+                }
+                if (snapshot.rules.size > shown.size) append("\n其余 ${snapshot.rules.size - shown.size} 条请通过只读 API 查询。")
+                append("\n不拦截 AI 或 Mod 内部转调；规则不代表效果回执。")
+            }
+            CommandResponse(ReplyStatus.SUCCESS, text)
+        }
     }
 
     private fun listUnits(gameplay: PluginGameplay, rawPage: String?): CommandResponse {
@@ -178,8 +208,8 @@ class UnitCommandsPlugin : Plugin {
             ?: return rejected("单位编号必须是非负整数。")
         if (id < 0) return rejected("单位编号必须是非负整数。")
         val actionId = rawAction?.trim().orEmpty()
-        if (!actionId.matches(Regex("c[A-Za-z0-9_.:-]{1,128}"))) {
-            return rejected("动作 ID 无效；必须使用 unit show 列表中的真实 ID（通常以 c 开头）。")
+        if (actionId.isBlank() || actionId.length > 135 || actionId.any { Character.isISOControl(it) }) {
+            return rejected("动作选择器无效；使用 unit show 的原生 ID，或 action:配置行动名称。")
         }
         val snapshot = when (val result = read(gameplay, UnitQuery(
             unitId = id,
@@ -193,7 +223,8 @@ class UnitCommandsPlugin : Plugin {
             ?: return rejected("找不到存活单位 #$id；请先运行 units 和 unit show。")
         val actions = unit.actionIds
         if (actions == null) return rejected("该单位没有返回动作采样，当前不能提交。")
-        if (actionId !in actions) {
+        // Named selectors are resolved and authorized only by the core on the game thread.
+        if (!actionId.startsWith("action:") && actionId !in actions) {
             val available = if (actions.isEmpty()) "当前没有可用动作" else "可用动作：" + actions.joinToString(", ")
             return rejected("动作 $actionId 不在宿主白名单，或当前单位不可执行；$available。")
         }

@@ -43,6 +43,7 @@ internal class Official115DeferredRegistrations(
 
     /** Called before either official packet body and therefore outside its network monitor. */
     fun intercept(packet: Any): Boolean {
+        Official115RawChatCapture.clear()
         val type = codec.type(packet)
         val connection = codec.connection(packet) ?: return type == 110
         val state = synchronized(this) {
@@ -58,6 +59,10 @@ internal class Official115DeferredRegistrations(
             scheduleReject(connection); return true
         }
         if (type != 110) {
+            if (state == 1 && type == 140) {
+                try { Official115RawChatCapture.capture(connection, codec.payload(packet)) }
+                catch (_: Exception) { Official115RawChatCapture.capture(connection, byteArrayOf()) }
+            }
             if (state == 1 || type in setOf(108, 109, 111)) return false
             // Before packet 110 only native server-info / preregistration are permitted. The
             // original server-role/version/filter checks still run; this is not authentication.

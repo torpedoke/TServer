@@ -9,10 +9,11 @@ data class RoomMember(
     /** 本代次参赛身份；大厅尚未分配时为 null。跨重连是否稳定由宿主身份策略决定。 */
     val participantId: String? = null,
     /**
-     * 客户端指纹（packet 110 的 networkClientId）。只能用作用户账号标识，
+     * 客户端指纹（packet 110）；仅可作客户端声明的重连线索，不能代替 authenticatedAccount，
      * 不是认证凭据：同机重装会变，改过的客户端也能伪造。AI 或旧客户端为 null。
      */
     val clientFingerprint: String? = null,
+    val authenticatedAccount: AuthenticatedAccount? = null,
 )
 
 enum class RoomEventOrigin { OFFICIAL_CALLBACK, SNAPSHOT_DIFF, RECONCILED_SNAPSHOT }
@@ -45,6 +46,14 @@ sealed interface RoomEvent {
         val number: Long,
         /** 开局时已确认的真人参赛者快照，供插件建立业务身份映射。 */
         val players: List<RoomMember> = emptyList(),
+    ) : RoomEvent
+    /** 官方全灭字段的首次采样事实，而非胜负结论；每代每参赛者最多一次，不回放。
+     * tick 是采样 tick，不保证等于字段实际变化时刻；离线与 AI 参赛者也可能出现。
+     */
+    data class PlayerWipedOut(
+        override val scope: MessageScope,
+        val participant: ResultParticipant,
+        val sampledTick: Long,
     ) : RoomEvent
     data class MatchFinished(
         override val scope: MessageScope,

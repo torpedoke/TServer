@@ -2,6 +2,7 @@ package tserver.launcher
 
 import tserver.api.room.*
 import tserver.room.*
+import tserver.headless.official115.Official115RegistrationMetadataCodec as RegistrationMetadataCodec
 import java.io.*
 import java.net.*
 import java.util.UUID
@@ -11,6 +12,7 @@ internal class ProtocolEntryBackend(
     private val port: Int, private val capacity: Int,
     private val heartbeatNanos: Long = TimeUnit.SECONDS.toNanos(15),
     private val idleNanos: Long = TimeUnit.SECONDS.toNanos(60),
+    private val serverNamespace: String = UUID.randomUUID().toString(),
 ) : RoomComponent {
     init { require(capacity > 0 && heartbeatNanos > 0 && idleNanos > heartbeatNanos) }
     private val owner = Thread.currentThread()
@@ -19,7 +21,8 @@ internal class ProtocolEntryBackend(
     private class Client(val socket: Socket, val ref: ConnectionRef) {
         val outgoing = ArrayBlockingQueue<ByteArray>(16)
         val incoming = ArrayBlockingQueue<Answer>(4)
-        @Volatile var registered = false
+        @Volatile var identity: ConnectionIdentity? = null
+        val registered: Boolean get() = identity != null
         @Volatile var closing = false
         var redirected = false
         var nextId = 1L
@@ -39,6 +42,10 @@ internal class ProtocolEntryBackend(
     @Volatile private var closed = false
     private var cached: List<ConnectionRef>? = null
     val isOpen: Boolean get() { checkThread(); return !closed && listener?.isClosed == false }
+
+    /** Safe on any thread; publishes one immutable snapshot only after complete packet-110 validation. */
+    fun identity(ref: ConnectionRef): ConnectionIdentity? =
+        if (closed) null else clients[ref]?.takeUnless { it.closing }?.identity
 
     private val connectionCapability = object : RoomConnectionCapability {
         override fun connections(): List<ConnectionRef>? { checkThread(); return cached }
@@ -77,8 +84,8 @@ internal class ProtocolEntryBackend(
         }
         override fun withdraw(ticket: RoomQuestionTicket) {
             checkThread()
-            val question = questions[ticket] ?: return
-            if (question.result == RoomQuestionState.Pending) finish(ticket, RoomQuestionState.Closed(RoomQuestionClosure.WITHDRAWN))
+            if (ticket !in questions) return
+            finish(ticket, RoomQuestionState.Closed(RoomQuestionClosure.WITHDRAWN))
         }
     }
     private val redirectCapability = object : RoomRedirectCapability {
@@ -107,6 +114,9 @@ internal class ProtocolEntryBackend(
         context.publish(StandardRoomCapabilityContracts.CONNECTION, connectionCapability)
         context.publish(StandardRoomCapabilityContracts.QUESTION, questionCapability)
         context.publish(StandardRoomCapabilityContracts.REDIRECT, redirectCapability)
+        context.publish(StandardRoomCapabilityContracts.CONNECTION_IDENTITY, object : RoomConnectionIdentityCapability {
+            override fun identity(connection: ConnectionRef): ConnectionIdentity? { checkThread(); return this@ProtocolEntryBackend.identity(connection) }
+        })
     }
 
     override fun step() {
@@ -153,7 +163,7 @@ internal class ProtocolEntryBackend(
             }
         }
         questions.entries.toList().forEach { (ticket, question) ->
-            if (question.result == RoomQuestionState.Pending && client(ticket.connection) == null)
+            if (client(ticket.connection) == null && question.result !is RoomQuestionState.Closed)
                 finish(ticket, RoomQuestionState.Closed(RoomQuestionClosure.DISCONNECTED))
         }
         questions.entries.removeIf { it.value.result != RoomQuestionState.Pending && now - it.value.completed > TimeUnit.SECONDS.toNanos(30) }
@@ -197,6 +207,7 @@ internal class ProtocolEntryBackend(
                     val length = header.readInt()
                     val type = header.readInt()
                     require(length in 0..65536)
+                    if (!client.registered || type == 110) require(length <= RegistrationMetadataCodec.MAX_PACKET_BYTES)
                     if (bytes.size - offset < length + 8) break
                     val payload = DataInputStream(ByteArrayInputStream(bytes, offset + 8, length))
                     last = System.nanoTime()
@@ -208,14 +219,19 @@ internal class ProtocolEntryBackend(
                             preregistered = true
                             if (!client.outgoing.offer(packet(161) {
                                 writeUTF("com.corrodinggames.rts"); writeInt(1); writeInt(176); writeInt(176)
-                                writeUTF("com.corrodinggames.rts.server"); writeUTF(UUID.randomUUID().toString()); writeInt(0)
+                                writeUTF("com.corrodinggames.rts.server"); writeUTF(serverNamespace); writeInt(0)
                             })) return
                         }
-                        110 -> { require(preregistered && !client.registered); client.registered = true }
+                        110 -> {
+                            require(preregistered && !client.registered)
+                            val metadata = RegistrationMetadataCodec.decode(bytes.copyOfRange(offset + 8, offset + 8 + length))
+                            client.identity = ConnectionIdentity(metadata.claimedName, metadata.clientFingerprint)
+                        }
                         118 -> {
                             require(client.registered)
                             require(payload.readUnsignedByte() == 1)
                             val answer = Answer(payload.readInt(), payload.readUTF())
+                            require(payload.available() == 0)
                             if (!client.incoming.offer(answer)) return
                         }
                         108 -> if (!client.outgoing.offer(packet(109) { writeLong(payload.readLong()); writeByte(1); writeByte(60) })) return
@@ -228,7 +244,14 @@ internal class ProtocolEntryBackend(
                 require(pending.size() <= 65544)
             }
         } catch (_: IOException) { } catch (_: IllegalArgumentException) { }
-        finally { clients.remove(client.ref); socket.close() }
+        finally {
+            client.closing = true
+            client.identity = null
+            client.incoming.clear()
+            client.outgoing.clear()
+            clients.remove(client.ref)
+            socket.close()
+        }
     }
 
     override fun close(context: RoomCleanupContext) {
@@ -244,7 +267,7 @@ internal class ProtocolEntryBackend(
     }
     companion object {
         val DEFINITION = RoomComponentDefinition(StandardRoomComponents.ENTRY_PROTOCOL,
-            setOf(StandardRoomCapabilityContracts.CONNECTION, StandardRoomCapabilityContracts.QUESTION, StandardRoomCapabilityContracts.REDIRECT), admissionCritical = true)
+            setOf(StandardRoomCapabilityContracts.CONNECTION, StandardRoomCapabilityContracts.QUESTION, StandardRoomCapabilityContracts.REDIRECT, StandardRoomCapabilityContracts.CONNECTION_IDENTITY), admissionCritical = true)
         internal fun packet(type: Int, payload: DataOutputStream.() -> Unit): ByteArray {
             val body = ByteArrayOutputStream().also { DataOutputStream(it).use(payload) }.toByteArray()
             return ByteArrayOutputStream().also { DataOutputStream(it).use { out -> out.writeInt(body.size); out.writeInt(type); out.write(body) } }.toByteArray()

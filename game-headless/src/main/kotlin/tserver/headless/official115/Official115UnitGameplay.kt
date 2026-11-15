@@ -11,6 +11,7 @@ internal class Official115UnitGameplay(
     private val allowedSpawns: Set<String> = emptySet(),
     private val queryLimits: Official115QueryLimits = Official115QueryLimits(),
     private val queryClock: () -> Long = System::nanoTime,
+    private val ruleTable: UnitActionRuleTable = UnitActionRuleTable.compile(allowedActions, emptySet()),
 ) {
     private fun type(name: String) = Class.forName(name, false, loader)
     private fun field(owner: Class<*>, name: String) = owner.getDeclaredField(name).apply { check(trySetAccessible()) }
@@ -43,11 +44,15 @@ internal class Official115UnitGameplay(
     private val customTypeName = customMetadata.getField("M")
     private val orderType = type("com.corrodinggames.rts.game.units.au")
     private val unitTypeBase = type("com.corrodinggames.rts.game.units.as")
+    private val typeDisplayName = unitTypeBase.getMethod("e")
     private val pointCtor = type("android.graphics.PointF")
         .getConstructor(Float::class.javaPrimitiveType, Float::class.javaPrimitiveType)
     private val spawnOrder = orderType.getMethod(
         "a", Float::class.javaPrimitiveType, Float::class.javaPrimitiveType, unitTypeBase, Int::class.javaPrimitiveType,
     )
+    // Explicit, process-wide escape hatch for isolated test servers only. It bypasses
+    // type allowlisting and terminal-player-state checks, not lockstep submission.
+    private val uncheckedSpawnTest = System.getenv("TSERVER_UNSAFE_TEST_SPAWN") == "1"
     private val outcomes by lazy { Official115MatchOutcomes(playerType) }
     private val slot = field(playerType, "k")
     private val team = field(playerType, "r")
@@ -66,13 +71,23 @@ internal class Official115UnitGameplay(
     private val string = dataType.getMethod("readString", actual)
     private val unit = type("com.corrodinggames.rts.game.units.custom.logicBooleans.VariableScope\$VariableDataUnit").getMethod("readUnit", actual)
     private val actionIdType = type("com.corrodinggames.rts.game.units.a.c")
-    private val actionId = actionIdType.getMethod("a", String::class.java)
-    private val actionKey = actionIdType.getMethod("a")
     private val networkType = type("com.corrodinggames.rts.gameFramework.j.ad")
     private val commandType = type("com.corrodinggames.rts.gameFramework.e")
     private val enqueue = networkType.getMethod("a", commandType)
 
     private fun typeKey(target: Any): String = unitType.invoke(target).let { it.javaClass.getMethod("i").invoke(it) as String }
+    private fun displayName(target: Any, budget: Official115QueryBudget): String? {
+        // 本地化名称是可选呈现，不影响稳定 typeKey。原版资源未就绪时不伪造名称。
+        val name = try { typeDisplayName.invoke(unitType.invoke(target)) as? String }
+        catch (error: java.lang.reflect.InvocationTargetException) {
+            val cause = error.targetException
+            if (cause is VirtualMachineError || cause is ThreadDeath) throw cause
+            if (cause is InterruptedException) { Thread.currentThread().interrupt(); throw error }
+            null
+        }
+        name?.let(budget::text)
+        return name?.takeIf { it.isNotBlank() }
+    }
     private fun tags(value: Any?, budget: Official115QueryBudget): Set<String> {
         if (value == null) return emptySet()
         val result = linkedSetOf<String>()
@@ -150,7 +165,8 @@ internal class Official115UnitGameplay(
                 if (query.tags && customUnit) tags(target.javaClass.getMethod("de").invoke(target), budget) else null,
                 if (query.tags && customUnit) tags(declaredTags.get(target.javaClass.getField("x").get(target)), budget) else null,
                 if (query.memory) readMemory(target, context, query.memoryKeys, budget) else null,
-                if (query.actions) availableActions(target, budget) else null)
+                if (query.actions) availableActions(target, budget) else null,
+                displayName(target, budget))
         }
         budget.checkpoint()
         val tick = (engine.javaClass.getField("bx").get(engine) as Number).toLong()
@@ -185,23 +201,49 @@ internal class Official115UnitGameplay(
         return Collections.unmodifiableMap(result)
     }
 
+    private fun authorized(type: String, key: Official115ActionKey): Boolean =
+        ruleTable.serverAllows(type, key.id, key.sourceName)
+
+    private fun executable(target: Any, action: Any): Boolean = !dead.getBoolean(target) &&
+        customAction.isInstance(action) && action.javaClass.getMethod("e").invoke(action) in noArgumentKinds &&
+        action.javaClass.getMethod("b", base).invoke(action, target) == true &&
+        action.javaClass.getMethod("a", base, Boolean::class.javaPrimitiveType).invoke(action, target, false) == true
+
     private fun availableActions(target: Any, budget: Official115QueryBudget): List<String> {
         if (!custom.isInstance(target) || dead.getBoolean(target)) return emptyList()
         val type = typeKey(target)
         val actions = target.javaClass.getMethod("N").invoke(target) as Iterable<*>
         return Collections.unmodifiableList(actions.asSequence().onEach { budget.action() }.filterNotNull().mapNotNull { action ->
-            val key = actionKey.invoke(action.javaClass.getMethod("N").invoke(action)) as String
-            budget.text(key)
-            key.takeIf { "$type/$it" in allowedActions && it.startsWith("c") &&
-                customAction.isInstance(action) && action.javaClass.getMethod("e").invoke(action) in noArgumentKinds &&
-                action.javaClass.getMethod("b", base).invoke(action, target) == true &&
-                action.javaClass.getMethod("a", base, Boolean::class.javaPrimitiveType).invoke(action, target, false) == true }
+            if (!customAction.isInstance(action)) return@mapNotNull null
+            val key = Official115ActionKeys.read(action)
+            budget.text(key.id)
+            budget.text(key.sourceName)
+            key.id.takeIf { UnitActionSelector.validId(it) && authorized(type, key) && executable(target, action) }
         }.distinct().toList())
+    }
+
+    /** Resolve within this unit's current action table. Ambiguous names/IDs fail closed. */
+    private fun resolveAction(target: Any, selector: String, budget: Official115QueryBudget): Any? {
+        var selected: Any? = null
+        for (action in target.javaClass.getMethod("N").invoke(target) as Iterable<*>) {
+            budget.action()
+            if (action == null || !customAction.isInstance(action)) continue
+            val key = Official115ActionKeys.read(action)
+            budget.text(key.id)
+            budget.text(key.sourceName)
+            if (!UnitActionSelector.matches(selector, key.id, key.sourceName)) continue
+            if (selected != null) return null
+            selected = action
+        }
+        val action = selected ?: return null
+        val registered = action.javaClass.getMethod("N").invoke(action)
+        // The engine's own unit-local lookup is authoritative, including temporary type changes.
+        return action.takeIf { target.javaClass.getMethod("a", actionIdType).invoke(target, registered) === action }
     }
 
     /**
      * 在指定玩家位置生成一个白名单内的 Mod 单位。走官方锁步命令队列（与 action 提交同一条通道），
-     * 生成前确认该玩家仍在局内且未失败（未投降 / 未科技失败 / 未全灭 / 未被判胜）。
+     * 生成前确认该玩家仍在局内且未失败（未投降 / 未科技失败 / 未被判胜；全灭标记只作为观察事实）。
      */
     fun spawn(engine: Any, network: Any, context: GameplayContext, request: UnitSpawnRequest): UnitSpawnSubmission =
         spawnImpl(engine, network, context, request, null)
@@ -218,7 +260,7 @@ internal class Official115UnitGameplay(
     private fun spawnImpl(engine: Any, network: Any, context: GameplayContext, request: UnitSpawnRequest,
         expectedPlayer: Any?): UnitSpawnSubmission {
         if (!request.valid()) return UnitSpawnSubmission.Rejected(UnitGameplayFailure.INVALID_ARGUMENT)
-        if (request.typeKey !in allowedSpawns) return UnitSpawnSubmission.Rejected(UnitGameplayFailure.NOT_AUTHORIZED)
+        if (!uncheckedSpawnTest && request.typeKey !in allowedSpawns) return UnitSpawnSubmission.Rejected(UnitGameplayFailure.NOT_AUTHORIZED)
         val target = try {
             playerAt.invoke(null, request.ownerSlot)
         } catch (_: Exception) {
@@ -230,7 +272,7 @@ internal class Official115UnitGameplay(
         } catch (_: Exception) {
             return UnitSpawnSubmission.Rejected(UnitGameplayFailure.ENGINE_FAILURE)
         }
-        if (state.victory || state.defeatedByTech || state.wipedOut || state.surrendered) {
+        if (!uncheckedSpawnTest && spawnBlockedByPlayerState(state)) {
             return UnitSpawnSubmission.Rejected(UnitGameplayFailure.NOT_AUTHORIZED)
         }
         val metadata = runCatching {
@@ -264,17 +306,19 @@ internal class Official115UnitGameplay(
         budget: Official115QueryBudget): UnitActionSubmission {
         fun reject(reason: UnitGameplayFailure) = UnitActionSubmission.Rejected(reason)
         if (request.target.context != context) return reject(UnitGameplayFailure.STALE_CONTEXT)
-        if (!request.actionId.matches(Regex("c[A-Za-z0-9_.:-]{1,128}"))) return reject(UnitGameplayFailure.INVALID_ARGUMENT)
+        if (!UnitActionSelector.valid(request.actionId)) return reject(UnitGameplayFailure.INVALID_ARGUMENT)
         val target = (pool.get(null) as Iterable<*>).asSequence().onEach { budget.scan() }
             .filterNotNull().filter(actual::isInstance).firstOrNull { id.getLong(it) == request.target.id }
             ?: return reject(UnitGameplayFailure.NOT_FOUND)
-        if (!custom.isInstance(target) || "${typeKey(target)}/${request.actionId}" !in allowedActions) {
-            return reject(UnitGameplayFailure.NOT_AUTHORIZED)
-        }
-        if (request.actionId !in availableActions(target, budget)) return reject(UnitGameplayFailure.ACTION_UNAVAILABLE)
-        val owner = player.get(target) ?: return reject(UnitGameplayFailure.ACTION_UNAVAILABLE)
-        val action = target.javaClass.getMethod("a", actionIdType).invoke(target, actionId.invoke(null, request.actionId))
+        if (!custom.isInstance(target)) return reject(UnitGameplayFailure.NOT_AUTHORIZED)
+        val type = typeKey(target)
+        if (!ruleTable.hasServerActions(type)) return reject(UnitGameplayFailure.NOT_AUTHORIZED)
+        val action = resolveAction(target, request.actionId, budget)
             ?: return reject(UnitGameplayFailure.ACTION_UNAVAILABLE)
+        val key = Official115ActionKeys.read(action)
+        if (!UnitActionSelector.validId(key.id) || !authorized(type, key)) return reject(UnitGameplayFailure.NOT_AUTHORIZED)
+        if (!executable(target, action)) return reject(UnitGameplayFailure.ACTION_UNAVAILABLE)
+        val owner = player.get(target) ?: return reject(UnitGameplayFailure.ACTION_UNAVAILABLE)
         val registered = action.javaClass.getMethod("N").invoke(action)
         // b() 不自动入队；b(Player) 会排队，不能与 NetworkEngine.a(Command) 叠加。
         val controller = engine.javaClass.getField("cf").get(engine)
@@ -293,3 +337,7 @@ internal class Official115UnitGameplay(
         const val SPAWN_COMMAND_CODE = 5
     }
 }
+
+/** G/wipedOut is an observed engine fact, not a spawn authorization rule. */
+internal fun spawnBlockedByPlayerState(state: tserver.game.PlayerMatchState): Boolean =
+    state.victory || state.defeatedByTech || state.surrendered

@@ -97,6 +97,21 @@ class AutomaticEndIntentExecutorTest {
         assertTrue(plan.attempts.single().retrySafe)
     }
 
+    @Test fun `automatic end connections carry only each sampled players authenticated account`() {
+        val generation = MatchGeneration(1)
+        val account = AuthenticatedPlayerAccount("account", "host", "subject")
+        val player = PlayerView(PlayerId("online"), generation, 0, true, true, 1,
+            name = "claimed", clientFingerprint = "claim", authenticatedAccount = account)
+        val snapshot = MatchSnapshot(SessionId("test"), generation, 1, listOf(player,
+            player.copy(id = PlayerId("anonymous"), authenticatedAccount = null),
+            player.copy(id = PlayerId("offline"), connected = false),
+            player.copy(id = PlayerId("stale"), generation = MatchGeneration(0))))
+        val connections = snapshot.automaticEndConnections()
+        assertEquals(listOf("online", "anonymous"), connections.map { it.playerId })
+        assertEquals(tserver.api.AuthenticatedAccount("account", "host", "subject"), connections[0].authenticatedAccount)
+        assertNull(connections[1].authenticatedAccount)
+    }
+
     private class Fixture {
         val game = FakeGame().apply { phase = EnginePhase.IN_MATCH; deferReturn = true }
         var now = 0L

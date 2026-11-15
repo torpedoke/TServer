@@ -55,7 +55,19 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
     var unitCount: (tserver.game.UnitCountQuery) -> tserver.game.UnitCountResult = {
         tserver.game.UnitCountResult.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
     }
+    var playerResourceRead: (tserver.game.PlayerResourceQuery) -> tserver.game.PlayerResourceResult = {
+        tserver.game.PlayerResourceResult.Rejected(tserver.game.ResourceQueryFailure.UNSUPPORTED)
+    }
+    var unitResourceRead: (tserver.game.UnitResourceQuery) -> tserver.game.UnitResourceResult = {
+        tserver.game.UnitResourceResult.Rejected(tserver.game.ResourceQueryFailure.UNSUPPORTED)
+    }
+    override fun readPlayerResources(query: tserver.game.PlayerResourceQuery) = playerResourceRead(query)
+    override fun readUnitResources(query: tserver.game.UnitResourceQuery) = unitResourceRead(query)
     val unitActions: MutableList<UnitActionRequest> = mutableListOf()
+    var actionRulesRead: () -> tserver.game.UnitActionRulesResult = {
+        tserver.game.UnitActionRulesResult.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
+    }
+    override fun readActionRules(): tserver.game.UnitActionRulesResult = actionRulesRead()
     var unitRead: (UnitQuery) -> UnitQueryResult = { unavailableUnits() }
     var unitWrite: (UnitActionRequest) -> UnitActionSubmission = { unavailableUnitAction() }
     var unitSpawn: (tserver.game.UnitSpawnRequest) -> tserver.game.UnitSpawnSubmission = {

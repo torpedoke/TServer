@@ -57,6 +57,7 @@ internal interface Official115Engine : AutoCloseable {
     fun startMatchAsControllerResult(connection: Any?): tserver.game.OperationResult =
         if (startMatchAsController(connection)) tserver.game.OperationResult.Accepted
         else tserver.game.OperationResult.Rejected(tserver.game.RejectReason.INVALID_STATE)
+    fun setGamePaused(paused: Boolean, actor: Any?): tserver.game.GamePauseResult = tserver.game.GamePauseResult.UNSUPPORTED
     fun returnToLobby(delaySeconds: Int = 0): Boolean = false
     fun pollReturnToLobby(): Boolean = false
     /**
@@ -142,6 +143,12 @@ internal interface Official115Engine : AutoCloseable {
     val tick: Long? get() = null
     /** 本机官方网络存档重载次数；只在游戏线程读取。 */
     fun observeResyncCount(await: Boolean, observer: (Int) -> Unit) { observer(0) }
+    fun readPlayerResources(query: tserver.game.PlayerResourceQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.PlayerResourceResult =
+        tserver.game.PlayerResourceResult.Rejected(tserver.game.ResourceQueryFailure.UNSUPPORTED)
+    fun readUnitResources(query: tserver.game.UnitResourceQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitResourceResult =
+        tserver.game.UnitResourceResult.Rejected(tserver.game.ResourceQueryFailure.UNSUPPORTED)
+    fun readActionRules(context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitActionRulesResult =
+        tserver.game.UnitActionRulesResult.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
     fun readUnits(query: tserver.game.UnitQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitQueryResult =
         tserver.game.UnitQueryResult.Rejected(tserver.game.UnitGameplayFailure.UNSUPPORTED)
     fun countUnits(query: tserver.game.UnitCountQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitCountResult =
@@ -203,17 +210,21 @@ internal class Official115EngineRuntime(
     private val allowedUnitActions: Set<String> = emptySet(),
     private val allowedSpawnTypes: Set<String> = emptySet(),
     private val requestedCapacity: Int? = null,
+    private val serverNamespace: String? = null,
 ) : Official115Engine {
     init {
         Official115ListenPorts.requireValid(listenPort)
+        Official115ServerNamespace.requireValid(serverNamespace)
+        check(loader.serverNamespace == serverNamespace) { "Hosting namespace patch and runtime must agree" }
         Official115MapLoadFailurePatch.requireSupported(loader)
         require(requestedCapacity == null || requestedCapacity > 0) { "requestedCapacity 必须为正数" }
     }
     @Volatile override var modExports: List<Official115ModExport>? = null
         private set
     private var engine: Any? = null
+    private val resourceQueries by lazy { Official115ResourceQueries(loader) }
     private val unitGameplay by lazy {
-        Official115UnitGameplay(loader, allowedUnitActions.toSet(), allowedSpawnTypes.toSet())
+        Official115UnitGameplay(loader, allowedUnitActions.toSet(), allowedSpawnTypes.toSet(), ruleTable = loader.actionRules)
     }
     private var gameThread: Thread? = null
     private var factoryAttempted = false
@@ -407,24 +418,7 @@ internal class Official115EngineRuntime(
     private val unitCapBindings = Official115UnitCap(networkType, settingsField.type)
     private fun readUnitCap(net: Any): Int? = runCatching { unitCapBindings.read(net, requireNotNull(settings)) }.getOrNull()
     private val lastRuleSignature = java.util.concurrent.atomic.AtomicReference("")
-    // 房间规则键名 → 官方字段。room 上的规则由 NetworkEngine.ay 指向；两项直接挂在 NetworkEngine。
-    private val roomRuleFields = mapOf(
-        "starting_credits" to "c",
-        "fog" to "d",
-        "revealed_map" to "e",
-        "ai_difficulty" to "f",
-        "starting_units" to "g",
-        "income_multiplier" to "h",
-        "no_nukes" to "i",
-        "displayed_cost_as_resource_cost" to "k",
-        "shared_control" to "l",
-        "team_lock" to "m",
-        "fixed_ally_teams" to "n",
-        "allow_spectators" to "o",
-        "room_lock" to "p",
-        "random_seed" to "q",
-    )
-    private val networkRuleFields = mapOf("allow_join_in_progress" to "s", "unit_cap" to "ax")
+    private val roomRules = Official115RoomRuleFields(unitCapBindings)
     private val connectionsField = networkType.getDeclaredField("aM").apply { check(trySetAccessible()) }
     private val playerField = connectionType.getField("z")
     private val connectedField = connectionType.getField("p")
@@ -476,6 +470,7 @@ internal class Official115EngineRuntime(
     private val startFailedMethod = networkType.getMethod("af")
     private val broadcastTeamList = networkType.getMethod("Q")
     private val broadcastServerInfo = networkType.getMethod("L")
+    private val setOfficialPause = networkType.getMethod("e", Boolean::class.javaPrimitiveType)
     private val scheduleReturn = networkType.getMethod("d", Float::class.javaPrimitiveType)
     private val returnTimerPending = networkType.getDeclaredField("aZ").apply { check(trySetAccessible()) }
     private val returnLocalPending = networkType.getDeclaredField("aY").apply { check(trySetAccessible()) }
@@ -484,6 +479,22 @@ internal class Official115EngineRuntime(
 
     override fun setReturnAnnouncementsManaged(enabled: Boolean) {
         returnAnnouncementsManaged = enabled
+    }
+
+    override fun setGamePaused(paused: Boolean, actor: Any?): tserver.game.GamePauseResult = try {
+        withLoader { onGameThread {
+            val net = network ?: return@onGameThread tserver.game.GamePauseResult.WRONG_PHASE
+            if (!inMatch || startPending || returnRequested || !serverFlagField.getBoolean(net))
+                return@onGameThread tserver.game.GamePauseResult.WRONG_PHASE
+            if (actor != null && (!connectionType.isInstance(actor) || !isInNetworkConnections(net, actor) ||
+                    !isOnline(actor) || !isControllerActor(actor, true)))
+                return@onGameThread tserver.game.GamePauseResult.NOT_ALLOWED
+            setOfficialPause.invoke(net, paused)
+            tserver.game.GamePauseResult.APPLIED
+        } }
+    } catch (e: Exception) {
+        if (e is InterruptedException) Thread.currentThread().interrupt()
+        tserver.game.GamePauseResult.UNKNOWN
     }
 
     override fun returnToLobby(delaySeconds: Int): Boolean = withLoader {
@@ -552,6 +563,8 @@ internal class Official115EngineRuntime(
         createdSettings.javaClass.getField("udpInMultiplayer").setBoolean(createdSettings, false)
         createdSettings.javaClass.getField("saveMultiplayerReplays").setBoolean(createdSettings, false)
         this.settings = createdSettings
+        // packet 161 uses ad.ab() -> SettingsEngine.networkServerId, not ad.S (client-side cache).
+        Official115ServerNamespace.apply(createdSettings, serverNamespace)
         startMethod.invoke(created)
         val thread = threadField.get(created) as? Thread ?: error("官方没有创建游戏线程")
         gameThread = thread
@@ -1260,8 +1273,8 @@ internal class Official115EngineRuntime(
             val net = requireNotNull(network)
             if (!serverFlagField.getBoolean(net)) return@onGameThread false
             val room = runCatching { roomField.get(net) }.getOrNull()
-            if (!rules.all { (key, value) -> validRoomRule(room, net, key, value) }) return@onGameThread false
-            val applied = rules.all { (key, value) -> writeRoomRule(room, net, key, value) }
+            if (!rules.all { (key, value) -> roomRules.valid(room, net, settings, key, value) }) return@onGameThread false
+            val applied = rules.all { (key, value) -> roomRules.write(room, net, settings, key, value) }
             if (!applied) return@onGameThread false
             // 先 SERVER_INFO 再 TEAM_LIST：客户端的地图预览与规则面板都靠这两个包刷新。
             publishLobbyChanges(net, info = true)
@@ -1418,61 +1431,6 @@ internal class Official115EngineRuntime(
         }.getOrNull()
     }
 
-    /** Validate the entire batch before the first field mutation. */
-    private fun validRoomRule(room: Any?, net: Any, key: String, value: String): Boolean {
-        if (key == "unit_cap") return settings != null && value.toIntOrNull()?.let { it in 1..1_000_000 } == true
-        val target = if (roomRuleFields.containsKey(key)) room ?: return false else net
-        val name = roomRuleFields[key] ?: networkRuleFields[key] ?: return false
-        return try {
-            when (target.javaClass.getField(name).type) {
-                Boolean::class.javaPrimitiveType -> value.toBooleanStrictOrNull() != null
-                Int::class.javaPrimitiveType -> value.toIntOrNull() != null
-                Float::class.javaPrimitiveType -> value.toFloatOrNull()?.isFinite() == true
-                else -> false
-            }
-        } catch (_: Exception) { false }
-    }
-
-    private fun writeRoomRule(room: Any?, net: Any, key: String, value: String): Boolean {
-        if (key == "unit_cap") {
-            val parsed = value.toIntOrNull()?.takeIf { it in 1..1_000_000 } ?: return false
-            return runCatching { unitCapBindings.write(net, requireNotNull(settings), parsed) }.getOrDefault(false)
-        }
-        val roomFieldName = roomRuleFields[key]
-        val netFieldName = networkRuleFields[key]
-        val target: Any
-        val fieldName: String
-        when {
-            roomFieldName != null && room != null -> { target = room; fieldName = roomFieldName }
-            netFieldName != null -> { target = net; fieldName = netFieldName }
-            else -> return false
-        }
-        // 写后回读：不接受"设置没报错"这种自证。
-        return try {
-            val field = target.javaClass.getField(fieldName)
-            when (field.type) {
-                Boolean::class.javaPrimitiveType -> {
-                    val parsed = value.toBooleanStrictOrNull() ?: return false
-                    field.setBoolean(target, parsed)
-                    field.getBoolean(target) == parsed
-                }
-                Int::class.javaPrimitiveType -> {
-                    val parsed = value.toIntOrNull() ?: return false
-                    field.setInt(target, parsed)
-                    field.getInt(target) == parsed
-                }
-                Float::class.javaPrimitiveType -> {
-                    val parsed = value.toFloatOrNull() ?: return false
-                    field.setFloat(target, parsed)
-                    field.getFloat(target) == parsed
-                }
-                else -> false
-            }
-        } catch (error: Exception) {
-            false
-        }
-    }
-
     private fun aiSlots(): Set<Int> {
         val slots = playerSlotCountField.getInt(null)
         val result = LinkedHashSet<Int>()
@@ -1504,6 +1462,52 @@ internal class Official115EngineRuntime(
         get() = if (inMatch) (tickField.get(engine) as Number).toLong() else null
 
     private val resyncObservationPending = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    override fun readActionRules(context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitActionRulesResult =
+        withLoader { onGameThread {
+            if ((!lobbyOpen && !inMatch) || returnRequested) {
+                return@onGameThread tserver.game.UnitActionRulesResult.Rejected(tserver.game.UnitGameplayFailure.NOT_READY)
+            }
+            Official115ClientActions.snapshot(loader, context(resyncCountField.getInt(requireNotNull(network))))
+        } }
+
+    override fun readPlayerResources(query: tserver.game.PlayerResourceQuery,
+        context: (Int) -> tserver.game.GameplayContext): tserver.game.PlayerResourceResult = withLoader {
+        val frozen = query.copy(resourceKeys = query.resourceKeys.toSet())
+        onGameThread {
+            fun reject(reason: tserver.game.ResourceQueryFailure) = tserver.game.PlayerResourceResult.Rejected(reason)
+            val net = network ?: return@onGameThread reject(tserver.game.ResourceQueryFailure.NOT_READY)
+            // 与既有查询共享官方线程和 resync->epoch 更新，不从官方锁内调用适配器 monitor。
+            val resync = resyncCountField.getInt(net)
+            val current = context(resync)
+            synchronized(net) { synchronized(memberLock.get(net)) {
+                when {
+                    !inMatch || returnRequested -> reject(tserver.game.ResourceQueryFailure.NOT_READY)
+                    resyncCountField.getInt(net) != resync -> reject(tserver.game.ResourceQueryFailure.STALE_CONTEXT)
+                    else -> resourceQueries.readPlayer(requireNotNull(engine), current, frozen)
+                }
+            } }
+        }
+    }
+
+    override fun readUnitResources(query: tserver.game.UnitResourceQuery,
+        context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitResourceResult = withLoader {
+        val frozen = query.copy(resourceKeys = query.resourceKeys.toSet())
+        onGameThread {
+            fun reject(reason: tserver.game.ResourceQueryFailure) = tserver.game.UnitResourceResult.Rejected(reason)
+            val net = network ?: return@onGameThread reject(tserver.game.ResourceQueryFailure.NOT_READY)
+            // 与既有查询共享官方线程和 resync->epoch 更新，不从官方锁内调用适配器 monitor。
+            val resync = resyncCountField.getInt(net)
+            val current = context(resync)
+            synchronized(net) { synchronized(memberLock.get(net)) {
+                when {
+                    !inMatch || returnRequested -> reject(tserver.game.ResourceQueryFailure.NOT_READY)
+                    resyncCountField.getInt(net) != resync -> reject(tserver.game.ResourceQueryFailure.STALE_CONTEXT)
+                    else -> resourceQueries.readUnit(requireNotNull(engine), current, frozen)
+                }
+            } }
+        }
+    }
 
     override fun readUnits(query: tserver.game.UnitQuery, context: (Int) -> tserver.game.GameplayContext): tserver.game.UnitQueryResult =
         withLoader { onGameThread {
@@ -1574,9 +1578,15 @@ internal class Official115EngineRuntime(
             // TODO(HTTP兼容): 接入官方列表/HTTPS 时补齐 Android HTTP 空桩，再验证开启路径。
             publicInfoQuery.setBoolean(null, publicInfoQueryEnabled)
             val loadedMods = mods?.apply(requireNotNull(engine), net).orEmpty()
+            Official115ActionRuleBindings.validate(loader, loader.actionRules)
             refreshHandshakeChecksum(requireNotNull(engine))
             // 官方 b(boolean) 会无条件用 SettingsEngine.networkPort 覆盖 NetworkEngine.m，
             // 所以必须在调用前写入配置端口；无头环境写 Preferences 无效（getIntPref 走默认值）。
+            // Reapply at the last pre-listen boundary; namespace persistence belongs to deployment.
+            Official115ServerNamespace.apply(settingsObject, serverNamespace)
+            if (serverNamespace != null) check(networkType.getMethod("ab").invoke(net) == serverNamespace) {
+                "官方 packet 161 server namespace 写入未生效"
+            }
             settingsPortField.setInt(settingsObject, listenPort)
             check(settingsPortField.getInt(settingsObject) == listenPort) {
                 "官方 networkPort 写入未生效：期望 $listenPort"

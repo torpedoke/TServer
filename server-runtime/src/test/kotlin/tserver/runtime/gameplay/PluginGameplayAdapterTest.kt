@@ -149,6 +149,7 @@ class PluginGameplayAdapterTest {
                         "missing" to tserver.game.UnitMemoryValue.Missing,
                         "u" to tserver.game.UnitMemoryValue.Unit(tserver.game.UnitRef(context, 43))),
                     actionIds = arrayListOf("clab0001"),
+                    displayName = "测试基地车",
                 ),
             )))
         }
@@ -159,6 +160,7 @@ class PluginGameplayAdapterTest {
         assertEquals(apiContext(game), snapshot.context)
         val unit = snapshot.units.single()
         assertEquals("tserverProbe", unit.typeKey)
+        assertEquals("测试基地车", unit.displayName)
         assertEquals(listOf("clab0001"), unit.actionIds)
         assertEquals(UnitMemoryValue.Number(1.5), unit.memory!!["n"])
         assertEquals(UnitMemoryValue.Text(null), unit.memory!!["nulltext"])

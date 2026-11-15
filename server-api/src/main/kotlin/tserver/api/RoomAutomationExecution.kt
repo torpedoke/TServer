@@ -1,7 +1,7 @@
 package tserver.api
 
 /** API 10: queue admission is distinct from execution and from client acknowledgement. */
-enum class AutomationOperationKind { SET_TEAM, MOVE_PLAYER, UPDATE_SETTINGS, START, RETURN_TO_LOBBY }
+enum class AutomationOperationKind { SET_TEAM, MOVE_PLAYER, UPDATE_SETTINGS, START, RETURN_TO_LOBBY, PAUSE, RESUME }
 enum class AutomationExecutionState {
     /** Engine result and a subsequent authoritative lobby observation agree. Not a client ACK. */
     CONFIRMED,

@@ -14,6 +14,7 @@ internal class RoomComponentContributorLease(
     grants: Set<RoomCapabilityId>,
     contributor: RoomComponentContributor,
     private val parentActive: () -> Boolean = { true },
+    consumeGrants: Set<RoomCapabilityId> = emptySet(),
 ) : AutoCloseable {
     private val thread = RoomThread()
     private var active = true
@@ -26,7 +27,7 @@ internal class RoomComponentContributorLease(
         return active
     }
 
-    private val registrar = registry.pluginRegistrar(owner, ::leaseActive, grants)
+    private val registrar = registry.pluginRegistrar(owner, ::leaseActive, grants, consumeGrants)
 
     init {
         try {
