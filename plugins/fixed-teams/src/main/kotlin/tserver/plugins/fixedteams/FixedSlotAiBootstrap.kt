@@ -14,6 +14,7 @@ internal class FixedSlotAiBootstrap {
         var pending: Pending? = null
         var ai: LobbyMemberRef? = null
         var beforeAdd = emptyList<LobbyMemberRef>()
+        var preconditionRetries = 0
     }
 
     // Do not evict a consumed host and accidentally give it another add. Fail closed at the bound.
@@ -137,6 +138,22 @@ internal class FixedSlotAiBootstrap {
             stop(current, "RECEIPT_MISMATCH：操作 ID、作用域或版本不匹配；本房间不重试", true)
             return false
         }
+        // Only a complete rejection before ANY step ran is safe to replan. A default-map
+        // writer may invalidate the first AddAi plan in the same observation boundary.
+        val untouchedAdd = current.status == Status.ADD_PENDING && result.status == LobbyPlanStatus.REJECTED &&
+            result.changes.size == pending.changes &&
+            result.changes.map { it.index }.toSet() == (0 until pending.changes).toSet() &&
+            result.changes.all { it.status == LobbyChangeStatus.REJECTED &&
+                it.code == "PLAN_PRECONDITION_CHANGED" && it.affectedMembers.isEmpty() }
+        if (untouchedAdd && current.preconditionRetries < 3) {
+            current.preconditionRetries++
+            current.pending = null
+            current.status = Status.WAITING
+            current.reason = "PRECONDITION_REPLAN：全部步骤确认未执行，等待新观察重新规划（${current.preconditionRetries}/3）"
+            if (!context.roomAutomation.requestObservation())
+                stop(current, "OBSERVATION_UNAVAILABLE：无法重新观察大厅", false)
+            return false
+        }
         when (result.status) {
             LobbyPlanStatus.PENDING, LobbyPlanStatus.RUNNING -> return false
             LobbyPlanStatus.UNKNOWN -> {
@@ -200,7 +217,7 @@ internal class FixedSlotAiBootstrap {
         current.reason = "${phase.name}：正在提交；受理不代表真实执行完成"
         val submission = try {
             context.roomAutomation.lobbyAutomation.submit(snapshot,
-                if (phase == Status.ADD_PENDING) "bootstrap-ai-add" else "bootstrap-ai-move", plan)
+                if (phase == Status.ADD_PENDING) "bootstrap-ai-add-${current.preconditionRetries}" else "bootstrap-ai-move", plan)
         } catch (error: Exception) {
             stop(current, "SUBMISSION_UNKNOWN：提交调用异常 ${error.javaClass.simpleName}；不能重试", true)
             return

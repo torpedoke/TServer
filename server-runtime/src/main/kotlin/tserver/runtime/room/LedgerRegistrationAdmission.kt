@@ -13,6 +13,7 @@ class LedgerRegistrationAdmission(
     private val nanoTime: () -> Long = System::nanoTime,
     private val timeout: Duration = Duration.ofSeconds(5),
     private val maxTickets: Int = 128,
+    private val authentication: tserver.runtime.auth.RegistrationAuthentication? = null,
 ) : DeferredRegistrationAdmission {
     private val lock = Any()
     private val tickets = mutableMapOf<ConnectionId, Ticket>()
@@ -28,9 +29,12 @@ class LedgerRegistrationAdmission(
         var cancelled = false
         var registered = false
         var entered = false
+        var slotValidated = false
         var finalRequest: ConnectionAdmissionRequest? = null
+        val principal = authentication?.account(attempt.connection)
         val identity = AdmissionIdentity(attempt.claimedName, attempt.clientFingerprint, attempt.observedRemoteAddress,
-            trust = if (attempt.claimedName != null || attempt.clientFingerprint != null) AdmissionIdentityTrust.CLIENT_DECLARED
+            verifiedSubject = principal?.accountId,
+            trust = if (principal != null) AdmissionIdentityTrust.AUTHENTICATED else if (attempt.claimedName != null || attempt.clientFingerprint != null) AdmissionIdentityTrust.CLIENT_DECLARED
                 else if (attempt.observedRemoteAddress != null) AdmissionIdentityTrust.HOST_OBSERVED else AdmissionIdentityTrust.UNKNOWN)
         val first = ConnectionAdmissionRequest("registration:$id", ledger.room, connection = connection,
             stage = if (attempt.query == null) ConnectionAdmissionStage.DIRECT else ConnectionAdmissionStage.CLAIM,
@@ -38,7 +42,7 @@ class LedgerRegistrationAdmission(
         init { runtime?.submit(first) }
         private fun remaining() = Duration.ofNanos((timeout.toNanos() - (nanoTime() - accepted)).coerceAtLeast(0))
         override fun poll(): DeferredRegistrationDecision = synchronized(lock) {
-            if (cancelled || remaining().isZero) return@synchronized DeferredRegistrationDecision.Deny("Admission expired or cancelled")
+            if (cancelled || remaining().isZero || authentication?.valid(attempt.connection) == false) return@synchronized DeferredRegistrationDecision.Deny("Admission expired or cancelled")
             if (runtime == null) return@synchronized DeferredRegistrationDecision.Allow
             if (finalRequest == null) {
                 when (val status = runtime.status(first.requestId)) {
@@ -66,13 +70,14 @@ class LedgerRegistrationAdmission(
             }
         }
         override fun validateAllow(): Boolean = synchronized(lock) {
-            !cancelled && !remaining().isZero && (runtime == null ||
+            !cancelled && !remaining().isZero && authentication?.valid(attempt.connection) != false && (runtime == null ||
                 (finalRequest != null && runtime.validate(first) && runtime.validate(finalRequest!!)))
         }
         override fun cancel() = synchronized(lock) {
             if (!registered) {
                 cancelled = true; runtime?.cancel(first.requestId); finalRequest?.let { runtime?.cancel(it.requestId) }
                 if (entered) ledger.revokeRegistration(connection)
+                authentication?.closed(attempt.connection)
             }
         }
     }
@@ -93,18 +98,19 @@ class LedgerRegistrationAdmission(
             expired
         }
         if (tickets.size >= maxTickets) return@synchronized denied("Admission queue full")
+        authentication?.claim(attempt)?.let { return@synchronized denied(it) }
         try { Ticket(attempt).also { tickets[attempt.connection] = it } }
-        catch (_: IllegalArgumentException) { denied("Invalid registration identity") }
+        catch (_: IllegalArgumentException) { authentication?.closed(attempt.connection); denied("Invalid registration identity") }
     }
     override fun beforeRegister(connection: ConnectionId, query: String?): String? = synchronized(lock) {
         val ticket = tickets[connection]
-        if (runtime != null && ticket == null) return@synchronized "Request admission not authorized"
+        if ((runtime != null || authentication != null) && ticket == null) return@synchronized "Request admission not authorized"
         if (ticket != null && (ticket.attempt.query != query || !ticket.validateAllow()))
             return@synchronized "Request admission expired or changed"
         if (runtime != null && ticket != null && !ticket.entered && !runtime.consume(ticket.finalRequest!!))
             return@synchronized "Request admission stale"
         val ref = ConnectionRef(ledger.room, connection)
-        val result = if (query == null) ledger.claimDirect(ref) else if (query.startsWith(RoomAdmissionLedger.SYNC_QUERY_PREFIX)) {
+        val result = if (authentication?.reconnect(connection) == true) ledger.claimAuthenticatedReconnect(ref) else if (authentication != null) ledger.claimDirect(ref) else if (query == null) ledger.claimDirect(ref) else if (query.startsWith(RoomAdmissionLedger.SYNC_QUERY_PREFIX)) {
             val token = query.removePrefix(RoomAdmissionLedger.SYNC_QUERY_PREFIX)
             if (!token.matches(Regex("[0-9a-f]{64}"))) return@synchronized "Invalid sync lease"
             ledger.claimSync(token, ref)
@@ -118,15 +124,25 @@ class LedgerRegistrationAdmission(
             RoomResult.Unknown -> "Admission unavailable"
         }
     }
+    override fun registeredSlot(connection: ConnectionId, slot: Int?): Boolean = synchronized(lock) {
+        if (authentication?.validateSlot(connection, slot) == false) {
+            tickets[connection]?.cancel()
+            ledger.revokeRegistration(ConnectionRef(ledger.room, connection))
+            return@synchronized false
+        }
+        tickets[connection]?.slotValidated = true
+        registered(connection)
+    }
     override fun registered(connection: ConnectionId): Boolean = synchronized(lock) {
         if (connection in admittedConnections) return@synchronized true
         val ticket = tickets[connection]
-        if ((runtime != null && ticket == null) || (ticket != null && (!ticket.entered || !ticket.validateAllow()))) {
+        if (((runtime != null || authentication != null) && ticket == null) || (ticket != null && (!ticket.entered || !ticket.validateAllow()))) {
             ticket?.cancel()
             ledger.revokeRegistration(ConnectionRef(ledger.room, connection))
             return@synchronized false
         }
-        val success = ledger.admit(ConnectionRef(ledger.room, connection)) is RoomResult.Value
+        if (authentication != null && ticket?.slotValidated != true) return@synchronized false
+        val success = authentication?.registered(connection) != false && ledger.admit(ConnectionRef(ledger.room, connection)) is RoomResult.Value
         if (success) { ticket?.registered = true; tickets.remove(connection); admittedConnections += connection }
         else {
             ticket?.cancel()
@@ -135,10 +151,12 @@ class LedgerRegistrationAdmission(
         success
     }
     override fun closed(connection: ConnectionId) = synchronized(lock) {
+        authentication?.closed(connection)
         admittedConnections.remove(connection)
         tickets.remove(connection)?.cancel()
         runtime?.disconnected(ConnectionRef(ledger.room, connection))
         ledger.left(ConnectionRef(ledger.room, connection))
     }
+    override fun authenticatedAccount(connection: ConnectionId) = authentication?.account(connection)
     override fun addExistingSlot(action: () -> Boolean): Boolean = ledger.addExistingSlot(action)
 }

@@ -18,6 +18,7 @@ data class ConnectionView(
     val ai: Boolean?,
     val spectator: Boolean?,
     val participantId: String?,
+    val authenticatedAccount: tserver.api.AuthenticatedAccount? = null,
 )
 
 /** 参赛事实不是消息目标；连接不可用时 connectionAtStart 为空。 */
@@ -30,6 +31,7 @@ data class MatchRosterEntry(
     val ai: Boolean?,
     val spectator: Boolean?,
     val connectionAtStart: MessageTarget?,
+    val authenticatedAccount: tserver.api.AuthenticatedAccount? = null,
 )
 
 enum class RosterState { COLLECTING, READY, INCOMPLETE, CONFLICT }

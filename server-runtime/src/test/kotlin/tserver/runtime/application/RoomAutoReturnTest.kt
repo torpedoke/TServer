@@ -115,6 +115,34 @@ class RoomAutoReturnTest {
     }
 
     @Test
+    fun `settlement protection prevents restart until durable completion releases it`() {
+        val f = Fixture(RoomAutoReturnPolicy(
+            ResultReturnPolicy.STANDARD_ELIMINATION,
+            delaySeconds = 0,
+            endMode = BuiltInEndModes.RESTART_ROOM,
+        ), withPolicies = true)
+        f.game.deferDestroy = true
+        f.observe()
+        val lease = f.protect()
+        f.infer()
+        f.observe()
+        assertNull(f.session.lifecycleStatus(), "Pending settlement must not close the game")
+        assertNull(f.auto.consumeRoomTransition(), "Pending settlement must not rebuild the worker")
+        f.now = Duration.ofSeconds(60).toNanos()
+        f.observe()
+        assertNull(f.session.lifecycleStatus())
+        assertNull(f.auto.consumeRoomTransition())
+
+        lease.close()
+        f.observe()
+        assertEquals(SessionEndTarget.CLOSE, f.session.lifecycleStatus()?.request?.target)
+        assertEquals(SessionEndReason.INFERRED_RESULT, f.session.lifecycleStatus()?.request?.reason)
+        assertEquals(PendingRoomTransition.RESTART, f.auto.consumeRoomTransition())
+        assertNull(f.auto.consumeRoomTransition(), "The worker rebuild is emitted once")
+        assertEquals(0, f.game.returnCalls, "Normal restart must not become a lobby return")
+    }
+
+    @Test
     fun `unknown end mode is rejected at construction instead of rewriting configuration`() {
         assertThrows(IllegalArgumentException::class.java) {
             RoomAutoReturnPolicy(endMode = "example:close-after-result")
@@ -167,6 +195,24 @@ class RoomAutoReturnTest {
             assertEquals(0, f.game.returnCalls)
             assertNull(f.session.lifecycleStatus())
         }
+    }
+
+    @Test fun `automatic return policy observes the actual connected account`() {
+        val f = Fixture(withPolicies = true)
+        val account = AuthenticatedPlayerAccount("account", "host", "subject")
+        var seen: List<tserver.api.room.ConnectionView>? = null
+        f.runtime!!.select(PolicySelection(automaticEnd = PolicyId("example", "account-probe")))
+        f.runtime.forOwner(PLUGIN_OWNER) { true }.registerAutomaticEnd("account-probe", AutomaticEndPolicy { facts ->
+            seen = facts.players
+            AutomaticEndDecision.Wait
+        })
+        val player = f.player().copy(authenticatedAccount = account, clientFingerprint = "claim")
+        f.game.players = listOf(player)
+        f.observe()
+        assertEquals(tserver.api.AuthenticatedAccount("account", "host", "subject"), seen!!.single().authenticatedAccount)
+        f.game.players = listOf(player.copy(authenticatedAccount = null))
+        f.observe()
+        assertNull(seen!!.single().authenticatedAccount)
     }
 
     @Test

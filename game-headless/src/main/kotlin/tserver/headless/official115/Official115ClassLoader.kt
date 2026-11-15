@@ -22,6 +22,7 @@ internal class Official115ClassLoader private constructor(
     val registrationSuspensionEnabled: Boolean,
     private val requestedCapacity: Int?,
     val retirementSerializationEnabled: Boolean,
+    val serverNamespace: String?,
 ) : URLClassLoader(urls, parent) {
 
     override fun findClass(name: String): Class<*> {
@@ -39,6 +40,7 @@ internal class Official115ClassLoader private constructor(
         if (name == Official115NetworkEnginePatch.TARGET) {
             patched = Official115NetworkEnginePatch.patch(patched)
             requestedCapacity?.let { patched = Official115HostingCapacityPatch.patch(patched, it) }
+            serverNamespace?.let { patched = Official115ServerNamespacePatch.patch(patched, it) }
             if (patchQueryLogs) patched = Official115QueryLogPatch.patch(patched)
             patched = Official115ClientActionPatch.patch(patched, required = actionRules.hasClientRestrictions)
         }
@@ -83,7 +85,9 @@ internal class Official115ClassLoader private constructor(
             retirementSerializationEnabled: Boolean = false,
             patchQueryLogs: Boolean = true,
             actionRules: tserver.game.UnitActionRuleTable = tserver.game.UnitActionRuleTable.compile(emptySet(), serverOnlyActions),
+            serverNamespace: String? = null,
         ): Official115ClassLoader {
+            Official115ServerNamespace.requireValid(serverNamespace)
             require(requestedCapacity == null || requestedCapacity in 1..100) { "Official capacity must be in 1..100" }
             val directory = gameDir.toAbsolutePath().normalize()
             val gameJar = directory.resolve("game-lib.jar")
@@ -108,6 +112,7 @@ internal class Official115ClassLoader private constructor(
                 registrationSuspensionEnabled,
                 requestedCapacity,
                 retirementSerializationEnabled,
+                serverNamespace,
             ).also {
                 Official115ClientActions.register(it, actionRules)
             }

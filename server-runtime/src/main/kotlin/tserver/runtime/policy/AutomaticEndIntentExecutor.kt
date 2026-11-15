@@ -1,5 +1,7 @@
 package tserver.runtime.policy
 
+import tserver.runtime.toApiAuthenticatedAccount
+
 import tserver.api.MessageScope
 import tserver.api.RoomPhase
 import tserver.api.RoomResultSource
@@ -75,7 +77,8 @@ internal object AutomaticEndIntentExecutor {
 internal fun MatchSnapshot.automaticEndConnections(): List<ConnectionView> = players.asSequence()
     .filter { it.connected && it.generation == generation }
     .map { ConnectionView(it.id.value, null, it.name, it.slot, (it.team as? LobbyTeam.Fixed)?.index,
-        it.id == controller, it.remoteHuman, it.ai, it.spectator, it.participantId?.value) }.toList()
+        it.id == controller, it.remoteHuman, it.ai, it.spectator, it.participantId?.value,
+        authenticatedAccount = it.authenticatedAccount.toApiAuthenticatedAccount()) }.toList()
 
 internal fun GameSession.automaticEndEvidence(snapshot: MatchSnapshot): AutomaticEndEvidence {
     val result = matchResult()?.let { RecordedMatchResult(

@@ -203,7 +203,8 @@ class GameSession(
         val scope = MessageScope(report.sessionId.value, room.instanceId, report.generation.value, phase)
         val connections = snapshot.players.filter { it.connected && it.generation == snapshot.generation }.map { p ->
             ConnectionView(p.id.value, null, p.name, p.slot, (p.team as? LobbyTeam.Fixed)?.index,
-                p.id == snapshot.controller, p.remoteHuman, p.ai, p.spectator, p.participantId?.value)
+                p.id == snapshot.controller, p.remoteHuman, p.ai, p.spectator, p.participantId?.value,
+                authenticatedAccount = p.authenticatedAccount.toApiAuthenticatedAccount())
         }
         GateSample(report, snapshot, tserver.api.room.RoomViewSnapshot(scope, ++gateFactsRevision, snapshot.tick,
             connections, null, null, snapshot.teamsLocked))
@@ -836,7 +837,8 @@ class GameSession(
         ports.room.dispatchRequestNotifications()
         if (pollEndLifecycle) pollLifecycle() else warmLobbyCatalog()
         return RoomInputBatch(ports.room.drainStartRequests().toList(), ports.room.drainLobbyRequests().toList(),
-            ports.room.drainKickRequests().toList(), if (captureText) ports.room.drainTextCommands().toList() else emptyList())
+            ports.room.drainKickRequests().toList(), if (captureText) (if (ports.room.supportsPlayerTextInputs()) ports.room.drainPlayerTextInputs()
+                else ports.room.drainTextCommands()).toList() else emptyList())
     }
 
     internal fun processCapturedRoomRequests(input: RoomInputBatch): RoomProcessingResult {
@@ -932,6 +934,7 @@ class GameSession(
             val connections = snapshot.players.filter { it.connected && it.generation == snapshot.generation }.map { p -> ConnectionView(
                 p.id.value, null, p.name, p.slot, (p.team as? LobbyTeam.Fixed)?.index,
                 p.id == snapshot.controller, p.remoteHuman, p.ai, p.spectator, p.participantId?.value,
+                authenticatedAccount = p.authenticatedAccount.toApiAuthenticatedAccount(),
             ) }
             runtime.evaluateController(scope, connections, snapshot.controller?.value) {
                 hostPolicy.select(snapshot)?.let { ControllerDecision.Assign(it.value) } ?: ControllerDecision.NoController
@@ -1059,6 +1062,13 @@ class GameSession(
     }
 
     /** 插件命令使用的应用入口；权限由当前真实连接与控制者事实再次确认。 */
+    fun requestGamePause(actor: RoomActor, generation: MatchGeneration, paused: Boolean): tserver.game.GamePauseResult {
+        val current = report()
+        if (generation != current.generation) return tserver.game.GamePauseResult.STALE
+        if (current.phase != EnginePhase.IN_MATCH) return tserver.game.GamePauseResult.WRONG_PHASE
+        return ports.room.setGamePaused(tserver.game.GamePauseRequest(actor, current.sessionId, generation, paused))
+    }
+
     fun requestReturnToLobby(actor: RoomActor, generation: MatchGeneration, delaySeconds: Int = 0): OperationResult {
         val report = report()
         if (generation != report.generation) return OperationResult.Rejected(RejectReason.STALE_GENERATION)

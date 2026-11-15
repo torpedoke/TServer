@@ -50,6 +50,9 @@ internal class Official115UnitGameplay(
     private val spawnOrder = orderType.getMethod(
         "a", Float::class.javaPrimitiveType, Float::class.javaPrimitiveType, unitTypeBase, Int::class.javaPrimitiveType,
     )
+    // Explicit, process-wide escape hatch for isolated test servers only. It bypasses
+    // type allowlisting and terminal-player-state checks, not lockstep submission.
+    private val uncheckedSpawnTest = System.getenv("TSERVER_UNSAFE_TEST_SPAWN") == "1"
     private val outcomes by lazy { Official115MatchOutcomes(playerType) }
     private val slot = field(playerType, "k")
     private val team = field(playerType, "r")
@@ -240,7 +243,7 @@ internal class Official115UnitGameplay(
 
     /**
      * 在指定玩家位置生成一个白名单内的 Mod 单位。走官方锁步命令队列（与 action 提交同一条通道），
-     * 生成前确认该玩家仍在局内且未失败（未投降 / 未科技失败 / 未全灭 / 未被判胜）。
+     * 生成前确认该玩家仍在局内且未失败（未投降 / 未科技失败 / 未被判胜；全灭标记只作为观察事实）。
      */
     fun spawn(engine: Any, network: Any, context: GameplayContext, request: UnitSpawnRequest): UnitSpawnSubmission =
         spawnImpl(engine, network, context, request, null)
@@ -257,7 +260,7 @@ internal class Official115UnitGameplay(
     private fun spawnImpl(engine: Any, network: Any, context: GameplayContext, request: UnitSpawnRequest,
         expectedPlayer: Any?): UnitSpawnSubmission {
         if (!request.valid()) return UnitSpawnSubmission.Rejected(UnitGameplayFailure.INVALID_ARGUMENT)
-        if (request.typeKey !in allowedSpawns) return UnitSpawnSubmission.Rejected(UnitGameplayFailure.NOT_AUTHORIZED)
+        if (!uncheckedSpawnTest && request.typeKey !in allowedSpawns) return UnitSpawnSubmission.Rejected(UnitGameplayFailure.NOT_AUTHORIZED)
         val target = try {
             playerAt.invoke(null, request.ownerSlot)
         } catch (_: Exception) {
@@ -269,7 +272,7 @@ internal class Official115UnitGameplay(
         } catch (_: Exception) {
             return UnitSpawnSubmission.Rejected(UnitGameplayFailure.ENGINE_FAILURE)
         }
-        if (state.victory || state.defeatedByTech || state.wipedOut || state.surrendered) {
+        if (!uncheckedSpawnTest && spawnBlockedByPlayerState(state)) {
             return UnitSpawnSubmission.Rejected(UnitGameplayFailure.NOT_AUTHORIZED)
         }
         val metadata = runCatching {
@@ -334,3 +337,7 @@ internal class Official115UnitGameplay(
         const val SPAWN_COMMAND_CODE = 5
     }
 }
+
+/** G/wipedOut is an observed engine fact, not a spawn authorization rule. */
+internal fun spawnBlockedByPlayerState(state: tserver.game.PlayerMatchState): Boolean =
+    state.victory || state.defeatedByTech || state.surrendered

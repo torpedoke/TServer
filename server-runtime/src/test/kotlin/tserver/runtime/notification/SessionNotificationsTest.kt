@@ -45,6 +45,34 @@ class SessionNotificationsTest {
         }
     }
 
+    @Test fun `room members retain verified account through join match start and disconnect`() {
+        val harness = Harness()
+        val account = AuthenticatedPlayerAccount("account", "host", "subject")
+        val expected = tserver.api.AuthenticatedAccount("account", "host", "subject")
+        val events = mutableListOf<RoomEvent>()
+        harness.notifications.pluginServices("account-probe", MessageGrants()) { true }.events.subscribe { events += it }
+        harness.notifications.use {
+            harness.observe()
+            harness.game.players = listOf(player("alice").copy(authenticatedAccount = account, clientFingerprint = "claim"))
+            harness.observe()
+            assertEquals(expected, events.filterIsInstance<RoomEvent.PlayerJoined>().single().player.authenticatedAccount)
+            harness.game.phase = EnginePhase.IN_MATCH
+            harness.observe()
+            assertEquals(expected, events.filterIsInstance<RoomEvent.MatchStarted>().single().players.single().authenticatedAccount)
+            harness.game.players = emptyList()
+            // A single missing roster sample is not a disconnect; deliver the real close fact.
+            harness.game.pendingConnectionEvents += ConnectionEvent(harness.game.report().sessionId,
+                harness.game.messageInstanceId, PlayerId("alice"), ConnectionEvent.Kind.CLOSED, harness.game.generation)
+            harness.observe()
+            val left = events.filterIsInstance<RoomEvent.PlayerLeft>().single()
+            assertEquals(RoomEventOrigin.OFFICIAL_CALLBACK, left.origin)
+            assertEquals(expected, left.player.authenticatedAccount)
+            harness.game.players = listOf(player("replacement").copy(name = "alice", clientFingerprint = "claim"))
+            harness.observe()
+            assertNull(events.filterIsInstance<RoomEvent.PlayerJoined>().last().player.authenticatedAccount)
+        }
+    }
+
     private class Harness(phase: EnginePhase = EnginePhase.LOBBY) {
         val game = FakeGame().apply { this.phase = phase }
         val session = GameSession(game.ports())
@@ -127,6 +155,29 @@ class SessionNotificationsTest {
             losers = listOf(MatchParticipant(MatchParticipantId("loser"), "Loser", 1, LobbyTeam.Fixed(1))),
         ),
     )
+
+    @Test
+    fun `wipe observation reaches plugin once per participant and excludes stale context`() {
+        val h = Harness(EnginePhase.IN_MATCH)
+        val seen = mutableListOf<RoomEvent>()
+        h.notifications.pluginServices("wipe-probe", MessageGrants()) { true }.events.subscribe { seen += it }
+        h.notifications.use {
+            val id = h.game.report().sessionId
+            val gen = h.game.generation
+            val participant = MatchParticipant(MatchParticipantId("offline-ai"), "AI", 2, LobbyTeam.Fixed(2))
+            val event = MatchEvent.PlayerState(MatchEventContext(id, gen, 42), participant, tserver.runtime.PlayerMatchEventKind.WIPED_OUT)
+            h.observe(listOf(event.copy(context = event.context.copy(sessionId = SessionId("stale")))))
+            h.observe(listOf(event.copy(kind = tserver.runtime.PlayerMatchEventKind.TECH_DEFEATED)))
+            assertTrue(seen.filterIsInstance<RoomEvent.PlayerWipedOut>().isEmpty())
+            h.observe(listOf(event))
+            h.observe(listOf(event))
+            val delivered = seen.filterIsInstance<RoomEvent.PlayerWipedOut>().single()
+            assertEquals("offline-ai", delivered.participant.participantId)
+            assertEquals(2, delivered.participant.slot)
+            assertEquals(42L, delivered.sampledTick)
+            assertEquals(gen.value, delivered.scope.generation)
+        }
+    }
 
     @Test
     fun `players join once spectators included and reconnect becomes a new connection`() {

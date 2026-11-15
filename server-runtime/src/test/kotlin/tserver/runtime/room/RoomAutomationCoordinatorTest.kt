@@ -19,11 +19,13 @@ class RoomAutomationCoordinatorTest {
             AiDifficulty.EASY, StartingUnitsId("1"), FogMode.BASIC, StartingCredits.Default, 1f, false, false)
         var onAction: ((LobbyAction) -> OperationResult)? = null
         val actions = mutableListOf<LobbyAction>()
+        val pauseRequests = mutableListOf<GamePauseRequest>()
         val session = GameSession(game.ports().copy(
             observation = object : MatchObservation by game {
                 override fun snapshot() = game.snapshot().copy(lobbySettings = settings, teamsLocked = lock)
             },
             room = object : RoomControl by game {
+                override fun setGamePaused(request: GamePauseRequest): GamePauseResult { pauseRequests += request; return GamePauseResult.APPLIED }
                 override fun lobbyOperationSupport() = setOf(LobbyOperationKind.SET_TEAM, LobbyOperationKind.MOVE_PLAYER, LobbyOperationKind.UPDATE_SETTINGS, LobbyOperationKind.SET_TEAMS_LOCKED)
                 override fun applyGuardedLobbyAction(request: LobbyRequest, expected: LobbyWritePrecondition): OperationResult {
                     val raw = game.snapshot().copy(lobbySettings = settings, teamsLocked = lock)
@@ -62,6 +64,24 @@ class RoomAutomationCoordinatorTest {
                 coordinator.executeLifecycle()
             } finally { if (!coordinator.idle) coordinator.abort() }
         }
+    }
+
+    @Test fun pauseIsDeferredAndScopedToBorrowedObservation() {
+        val f = Fixture()
+        f.game.phase = EnginePhase.IN_MATCH
+        val adapter = f.adapter("pause")
+        var retained: AutomationSnapshot? = null
+        adapter.subscribe { snapshot ->
+            retained = snapshot
+            assertEquals(RoomStartResult.STALE, adapter.requestGamePause(snapshot.copy(), true))
+            assertEquals(RoomStartResult.ACCEPTED, adapter.requestGamePause(snapshot, true))
+            assertTrue(f.pauseRequests.isEmpty())
+        }
+        f.run(adapter)
+        assertEquals(1, f.pauseRequests.size)
+        assertTrue(f.pauseRequests.single().paused)
+        assertEquals(AutomationExecutionState.SUBMITTED, adapter.drainExecutions().results.single().state)
+        assertEquals(RoomStartResult.STALE, adapter.requestGamePause(retained!!, true))
     }
 
     private fun mapFixture(): Fixture = Fixture().also { f ->

@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -1458,6 +1459,25 @@ class Official115AdapterTest {
         } finally { adapter.destroy() }
     }
 
+    @Test fun `pause is match scoped and preserves request outcome`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        try {
+            var report = adapter.report()
+            val lobby = tserver.game.GamePauseRequest(RoomActor.Server, report.sessionId, report.generation, true)
+            assertEquals(tserver.game.GamePauseResult.WRONG_PHASE, adapter.setGamePaused(lobby))
+            assertEquals(OperationResult.Accepted, adapter.startMatch())
+            report = adapter.report()
+            val request = tserver.game.GamePauseRequest(RoomActor.Server, report.sessionId, report.generation, true)
+            assertEquals(tserver.game.GamePauseResult.STALE, adapter.setGamePaused(request.copy(generation = MatchGeneration(report.generation.value + 1))))
+            assertEquals(tserver.game.GamePauseResult.APPLIED, adapter.setGamePaused(request))
+            assertEquals(tserver.game.GamePauseResult.APPLIED, adapter.setGamePaused(request.copy(paused = false)))
+            assertEquals(listOf(true, false), engine.pauseRequests)
+            engine.pauseResult = tserver.game.GamePauseResult.UNKNOWN
+            assertEquals(tserver.game.GamePauseResult.UNKNOWN, adapter.setGamePaused(request))
+        } finally { adapter.destroy() }
+    }
+
     private fun kickAdapter(dir: Path, engine: KickEngine): Official115Adapter {
         prepareDirectory(dir)
         val adapter = Official115Adapter(dir) { _, _ -> engine }
@@ -1475,6 +1495,13 @@ class Official115AdapterTest {
     }
 
     private class KickEngine : Official115Engine {
+        val pauseRequests = mutableListOf<Boolean>()
+        var pauseResult = tserver.game.GamePauseResult.APPLIED
+        override fun setGamePaused(paused: Boolean, actor: Any?): tserver.game.GamePauseResult {
+            pauseRequests += paused
+            return pauseResult
+        }
+
         val targetedMessages = mutableListOf<Pair<Any, String>>()
         override fun sendTargetedChat(connection: Any, text: String, sender: String?, colorIndex: Int): Boolean {
             targetedMessages += connection to text
@@ -2215,6 +2242,11 @@ class Official115AdapterTest {
             ))
             assertEquals(Triple(original, "SERVER", index), sent.last())
         }
+        assertEquals(ChatSendResult.Submitted, adapter.sendMessage(originalRef,
+            ChatFrame("到账", MessageAppearance.ServerLabel(ChatColor.GREEN, "领取成功"))))
+        assertEquals(Triple(original, "领取成功", 0), sent.last())
+        assertEquals(ChatSendResult.Rejected(ChatSendFailure.INVALID_CONTENT), adapter.sendMessage(originalRef,
+            ChatFrame("到账", MessageAppearance.ServerLabel(label = "bad\nname"))))
         assertEquals(ChatSendResult.Rejected(ChatSendFailure.INVALID_CONTENT),
             adapter.sendMessage(originalRef, ChatFrame("x".repeat(181))))
         assertEquals(ChatSendResult.Rejected(ChatSendFailure.INVALID_CONTENT),
@@ -2318,6 +2350,188 @@ class Official115AdapterTest {
         writeEngineJar(dir)
         assertEquals(OperationResult.Accepted, adapter.load())
         assertEquals(OperationResult.Accepted, adapter.destroy())
+    }
+
+    @Test fun `configured server namespace reaches the loader before engine construction`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        val namespace = "1483ed31-1ef4-4219-b5b4-70ce4c930e4a"
+        val adapter = Official115Adapter(dir, serverNamespace = namespace) { loader, _ ->
+            assertEquals(namespace, loader.serverNamespace)
+            object : Official115Engine {
+                override fun start() {}
+                override fun close() {}
+            }
+        }
+        try { assertEquals(OperationResult.Accepted, adapter.load()) }
+        finally { adapter.destroy() }
+    }
+
+    class RegistrationPlayer(@JvmField var k: Int)
+    class RegistrationConnection(@JvmField var z: RegistrationPlayer?)
+
+    @Test fun `admission principal binds actual connection and survives only offline participant retention`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        val account = tserver.game.AuthenticatedPlayerAccount("account-1", "host", "subject-1")
+        val otherAccount = account.copy(accountId = "account-2", subject = "subject-2")
+        val first = RegistrationConnection(RegistrationPlayer(2))
+        var records = listOf(Official115Connection(first, first.z, 2, true, true, name = "claimed",
+            ai = false, spectator = false, teamIndex = 0, fingerprint = "claimed-fingerprint"))
+        lateinit var callbacks: Official115CallbackSink
+        var matching = false
+        var startContext: Official115StartContext? = null
+        var reject = 0
+        var succeed: (Any) -> Boolean = { true }
+        val ids = mutableListOf<tserver.room.ConnectionId>()
+        val accounts = mutableMapOf<tserver.room.ConnectionId, tserver.game.AuthenticatedPlayerAccount>()
+        val admitted = mutableSetOf<tserver.room.ConnectionId>()
+        var nextAccount: tserver.game.AuthenticatedPlayerAccount? = account
+        var allow = true
+        val slots = mutableListOf<Int?>()
+        val order = mutableListOf<String>()
+        val adapter = Official115Adapter(dir) { _, _ -> object : Official115Engine {
+            override val lobbyOpen get() = !matching
+            override val inMatch get() = matching
+            override fun start() {}
+            override fun installCallbacks(sink: Official115CallbackSink) { callbacks = sink }
+            override fun connections() = records
+            override fun prepareMatchStart(context: Official115StartContext?) { startContext = context }
+            override fun startMatch(): Boolean { matching = true; return true }
+            override fun deferredRegistrationSucceeded(connection: Any) = succeed(connection)
+            override fun rejectRegistration(connection: Any) { reject++ }
+            override fun close() {}
+        } }
+        adapter.setRegistrationAdmission(object : tserver.game.RegistrationAdmission {
+            override fun beforeRegister(connection: tserver.room.ConnectionId, query: String?): String? {
+                ids += connection
+                nextAccount?.let { accounts[connection] = it }
+                return null
+            }
+            override fun registered(connection: tserver.room.ConnectionId): Boolean = error("slot-aware callback required")
+            override fun registeredSlot(connection: tserver.room.ConnectionId, slot: Int?): Boolean {
+                order += "registered"
+                slots += slot
+                if (allow) admitted += connection
+                return allow
+            }
+            override fun authenticatedAccount(connection: tserver.room.ConnectionId): tserver.game.AuthenticatedPlayerAccount? {
+                assertTrue(connection in admitted)
+                order += "account"
+                return accounts[connection]
+            }
+            override fun closed(connection: tserver.room.ConnectionId) {
+                order += "closed"
+                admitted -= connection
+                accounts.remove(connection)
+            }
+        })
+        try {
+            assertEquals(OperationResult.Accepted, adapter.load())
+            assertNull(adapter.snapshot().players.single().authenticatedAccount)
+            assertNull(callbacks.beforeRegistration(first, null))
+            assertNull(adapter.snapshot().players.single().authenticatedAccount, "pre-admission claims are not principals")
+            callbacks.playerRegistered(first, "claimed", null)
+            assertEquals(listOf(2), slots)
+            assertEquals(listOf("registered", "account"), order)
+            assertEquals(account, adapter.snapshot().players.single().authenticatedAccount)
+            assertEquals(OperationResult.Accepted, adapter.startMatch())
+            assertEquals(account, startContext!!.identities.single().authenticatedAccount)
+            records = records.map { it.copy(matchState = tserver.game.PlayerMatchState(false, false, false, sampledTick = 0)) }
+            val participant = adapter.snapshot().participants.single()
+            callbacks.connectionClosed(first, "claimed")
+            assertEquals(account, adapter.snapshot().participants.single().authenticatedAccount,
+                "close may arrive before the official offline sample")
+            adapter.drainConnectionEvents()
+            assertEquals(account, adapter.snapshot().participants.single().authenticatedAccount)
+            records = records.map { it.copy(connection = Any(), connected = false, remoteHuman = false) }
+            assertEquals(account, adapter.snapshot().participants.single().authenticatedAccount)
+            assertTrue(accounts.isEmpty())
+
+            val replacement = RegistrationConnection(RegistrationPlayer(2))
+            records = records.map { it.copy(connection = replacement, player = replacement.z, connected = true, remoteHuman = true) }
+            assertNull(adapter.snapshot().players.single().authenticatedAccount, "matching slot and fingerprint cannot authenticate")
+            assertNull(adapter.snapshot().participants.single().authenticatedAccount)
+            nextAccount = otherAccount
+            assertNull(callbacks.beforeRegistration(replacement, null))
+            callbacks.playerRegistered(replacement, "claimed", null)
+            assertNotEquals(ids.first(), ids.last())
+            val reconnected = adapter.snapshot()
+            assertEquals(otherAccount, reconnected.players.single().authenticatedAccount)
+            assertEquals(otherAccount, reconnected.participants.single().authenticatedAccount)
+            assertEquals(participant.participantId, reconnected.participants.single().participantId)
+
+            callbacks.connectionClosed(replacement, "claimed")
+            adapter.drainConnectionEvents()
+            val anonymous = RegistrationConnection(RegistrationPlayer(2))
+            records = records.map { it.copy(connection = anonymous, player = anonymous.z) }
+            nextAccount = null
+            assertNull(callbacks.beforeRegistration(anonymous, null))
+            callbacks.playerRegistered(anonymous, "claimed", null)
+            assertNull(adapter.snapshot().players.single().authenticatedAccount)
+
+            val denied = RegistrationConnection(RegistrationPlayer(9))
+            records = records.map { it.copy(connection = denied, player = denied.z, slot = 9) }
+            nextAccount = account; allow = false
+            assertNull(callbacks.beforeRegistration(denied, null))
+            callbacks.playerRegistered(denied, "claimed", null)
+            assertEquals(9, slots.last())
+            assertEquals(1, reject)
+            assertNull(adapter.snapshot().players.single().authenticatedAccount)
+
+            val missingSlot = Any()
+            allow = true
+            assertNull(callbacks.beforeRegistration(missingSlot, null))
+            succeed = { connection -> callbacks.connectionClosed(connection, "claimed"); true }
+            callbacks.playerRegistered(missingSlot, "claimed", null)
+            assertNull(slots.last())
+            assertEquals(2, reject, "close between commit and publication must invalidate the copied principal")
+            assertEquals(listOf("registered", "account", "closed"), order.takeLast(3))
+            assertEquals(listOf(tserver.game.ConnectionEvent.Kind.REGISTERED),
+                adapter.drainConnectionEvents().map { it.kind }, "only the earlier anonymous registration may remain queued")
+        } finally { adapter.destroy() }
+    }
+
+    @Test fun `registered principal capture is serialized before concurrent admission close`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        lateinit var callbacks: Official115CallbackSink
+        val connection = RegistrationConnection(RegistrationPlayer(3))
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val closeEntered = java.util.concurrent.CountDownLatch(1)
+        val account = tserver.game.AuthenticatedPlayerAccount("account", "host", "subject")
+        val order = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val executor = java.util.concurrent.Executors.newFixedThreadPool(2)
+        val adapter = Official115Adapter(dir) { _, _ -> object : Official115Engine {
+            override fun start() {}
+            override fun installCallbacks(sink: Official115CallbackSink) { callbacks = sink }
+            override fun deferredConnectionClosed(connection: Any) { closeEntered.countDown() }
+            override fun connections() = listOf(Official115Connection(connection, connection.z, 3, true, true))
+            override fun close() {}
+        } }
+        adapter.setRegistrationAdmission(object : tserver.game.RegistrationAdmission {
+            override fun beforeRegister(connection: tserver.room.ConnectionId, query: String?): String? = null
+            override fun registered(connection: tserver.room.ConnectionId): Boolean {
+                order += "registered"; entered.countDown()
+                check(release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                return true
+            }
+            override fun authenticatedAccount(connection: tserver.room.ConnectionId): tserver.game.AuthenticatedPlayerAccount {
+                order += "account"; return account
+            }
+            override fun closed(connection: tserver.room.ConnectionId) { order += "closed" }
+        })
+        try {
+            assertEquals(OperationResult.Accepted, adapter.load())
+            assertNull(callbacks.beforeRegistration(connection, null))
+            val registered = executor.submit { callbacks.playerRegistered(connection, "name", null) }
+            assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            val closed = executor.submit { callbacks.connectionClosed(connection, "name") }
+            assertTrue(closeEntered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            release.countDown()
+            registered.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            closed.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            assertEquals(listOf("registered", "account", "closed"), order)
+            assertNull(adapter.snapshot().players.singleOrNull()?.authenticatedAccount)
+        } finally { release.countDown(); executor.shutdownNow(); adapter.destroy() }
     }
 
     private fun prepareDirectory(dir: Path) {
@@ -3018,6 +3232,10 @@ class Official115AdapterTest {
         val player = adapter.snapshot().players.single().id
         assertTrue(callbacks.chat(human, "ignored", "start"))
         assertTrue(adapter.drainStartRequests().isEmpty())
+        val observed = adapter.drainPlayerTextInputs().single()
+        assertFalse(observed.dispatchCommand)
+        assertEquals("start", observed.rawText)
+        assertTrue(adapter.roomRequestReceipts().isEmpty(), "ordinary input must not acquire command receipts")
         assertEquals(false, callbacks.chat(Any(), "spoofed", ".help"))
         assertTrue(adapter.drainTextCommands().isEmpty())
         assertEquals(false, callbacks.chat(human, "spoofed", "..help"))
@@ -3026,6 +3244,11 @@ class Official115AdapterTest {
         assertEquals("help", input.text)
         repeat(20) { callbacks.chat(human, "ignored", "/status") }
         assertEquals(8, adapter.drainTextCommands().size)
+        repeat(70) { callbacks.chat(human, "ignored", " ") }
+        val overflowInputs = adapter.drainPlayerTextInputs()
+        assertEquals(64, overflowInputs.count { it.historyComplete })
+        assertTrue(overflowInputs.all { !it.dispatchCommand })
+        assertTrue(overflowInputs.any { !it.historyComplete }, "overflow must conservatively invalidate pending intents")
         assertEquals(OperationResult.Accepted, adapter.sendPrivateChat(player, input.generation, "only you"))
         assertEquals(listOf(human to "only you"), sent)
         assertEquals(OperationResult.Rejected(RejectReason.STALE_GENERATION),

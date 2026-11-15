@@ -6,6 +6,8 @@ import tserver.room.ConnectionId
 interface RegistrationAdmission {
     fun beforeRegister(connection: ConnectionId, query: String?): String?
     fun registered(connection: ConnectionId): Boolean
+    fun registeredSlot(connection: ConnectionId, slot: Int?): Boolean = registered(connection)
+    fun authenticatedAccount(connection: ConnectionId): AuthenticatedPlayerAccount? = null
     fun closed(connection: ConnectionId)
     /** Only called on the official game thread, atomically against all reservation/handshake claims. */
     fun addExistingSlot(action: () -> Boolean): Boolean = action()

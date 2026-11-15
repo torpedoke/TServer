@@ -94,6 +94,15 @@ def utf(text):
     return struct.pack(">H", len(data)) + data
 
 
+def registration_frame():
+    """Official schema 5 metadata for a non-auth probe; fixed ASCII, no password."""
+    body = (utf("com.corrodinggames.rts") + struct.pack(">iii", 5, 176, 176)
+            + utf("TServerProbe") + b"\x00" + utf("com.corrodinggames.rts.java")
+            + utf("tserver-probe-fingerprint") + struct.pack(">i", 0)
+            + utf("") + utf(""))
+    return frame(110, body)
+
+
 def receive(sock):
     def read(size):
         data = b""
@@ -165,7 +174,7 @@ def main():
             client.settimeout(15)
             client.sendall(frame(160, utf("com.corrodinggames.rts") + struct.pack(">i", 4)))
             assert receive(client)[0] == 161
-            client.sendall(frame(110))
+            client.sendall(registration_frame())
             kind, body = receive(client)
             assert kind == 178, (kind, body)
             address_length = struct.unpack(">H", body[10:12])[0]

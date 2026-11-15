@@ -42,6 +42,20 @@ class RoomCompositionBuilder(maxComponents: Int = 256, maxPerPlugin: Int = 32) :
         return lease
     }
 
+    /** Explicit consume grants also guard privileged component dependencies, not only plugin lookups. */
+    fun registerContributorWithGrants(
+        owner: String,
+        contributor: RoomComponentContributor,
+        grantedProvides: Set<RoomCapabilityId>,
+        grantedConsumes: Set<RoomCapabilityId>,
+        pluginActive: () -> Boolean,
+    ): AutoCloseable {
+        thread.check(); check(!closed && pluginActive()) { "Plugin lease is inactive" }
+        val lease = RoomComponentContributorLease(registry, owner, grantedProvides, contributor, pluginActive, grantedConsumes)
+        registrations += lease
+        return lease
+    }
+
     /** 宿主为指定租约签发视图；声明、授权和 RoomRef 均从宿主上下文获取。 */
     fun capabilitiesForPlugin(
         room: ComposedRoom,

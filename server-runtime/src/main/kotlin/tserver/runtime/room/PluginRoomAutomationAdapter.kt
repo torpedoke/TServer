@@ -196,6 +196,13 @@ internal class PluginRoomAutomationAdapter(
         return result
     }
 
+    override fun requestGamePause(snapshot: AutomationSnapshot, paused: Boolean): RoomStartResult {
+        if (Thread.currentThread() !== ownerThread || closed || !active() || current !== snapshot) return RoomStartResult.STALE
+        if (snapshot.scope.phase != RoomPhase.IN_MATCH) return RoomStartResult.WRONG_PHASE
+        if (!coordinator.originalFactsCurrent()) return RoomStartResult.STALE
+        return coordinator.submitGamePause(lease, snapshot.scope, paused, executionGuard(snapshot))
+    }
+
     override fun requestReturnToLobby(snapshot: AutomationSnapshot, delaySeconds: Int): RoomReturnResult {
         if (Thread.currentThread() !== ownerThread || closed || !active() || current !== snapshot) return RoomReturnResult.STALE
         if (snapshot.scope.phase != RoomPhase.IN_MATCH) return RoomReturnResult.WRONG_PHASE

@@ -5,7 +5,7 @@ enum class ChatColor { DEFAULT, GREEN, RED, BLUE, YELLOW, CYAN, WHITE, BLACK, PI
 
 sealed interface MessageAppearance {
     data object Plain : MessageAppearance
-    data class ServerLabel(val color: ChatColor = ChatColor.DEFAULT) : MessageAppearance
+    data class ServerLabel(val color: ChatColor = ChatColor.DEFAULT, val label: String = "SERVER") : MessageAppearance
 }
 
 /** 内部可信引用。instanceId 每个适配器实例唯一，player 不因开局而改变，重连则必须更新。 */
@@ -28,4 +28,24 @@ enum class ChatSendFailure { NOT_READY, STALE_TARGET, INVALID_CONTENT, UNSUPPORT
 sealed interface ChatSendResult {
     data object Submitted : ChatSendResult
     data class Rejected(val reason: ChatSendFailure) : ChatSendResult
+}
+
+/** Display label, not a verified identity; bounded in UTF-16 units. */
+fun validMessageLabel(label: String): Boolean {
+    if (label.isBlank() || label.length > 64) return false
+    var index = 0
+    while (index < label.length) {
+        val ch = label[index]
+        if (ch.isHighSurrogate()) {
+            if (index + 1 >= label.length || !label[index + 1].isLowSurrogate()) return false
+            val codePoint = Character.toCodePoint(ch, label[index + 1])
+            if (Character.getType(codePoint) == Character.FORMAT.toInt()) return false
+            index += 2
+        } else {
+            if (ch.isLowSurrogate() || ch.isISOControl() ||
+                Character.getType(ch) == Character.FORMAT.toInt()) return false
+            index++
+        }
+    }
+    return true
 }

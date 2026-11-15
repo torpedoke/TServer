@@ -109,3 +109,5 @@ room.spec.grants.tserver-fixed-teams.policy_domains=start_gates,connection_admis
 新增单测覆盖单次让步、最小空槽生成→精确移动→编队锁确认、目标已有 AI、非目标 AI 保留且仅新增目标 AI、真人/未知占位、申请者各阶段门禁、目标竞态、陈旧化身、稳定通知/进退/跨局不再添加、新 host、UNKNOWN/回执缺失、双 writer 及 gate 授权失败、局中重连放行。原有编队测试保留。真实集成必须带 `LedgerRegistrationAdmission` 且首次 ledger 为 accepting=false、step 尾才发布，以同时发现全房 gate 自锁和首观察抢跑；另测真实客户端准入与 Mod 同步。单测不等于真实客户端已验证。
 
 完整设计、协议证据和验证边界见 [编队模式与事件驱动](../../docs/2026-11-04-编队模式与事件驱动.md)。
+
+固定分队开局门禁拒绝时会向房间控制者提交具体原因并写日志，包括 AI 初始化、编队操作、锁队和槽位映射。提示不改变原有门禁判定；底层通用拒绝码仍由宿主返回。

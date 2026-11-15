@@ -57,6 +57,7 @@ internal interface Official115Engine : AutoCloseable {
     fun startMatchAsControllerResult(connection: Any?): tserver.game.OperationResult =
         if (startMatchAsController(connection)) tserver.game.OperationResult.Accepted
         else tserver.game.OperationResult.Rejected(tserver.game.RejectReason.INVALID_STATE)
+    fun setGamePaused(paused: Boolean, actor: Any?): tserver.game.GamePauseResult = tserver.game.GamePauseResult.UNSUPPORTED
     fun returnToLobby(delaySeconds: Int = 0): Boolean = false
     fun pollReturnToLobby(): Boolean = false
     /**
@@ -209,9 +210,12 @@ internal class Official115EngineRuntime(
     private val allowedUnitActions: Set<String> = emptySet(),
     private val allowedSpawnTypes: Set<String> = emptySet(),
     private val requestedCapacity: Int? = null,
+    private val serverNamespace: String? = null,
 ) : Official115Engine {
     init {
         Official115ListenPorts.requireValid(listenPort)
+        Official115ServerNamespace.requireValid(serverNamespace)
+        check(loader.serverNamespace == serverNamespace) { "Hosting namespace patch and runtime must agree" }
         Official115MapLoadFailurePatch.requireSupported(loader)
         require(requestedCapacity == null || requestedCapacity > 0) { "requestedCapacity 必须为正数" }
     }
@@ -466,6 +470,7 @@ internal class Official115EngineRuntime(
     private val startFailedMethod = networkType.getMethod("af")
     private val broadcastTeamList = networkType.getMethod("Q")
     private val broadcastServerInfo = networkType.getMethod("L")
+    private val setOfficialPause = networkType.getMethod("e", Boolean::class.javaPrimitiveType)
     private val scheduleReturn = networkType.getMethod("d", Float::class.javaPrimitiveType)
     private val returnTimerPending = networkType.getDeclaredField("aZ").apply { check(trySetAccessible()) }
     private val returnLocalPending = networkType.getDeclaredField("aY").apply { check(trySetAccessible()) }
@@ -474,6 +479,22 @@ internal class Official115EngineRuntime(
 
     override fun setReturnAnnouncementsManaged(enabled: Boolean) {
         returnAnnouncementsManaged = enabled
+    }
+
+    override fun setGamePaused(paused: Boolean, actor: Any?): tserver.game.GamePauseResult = try {
+        withLoader { onGameThread {
+            val net = network ?: return@onGameThread tserver.game.GamePauseResult.WRONG_PHASE
+            if (!inMatch || startPending || returnRequested || !serverFlagField.getBoolean(net))
+                return@onGameThread tserver.game.GamePauseResult.WRONG_PHASE
+            if (actor != null && (!connectionType.isInstance(actor) || !isInNetworkConnections(net, actor) ||
+                    !isOnline(actor) || !isControllerActor(actor, true)))
+                return@onGameThread tserver.game.GamePauseResult.NOT_ALLOWED
+            setOfficialPause.invoke(net, paused)
+            tserver.game.GamePauseResult.APPLIED
+        } }
+    } catch (e: Exception) {
+        if (e is InterruptedException) Thread.currentThread().interrupt()
+        tserver.game.GamePauseResult.UNKNOWN
     }
 
     override fun returnToLobby(delaySeconds: Int): Boolean = withLoader {
@@ -542,6 +563,8 @@ internal class Official115EngineRuntime(
         createdSettings.javaClass.getField("udpInMultiplayer").setBoolean(createdSettings, false)
         createdSettings.javaClass.getField("saveMultiplayerReplays").setBoolean(createdSettings, false)
         this.settings = createdSettings
+        // packet 161 uses ad.ab() -> SettingsEngine.networkServerId, not ad.S (client-side cache).
+        Official115ServerNamespace.apply(createdSettings, serverNamespace)
         startMethod.invoke(created)
         val thread = threadField.get(created) as? Thread ?: error("官方没有创建游戏线程")
         gameThread = thread
@@ -1559,6 +1582,11 @@ internal class Official115EngineRuntime(
             refreshHandshakeChecksum(requireNotNull(engine))
             // 官方 b(boolean) 会无条件用 SettingsEngine.networkPort 覆盖 NetworkEngine.m，
             // 所以必须在调用前写入配置端口；无头环境写 Preferences 无效（getIntPref 走默认值）。
+            // Reapply at the last pre-listen boundary; namespace persistence belongs to deployment.
+            Official115ServerNamespace.apply(settingsObject, serverNamespace)
+            if (serverNamespace != null) check(networkType.getMethod("ab").invoke(net) == serverNamespace) {
+                "官方 packet 161 server namespace 写入未生效"
+            }
             settingsPortField.setInt(settingsObject, listenPort)
             check(settingsPortField.getInt(settingsObject) == listenPort) {
                 "官方 networkPort 写入未生效：期望 $listenPort"

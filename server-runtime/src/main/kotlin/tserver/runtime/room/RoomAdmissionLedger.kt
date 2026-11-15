@@ -42,6 +42,7 @@ class RoomAdmissionLedger(
     private val records = linkedMapOf<TransferId, Record>()
     private val tokens = mutableMapOf<HandoffToken, Record>()
     private val admitted = mutableSetOf<ConnectionRef>()
+    private val authenticatedReconnects = mutableSetOf<ConnectionRef>()
     private val directClaims = mutableMapOf<ConnectionRef, Long>()
     // Revoked registration is not a physical close; retain its seat until left is confirmed.
     private val retiringConnections = mutableSetOf<ConnectionRef>()
@@ -146,6 +147,7 @@ class RoomAdmissionLedger(
             it.state = ReservationState.CANCELLED
         }
         tokens.clear()
+        authenticatedReconnects.clear()
         directClaims.clear()
         retiringConnections.clear()
         admitted.clear()
@@ -325,6 +327,17 @@ class RoomAdmissionLedger(
         return RoomResult.Value(Unit)
     }
 
+    /** Host authority has proved a disconnected participant in this exact live match. Not a new seat. */
+    @Synchronized internal fun claimAuthenticatedReconnect(connection: ConnectionRef): RoomResult<Unit> {
+        expire()
+        if (closed || connection.room != room) return RoomResult.Rejected(RoomFailure.STALE_ROOM)
+        if (!accepting || !gateFresh() || mode == AdmissionMode.CLOSED) return RoomResult.Rejected(RoomFailure.NOT_READY)
+        if (isKnown(connection)) return RoomResult.Rejected(RoomFailure.INVALID_STATE)
+        directClaims[connection] = nanoTime()
+        authenticatedReconnects += connection
+        return RoomResult.Value(Unit)
+    }
+
     /** 必须在真实注册完成后调用，CLAIMED 之前不能宣告成功。 */
     @Synchronized fun admit(connection: ConnectionRef): RoomResult<Unit> {
         expire()
@@ -332,10 +345,11 @@ class RoomAdmissionLedger(
         if (connection in admitted) return RoomResult.Value(Unit)
         if (connection in retiringConnections) return RoomResult.Rejected(RoomFailure.INVALID_STATE)
         if (!gateFresh() || (!accepting && !starting) || mode == AdmissionMode.CLOSED) return RoomResult.Rejected(RoomFailure.NOT_READY)
-        if (overCapacity()) return RoomResult.Rejected(RoomFailure.FULL)
+        if (connection !in authenticatedReconnects && overCapacity()) return RoomResult.Rejected(RoomFailure.FULL)
         val record = records.values.firstOrNull { it.connection == connection && it.state == ReservationState.CLAIMED }
         val sync = syncRecords.values.firstOrNull { it.connection == connection && it.state == ReservationState.CLAIMED }
         if (record == null && sync == null && connection !in directClaims) return RoomResult.Rejected(RoomFailure.NOT_FOUND)
+        authenticatedReconnects.remove(connection)
         directClaims.remove(connection)
         record?.state = ReservationState.ADMITTED
         sync?.let { it.state = ReservationState.ADMITTED; it.touched = nanoTime() }
@@ -347,6 +361,7 @@ class RoomAdmissionLedger(
     @Synchronized fun revokeRegistration(connection: ConnectionRef) {
         if (closed || connection.room != room || connection in admitted || !isKnown(connection)) return
         retiringConnections += connection
+        authenticatedReconnects.remove(connection)
         directClaims.remove(connection)
         records.values.filter { it.connection == connection && it.state == ReservationState.CLAIMED }.forEach {
             it.state = ReservationState.FAILED
@@ -361,6 +376,7 @@ class RoomAdmissionLedger(
     @Synchronized fun left(connection: ConnectionRef) {
         admitted.remove(connection)
         retiringConnections.remove(connection)
+        authenticatedReconnects.remove(connection)
         directClaims.remove(connection)
         syncRecords.values.filter { it.connection == connection }.forEach {
             it.connection = null
@@ -410,6 +426,7 @@ class RoomAdmissionLedger(
         closed = true
         records.clear()
         tokens.clear()
+        authenticatedReconnects.clear()
         directClaims.clear()
         retiringConnections.clear()
         admitted.clear()

@@ -77,6 +77,10 @@ interface PluginRoomAutomation {
      */
     fun requestObservation(): Boolean = false
 
+    /** Current borrowed observation only; ACCEPTED is queue admission, inspect execution receipts.
+     * Applied pause does not acknowledge client readiness. UNKNOWN must not be retried blindly. */
+    fun requestGamePause(snapshot: AutomationSnapshot, paused: Boolean): RoomStartResult = RoomStartResult.UNAVAILABLE
+
     fun requestStart(snapshot: AutomationSnapshot): RoomStartResult
 
     object Unsupported : PluginRoomAutomation {

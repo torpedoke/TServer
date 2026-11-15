@@ -78,6 +78,10 @@ class SessionMessages(
         private val senderClosed = AtomicBoolean(false)
 
         override fun submit(request: MessageRequest): MessageSubmission {
+            val appearance = request.appearance
+            if (appearance is MessageAppearance.ServerLabel && !tserver.game.validMessageLabel(appearance.label)) {
+                return MessageSubmission.Rejected(MessageFailure.INVALID_CONTENT)
+            }
             val planned = planFrames(request.text)
                 ?: return MessageSubmission.Rejected(MessageFailure.INVALID_CONTENT)
             val frames = if (request.newestFirstDisplay) planned.asReversed().toList() else planned

@@ -10,6 +10,8 @@ import java.io.*
 import java.net.*
 import java.net.http.*
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.CompletableFuture
+import tserver.room.ConnectionIdentity
 
 class RoomDeploymentTest {
     private val token = "test-control-secret-1234567890"
@@ -44,9 +46,13 @@ class RoomDeploymentTest {
         }
     }
 
-    private inner class Fixture(flow: Boolean = false, strategy: EntryWaitStrategy = EntryWaitStrategy.AUTO_REDIRECT) : AutoCloseable {
+    private inner class Fixture(flow: Boolean = false, strategy: EntryWaitStrategy = EntryWaitStrategy.AUTO_REDIRECT,
+        serverNamespace: String? = null) : AutoCloseable {
         val port = ServerSocket(0).use { it.localPort }
-        val backend = ProtocolEntryBackend(port, 2, TimeUnit.MILLISECONDS.toNanos(150), TimeUnit.SECONDS.toNanos(3))
+        val backend = if (serverNamespace == null)
+            ProtocolEntryBackend(port, 2, TimeUnit.MILLISECONDS.toNanos(150), TimeUnit.SECONDS.toNanos(3))
+        else ProtocolEntryBackend(port, 2, TimeUnit.MILLISECONDS.toNanos(150), TimeUnit.SECONDS.toNanos(3), serverNamespace)
+        val namespaces = mutableListOf<String>()
         val builder = RoomCompositionBuilder()
         val host: ComposedRoomHost
         lateinit var questions: RoomQuestionCapability
@@ -88,7 +94,7 @@ class RoomDeploymentTest {
             }
             fail<Unit>("Condition did not become true")
         }
-        fun connect(fragmented: Boolean = false): Socket {
+        fun preregister(fragmented: Boolean = false): Socket {
             val socket = Socket("127.0.0.1", port).apply { soTimeout = 3000 }
             val bytes = ProtocolEntryBackend.packet(160) { writeUTF("com.corrodinggames.rts"); writeInt(4) }
             if (fragmented) {
@@ -96,8 +102,20 @@ class RoomDeploymentTest {
                 Thread.sleep(250)
                 socket.getOutputStream().write(bytes, 3, bytes.size - 3)
             } else socket.getOutputStream().write(bytes)
-            assertEquals(161, read(socket).first)
-            socket.getOutputStream().write(ProtocolEntryBackend.packet(110) {})
+            val (type, payload) = read(socket)
+            assertEquals(161, type)
+            assertEquals("com.corrodinggames.rts", payload.readUTF())
+            assertEquals(1, payload.readInt())
+            assertEquals(176, payload.readInt()); assertEquals(176, payload.readInt())
+            assertEquals("com.corrodinggames.rts.server", payload.readUTF())
+            namespaces += payload.readUTF()
+            assertEquals(0, payload.readInt()); assertEquals(0, payload.available())
+            assertTrue(backend.transport.snapshot().orEmpty().isEmpty())
+            return socket
+        }
+        fun connect(fragmented: Boolean = false, name: String = "Alice", fingerprint: String = "fingerprint", schema: Int = 5): Socket {
+            val socket = preregister(fragmented)
+            socket.getOutputStream().write(registration(name, fingerprint, schema))
             pumpUntil { backend.transport.snapshot().orEmpty().isNotEmpty() }
             return socket
         }
@@ -195,5 +213,103 @@ class RoomDeploymentTest {
             f.pumpUntil { f.backend.transport.snapshot().orEmpty().isEmpty() }
             assertEquals(-1, socket.getInputStream().read())
         } }
+    }
+
+    private fun registration(name: String = "Alice", fingerprint: String = "fingerprint", schema: Int = 5): ByteArray =
+        ProtocolEntryBackend.packet(110) {
+            writeUTF("com.corrodinggames.rts"); writeInt(schema); writeInt(176); writeInt(176)
+            writeUTF(name); writeBoolean(true); writeUTF("ignored-server-password-hash")
+            if (schema >= 1) writeUTF("AI") // This field is platform metadata, never an auth bypass.
+            if (schema >= 2) writeUTF(fingerprint)
+            if (schema >= 3) writeInt(123)
+            if (schema >= 4) writeUTF("challenge-one")
+            if (schema >= 5) writeUTF("challenge-two")
+        }
+
+    @Test fun `registration publishes immutable exact identity across threads and removes it on disconnect`() {
+        Fixture().use { f -> f.connect(name = " 名字 Aa😀 ", fingerprint = "untrusted-AI").use { socket ->
+            val ref = f.backend.transport.snapshot()!!.single().ref
+            val identity = f.backend.identity(ref)
+            assertEquals(ConnectionIdentity(" 名字 Aa😀 ", "untrusted-AI"), identity)
+            assertEquals(identity, CompletableFuture.supplyAsync { f.backend.identity(ref) }.get(2, TimeUnit.SECONDS))
+            socket.close()
+            f.pumpUntil { f.backend.identity(ref) == null && f.backend.transport.snapshot().orEmpty().isEmpty() }
+            assertEquals(" 名字 Aa😀 ", identity!!.name) // Previously published snapshots do not mutate.
+        } }
+        Fixture().use { f -> f.connect(schema = 0).use {
+            val ref = f.backend.transport.snapshot()!!.single().ref
+            assertEquals(ConnectionIdentity("Alice", null), f.backend.identity(ref))
+        } }
+    }
+
+    @Test fun `malformed registration never publishes a connection or identity`() {
+        val badMagic = ProtocolEntryBackend.packet(110) { writeUTF("AI"); writeInt(5) }
+        val badBoolean = ProtocolEntryBackend.packet(110) {
+            writeUTF("com.corrodinggames.rts"); writeInt(0); writeInt(176); writeInt(176); writeUTF("Alice"); writeByte(2)
+        }
+        val validBody = registration().copyOfRange(8, registration().size)
+        val malformed = listOf(
+            ProtocolEntryBackend.packet(110) {}, badMagic, badBoolean,
+            ProtocolEntryBackend.packet(110) { write(validBody.copyOf(validBody.size - 1)) },
+            ProtocolEntryBackend.packet(110) { write(validBody); writeBoolean(true) },
+            registration(schema = 6), registration(name = "x".repeat(21)),
+            registration(fingerprint = "x".repeat(257)),
+            // Header alone must be rejected without waiting for an oversized body.
+            ByteArrayOutputStream().also { DataOutputStream(it).apply { writeInt(10001); writeInt(110) } }.toByteArray(),
+        )
+        for (bytes in malformed) Fixture().use { f -> f.preregister().use { socket ->
+            socket.getOutputStream().write(bytes)
+            assertThrows(EOFException::class.java) { read(socket) }
+            f.host.step()
+            assertTrue(f.backend.transport.snapshot().orEmpty().isEmpty())
+        } }
+    }
+
+    @Test fun `second registration cannot replace published metadata`() {
+        Fixture().use { f -> f.connect().use { socket ->
+            val ref = f.backend.transport.snapshot()!!.single().ref
+            val original = f.backend.identity(ref)
+            socket.getOutputStream().write(registration(name = "Mallory"))
+            assertThrows(EOFException::class.java) { read(socket) }
+            f.pumpUntil { f.backend.identity(ref) == null }
+            assertEquals("Alice", original!!.name)
+        } }
+    }
+
+    @Test fun `withdraw discards already arrived password answer and disconnect clears unanswered ticket`() {
+        Fixture().use { f -> f.connect().use { socket ->
+            val ref = f.backend.transport.snapshot()!!.single().ref
+            val ticket = (f.questions.ask(ref, RoomQuestionPrompt("password")) as RoomQuestionSubmission.Asked).ticket
+            val id = question(socket)
+            answer(socket, id, " private answer ")
+            // Wait for a subsequent question to become possible, without consuming the first answer.
+            var next: RoomQuestionSubmission = RoomQuestionSubmission.Rejected(RoomQuestionFailure.QUESTION_OUTSTANDING)
+            f.pumpUntil { next = f.questions.ask(ref, RoomQuestionPrompt("next")); next is RoomQuestionSubmission.Asked }
+            f.questions.withdraw(ticket)
+            assertEquals(RoomQuestionState.Closed(RoomQuestionClosure.WITHDRAWN), f.questions.poll(ticket))
+            socket.close()
+            var state: RoomQuestionState = RoomQuestionState.Pending
+            f.pumpUntil { state = f.questions.poll((next as RoomQuestionSubmission.Asked).ticket); state != RoomQuestionState.Pending }
+            assertEquals(RoomQuestionState.Closed(RoomQuestionClosure.DISCONNECTED), state)
+        } }
+    }
+
+    @Test fun `entry namespace is stable across connections and honors constructor injection`() {
+        for (injected in listOf(null, "persistent-deployment-namespace")) {
+            Fixture(serverNamespace = injected).use { f ->
+                repeat(2) {
+                    f.connect().use { socket ->
+                        val ref = f.backend.transport.snapshot()!!.single().ref
+                        socket.close()
+                        f.pumpUntil { f.backend.identity(ref) == null && f.backend.transport.snapshot().orEmpty().isEmpty() }
+                    }
+                }
+                assertEquals(2, f.namespaces.size)
+                assertTrue(f.namespaces.first().isNotEmpty())
+                assertEquals(f.namespaces.first(), f.namespaces.last())
+                if (injected != null) assertEquals(injected, f.namespaces.first())
+                else assertDoesNotThrow { java.util.UUID.fromString(f.namespaces.first()) }
+            }
+        }
     }
 }

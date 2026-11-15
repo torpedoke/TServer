@@ -13,6 +13,7 @@ internal fun unknownServerConfigurationKeys(properties: Properties): List<String
         "mods.enabled",
         "mods.sync.advertise_host",
         "mods.sync.bind",
+        "mods.sync.connect_port",
         "mods.sync.enabled",
         "mods.sync.http.enabled",
         "mods.sync.max_mod_bytes",
@@ -31,6 +32,7 @@ internal fun unknownServerConfigurationKeys(properties: Properties): List<String
         "room.return.empty_grace_seconds",
         "room.return.result_policy",
         "server.port",
+        "server.capacity",
     )
     return properties.stringPropertyNames().filter {
         it !in known && !it.startsWith("room.spec.") && !it.startsWith("room.policies.") && !it.startsWith("room.policy.")
