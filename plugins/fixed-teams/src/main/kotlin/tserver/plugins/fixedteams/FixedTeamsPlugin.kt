@@ -395,6 +395,26 @@ class FixedTeamsPlugin : Plugin {
         return if (valid) GateDecision.Allow else GateDecision.Deny(GateReason.NOT_READY)
     }
 
+    private fun gateProblem(view: RoomViewSnapshot): String {
+        if (bootstrapWanted()) {
+            bootstrapAuthorityProblem?.let { return "AI 初始化权限不可用：$it" }
+            if (bootstrap.uncertain(view.scope)) return "AI 初始化结果不确定：${bootstrap.reason(view.scope)}"
+            if (!bootstrap.complete(view.scope)) return "AI 初始化尚未完成：${bootstrap.reason(view.scope)}"
+            val occupant = view.connections.singleOrNull { it.slot == config.bootstrapAiSlot }
+                ?: return "固定 AI 槽位 ${config.bootstrapAiSlot} 为空或成员不唯一"
+            if (occupant.ai == null || occupant.spectator == null) return "无法确认固定 AI 是否参赛"
+            if (occupant.remoteHuman || occupant.ai != true || occupant.spectator != false) return "固定 AI 槽位被其他成员占用或处于观战"
+        }
+        if (uncertain == view.scope) return "编队操作结果不确定，需管理员核查"
+        if (requested != null || inFlight != null) return "编队操作尚未完成：$detail"
+        if (config.lockTeams && view.teamsLocked != true) return "房间尚未确认锁队"
+        if (mode == null) {
+            val mismatches = view.connections.filter { (it.remoteHuman || it.ai == true) && it.spectator == false && config.assignmentFor(it.slot) != null && it.team != config.assignmentFor(it.slot) }
+            if (mismatches.isNotEmpty()) return "槽位队伍映射尚未生效：" + mismatches.joinToString("、") { "槽位${it.slot + 1} 当前=${it.team} 预期=${config.assignmentFor(it.slot)}" }
+        }
+        return "编队条件不满足：$detail；${bootstrapStatus()}"
+    }
+
     private fun report(context: PluginContext, scope: MessageScope, text: String, target: MessageTarget? = null) {
         if (target == null && lastNotice == (scope to text)) return
         lastNotice = scope to text
@@ -429,7 +449,22 @@ class FixedTeamsPlugin : Plugin {
         // Registration is not selection. Missing bootstrap authority must not break non-bootstrap team modes.
         if (context.supports(HostCapability.POLICIES)) {
             try {
-                registrations += context.policies.registerStartGate("fixed-teams") { facts -> gate(facts.view) }
+                registrations += context.policies.registerStartGate("fixed-teams") { facts ->
+                    val decision = gate(facts.view)
+                    if (decision is GateDecision.Deny) {
+                        val text = "固定分队开局检查未通过：${gateProblem(facts.view)}"
+                        context.logger.warning(text)
+                        val controllerId = facts.view.connections.singleOrNull { it.controller && it.remoteHuman }?.playerId
+                        val current = (context.roomView.snapshot() as? tserver.api.room.RoomViewResult.Available)?.snapshot
+                        val controller = current?.takeIf { it.scope == facts.scope }?.connections
+                            ?.singleOrNull { it.controller && it.remoteHuman && it.playerId == controllerId }?.target
+                        if (controller != null && context.supports(HostCapability.MESSAGES)) {
+                            try { context.messages.toPlayer(controller, RoomMessage(text, facts.scope, MessageColor.YELLOW)) }
+                            catch (error: Exception) { context.logger.warning("开局原因消息发送失败：${error.javaClass.simpleName}") }
+                        }
+                    }
+                    decision
+                }
                 startGateRegistered = true
             } catch (error: UnsupportedOperationException) {
                 errors += "START_GATE_UNAVAILABLE：${error.javaClass.simpleName}"
