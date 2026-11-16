@@ -143,6 +143,13 @@ internal class ModSyncService(
     private val ownedFiles = java.util.concurrent.ConcurrentHashMap.newKeySet<Path>()
     @Volatile private var packing = false
     @Volatile private var admissionLedger: RoomAdmissionLedger? = null
+    internal data class ResumeStatus(val scope: String?, val serverInstance: String, val phase: String, val available: Boolean)
+    internal interface ResumeProvider {
+        fun status(): ResumeStatus
+        fun issue(scope: String, admittedSyncToken: String): RoomResult<DirectModSyncProtocol.ResumeGrant>
+    }
+    @Volatile private var resumeProvider: ResumeProvider? = null
+    fun attachResume(provider: ResumeProvider?) { resumeProvider = provider }
     fun attachAdmission(ledger: RoomAdmissionLedger?) { admissionLedger = ledger }
     fun syncPending(): Int = admissionLedger?.syncPendingCount() ?: 0
 
@@ -211,6 +218,32 @@ internal class ModSyncService(
             ?: RoomResult.Rejected(tserver.room.RoomFailure.NOT_FOUND)
         override fun release(scope: String, token: String) = admissionLedger?.releaseSync(scope, token)
             ?: RoomResult.Rejected(tserver.room.RoomFailure.NOT_FOUND)
+    })
+
+    fun serveDirectV3(socket: java.net.Socket) = DirectModSyncProtocol.serveV3(socket, {
+        // Copy authority facts before taking the content mutex; no engine/IO runs under either lock.
+        val provider = resumeProvider
+        val resume = provider?.status()
+        synchronized(mutex) {
+            if (closed.get() || !configuration.enabled) null
+            else room?.let {
+                val lobby = it.lobby && startingKey != roomKey
+                val phase = if (resume?.scope == it.scope && resume.available && (resume.phase == "lobby") == lobby)
+                    resume.phase else "unavailable"
+                DirectSyncRoom(it.scope, it.status, it.gameVersion, lobby, it.hostUnitsChecksum, it.mods,
+                    resume?.serverInstance.orEmpty(), phase, if (provider == null) 0 else 1)
+            }
+        }
+    }, object : DirectModSyncProtocol.LeaseAuthority {
+        override fun reserve(scope: String, token: String) = admissionLedger?.reserveSync(scope, token)
+            ?: RoomResult.Rejected(tserver.room.RoomFailure.NOT_READY)
+        override fun renew(scope: String, token: String) = admissionLedger?.renewSync(scope, token)
+            ?: RoomResult.Rejected(tserver.room.RoomFailure.NOT_FOUND)
+        override fun release(scope: String, token: String) = admissionLedger?.releaseSync(scope, token)
+            ?: RoomResult.Rejected(tserver.room.RoomFailure.NOT_FOUND)
+    }, DirectModSyncProtocol.ResumeAuthority { scope, token ->
+        if (closed.get() || !configuration.enabled) RoomResult.Rejected(tserver.room.RoomFailure.NOT_READY)
+        else resumeProvider?.issue(scope, token) ?: RoomResult.Rejected(tserver.room.RoomFailure.UNSUPPORTED)
     })
 
     /**

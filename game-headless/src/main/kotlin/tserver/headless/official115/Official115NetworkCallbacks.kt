@@ -8,6 +8,7 @@ import org.objectweb.asm.Type
 /** The small, per-adapter callback surface installed into the official network engine. */
 internal interface Official115CallbackSink {
     fun beforeRegistration(connection: Any?, query: String?): String? = null
+    fun beforeRegistrationExisting(connection: Any?, query: String?, existingPlayer: Any?): String? = beforeRegistration(connection, query)
     fun controller(connection: Any?): Boolean
     fun chat(connection: Any?, first: String?, second: String?): Boolean
     fun startSucceeded()
@@ -37,6 +38,7 @@ internal object Official115NetworkCallbacks {
             "官方 NetworkCallbacks 没有可用无参构造器：$callbacksType"
         }
         val connection = callbacksType.classLoader.loadClass("com.corrodinggames.rts.gameFramework.j.c")
+        val player = callbacksType.classLoader.loadClass("com.corrodinggames.rts.game.e")
         fun check(name: String, vararg parameters: Class<*>) = callbacksType.getMethod(name, *parameters).also {
             require(java.lang.reflect.Modifier.isPublic(it.modifiers)) { "官方回调方法不可见：$it" }
         }
@@ -46,6 +48,8 @@ internal object Official115NetworkCallbacks {
         require(check("b").returnType == Void.TYPE)
         require(check("c", connection, String::class.java, String::class.java).returnType == Void.TYPE)
         require(check("b", connection, String::class.java).returnType == Void.TYPE)
+        require(check("a", connection, String::class.java, Int::class.javaPrimitiveType!!,
+            Int::class.javaPrimitiveType!!, String::class.java, player).returnType == String::class.java)
         val generatedLoader = GeneratedLoader(loader)
         val bytes = bytecode(callbacksType)
         val generated = generatedLoader.define(GENERATED_NAME, bytes)
@@ -93,17 +97,17 @@ internal object Official115NetworkCallbacks {
             invokeinterface(sinkName, "chat", "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;)Z")
             ireturn()
         }
-        val registration = callbacksType.methods.singleOrNull {
-            it.name == "a" && it.returnType == String::class.java && it.parameterCount == 6 &&
-                it.parameterTypes[0] == callbackConnection && it.parameterTypes[2] == Int::class.javaPrimitiveType
-        }
-        if (registration != null) method(writer, "a", Type.getMethodDescriptor(registration)) {
+        val player = callbacksType.classLoader.loadClass("com.corrodinggames.rts.game.e")
+        val registration = callbacksType.getMethod("a", callbackConnection, String::class.java,
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, String::class.java, player)
+        method(writer, "a", Type.getMethodDescriptor(registration)) {
             aload(0)
             getfield(generatedName, SINK_FIELD, "L$sinkName;")
             aload(1)
             aload(1)
             getfield(Type.getInternalName(callbackConnection), "o", "Ljava/lang/String;")
-            invokeinterface(sinkName, "beforeRegistration", "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;")
+            aload(6)
+            invokeinterface(sinkName, "beforeRegistrationExisting", "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/String;")
             visitInsn(Opcodes.ARETURN)
         }
         method(writer, "b", "()V") {

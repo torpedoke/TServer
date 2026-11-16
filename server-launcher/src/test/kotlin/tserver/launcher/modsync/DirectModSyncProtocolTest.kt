@@ -14,6 +14,9 @@ import java.util.concurrent.TimeUnit
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import tserver.room.RoomFailure
+import tserver.room.RoomResult
+import tserver.runtime.room.RoomAdmissionLedger
 
 class DirectModSyncProtocolTest {
     @TempDir lateinit var directory: Path
@@ -55,11 +58,10 @@ class DirectModSyncProtocolTest {
     }
 
     @Test
-    fun `errors never leak a file outside the current ready lobby`() {
+    fun `errors never leak a file outside the current ready room`() {
         val mod = artifact()
         val cases = listOf(
             Triple(null, request(0, 1), "NO_ROOM"),
-            Triple(room(listOf(mod)).copy(lobby = false), request(0, 1), "NOT_LOBBY"),
             Triple(room(listOf(mod)).copy(status = "preparing"), request(0, 1), "PREPARING"),
             Triple(room(listOf(mod)).copy(checksum = null), request(0, 1), "PREPARING"),
             Triple(room(listOf(mod)).copy(status = "error"), request(0, 1), "INTERNAL_ERROR"),
@@ -79,6 +81,41 @@ class DirectModSyncProtocolTest {
         }
     }
 
+    @Test
+    fun `both versions expose manifest outside lobby but reject file requests`() {
+        val mod = artifact()
+        for (version in 1..2) {
+            val playing = room(listOf(mod)).copy(lobby = false)
+            exchange(playing, request(0, 1), version) { input ->
+                input.readInt()
+                assertEquals(2, input.readInt())
+                assertEquals(version, input.readInt())
+                assertEquals("176", input.string())
+                assertEquals("session:3", input.string())
+                assertEquals("ready", input.string())
+                assertFalse(input.readBoolean())
+                assertEquals(-123L, input.readLong())
+                assertEquals(1, input.readInt())
+                assertEquals(mod.name, input.string())
+                assertEquals(mod.size, input.readLong())
+                assertArrayEquals(hashBytes(mod.sha256), input.readNBytes(32))
+                assertEquals(-1, input.read())
+            }
+            exchange(playing, fileRequest(mod.sha256, 17), version) { input ->
+                input.readInt()
+                assertEquals(4, input.readInt())
+                assertEquals("NOT_LOBBY", input.string())
+            }
+            listOf(playing.copy(status = "preparing") to "PREPARING", playing.copy(status = "error") to "INTERNAL_ERROR").forEach { (snapshot, expected) ->
+                exchange(snapshot, request(0, 1), version) { input ->
+                    input.readInt()
+                    assertEquals(4, input.readInt())
+                    assertEquals(expected, input.string())
+                }
+            }
+        }
+    }
+
     private fun artifact(): SyncArtifact {
         val bytes = ByteArray(128 * 1024) { (it * 13).toByte() }
         val hash = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 255) }
@@ -93,10 +130,17 @@ class DirectModSyncProtocolTest {
     private fun fileRequest(hash: String, offset: Long) = request(40, 3) { write(hashBytes(hash)); writeLong(offset) }
     private fun hashBytes(hash: String) = ByteArray(32) { hash.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
     private fun DataInputStream.string(): String = readNBytes(readInt()).toString(Charsets.UTF_8)
-    private fun exchange(room: DirectSyncRoom?, request: ByteArray, check: (DataInputStream) -> Unit) {
+    private fun exchange(room: DirectSyncRoom?, request: ByteArray, version: Int = 1, check: (DataInputStream) -> Unit) {
         ServerSocket(0, 8, InetAddress.getLoopbackAddress()).use { server ->
             val executor = Executors.newSingleThreadExecutor()
-            val served = executor.submit { server.accept().use { DirectModSyncProtocol.serve(it) { room } } }
+            val served = executor.submit { server.accept().use { socket ->
+                if (version == 1) DirectModSyncProtocol.serve(socket) { room }
+                else DirectModSyncProtocol.serveV2(socket, { room }, object : DirectModSyncProtocol.LeaseAuthority {
+                    override fun reserve(scope: String, token: String): RoomResult<RoomAdmissionLedger.SyncLeaseSnapshot> = RoomResult.Rejected(RoomFailure.NOT_READY)
+                    override fun renew(scope: String, token: String): RoomResult<RoomAdmissionLedger.SyncLeaseSnapshot> = RoomResult.Rejected(RoomFailure.NOT_READY)
+                    override fun release(scope: String, token: String): RoomResult<Unit> = RoomResult.Rejected(RoomFailure.NOT_READY)
+                })
+            } }
             try {
                 Socket(InetAddress.getLoopbackAddress(), server.localPort).use { socket ->
                     socket.soTimeout = 5_000

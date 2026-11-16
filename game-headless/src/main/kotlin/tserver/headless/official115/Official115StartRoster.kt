@@ -11,6 +11,7 @@ internal data class Official115StartIdentity(
     val id: PlayerId,
     val joinSequence: Long,
     val authenticatedAccount: AuthenticatedPlayerAccount? = null,
+    val registrationConnection: tserver.room.ConnectionId? = null,
 )
 
 internal class Official115StartContext(val generation: MatchGeneration, identities: List<Official115StartIdentity>) {
@@ -120,6 +121,7 @@ internal class Official115StartRoster(
                 participantId = MatchParticipantId("official-115-${origin.matchId}-slot-$index"),
                 clientFingerprint = if (ai) null else (fingerprint.get(player) as? String)?.takeIf { it.isNotBlank() },
                 authenticatedAccount = if (ai) null else identity?.authenticatedAccount,
+                registrationConnection = if (!ai && live?.remoteHuman == true) identities[live.connection]?.registrationConnection else null,
             )
         }
         return Collections.unmodifiableList(result)

@@ -31,6 +31,8 @@ data class PlayerView(
      */
     val clientFingerprint: String? = null,
     val authenticatedAccount: AuthenticatedPlayerAccount? = null,
+    /** Exact admitted remote connection; never inferred from slot or fingerprint. */
+    val registrationConnection: tserver.room.ConnectionId? = null,
 )
 
 /** 单次游戏线程采样的玩家结果字段，不包含任何官方引擎对象。 */

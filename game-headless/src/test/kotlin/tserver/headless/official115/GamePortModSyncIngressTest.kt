@@ -17,6 +17,37 @@ import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 
 class GamePortModSyncIngressTest {
+    @Test fun `v3 routes with header replay and near magic remains game traffic`() {
+        ServerSocket(0, 16, InetAddress.getLoopbackAddress()).use { server ->
+            val handler = object : Official115DirectModSyncHandler {
+                override fun handle(socket: Socket) { throw AssertionError("v1 handler") }
+                override fun handleV2(socket: Socket) { throw AssertionError("v2 handler") }
+                override fun handleV3(socket: Socket) {
+                    assertArrayEquals(byteArrayOf(0, 0, 0, 0, 0, 0, 0, 1), socket.getInputStream().readNBytes(8))
+                    socket.getOutputStream().write(77)
+                }
+            }
+            GamePortModSyncIngress(server, handler).use { ingress ->
+                Socket(InetAddress.getLoopbackAddress(), server.localPort).use { client ->
+                    client.soTimeout = 3000
+                    client.getOutputStream().write(GamePortModSyncIngress.MAGIC_V3 + byteArrayOf(0, 0, 0, 0, 0, 0, 0, 1))
+                    assertEquals(77, client.getInputStream().read())
+                }
+                Socket(InetAddress.getLoopbackAddress(), server.localPort).use { client ->
+                    val bytes = "TXJSMD3x".toByteArray()
+                    client.getOutputStream().write(bytes)
+                    ingress.acceptGame().use { assertArrayEquals(bytes, it.getInputStream().readNBytes(bytes.size)) }
+                }
+            }
+        }
+    }
+
+    @Test fun `resume secrets are redacted from query log`() {
+        val secret = "a".repeat(64)
+        assertEquals("Using query string:txjsmd3r_<redacted>", Official115QueryLogs.redact("Using query string: txjsmd3r_$secret"))
+        assertEquals("Using query string:txjsmd2_<redacted>", Official115QueryLogs.redact("Using query string:txjsmd2_$secret"))
+        assertEquals("Using query string:ordinary", Official115QueryLogs.redact("Using query string:ordinary"))
+    }
     @Test
     fun `fragmented prefix is routed only after all eight bytes and original bytes replay intact`() {
         ServerSocket(0, 16, InetAddress.getLoopbackAddress()).use { server ->

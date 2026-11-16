@@ -35,6 +35,7 @@ internal interface Official115Engine : AutoCloseable {
     /** Apply and verify configured ordinary capacity before official hosting opens listeners. */
     fun ensureRegistrationCapacity(): tserver.game.OperationResult = tserver.game.OperationResult.Accepted
     fun installCallbacks(sink: Official115CallbackSink) {}
+    fun existingPlayerSlot(player: Any): Int = throw IllegalStateException("Existing player slot unavailable")
     /** Last game-thread sample of ordinary packet-110 allocation slots (excludes extra spectator slots).
      * Null means unavailable, not unlimited. This getter never waits for the game thread. */
     fun registrationCapacity(): Int? = null
@@ -428,6 +429,11 @@ internal class Official115EngineRuntime(
         check(trySetAccessible())
     }
     private val slotField = playerType.getField("k")
+    override fun existingPlayerSlot(player: Any): Int {
+        check(playerType.isInstance(player) && slotField.type == Int::class.javaPrimitiveType &&
+            !Modifier.isStatic(slotField.modifiers)) { "Invalid official player slot binding" }
+        return slotField.getInt(player).also { check(it >= 0) { "Invalid official player slot" } }
+    }
     private var callbackObject: Any? = null
     @Volatile private var simulationLoaded = false
     @Volatile private var matchStart: Official115MatchStart? = null
@@ -651,6 +657,8 @@ internal class Official115EngineRuntime(
         val net = requireNotNull(network)
         val installedSink = object : Official115CallbackSink {
             override fun beforeRegistration(connection: Any?, query: String?): String? = sink.beforeRegistration(connection, query)
+            override fun beforeRegistrationExisting(connection: Any?, query: String?, existingPlayer: Any?): String? =
+                sink.beforeRegistrationExisting(connection, query, existingPlayer)
             override fun controller(connection: Any?): Boolean =
                 connection != null && connection === assignedController && isOnline(connection) && sink.controller(connection)
             override fun chat(connection: Any?, first: String?, second: String?): Boolean = sink.chat(connection, first, second)

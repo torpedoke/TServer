@@ -2,6 +2,11 @@ package tserver.launcher.modsync
 
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.net.URI
 import java.net.URLEncoder
 import java.net.http.HttpClient
@@ -12,6 +17,7 @@ import java.nio.file.Path
 import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.jupiter.api.Assertions.*
@@ -24,6 +30,45 @@ class ModSyncServiceTest {
     @TempDir lateinit var root: Path
     private val client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build()
     private var now = 0L
+
+    @Test fun `direct manifest reflects start gate rollback and scope replacement`() {
+        service().use { sync ->
+            fun manifest(): Pair<String, Boolean>? {
+                ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { server ->
+                    val executor = Executors.newSingleThreadExecutor()
+                    try {
+                        val served = executor.submit { server.accept().use(sync::serveDirect) }
+                        val result = Socket(InetAddress.getLoopbackAddress(), server.localPort).use { socket ->
+                            socket.soTimeout = 5000
+                            DataOutputStream(socket.getOutputStream()).apply { writeInt(0); writeInt(1); flush() }
+                            val input = DataInputStream(socket.getInputStream())
+                            input.readInt()
+                            val kind = input.readInt()
+                            fun string() = input.readNBytes(input.readInt()).toString(Charsets.UTF_8)
+                            if (kind == 4) { assertEquals("PREPARING", string()); null }
+                            else {
+                                assertEquals(2, kind); assertEquals(1, input.readInt()); string()
+                                val scope = string(); assertEquals("ready", string()); scope to input.readBoolean()
+                            }
+                        }
+                        served.get(5, TimeUnit.SECONDS)
+                        return result
+                    } finally { executor.shutdownNow() }
+                }
+            }
+            sync.observe("scope:1", true, emptyList(), 123)
+            assertEquals("scope:1" to true, manifest())
+            sync.guardStart {
+                assertEquals("scope:1" to false, manifest())
+                OperationResult.Rejected(RejectReason.INVALID_STATE)
+            }
+            assertEquals("scope:1" to true, manifest())
+            sync.observe("scope:2", false, emptyList(), null)
+            assertNull(manifest())
+            sync.observe("scope:2", false, emptyList(), 456)
+            assertEquals("scope:2" to false, manifest())
+        }
+    }
 
     private fun source(
         name: String = "测试模组",

@@ -51,16 +51,38 @@ class Official115StartRosterTest {
         val player = StartRosterHuman(0).apply { v = "account-name"; O = "spoofable-fingerprint" }
         val connection = Any()
         val account = AuthenticatedPlayerAccount("account-1", "host", "subject-1")
-        val identity = Official115StartIdentity(connection, PlayerId("admitted"), 7, account)
+        val registration = tserver.room.ConnectionId("registration")
+        val identity = Official115StartIdentity(connection, PlayerId("admitted"), 7, account, registration)
         val record = Official115Connection(connection, player, 0, true, true, ai = false, spectator = false)
         val context = Official115StartContext(this.context.generation, listOf(identity))
         val frozen = requireNotNull(fixture().freeze(context, origin, listOf(record)))
         assertEquals(account, frozen.single().authenticatedAccount)
+        assertEquals(registration, frozen.single().registrationConnection)
+        assertNull(requireNotNull(fixture().freeze(context, origin, listOf(record.copy(connection = Any())))).single().registrationConnection)
+        assertNull(requireNotNull(fixture().freeze(context, origin, emptyList())).single().registrationConnection)
         assertNull(requireNotNull(fixture().freeze(context, origin, listOf(record.copy(connection = Any()))))
             .single().authenticatedAccount)
         assertNull(requireNotNull(fixture().freeze(context, origin, emptyList())).single().authenticatedAccount)
         player.v = "renamed"; player.O = "changed"
         assertEquals(account, frozen.single().authenticatedAccount)
+        StartRosterPlayer.reset()
+    }
+
+    @Test fun `lobby slot change freezes admitted connection with actual start participant`() {
+        StartRosterPlayer.reset()
+        val player = StartRosterHuman(0)
+        val ai = StartRosterAi(1)
+        val connection = Any()
+        val registration = tserver.room.ConnectionId("admitted")
+        val identity = Official115StartIdentity(connection, PlayerId("player"), 1, registrationConnection = registration)
+        StartRosterPlayer.asTable[0] = null
+        player.k = 3
+        StartRosterPlayer.asTable[3] = player
+        val record = Official115Connection(connection, player, 3, true, true, ai = false, spectator = false)
+        val frozen = requireNotNull(fixture().freeze(Official115StartContext(context.generation, listOf(identity)), origin, listOf(record)))
+        assertEquals(registration, frozen.single { it.slot == 3 }.registrationConnection)
+        assertEquals(MatchParticipantId("official-115-logical-match-slot-3"), frozen.single { it.slot == 3 }.participantId)
+        assertNull(frozen.single { it.slot == ai.k }.registrationConnection)
         StartRosterPlayer.reset()
     }
 

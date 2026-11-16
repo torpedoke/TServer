@@ -294,7 +294,11 @@ class Official115Adapter internal constructor(
         val start = observation?.start?.takeIf { matching && it.facts?.generation == generation }
         val records = observation?.connections.orEmpty()
         reconcileIdentities(records)
-        val accounts = synchronized(admissionConnections) { IdentityHashMap(admissionAccounts) }
+        val (accounts, registeredConnections) = synchronized(admissionConnections) {
+            IdentityHashMap(admissionAccounts) to IdentityHashMap<Any, tserver.room.ConnectionId>().also { copy ->
+                admissionConnections.forEach { (connection, id) -> if (admissionAccounts.containsKey(connection)) copy[connection] = id }
+            }
+        }
         val players = synchronized(identities) {
             records.mapNotNull { record ->
                 val identity = identities[record.connection] ?: return@mapNotNull null
@@ -314,6 +318,8 @@ class Official115Adapter internal constructor(
                     clientFingerprint = record.fingerprint,
                     authenticatedAccount = if (record.connected && record.remoteHuman && !record.ai)
                         accounts[record.connection] else null,
+                    registrationConnection = if (record.connected && record.remoteHuman && !record.ai)
+                        registeredConnections[record.connection] else null,
                 )
             }
         }
@@ -669,12 +675,18 @@ class Official115Adapter internal constructor(
             }
         }
         override fun beforeRegistration(connection: Any?, query: String?): String? {
+            return beforeRegistrationExisting(connection, query, null)
+        }
+        override fun beforeRegistrationExisting(connection: Any?, query: String?, existingPlayer: Any?): String? {
             if (runtime.startAttempt?.rebuildRequired == true) return "Map loading failed; administrator must rebuild this room"
             val policy = registrationAdmission ?: return null
             if (connection == null) return "Admission unavailable"
             if (!runtime.validateDeferredRegistration(connection)) return "Admission no longer valid"
             val id = registrationConnectionId(connection) ?: return "Admission busy"
-            return try { policy.beforeRegister(id, query) } catch (_: Exception) { "Admission unavailable" }
+            return try {
+                val existingSlot = existingPlayer?.let { runtime.existingPlayerSlot(it) }
+                policy.beforeRegisterExisting(id, query, existingSlot)
+            } catch (_: Exception) { "Admission unavailable" }
         }
         override fun startSucceeded() { if (runtime.startAttempt?.rebuildRequired != true) pendingStart = true }
         override fun startFailed(attempt: tserver.game.MatchStartAttempt) {
@@ -1276,10 +1288,14 @@ class Official115Adapter internal constructor(
         // Freeze only host-copied identities before entering the game thread. No capture callback
         // takes identities while official locks are held. Acceptance still advances generation once.
         val nextGeneration = MatchGeneration(generation.value + 1)
-        val accounts = synchronized(admissionConnections) { IdentityHashMap(admissionAccounts) }
+        val (accounts, registeredConnections) = synchronized(admissionConnections) {
+            IdentityHashMap(admissionAccounts) to IdentityHashMap<Any, tserver.room.ConnectionId>().also { copy ->
+                admissionConnections.forEach { (connection, id) -> if (admissionAccounts.containsKey(connection)) copy[connection] = id }
+            }
+        }
         val startIdentities = synchronized(identities) {
             identities.entries.filter { it.key !in callbackClosed }.map {
-                Official115StartIdentity(it.key, it.value.id, it.value.joinSequence, accounts[it.key])
+                Official115StartIdentity(it.key, it.value.id, it.value.joinSequence, accounts[it.key], registeredConnections[it.key])
             }
         }
         runtime.prepareMatchStart(Official115StartContext(nextGeneration, startIdentities))
