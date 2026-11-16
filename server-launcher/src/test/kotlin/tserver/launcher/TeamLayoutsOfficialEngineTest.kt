@@ -114,12 +114,19 @@ object TeamLayoutsOfficialEngineProbe {
             repeat(8) { addAi() }
             check(ai().size == 8) { "Expected eight real AI entries: " + adapter.snapshot().players }
             fun command(text: String): CommandMessage {
-                val replies = mutableListOf<CommandMessage>()
-                val commands = requireNotNull(composed.hosted).commands
-                val result = commands.dispatcher.submit(text, CommandInvocation(CommandSource.Console,
-                    CommandScope(adapter.report().sessionId, adapter.report().generation), CommandReply { replies += it }))
-                commands.dispatcher.drain()
-                return replies.lastOrNull() ?: result
+                val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+                do {
+                    val replies = mutableListOf<CommandMessage>()
+                    val commands = requireNotNull(composed.hosted).commands
+                    val result = commands.dispatcher.submit(text, CommandInvocation(CommandSource.Console,
+                        CommandScope(adapter.report().sessionId, adapter.report().generation), CommandReply { replies += it }))
+                    commands.dispatcher.drain()
+                    val reply = replies.lastOrNull() ?: result
+                    // This throttle rejects before enqueue; retry only this known no-effect result.
+                    if (reply.status != CommandStatus.BUSY || reply.text != "请求过于频繁") return reply
+                    Thread.sleep(50)
+                } while (System.nanoTime() < until)
+                error("Command throttle did not recover within the probe budget")
             }
             fun settle() {
                 val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)

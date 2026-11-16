@@ -2386,6 +2386,7 @@ class Official115AdapterTest {
         val admitted = mutableSetOf<tserver.room.ConnectionId>()
         var nextAccount: tserver.game.AuthenticatedPlayerAccount? = account
         var allow = true
+        val existingSlots = mutableListOf<Int?>()
         val slots = mutableListOf<Int?>()
         val order = mutableListOf<String>()
         val adapter = Official115Adapter(dir) { _, _ -> object : Official115Engine {
@@ -2393,6 +2394,7 @@ class Official115AdapterTest {
             override val inMatch get() = matching
             override fun start() {}
             override fun installCallbacks(sink: Official115CallbackSink) { callbacks = sink }
+            override fun existingPlayerSlot(player: Any): Int = (player as RegistrationPlayer).k
             override fun connections() = records
             override fun prepareMatchStart(context: Official115StartContext?) { startContext = context }
             override fun startMatch(): Boolean { matching = true; return true }
@@ -2401,6 +2403,10 @@ class Official115AdapterTest {
             override fun close() {}
         } }
         adapter.setRegistrationAdmission(object : tserver.game.RegistrationAdmission {
+            override fun beforeRegisterExisting(connection: tserver.room.ConnectionId, query: String?, existingSlot: Int?): String? {
+                existingSlots += existingSlot
+                return beforeRegister(connection, query)
+            }
             override fun beforeRegister(connection: tserver.room.ConnectionId, query: String?): String? {
                 ids += connection
                 nextAccount?.let { accounts[connection] = it }
@@ -2428,13 +2434,20 @@ class Official115AdapterTest {
             assertEquals(OperationResult.Accepted, adapter.load())
             assertNull(adapter.snapshot().players.single().authenticatedAccount)
             assertNull(callbacks.beforeRegistration(first, null))
+            assertEquals(listOf<Int?>(null), existingSlots)
+            assertNull(callbacks.beforeRegistrationExisting(first, "resume", RegistrationPlayer(7)))
+            assertEquals(7, existingSlots.last())
+            assertEquals("Admission unavailable", callbacks.beforeRegistrationExisting(first, "resume", Any()))
             assertNull(adapter.snapshot().players.single().authenticatedAccount, "pre-admission claims are not principals")
+            assertNull(adapter.snapshot().players.single().registrationConnection)
             callbacks.playerRegistered(first, "claimed", null)
             assertEquals(listOf(2), slots)
             assertEquals(listOf("registered", "account"), order)
             assertEquals(account, adapter.snapshot().players.single().authenticatedAccount)
+            assertEquals(ids.last(), adapter.snapshot().players.single().registrationConnection)
             assertEquals(OperationResult.Accepted, adapter.startMatch())
             assertEquals(account, startContext!!.identities.single().authenticatedAccount)
+            assertEquals(ids.last(), startContext!!.identities.single().registrationConnection)
             records = records.map { it.copy(matchState = tserver.game.PlayerMatchState(false, false, false, sampledTick = 0)) }
             val participant = adapter.snapshot().participants.single()
             callbacks.connectionClosed(first, "claimed")

@@ -168,6 +168,7 @@ private fun runServer(): Int {
                 modSync?.let { sync -> adapter.setDirectModSync(object : tserver.headless.official115.Official115DirectModSyncHandler {
                     override fun handle(socket: java.net.Socket) = sync.serveDirect(socket)
                     override fun handleV2(socket: java.net.Socket) = sync.serveDirectV2(socket)
+                    override fun handleV3(socket: java.net.Socket) = sync.serveDirectV3(socket)
                 }) }
                 if (workerControl?.entry == true) { adapter.disableMatchStart(); adapter.setEntryChat(workerControl::entryInput) }
                 val admissionRuntime = requireNotNull(composed.connectionAdmissionRuntime)
@@ -177,7 +178,28 @@ private fun runServer(): Int {
                     tserver.room.RedirectEndpoint("127.0.0.1", configuration.listenPort), capacity = 0,
                     mode = tserver.room.AdmissionMode.OPEN)
                 modSync?.attachAdmission(ledger)
-                val registration = tserver.runtime.room.LedgerRegistrationAdmission(ledger, admissionRuntime, authentication = workerControl?.authentication)
+                val resumeAuthority = if (workerControl == null) tserver.runtime.room.SessionResumeAuthority(ledger) else null
+                modSync?.attachResume(resumeAuthority?.let { authority -> object : tserver.launcher.modsync.ModSyncService.ResumeProvider {
+                    override fun status(): tserver.launcher.modsync.ModSyncService.ResumeStatus {
+                        val status = authority.status()
+                        val current = composed.acceptsRegistration && activeAdapter === adapter
+                        return tserver.launcher.modsync.ModSyncService.ResumeStatus(status.scope, authority.incarnation,
+                            if (current) status.phase else "unavailable", current && status.available)
+                    }
+                    override fun issue(scope: String, admittedSyncToken: String): tserver.room.RoomResult<tserver.launcher.modsync.DirectModSyncProtocol.ResumeGrant> {
+                        if (!composed.acceptsRegistration || activeAdapter !== adapter)
+                            return tserver.room.RoomResult.Rejected(tserver.room.RoomFailure.NOT_READY)
+                        val result = when (val grant = authority.issue(scope, admittedSyncToken)) {
+                            is tserver.room.RoomResult.Value -> tserver.room.RoomResult.Value(tserver.launcher.modsync.DirectModSyncProtocol.ResumeGrant(grant.value.incarnation, grant.value.secret))
+                            is tserver.room.RoomResult.Rejected -> grant
+                            tserver.room.RoomResult.Unknown -> tserver.room.RoomResult.Unknown
+                        }
+                        return if (composed.acceptsRegistration && activeAdapter === adapter) result
+                            else tserver.room.RoomResult.Rejected(tserver.room.RoomFailure.NOT_READY)
+                    }
+                } })
+                val registration = tserver.runtime.room.LedgerRegistrationAdmission(ledger, admissionRuntime,
+                    authentication = workerControl?.authentication, resumeAuthority = resumeAuthority)
                 adapter.setRegistrationAdmission(object : tserver.game.DeferredRegistrationAdmission {
                     override fun enqueue(attempt: tserver.game.RegistrationAttempt): tserver.game.DeferredRegistrationTicket {
                         val ticket = registration.enqueue(attempt)
@@ -191,6 +213,8 @@ private fun runServer(): Int {
                     }
                     override fun beforeRegister(connection: tserver.room.ConnectionId, query: String?): String? =
                         if (!composed.acceptsRegistration) "Room is not ready" else registration.beforeRegister(connection, query)
+                    override fun beforeRegisterExisting(connection: tserver.room.ConnectionId, query: String?, existingSlot: Int?): String? =
+                        if (!composed.acceptsRegistration) "Room is not ready" else registration.beforeRegisterExisting(connection, query, existingSlot)
                     override fun registered(connection: tserver.room.ConnectionId): Boolean =
                         composed.acceptsRegistration && registration.registered(connection)
                     override fun registeredSlot(connection: tserver.room.ConnectionId, slot: Int?): Boolean =
@@ -216,7 +240,7 @@ private fun runServer(): Int {
                             workerControl?.guardStart(guarded) ?: localAdmission?.guardStart(guarded) ?: guarded()
                         }, syncPendingProvider = { ledger.syncPendingCount() })
                 if (workerControl == null) localAdmission = tserver.runtime.room.StandaloneAdmissionController(
-                    ledger, session, adapter::registrationCapacity, { composed.acceptsRegistration })
+                    ledger, session, adapter::registrationCapacity, { composed.acceptsRegistration }, resumeAuthority = resumeAuthority)
                 HostedGameRoom(
                     session = session,
                     connectionAdmission = admissionRuntime,
@@ -333,7 +357,7 @@ private fun runServer(): Int {
             modSync?.start()?.let {
                 println("[ModSync] 默认开启：${modSync.endpoint()}，room=${modSync.roomKey()}，列表=${modSync.endpoint()}/servers")
             }
-            if (modSync != null) println("[ModSync] Direct v1/v2 已启用：游戏 TCP ${configuration.listenPort}，TXJSMD1/TXJSMD2 独立短连接（v2 支持真实槽位预约）")
+            if (modSync != null) println("[ModSync] Direct v1/v2/v3 已启用：游戏 TCP ${configuration.listenPort}，独立短连接；v2 同步预约，v3 独立会话恢复按清单能力协商")
         } catch (error: Exception) {
             System.err.println("ModSync 启动失败：${error.message}")
             return 1

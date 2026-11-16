@@ -43,6 +43,7 @@ class RoomAdmissionLedger(
     private val tokens = mutableMapOf<HandoffToken, Record>()
     private val admitted = mutableSetOf<ConnectionRef>()
     private val authenticatedReconnects = mutableSetOf<ConnectionRef>()
+    private val resumeClaims = mutableSetOf<ConnectionRef>()
     private val directClaims = mutableMapOf<ConnectionRef, Long>()
     // Revoked registration is not a physical close; retain its seat until left is confirmed.
     private val retiringConnections = mutableSetOf<ConnectionRef>()
@@ -148,6 +149,7 @@ class RoomAdmissionLedger(
         }
         tokens.clear()
         authenticatedReconnects.clear()
+        resumeClaims.clear()
         directClaims.clear()
         retiringConnections.clear()
         admitted.clear()
@@ -327,6 +329,27 @@ class RoomAdmissionLedger(
         return RoomResult.Value(Unit)
     }
 
+    /** Local evidence only; never extends the sync lease or accepts a disconnected owner. */
+    @Synchronized internal fun admittedSyncConnection(scope: String, token: String): ConnectionRef? {
+        expire()
+        val record = syncRecords[token] ?: return null
+        return record.connection?.takeIf { !closed && record.scope == scope &&
+            record.state == ReservationState.ADMITTED && it in admitted }
+    }
+
+    /** A proven original participant consumes the same physical capacity as other handshakes. */
+    @Synchronized internal fun claimResume(connection: ConnectionRef): RoomResult<Unit> {
+        expire()
+        if (closed || connection.room != room) return RoomResult.Rejected(RoomFailure.STALE_ROOM)
+        if (!gateFresh() || !starting || mode == AdmissionMode.CLOSED) return RoomResult.Rejected(RoomFailure.NOT_READY)
+        if (connection in resumeClaims) return RoomResult.Value(Unit)
+        if (isKnown(connection)) return RoomResult.Rejected(RoomFailure.INVALID_STATE)
+        if (sampleCapacity().available == 0) return RoomResult.Rejected(RoomFailure.FULL)
+        directClaims[connection] = nanoTime()
+        resumeClaims += connection
+        return RoomResult.Value(Unit)
+    }
+
     /** Host authority has proved a disconnected participant in this exact live match. Not a new seat. */
     @Synchronized internal fun claimAuthenticatedReconnect(connection: ConnectionRef): RoomResult<Unit> {
         expire()
@@ -350,6 +373,7 @@ class RoomAdmissionLedger(
         val sync = syncRecords.values.firstOrNull { it.connection == connection && it.state == ReservationState.CLAIMED }
         if (record == null && sync == null && connection !in directClaims) return RoomResult.Rejected(RoomFailure.NOT_FOUND)
         authenticatedReconnects.remove(connection)
+        resumeClaims.remove(connection)
         directClaims.remove(connection)
         record?.state = ReservationState.ADMITTED
         sync?.let { it.state = ReservationState.ADMITTED; it.touched = nanoTime() }
@@ -362,6 +386,7 @@ class RoomAdmissionLedger(
         if (closed || connection.room != room || connection in admitted || !isKnown(connection)) return
         retiringConnections += connection
         authenticatedReconnects.remove(connection)
+        resumeClaims.remove(connection)
         directClaims.remove(connection)
         records.values.filter { it.connection == connection && it.state == ReservationState.CLAIMED }.forEach {
             it.state = ReservationState.FAILED
@@ -377,6 +402,7 @@ class RoomAdmissionLedger(
         admitted.remove(connection)
         retiringConnections.remove(connection)
         authenticatedReconnects.remove(connection)
+        resumeClaims.remove(connection)
         directClaims.remove(connection)
         syncRecords.values.filter { it.connection == connection }.forEach {
             it.connection = null
@@ -427,6 +453,7 @@ class RoomAdmissionLedger(
         records.clear()
         tokens.clear()
         authenticatedReconnects.clear()
+        resumeClaims.clear()
         directClaims.clear()
         retiringConnections.clear()
         admitted.clear()
@@ -470,7 +497,7 @@ class RoomAdmissionLedger(
         }
         directClaims.entries.removeIf { (connection, claimedAt) ->
             val expired = now - claimedAt >= java.time.Duration.ofSeconds(30).toNanos()
-            if (expired) retiringConnections += connection
+            if (expired) { retiringConnections += connection; resumeClaims.remove(connection) }
             expired
         }
         syncRecords.values.filter { (it.state == ReservationState.RESERVED || it.state == ReservationState.CLAIMED) &&

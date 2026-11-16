@@ -19,6 +19,9 @@ internal data class DirectSyncRoom(
     val lobby: Boolean,
     val checksum: Long?,
     val mods: List<SyncArtifact>,
+    val serverInstance: String = "",
+    val phase: String = if (lobby) "lobby" else "unavailable",
+    val capabilities: Int = 0,
 )
 
 /** TXJS Direct v1 wire format. Prefix is consumed by the game-port ingress, one frame per socket. */
@@ -33,6 +36,14 @@ internal object DirectModSyncProtocol {
     const val RENEW = 8
     const val RELEASE = 9
     const val RELEASED = 10
+    const val ISSUE_RESUME = 11
+    const val RESUME_GRANT = 12
+    class ResumeGrant(val serverInstance: String, val secret: String) {
+        override fun toString() = "ResumeGrant(<redacted>)"
+    }
+    fun interface ResumeAuthority {
+        fun issue(scope: String, admittedSyncToken: String): RoomResult<ResumeGrant>
+    }
     interface LeaseAuthority {
         fun reserve(scope: String, token: String): RoomResult<RoomAdmissionLedger.SyncLeaseSnapshot>
         fun renew(scope: String, token: String): RoomResult<RoomAdmissionLedger.SyncLeaseSnapshot>
@@ -41,7 +52,9 @@ internal object DirectModSyncProtocol {
 
     fun serve(socket: Socket, snapshot: () -> DirectSyncRoom?) = serveVersion(socket, snapshot, 1, null)
     fun serveV2(socket: Socket, snapshot: () -> DirectSyncRoom?, leases: LeaseAuthority) = serveVersion(socket, snapshot, 2, leases)
-    private fun serveVersion(socket: Socket, snapshot: () -> DirectSyncRoom?, version: Int, leases: LeaseAuthority?) {
+    fun serveV3(socket: Socket, snapshot: () -> DirectSyncRoom?, leases: LeaseAuthority, resumes: ResumeAuthority?) =
+        serveVersion(socket, snapshot, 3, leases, resumes)
+    private fun serveVersion(socket: Socket, snapshot: () -> DirectSyncRoom?, version: Int, leases: LeaseAuthority?, resumes: ResumeAuthority? = null) {
         val input = DataInputStream(socket.getInputStream())
         val output = DataOutputStream(socket.getOutputStream())
         var started = false
@@ -49,15 +62,36 @@ internal object DirectModSyncProtocol {
         try {
             val length = input.readInt()
             val kind = input.readInt()
-            if (version == 2 && kind in setOf(RESERVE, RENEW, RELEASE)) {
+            if ((version >= 2 && kind in setOf(RESERVE, RENEW, RELEASE)) || (version == 3 && kind == ISSUE_RESUME)) {
                 if (length !in 37..548) { error("BAD_REQUEST"); return }
                 val scopeLength = input.readInt()
                 if (scopeLength !in 1..512 || length != 4 + scopeLength + 32) { error("BAD_REQUEST"); return }
                 val scopeBytes = ByteArray(scopeLength).also { input.readFully(it) }
-                val scope = Charsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
-                    .decode(ByteBuffer.wrap(scopeBytes)).toString()
+                val scope = try {
+                    Charsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                        .decode(ByteBuffer.wrap(scopeBytes)).toString()
+                } catch (_: java.nio.charset.CharacterCodingException) { error("BAD_REQUEST"); return }
                 if (scope.isBlank() || scope.any(Char::isISOControl)) { error("BAD_REQUEST"); return }
                 val token = ByteArray(32).also { input.readFully(it) }.joinToString("") { "%02x".format(it.toInt() and 255) }
+                if (kind == ISSUE_RESUME) {
+                    if (resumes == null) { error("RESUME_UNSUPPORTED"); return }
+                    when (val grant = resumes.issue(scope, token)) {
+                        is RoomResult.Value -> {
+                            val bytes = frame(RESUME_GRANT) {
+                                string(grant.value.serverInstance)
+                                write(hashBytes(grant.value.secret))
+                            }
+                            started = true; output.write(bytes); output.flush()
+                        }
+                        is RoomResult.Rejected -> error(when (grant.reason) {
+                            RoomFailure.NOT_READY, RoomFailure.LIMIT_REACHED -> "NOT_READY"
+                            RoomFailure.UNSUPPORTED -> "RESUME_UNSUPPORTED"
+                            else -> "RESUME_INVALID"
+                        })
+                        else -> error("INTERNAL_ERROR")
+                    }
+                    return
+                }
                 fun rejected(reason: RoomFailure) = error(when (reason) {
                     RoomFailure.FULL -> "ROOM_FULL"
                     RoomFailure.EXPIRED -> "LEASE_EXPIRED"
@@ -104,7 +138,7 @@ internal object DirectModSyncProtocol {
                 hash to input.readLong()
             } else null
             val room = snapshot() ?: run { error("NO_ROOM"); return }
-            if (!room.lobby) { error("NOT_LOBBY"); return }
+            if (request != null && !room.lobby) { error("NOT_LOBBY"); return }
             if (room.status == "error") { error("INTERNAL_ERROR"); return }
             if (room.status != "ready" || room.checksum == null) { error("PREPARING"); return }
             if (request == null) {
@@ -113,13 +147,18 @@ internal object DirectModSyncProtocol {
                     string(room.gameVersion)
                     string(room.scope)
                     string("ready")
-                    writeBoolean(true)
+                    writeBoolean(room.lobby)
                     writeLong(room.checksum)
                     writeInt(room.mods.size)
                     room.mods.forEach { mod ->
                         string(mod.name)
                         writeLong(mod.size)
                         write(hashBytes(mod.sha256))
+                    }
+                    if (version == 3) {
+                        string(room.serverInstance)
+                        string(room.phase)
+                        writeInt(room.capabilities)
                     }
                 }
                 check(bytes.size <= 1024 * 1024 + 8)

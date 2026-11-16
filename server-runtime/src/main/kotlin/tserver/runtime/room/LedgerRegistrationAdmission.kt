@@ -14,12 +14,17 @@ class LedgerRegistrationAdmission(
     private val timeout: Duration = Duration.ofSeconds(5),
     private val maxTickets: Int = 128,
     private val authentication: tserver.runtime.auth.RegistrationAuthentication? = null,
+    private val resumeAuthority: SessionResumeAuthority? = null,
 ) : DeferredRegistrationAdmission {
     private val lock = Any()
     private val tickets = mutableMapOf<ConnectionId, Ticket>()
     private val admittedConnections = mutableSetOf<ConnectionId>()
+    private val validatedResumeSlots = mutableMapOf<ConnectionId, Int>()
+    // Preserve the path even if a publication revokes the authority's pending record.
+    private val resumeConnections = mutableSetOf<ConnectionId>()
     init {
         require(runtime == null || runtime.room == ledger.room)
+        require(resumeAuthority == null || resumeAuthority.belongsTo(ledger))
         require(maxTickets > 0 && !timeout.isNegative && !timeout.isZero && timeout <= Duration.ofMinutes(5))
     }
     private inner class Ticket(val attempt: RegistrationAttempt) : DeferredRegistrationTicket {
@@ -38,7 +43,8 @@ class LedgerRegistrationAdmission(
                 else if (attempt.observedRemoteAddress != null) AdmissionIdentityTrust.HOST_OBSERVED else AdmissionIdentityTrust.UNKNOWN)
         val first = ConnectionAdmissionRequest("registration:$id", ledger.room, connection = connection,
             stage = if (attempt.query == null) ConnectionAdmissionStage.DIRECT else ConnectionAdmissionStage.CLAIM,
-            identity = identity, timeout = timeout, binding = attempt.query.orEmpty())
+            identity = identity, timeout = timeout, binding = if (attempt.query?.startsWith(SessionResumeAuthority.QUERY_PREFIX) == true)
+                SessionResumeAuthority.QUERY_PREFIX else attempt.query.orEmpty())
         init { runtime?.submit(first) }
         private fun remaining() = Duration.ofNanos((timeout.toNanos() - (nanoTime() - accepted)).coerceAtLeast(0))
         override fun poll(): DeferredRegistrationDecision = synchronized(lock) {
@@ -102,7 +108,8 @@ class LedgerRegistrationAdmission(
         try { Ticket(attempt).also { tickets[attempt.connection] = it } }
         catch (_: IllegalArgumentException) { authentication?.closed(attempt.connection); denied("Invalid registration identity") }
     }
-    override fun beforeRegister(connection: ConnectionId, query: String?): String? = synchronized(lock) {
+    override fun beforeRegister(connection: ConnectionId, query: String?): String? = beforeRegisterExisting(connection, query, null)
+    override fun beforeRegisterExisting(connection: ConnectionId, query: String?, existingSlot: Int?): String? = synchronized(lock) {
         val ticket = tickets[connection]
         if ((runtime != null || authentication != null) && ticket == null) return@synchronized "Request admission not authorized"
         if (ticket != null && (ticket.attempt.query != query || !ticket.validateAllow()))
@@ -110,7 +117,12 @@ class LedgerRegistrationAdmission(
         if (runtime != null && ticket != null && !ticket.entered && !runtime.consume(ticket.finalRequest!!))
             return@synchronized "Request admission stale"
         val ref = ConnectionRef(ledger.room, connection)
-        val result = if (authentication?.reconnect(connection) == true) ledger.claimAuthenticatedReconnect(ref) else if (authentication != null) ledger.claimDirect(ref) else if (query == null) ledger.claimDirect(ref) else if (query.startsWith(RoomAdmissionLedger.SYNC_QUERY_PREFIX)) {
+        val result = if (query?.startsWith(SessionResumeAuthority.QUERY_PREFIX) == true) {
+            if (authentication != null) return@synchronized "Resume unavailable"
+            val secret = query.removePrefix(SessionResumeAuthority.QUERY_PREFIX)
+            if (!secret.matches(Regex("[0-9a-f]{64}"))) return@synchronized "Invalid resume credential"
+            resumeAuthority?.claim(secret, connection, existingSlot) ?: return@synchronized "Resume unavailable"
+        } else if (authentication?.reconnect(connection) == true) ledger.claimAuthenticatedReconnect(ref) else if (authentication != null) ledger.claimDirect(ref) else if (query == null) ledger.claimDirect(ref) else if (query.startsWith(RoomAdmissionLedger.SYNC_QUERY_PREFIX)) {
             val token = query.removePrefix(RoomAdmissionLedger.SYNC_QUERY_PREFIX)
             if (!token.matches(Regex("[0-9a-f]{64}"))) return@synchronized "Invalid sync lease"
             ledger.claimSync(token, ref)
@@ -119,12 +131,21 @@ class LedgerRegistrationAdmission(
             ledger.claim(token, ref)
         }
         when (result) {
-            is RoomResult.Value -> { ticket?.entered = true; null }
+            is RoomResult.Value -> {
+                if (query?.startsWith(SessionResumeAuthority.QUERY_PREFIX) == true) resumeConnections += connection
+                ticket?.entered = true; null
+            }
             is RoomResult.Rejected -> "Admission denied: ${result.reason}"
             RoomResult.Unknown -> "Admission unavailable"
         }
     }
     override fun registeredSlot(connection: ConnectionId, slot: Int?): Boolean = synchronized(lock) {
+        if (connection in resumeConnections && resumeAuthority?.validateSlot(connection, slot) != true) {
+            tickets[connection]?.cancel()
+            ledger.revokeRegistration(ConnectionRef(ledger.room, connection))
+            return@synchronized false
+        }
+        if (connection in resumeConnections && slot != null) validatedResumeSlots[connection] = slot
         if (authentication?.validateSlot(connection, slot) == false) {
             tickets[connection]?.cancel()
             ledger.revokeRegistration(ConnectionRef(ledger.room, connection))
@@ -136,14 +157,17 @@ class LedgerRegistrationAdmission(
     override fun registered(connection: ConnectionId): Boolean = synchronized(lock) {
         if (connection in admittedConnections) return@synchronized true
         val ticket = tickets[connection]
+        if (connection in resumeConnections && connection !in validatedResumeSlots) return@synchronized false
         if (((runtime != null || authentication != null) && ticket == null) || (ticket != null && (!ticket.entered || !ticket.validateAllow()))) {
             ticket?.cancel()
             ledger.revokeRegistration(ConnectionRef(ledger.room, connection))
             return@synchronized false
         }
         if (authentication != null && ticket?.slotValidated != true) return@synchronized false
-        val success = authentication?.registered(connection) != false && ledger.admit(ConnectionRef(ledger.room, connection)) is RoomResult.Value
-        if (success) { ticket?.registered = true; tickets.remove(connection); admittedConnections += connection }
+        val success = authentication?.registered(connection) != false &&
+            if (connection in resumeConnections) resumeAuthority?.complete(connection, validatedResumeSlots[connection]) == true
+            else ledger.admit(ConnectionRef(ledger.room, connection)) is RoomResult.Value
+        if (success) { validatedResumeSlots.remove(connection); ticket?.registered = true; tickets.remove(connection); admittedConnections += connection }
         else {
             ticket?.cancel()
             ledger.revokeRegistration(ConnectionRef(ledger.room, connection))
@@ -153,9 +177,12 @@ class LedgerRegistrationAdmission(
     override fun closed(connection: ConnectionId) = synchronized(lock) {
         authentication?.closed(connection)
         admittedConnections.remove(connection)
+        validatedResumeSlots.remove(connection)
+        resumeConnections.remove(connection)
         tickets.remove(connection)?.cancel()
         runtime?.disconnected(ConnectionRef(ledger.room, connection))
-        ledger.left(ConnectionRef(ledger.room, connection))
+        if (resumeAuthority != null) resumeAuthority.closed(connection)
+        else ledger.left(ConnectionRef(ledger.room, connection))
     }
     override fun authenticatedAccount(connection: ConnectionId) = authentication?.account(connection)
     override fun addExistingSlot(action: () -> Boolean): Boolean = ledger.addExistingSlot(action)

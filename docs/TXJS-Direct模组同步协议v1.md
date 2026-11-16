@@ -51,7 +51,7 @@ int32 protocol_version = 1
 string game_version = "176"
 string scope
 string status = "ready"
-byte lobby = 1
+byte lobby = 当前预入房同步状态（0 或 1）
 int64 host_units_checksum
 int32 mod_count
 重复 mod_count 次：
@@ -62,7 +62,7 @@ int32 mod_count
 
 `scope` 使用适配器唯一会话 ID 和局次 generation，关房重开或局次改变会使旧上下文失效。清单最大 1 MiB；服务端仅在制品打包完成且已有官方 checksum 时返回 ready。checksum 是官方引擎已刷新至包 110 握手缓存的有符号整数，以 int64 传输。
 
-FILE 的帧长度严格等于 `48 + total_size - offset`。合法 offset 为 `0..total_size`（等于总大小时返回空文件体），支持本次同步内断点续传。客户端必须核对文件大小和完整 SHA-256，通过后才发布至内容寻址缓存。文件只从当前 ready 大厅的清单查询；不提供任意哈希缓存的全局下载。
+FILE 的帧长度严格等于 `48 + total_size - offset`。合法 offset 为 `0..total_size`（等于总大小时返回空文件体），支持本次同步内断点续传。客户端必须核对文件大小和完整 SHA-256，通过后才发布至内容寻址缓存。文件只从请求采样时当前 ready 大厅的清单查询；不提供任意哈希缓存的全局下载。非大厅仅可读取清单，GET_FILE 仍返回 NOT_LOBBY；清单不授予游戏准入。lobby 为 false 还可能处于开局、返回或重建过渡，并不证明对局已稳定运行。scope 换代需要重新准备制品和 checksum，期间可能返回 PREPARING，不回退旧清单。并发换代或清理可能使已采样的文件读取失败，客户端须校验并重试；服务端不为每次读取重新计算哈希。
 
 错误码为 `NO_ROOM`、`NOT_LOBBY`、`PREPARING`、`NOT_FOUND`、`BUSY`、`BAD_REQUEST`、`INTERNAL_ERROR`。完整前缀及帧头已识别后，请求/下载队列满会发送 `ERROR(BUSY)`，写入总计最多 1 秒后关闭，不在接收线程发送。客户端按既有有限重试处理文件传输失败。
 
@@ -78,7 +78,7 @@ Direct 请求读取超时为 5 秒；输出 60 秒无进展（每 15 秒检查�
 
 重载前不提前改写原有启用集合。已完成普通重载后，若最终清单复核/开局状态/连接失败，本次加入停止，刚应用的集合保留；不会自动执行第二次重载假装恢复原集合。加载失败和 OOM 继续服从现有 `GameStartSafety` 安全门控，不绕过损坏注册表保护。
 
-此 v1 不预留槽位、不把下载者计入房间人数，也不因 Direct 下载者阻止房主开局。房主可在下载期间开局，此时后续清单/文件请求会返回 `NOT_LOBBY`；最终采样和游戏连接之间仍由官方握手处理竞争。占位/开局门控需要后续有令牌的租约协议，不能用昵称或 IP 冒充身份。
+此 v1 不预留槽位、不把下载者计入房间人数，也不因 Direct 下载者阻止房主开局。房主可在下载期间开局，此时文件请求返回 `NOT_LOBBY`，清单请求在 ready 时返回 `lobby=false`；现有客户端会停止加入。最终采样和游戏连接之间仍由官方握手处理竞争。占位/开局门控需要后续有令牌的租约协议，不能用昵称或 IP 冒充身份。
 
 ## 回归
 

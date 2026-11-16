@@ -7,12 +7,44 @@ import tserver.runtime.FakeGame
 import tserver.runtime.GameSession
 import tserver.room.*
 import java.time.Duration
+import tserver.api.policy.*
+import tserver.runtime.policy.RoomPolicyRuntime
 
 class StandaloneAdmissionControllerTest {
     private val room = RoomRef(ServerRef(ClusterId("cluster"), ServerId("server")), RoomInstanceId("room"))
     private fun ledger() = RoomAdmissionLedger(room, CompatibilityKey("p", "c"), RedirectEndpoint("localhost", 5123),
         capacity = 0, mode = AdmissionMode.OPEN)
     private fun conn(id: String) = ConnectionRef(room, ConnectionId(id))
+    @Test fun totalAdmissionPolicyIsEvaluatedInMatch() {
+        val game = FakeGame().apply { phase = EnginePhase.IN_MATCH }
+        val ledger = ledger()
+        val authority = SessionResumeAuthority(ledger)
+        val policies = RoomPolicyRuntime(room, PolicySelection(admissionGates = setOf(PolicyId("test", "gate"))))
+        var calls = 0
+        policies.forOwner("test") { true }.registerAdmissionGate("gate") { calls++; GateDecision.Deny(GateReason.POLICY) }
+        val controller = StandaloneAdmissionController(ledger, GameSession(game.ports(), policyRuntime = policies),
+            { 1 }, { true }, resumeAuthority = authority)
+        controller.step()
+        assertEquals(1, calls)
+        assertFalse(authority.status().available)
+    }
+    @Test fun resumeStatusClosesDuringStartAndWhenLifecycleCloses() {
+        val game = FakeGame().apply { phase = EnginePhase.LOBBY }
+        val ledger = ledger()
+        val authority = SessionResumeAuthority(ledger)
+        var accepting = true
+        val controller = StandaloneAdmissionController(ledger, GameSession(game.ports()), { 1 }, { accepting }, resumeAuthority = authority)
+        controller.step()
+        assertTrue(authority.status().available)
+        accepting = false; controller.step()
+        assertFalse(authority.status().available)
+        accepting = true; controller.step()
+        assertTrue(authority.status().available)
+        assertEquals(OperationResult.Accepted, controller.guardStart { OperationResult.Accepted })
+        controller.step()
+        assertFalse(authority.status().available)
+        controller.close()
+    }
     @Test fun backendCapacityAndAiOnlyPublicationDoNotDoubleCountAdmittedHumans() {
         val game = FakeGame().apply { phase = EnginePhase.LOBBY }
         val l = ledger(); var limit = 2

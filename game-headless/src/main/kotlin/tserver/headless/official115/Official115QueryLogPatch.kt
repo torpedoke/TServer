@@ -32,7 +32,10 @@ internal object Official115QueryLogPatch {
 }
 
 internal object Official115QueryLogs {
-    @JvmStatic fun redact(message: String): String =
-        if (message.startsWith("Using query string:") && message.substringAfter(':').trimStart().startsWith("txjsmd2_"))
-            "Using query string:txjsmd2_<redacted>" else message
+    @JvmStatic fun redact(message: String): String {
+        if (!message.startsWith("Using query string:")) return message
+        val query = message.substringAfter(':').trimStart()
+        val prefix = listOf("txjsmd2_", "txjsmd3r_").firstOrNull { query.startsWith(it) } ?: return message
+        return "Using query string:${prefix}<redacted>"
+    }
 }

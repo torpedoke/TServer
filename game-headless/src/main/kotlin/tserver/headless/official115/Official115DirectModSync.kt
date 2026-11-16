@@ -20,6 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 fun interface Official115DirectModSyncHandler {
     fun handle(socket: Socket)
     fun handleV2(socket: Socket) { socket.close() }
+    fun handleV3(socket: Socket) { socket.close() }
 }
 
 /** 官方 accept 的窄接点：UDP 不动，TCP 只在安装处理器时使用独立入口。 */
@@ -113,7 +114,7 @@ internal class GamePortModSyncIngress(
                 if (value < 0) { discard(socket); return }
                 prefix[count] = value.toByte()
                 count++
-                if (count == 7 && (value == '1'.code || value == '2'.code)) protocolVersion = value - '0'.code
+                if (count == 7 && (value == '1'.code || value == '2'.code || value == '3'.code)) protocolVersion = value - '0'.code
                 else if (prefix[count - 1] != MAGIC[count - 1]) { deliverGame(socket, prefix, count); return }
                 if (System.nanoTime() >= until) { discard(socket); return }
             }
@@ -153,7 +154,7 @@ internal class GamePortModSyncIngress(
                             }
                             override fun getOutputStream() = output
                         }
-                        monitored.use { if (protocolVersion == 2) handler.handleV2(it) else handler.handle(it) }
+                        monitored.use { when (protocolVersion) { 2 -> handler.handleV2(it); 3 -> handler.handleV3(it); else -> handler.handle(it) } }
                     }
                     catch (_: Exception) { /* The protocol handler owns error frames; disconnected peers are normal. */ }
                     finally { expiry.cancel(false); idle.cancel(false); discard(socket) }
@@ -207,6 +208,7 @@ internal class GamePortModSyncIngress(
     companion object {
         val MAGIC = "TXJSMD1\n".toByteArray(Charsets.US_ASCII)
         val MAGIC_V2 = "TXJSMD2\n".toByteArray(Charsets.US_ASCII)
+        val MAGIC_V3 = "TXJSMD3\n".toByteArray(Charsets.US_ASCII)
         private val BUSY_FRAME = java.nio.ByteBuffer.allocate(16).putInt(8).putInt(4).putInt(4)
             .put("BUSY".toByteArray(Charsets.US_ASCII)).array()
     }

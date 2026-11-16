@@ -15,16 +15,21 @@ class StandaloneAdmissionController(
     private val accepting: () -> Boolean,
     private val freshness: Duration = Duration.ofSeconds(5),
     private val nanoTime: () -> Long = System::nanoTime,
+    private val resumeAuthority: SessionResumeAuthority? = null,
 ) : AutoCloseable {
     private val ownerThread = Thread.currentThread()
     private var closed = false
     private var wasMatch = false
     private fun owner() { check(Thread.currentThread() === ownerThread) { "Admission publication requires host thread" } }
-    init { require(!freshness.isNegative && !freshness.isZero && freshness <= Duration.ofMinutes(5)) }
+    init {
+        require(!freshness.isNegative && !freshness.isZero && freshness <= Duration.ofMinutes(5))
+        require(resumeAuthority == null || resumeAuthority.belongsTo(ledger))
+    }
     private val startGuard = StartAdmissionGuard(ledger)
     fun guardStart(start: () -> OperationResult): OperationResult {
         owner()
         if (closed) return OperationResult.Rejected(RejectReason.DESTROYED)
+        resumeAuthority?.invalidate()
         return startGuard.start(start)
     }
     fun step() {
@@ -43,7 +48,9 @@ class StandaloneAdmissionController(
                 after.sessionId == report.sessionId && after.generation == report.generation && after.phase == report.phase) {
                 "Stale admission snapshot"
             }
-            val allowed = lobby && accepting() && session.admissionPolicyAllows()
+            val lifecycleAllows = accepting()
+            val policyAllows = lifecycleAllows && session.admissionPolicyAllows()
+            val allowed = lobby && policyAllows
             val current = session.report()
             require(current.sessionId == report.sessionId && current.generation == report.generation && current.phase == report.phase) {
                 "Admission scope changed during policy evaluation"
@@ -56,12 +63,16 @@ class StandaloneAdmissionController(
             if (wasMatch && lobby) { ledger.endStart(); wasMatch = false }
             if (report.phase == EnginePhase.IN_MATCH) wasMatch = true
             ledger.publish(allowed, ai, Duration.ofNanos(remaining), occupancyRevision)
+            if (policyAllows && (!lobby || !ledger.startInProgress()))
+                resumeAuthority?.publish(report, snapshot, freshness, began)
+            else resumeAuthority?.invalidate()
             ledger.maintain()
         } catch (error: Throwable) {
             ledger.invalidatePublication()
+            resumeAuthority?.invalidate()
             if (error is VirtualMachineError || error is ThreadDeath) throw error
             // No stale cached gate survives sampling/identity/capacity failure.
         }
     }
-    override fun close() { owner(); if (!closed) { closed = true; ledger.close() } }
+    override fun close() { owner(); if (!closed) { closed = true; resumeAuthority?.close(); ledger.close() } }
 }
