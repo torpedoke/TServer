@@ -52,8 +52,13 @@ internal data class ServerConfiguration(
         /** 官方 PC 1.15 的默认端口；旧配置缺少 server.port 时沿用它。 */
         const val DEFAULT_LISTEN_PORT: Int = 5123
 
-        fun load(root: Path?): ServerConfiguration {
-            if (root == null) return ServerConfiguration()
+        fun load(root: Path?, environment: Map<String, String> = System.getenv(),
+                 allowPreparedContent: Boolean = PreparedContent.supports(environment)): ServerConfiguration {
+            val preparedOverride = environment["TSERVER_PREPARED_CONTENT"]?.takeIf { it.isNotBlank() }
+            if (root == null) {
+                require(preparedOverride == null) { "Prepared content requires a server home" }
+                return ServerConfiguration()
+            }
             val file = root.resolve("config/server.properties")
             Files.createDirectories(file.parent)
             if (!Files.exists(file)) Files.writeString(file,
@@ -83,15 +88,17 @@ internal data class ServerConfiguration(
                     "# mods.sync.server_id=\nmods.sync.public_list=true\n",
                 Charsets.UTF_8, StandardOpenOption.CREATE_NEW)
             val properties = Properties().apply { Files.newBufferedReader(file, Charsets.UTF_8).use(::load) }
-            val preparedPath = System.getenv("TSERVER_PREPARED_CONTENT")?.takeIf { it.isNotBlank() }
+            val preparedPath = preparedOverride
                 ?: properties.getProperty("content.prepared_spec", "").trim().takeIf { it.isNotEmpty() }
-            val prepared = preparedPath?.let { PreparedContent.load(root.resolve(it).normalize()) }
-            if (prepared != null) {
-                require(System.getenv("TSERVER_ROOM_WORKER") == null && System.getenv("TSERVER_COORDINATOR") == null) {
-                    "Prepared content is supported only by independent direct rooms"
+            val prepared = preparedPath?.let {
+                require(allowPreparedContent) { "Prepared content requires an independent direct server" }
+                require(properties.getProperty("mods.sync.enabled", "true").trim() == "true") {
+                    "Prepared content requires Direct content transport"
                 }
+                PreparedContent.load(root.resolve(it).normalize())
+            }
+            if (prepared != null) {
                 properties.setProperty("mods.enabled", prepared.enabledMods.sorted().joinToString(","))
-                require(properties.getProperty("mods.sync.enabled", "true") == "true") { "Prepared content requires Direct content transport" }
             }
             unknownServerConfigurationKeys(properties).forEach { key ->
                 System.err.println("[WARN] 未识别的 server.properties 配置键：$key（不会生效）")

@@ -28,7 +28,7 @@ fun main() {
     installLogMirror()
     configureNativeTemp()
     if (!System.getenv("TSERVER_PREPARED_CONTENT").isNullOrBlank() &&
-        listOf("TSERVER_COORDINATOR", "TSERVER_DEPLOYMENT", "TSERVER_ROOM_WORKER").any { System.getenv(it) != null }) {
+        !PreparedContent.supports(System.getenv())) {
         System.err.println("Prepared content requires an independent direct server"); exitProcess(1)
     }
     System.getenv("TSERVER_COORDINATOR")?.let { exitProcess(ClusterCoordinator.run(java.nio.file.Path.of(it))) }
@@ -72,9 +72,6 @@ private fun runServer(): Int {
     try { configuration.validateConnectionAdmissionBackend("OFFICIAL", deferredBackendSupported = true) }
     catch (error: IllegalArgumentException) { System.err.println("准入配置无效：" + error.message); return 1 }
     val workerControl = WorkerControl.fromEnvironment()
-    if (configuration.preparedContent != null && workerControl != null) {
-        System.err.println("Prepared content requires an independent direct server"); return 1
-    }
     println(effectiveConfiguration(configuration, serverDir, workerControl?.configuredCapacity ?: configuration.capacity))
     val sharedDir = System.getenv("TSERVER_SHARED_HOME")?.let(java.nio.file.Path::of) ?: serverDir
     // Web 配置独立于官方引擎配置；非法值在启动前明确失败，且不回显 token。

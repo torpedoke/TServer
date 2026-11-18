@@ -89,7 +89,7 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
             controlStore.put("room-history",ref.instance.value,RoomWire.obj("spec" to specId).apply { add("ref",RoomWire.ref(ref)) })
             if (template.backend == "PROTOCOL") {
                 val configurationRoot = data.takeIf { Files.exists(it.resolve("config/server.properties")) } ?: root
-                val entryConfiguration = ServerConfiguration.load(configurationRoot)
+                val entryConfiguration = ServerConfiguration.load(configurationRoot, allowPreparedContent = false)
                 val resolved = entryConfiguration.resolveRoomSpec(catalog, specId,
                     type = StandardRoomTypes.ENTRY, components = if (config.authenticationRequired) setOf(StandardRoomComponents.ENTRY_SERVICES) else setOf(StandardRoomComponents.ENTRY_FLOW),
                     builtinComponents = setOf(StandardRoomComponents.ENTRY_PROTOCOL, StandardRoomComponents.ENTRY_FLOW, StandardRoomComponents.ENTRY_SERVICES),
@@ -346,7 +346,7 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
     private val transferRequests = mutableMapOf<String, TransferId>()
     private val applicationId = UUID.randomUUID().toString()
     private val nativeServices = tserver.runtime.io.PluginNativeServices(tserver.storage.jdbc.SqliteStorageBackend(root.resolve("data/storage")))
-    private val serverConfiguration = ServerConfiguration.load(root)
+    private val serverConfiguration = ServerConfiguration.load(root, allowPreparedContent = false)
     private val catalog = PluginCatalog.scan(
         root.resolve("plugins"),
         disabled = serverConfiguration.disabledPlugins,

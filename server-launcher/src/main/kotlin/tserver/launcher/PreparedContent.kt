@@ -21,7 +21,40 @@ internal class PreparedContent private constructor(
         } }
     }
 
+    /** Keep the provider's original bytes stable across downloads and range requests. */
+    fun snapshotArtifact(cache: Path): DirectContentArtifact {
+        Files.createDirectories(cache)
+        val copy = Files.createTempFile(cache, "content-", ".bin")
+        val source = artifact.file
+        try {
+            val hash = MessageDigest.getInstance("SHA-256")
+            var copied = 0L
+            Files.newInputStream(source.file, NOFOLLOW_LINKS).use { input ->
+                Files.newOutputStream(copy).use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        check(!Thread.currentThread().isInterrupted) { "Content preparation cancelled" }
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        copied += count
+                        require(copied <= source.size) { "Prepared artifact grew during snapshot" }
+                        hash.update(buffer, 0, count)
+                        output.write(buffer, 0, count)
+                    }
+                }
+            }
+            require(copied == source.size && hash.digest().hex() == source.sha256) { "Prepared artifact changed" }
+            return artifact.copy(file = source.copy(file = copy))
+        } catch (failure: Throwable) {
+            try { Files.deleteIfExists(copy) } catch (cleanup: Exception) { failure.addSuppressed(cleanup) }
+            throw failure
+        }
+    }
+
     companion object {
+        fun supports(environment: Map<String, String>): Boolean =
+            listOf("TSERVER_COORDINATOR", "TSERVER_DEPLOYMENT", "TSERVER_ROOM_WORKER").none(environment::containsKey)
+
         fun load(spec: Path): PreparedContent {
             require(Files.isRegularFile(spec, NOFOLLOW_LINKS) && Files.size(spec) <= 1024 * 1024)
             val root = spec.toAbsolutePath().normalize().parent.toRealPath()

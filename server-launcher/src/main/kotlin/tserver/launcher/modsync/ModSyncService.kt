@@ -136,6 +136,7 @@ internal class ModSyncService(
     private var server: HttpServer? = null
     @Volatile private var listeningPort = configuration.port
     private var room: Room? = null
+    private var contentSnapshot: DirectContentArtifact? = null
     private var startingKey: String? = null
     private var roomSecret = randomSecret()
     private var lastBlockedLog: Long? = null
@@ -257,7 +258,7 @@ internal class ModSyncService(
                 val lobby = it.lobby && startingKey != roomKey
                 val phase = if (resume?.scope == it.scope && resume.available && (resume.phase == "lobby") == lobby) resume.phase else "unavailable"
                 DirectSyncRoom(it.scope, it.status, it.gameVersion, lobby, it.hostUnitsChecksum, it.mods,
-                    resume?.serverInstance.orEmpty(), phase, if (provider == null) 0 else 3, preparedContent?.artifact)
+                    resume?.serverInstance.orEmpty(), phase, if (provider == null) 0 else 3, contentSnapshot)
             }
         }
     }, object : DirectModSyncProtocol.LeaseAuthority {
@@ -359,8 +360,13 @@ internal class ModSyncService(
                     if (preparedContent != null) {
                         sources.forEach { it.verify() }
                         preparedContent.verifyLoaded(sources.associate { it.directory.fileName.toString() to it.directory })
+                        // The worker is single-threaded. Reuse the snapshot while this service owns the revision.
+                        val snapshot = contentSnapshot ?: preparedContent.snapshotArtifact(cache).also { ownedFiles.add(it.file.file) }
                         synchronized(mutex) {
-                            if (!closed.get() && room?.scope == scope) room = room!!.copy(status = "ready", pendingNames = emptyList(), mods = emptyList())
+                            if (!closed.get() && room?.scope == scope) {
+                                contentSnapshot = snapshot
+                                room = room!!.copy(status = "ready", pendingNames = emptyList(), mods = emptyList())
+                            }
                         }
                         return@execute
                     }
@@ -400,7 +406,10 @@ internal class ModSyncService(
                     if (!closed.get()) System.err.println("[ModSync] 准备失败：${failure.code}（${failure.diagnostic}）")
                 } finally {
                     val retained = synchronized(mutex) {
-                        if (room?.scope == scope) room?.mods?.map { it.file }?.toSet().orEmpty() else emptySet()
+                        buildSet {
+                            if (room?.scope == scope) room?.mods?.forEach { add(it.file) }
+                            contentSnapshot?.let { add(it.file.file) }
+                        }
                     }
                     ownedFiles.filter { it !in retained }.forEach { file ->
                         runCatching { Files.deleteIfExists(file) }.onSuccess { ownedFiles.remove(file) }
