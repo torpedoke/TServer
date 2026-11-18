@@ -156,7 +156,11 @@ interface RoomActions {
     /** 设置而非切换；APPLIED 仅表示引擎已调用，不证明客户端已停稳。UNKNOWN 禁止盲目重试。 */
     fun setGamePaused(paused: Boolean): RoomPauseResult = RoomPauseResult.UNAVAILABLE
 
-    /** delaySeconds 为 0–3600 的整数秒；0 立即处理。ACCEPTED 不代表已完成。 */
+    /**
+     * delaySeconds 为 0–3600 的整数秒；0 立即处理。ACCEPTED 不代表已完成。
+     * 宿主受理后即进入结束屏障，延迟不是继续读取单位/资源的窗口；可能仍报告 IN_MATCH。
+     * 依赖最终样本的业务应在提交前取样，按恢复需要保存。返厅完成以 [RoomEvent.ReturnedToLobby] 为准。
+     */
     fun requestReturnToLobby(delaySeconds: Int = 0): RoomReturnResult
 
 }

@@ -6,6 +6,10 @@
 
 管理面也会由房间循环每 5 秒发布一份只读单位快照。`GET /plugins/tserver-admin/api/v1/status` 的 `room.units` 包含总数、按槽位/类型汇总和采样时间；`GET /plugins/tserver-admin/api/v1/units` 返回当前缓存的完整基础单位列表。两者使用 `server.read` 权限，HTTP 工作线程只读不可变缓存，不会同步阻塞游戏线程。未开始采样或查询失败时，状态中的 `unitSampleFailure` 给出稳定失败名。
 
+## 生命周期读取边界
+
+**延时返厅的倒计时不是最终采样窗口。** 宿主生命周期执行器一旦受理结束请求，`readUnits`、单位计数和玩家/指定单位资源实时查询即可能返回 `NOT_READY`，即使仍显示对局中；返厅事件、旧 context 和 `includeDead` 都不能解锁旧局读取。已复制快照只保留历史事实，管理面缓存不是最终帧存档。需要最终证据时先采样并持久化，再提交结束；缺失保持未知，见[插件收尾流程](插件开发指南.md#收尾采样与延时返厅)及[生命周期说明](生命周期架构与结束流程.md#lifecycle-read-barrier)。
+
 ## 查询资源（API16）
 
 通过 `readPlayerResources(PlayerResourceQuery)` 或 `readUnitResources(UnitResourceQuery)` 查询指定内部资源键，返回实际玩家／单位归属、采样 context/tick 和不可变资源 Map。玩家查询支持全局自定义资源及 credits；指定单位查询同时支持局部、所属玩家全局和内置资源，并标明实际 `PLAYER`/`UNIT` scope。未知／失败不补零，旧单位引用拒绝，复用查询限流；详细用法、资源键和限制见[玩家与指定单位资源查询 API](2026-11-10-玩家与指定单位资源查询API.md)。
