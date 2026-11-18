@@ -22,7 +22,11 @@ internal data class DirectSyncRoom(
     val serverInstance: String = "",
     val phase: String = if (lobby) "lobby" else "unavailable",
     val capabilities: Int = 0,
+    val content: DirectContentArtifact? = null,
 )
+
+internal data class DirectContentArtifact(val revision: String, val name: String, val mediaType: String,
+    val version: String, val file: SyncArtifact)
 
 /** TXJS Direct v1 wire format. Prefix is consumed by the game-port ingress, one frame per socket. */
 internal object DirectModSyncProtocol {
@@ -38,22 +42,32 @@ internal object DirectModSyncProtocol {
     const val RELEASED = 10
     const val ISSUE_RESUME = 11
     const val RESUME_GRANT = 12
+    const val CONTENT_READY = 13
+    const val CHECK_RESUME = 14
     class ResumeGrant(val serverInstance: String, val secret: String) {
         override fun toString() = "ResumeGrant(<redacted>)"
     }
     fun interface ResumeAuthority {
         fun issue(scope: String, admittedSyncToken: String): RoomResult<ResumeGrant>
+        fun check(scope: String, secret: String, attemptNonce: String): RoomResult<RoomAdmissionLedger.SyncLeaseSnapshot> =
+            RoomResult.Rejected(RoomFailure.UNSUPPORTED)
     }
     interface LeaseAuthority {
         fun reserve(scope: String, token: String): RoomResult<RoomAdmissionLedger.SyncLeaseSnapshot>
         fun renew(scope: String, token: String): RoomResult<RoomAdmissionLedger.SyncLeaseSnapshot>
         fun release(scope: String, token: String): RoomResult<Unit>
+        fun reserveContent(scope: String, token: String, revision: String): RoomResult<RoomAdmissionLedger.SyncLeaseSnapshot> =
+            RoomResult.Rejected(RoomFailure.UNSUPPORTED)
+        fun contentReady(scope: String, token: String, revision: String): RoomResult<RoomAdmissionLedger.SyncLeaseSnapshot> =
+            RoomResult.Rejected(RoomFailure.UNSUPPORTED)
     }
 
     fun serve(socket: Socket, snapshot: () -> DirectSyncRoom?) = serveVersion(socket, snapshot, 1, null)
     fun serveV2(socket: Socket, snapshot: () -> DirectSyncRoom?, leases: LeaseAuthority) = serveVersion(socket, snapshot, 2, leases)
     fun serveV3(socket: Socket, snapshot: () -> DirectSyncRoom?, leases: LeaseAuthority, resumes: ResumeAuthority?) =
         serveVersion(socket, snapshot, 3, leases, resumes)
+    fun serveV4(socket: Socket, snapshot: () -> DirectSyncRoom?, leases: LeaseAuthority, resumes: ResumeAuthority?) =
+        serveVersion(socket, snapshot, 4, leases, resumes)
     private fun serveVersion(socket: Socket, snapshot: () -> DirectSyncRoom?, version: Int, leases: LeaseAuthority?, resumes: ResumeAuthority? = null) {
         val input = DataInputStream(socket.getInputStream())
         val output = DataOutputStream(socket.getOutputStream())
@@ -62,10 +76,36 @@ internal object DirectModSyncProtocol {
         try {
             val length = input.readInt()
             val kind = input.readInt()
-            if ((version >= 2 && kind in setOf(RESERVE, RENEW, RELEASE)) || (version == 3 && kind == ISSUE_RESUME)) {
-                if (length !in 37..548) { error("BAD_REQUEST"); return }
+            if (version < 4 && snapshot()?.content != null) { error("UPGRADE_REQUIRED"); return }
+            if (version == 4 && kind == CHECK_RESUME) {
+                if (length !in 53..564) { error("BAD_REQUEST"); return }
                 val scopeLength = input.readInt()
-                if (scopeLength !in 1..512 || length != 4 + scopeLength + 32) { error("BAD_REQUEST"); return }
+                if (scopeLength !in 1..512 || length != 4 + scopeLength + 32 + 16) { error("BAD_REQUEST"); return }
+                val scope = Charsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(ByteArray(scopeLength).also(input::readFully))).toString()
+                if (scope.isBlank() || scope.any(Char::isISOControl)) { error("BAD_REQUEST"); return }
+                val secret = ByteArray(32).also(input::readFully).joinToString("") { "%02x".format(it) }
+                val nonce = ByteArray(16).also(input::readFully).joinToString("") { "%02x".format(it) }
+                when (val status = resumes?.check(scope, secret, nonce)) {
+                    is RoomResult.Value -> {
+                        val lease = status.value
+                        started = true
+                        output.write(frame(LEASE) { string(lease.scope); writeLong(lease.remainingMillis)
+                            writeLong(minOf(1000, lease.remainingMillis / 3)); string(lease.state.name.lowercase())
+                            writeInt(lease.capacity.occupied + lease.capacity.pending); writeInt(lease.capacity.limit); writeInt(lease.syncPending) })
+                        output.flush()
+                    }
+                    is RoomResult.Rejected -> error(if (status.reason == RoomFailure.NOT_READY) "NOT_READY" else "RESUME_INVALID")
+                    else -> error("RESUME_UNSUPPORTED")
+                }
+                return
+            }
+            if ((version >= 2 && kind in setOf(RESERVE, RENEW, RELEASE)) || (version >= 3 && kind == ISSUE_RESUME) ||
+                (version == 4 && kind == CONTENT_READY)) {
+                val revisionRequest = version == 4 && kind in setOf(RESERVE, CONTENT_READY)
+                if (length !in 37..(if (revisionRequest) 616 else 548)) { error("BAD_REQUEST"); return }
+                val scopeLength = input.readInt()
+                if (scopeLength !in 1..512 || !revisionRequest && length != 4 + scopeLength + 32) { error("BAD_REQUEST"); return }
                 val scopeBytes = ByteArray(scopeLength).also { input.readFully(it) }
                 val scope = try {
                     Charsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
@@ -73,6 +113,13 @@ internal object DirectModSyncProtocol {
                 } catch (_: java.nio.charset.CharacterCodingException) { error("BAD_REQUEST"); return }
                 if (scope.isBlank() || scope.any(Char::isISOControl)) { error("BAD_REQUEST"); return }
                 val token = ByteArray(32).also { input.readFully(it) }.joinToString("") { "%02x".format(it.toInt() and 255) }
+                val revision = if (revisionRequest) {
+                    val size = input.readInt()
+                    if (size !in setOf(0, 64) || length != 4 + scopeLength + 32 + 4 + size) { error("BAD_REQUEST"); return }
+                    val value = ByteArray(size).also { input.readFully(it) }.toString(Charsets.US_ASCII)
+                    if (value.isNotEmpty() && !value.matches(Regex("[0-9a-f]{64}"))) { error("BAD_REQUEST"); return }
+                    value
+                } else ""
                 if (kind == ISSUE_RESUME) {
                     if (resumes == null) { error("RESUME_UNSUPPORTED"); return }
                     when (val grant = resumes.issue(scope, token)) {
@@ -108,7 +155,12 @@ internal object DirectModSyncProtocol {
                     }
                     return
                 }
-                val result = if (kind == RESERVE) requireNotNull(leases).reserve(scope, token) else requireNotNull(leases).renew(scope, token)
+                val result = when {
+                    kind == CONTENT_READY -> requireNotNull(leases).contentReady(scope, token, revision)
+                    kind == RESERVE && version == 4 -> requireNotNull(leases).reserveContent(scope, token, revision)
+                    kind == RESERVE -> requireNotNull(leases).reserve(scope, token)
+                    else -> requireNotNull(leases).renew(scope, token)
+                }
                 when (result) {
                     is RoomResult.Value -> {
                         val lease = result.value
@@ -155,10 +207,17 @@ internal object DirectModSyncProtocol {
                         writeLong(mod.size)
                         write(hashBytes(mod.sha256))
                     }
-                    if (version == 3) {
+                    if (version >= 3) {
                         string(room.serverInstance)
                         string(room.phase)
                         writeInt(room.capabilities)
+                    }
+                    if (version == 4) {
+                        string(room.content?.revision.orEmpty())
+                        room.content?.let { content ->
+                            string(content.name); string(content.mediaType); string(content.version)
+                            writeLong(content.file.size); write(hashBytes(content.file.sha256))
+                        }
                     }
                 }
                 check(bytes.size <= 1024 * 1024 + 8)
@@ -168,13 +227,14 @@ internal object DirectModSyncProtocol {
                 return
             }
             val (hash, offset) = request
-            val mod = room.mods.firstOrNull { it.sha256 == hash } ?: run { error("NOT_FOUND"); return }
+            val mod = room.content?.file?.takeIf { version == 4 && it.sha256 == hash }
+                ?: room.mods.firstOrNull { room.content == null && it.sha256 == hash } ?: run { error("NOT_FOUND"); return }
             if (offset !in 0..mod.size) { error("BAD_REQUEST"); return }
             // Only current manifest artifacts are addressable; paths never come from the client.
             FileChannel.open(mod.file, READ).use { channel ->
                 check(channel.size() == mod.size)
                 val remainingSize = mod.size - offset
-                check(remainingSize <= 512L * 1024 * 1024)
+                check(remainingSize <= (if (room.content != null) 1024L else 512L) * 1024 * 1024)
                 started = true
                 output.writeInt(Math.toIntExact(48L + remainingSize))
                 output.writeInt(FILE)

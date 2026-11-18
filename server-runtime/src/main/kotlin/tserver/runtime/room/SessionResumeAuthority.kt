@@ -15,7 +15,8 @@ class SessionResumeAuthority(private val ledger: RoomAdmissionLedger,
     }
     private class Record(val scope: String, val proof: String, val secret: String,
         val original: ConnectionId, var connection: ConnectionId?, var slot: Int,
-        var participant: MatchParticipantId? = null, var pending: Boolean = false)
+        var participant: MatchParticipantId? = null, var pending: Boolean = false,
+        val contentRevision: String? = null, var attemptNonce: String? = null)
     val incarnation: String = UUID.randomUUID().toString()
     private val random = SecureRandom()
     private val records = linkedMapOf<String, Record>()
@@ -48,7 +49,7 @@ class SessionResumeAuthority(private val ledger: RoomAdmissionLedger,
         if (records.values.any { it.original == owner.id }) return RoomResult.Rejected(RoomFailure.INVALID_STATE)
         var secret: String
         do { secret = ByteArray(32).also(random::nextBytes).joinToString("") { "%02x".format(it.toInt() and 255) } } while (secret in records)
-        records[secret] = Record(scope, syncToken, secret, owner.id, owner.id, slot, frozen?.second)
+        records[secret] = Record(scope, syncToken, secret, owner.id, owner.id, slot, frozen?.second, contentRevision = ledger.requiredContentRevision)
         return RoomResult.Value(Grant(incarnation, secret))
     }
 
@@ -102,16 +103,31 @@ class SessionResumeAuthority(private val ledger: RoomAdmissionLedger,
     @Synchronized internal fun invalidate() { publication = Status(publication.scope, "unavailable", false); currentPlayers = emptyMap() }
     @Synchronized internal fun close() { closed = true; clearRecords(); invalidate() }
     private fun clearRecords() { records.clear(); currentPlayers = emptyMap(); frozenPlayers = emptyMap(); match = null; matchGeneration = null }
-    @Synchronized internal fun claim(secret: String, connection: ConnectionId, existingSlot: Int?): RoomResult<Unit> {
+    @Synchronized internal fun claim(secret: String, connection: ConnectionId, existingSlot: Int?, protocolVersion: Int = 3, attemptNonce: String? = null): RoomResult<Unit> {
         if (!fresh() || publication.phase != "match") return RoomResult.Rejected(RoomFailure.NOT_READY)
         val record = records[secret] ?: return RoomResult.Rejected(RoomFailure.NOT_AUTHORIZED)
+        if (protocolVersion == 4 && attemptNonce?.matches(Regex("[0-9a-f]{32}")) != true) return RoomResult.Rejected(RoomFailure.NOT_AUTHORIZED)
+        if (record.contentRevision != ledger.requiredContentRevision || ledger.requiredContentRevision != null && protocolVersion != 4)
+            return RoomResult.Rejected(RoomFailure.NOT_AUTHORIZED)
         if (record.participant == null || existingSlot != record.slot || record.connection != null) return RoomResult.Rejected(RoomFailure.NOT_AUTHORIZED)
         val result = ledger.claimResume(ConnectionRef(ledger.room, connection))
-        if (result is RoomResult.Value) { record.connection = connection; record.pending = true }
+        if (result is RoomResult.Value) { record.connection = connection; record.pending = true; record.attemptNonce = attemptNonce }
         return result
     }
+
+    /** Read-only confirmation for this exact native reconnect, never a seat allocation or lease extension. */
+    @Synchronized fun checkResume(scope: String, secret: String, attemptNonce: String): RoomResult<RoomAdmissionLedger.SyncLeaseSnapshot> {
+        if (!fresh() || publication.phase != "match" || publication.scope != scope) return RoomResult.Rejected(RoomFailure.NOT_READY)
+        val record = records[secret] ?: return RoomResult.Rejected(RoomFailure.NOT_AUTHORIZED)
+        if (record.attemptNonce != attemptNonce || record.contentRevision != ledger.requiredContentRevision) return RoomResult.Rejected(RoomFailure.NOT_AUTHORIZED)
+        val connection = record.connection ?: return RoomResult.Rejected(RoomFailure.NOT_READY)
+        if (!record.pending && !ledger.isAdmitted(connection)) return RoomResult.Rejected(RoomFailure.NOT_READY)
+        val remaining = ((deadline - nanoTime()) / 1_000_000).coerceIn(1_000, 5_000)
+        return RoomResult.Value(RoomAdmissionLedger.SyncLeaseSnapshot(scope, remaining,
+            if (record.pending) ReservationState.CLAIMED else ReservationState.ADMITTED, ledger.capacitySnapshot(), ledger.syncPendingCount()))
+    }
     @Synchronized internal fun validateSlot(connection: ConnectionId, slot: Int?): Boolean =
-        fresh() && publication.phase == "match" && records.values.any { it.connection == connection && it.pending && it.slot == slot }
+        fresh() && publication.phase == "match" && records.values.any { it.connection == connection && it.pending && it.slot == slot && it.contentRevision == ledger.requiredContentRevision }
     @Synchronized internal fun complete(connection: ConnectionId, slot: Int?): Boolean {
         if (!validateSlot(connection, slot)) return false
         if (ledger.admit(ConnectionRef(ledger.room, connection)) !is RoomResult.Value) return false
@@ -126,5 +142,9 @@ class SessionResumeAuthority(private val ledger: RoomAdmissionLedger,
         }
         ledger.left(ConnectionRef(ledger.room, connection))
     }
-    companion object { const val QUERY_PREFIX = "txjsmd3r_" }
+    companion object {
+        const val QUERY_PREFIX = "txjsmd3r_"
+        const val CONTENT_QUERY_PREFIX = "txjsmd4r_"
+        fun isResumeQuery(query: String?) = query?.let { it.startsWith(QUERY_PREFIX) || it.startsWith(CONTENT_QUERY_PREFIX) } == true
+    }
 }

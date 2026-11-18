@@ -41,6 +41,7 @@ internal class ModSyncService(
     private val gamePort: Int,
     private val cache: Path,
     private val clock: () -> Long = System::nanoTime,
+    private val preparedContent: tserver.launcher.PreparedContent? = null,
 ) : AutoCloseable {
     private data class Room(
         val scope: String,
@@ -147,6 +148,8 @@ internal class ModSyncService(
     internal interface ResumeProvider {
         fun status(): ResumeStatus
         fun issue(scope: String, admittedSyncToken: String): RoomResult<DirectModSyncProtocol.ResumeGrant>
+        fun check(scope: String, secret: String, attemptNonce: String): RoomResult<RoomAdmissionLedger.SyncLeaseSnapshot> =
+            RoomResult.Rejected(tserver.room.RoomFailure.UNSUPPORTED)
     }
     @Volatile private var resumeProvider: ResumeProvider? = null
     fun attachResume(provider: ResumeProvider?) { resumeProvider = provider }
@@ -202,14 +205,14 @@ internal class ModSyncService(
         synchronized(mutex) {
             if (closed.get() || !configuration.enabled) null
             else room?.let { DirectSyncRoom(it.scope, it.status, it.gameVersion,
-                it.lobby && startingKey != roomKey, it.hostUnitsChecksum, it.mods) }
+                it.lobby && startingKey != roomKey, it.hostUnitsChecksum, it.mods, content = preparedContent?.artifact) }
         }
     }
     fun serveDirectV2(socket: java.net.Socket) = DirectModSyncProtocol.serveV2(socket, {
         synchronized(mutex) {
             if (closed.get() || !configuration.enabled) null
             else room?.let { DirectSyncRoom(it.scope, it.status, it.gameVersion,
-                it.lobby && startingKey != roomKey, it.hostUnitsChecksum, it.mods) }
+                it.lobby && startingKey != roomKey, it.hostUnitsChecksum, it.mods, content = preparedContent?.artifact) }
         }
     }, object : DirectModSyncProtocol.LeaseAuthority {
         override fun reserve(scope: String, token: String) = admissionLedger?.reserveSync(scope, token)
@@ -231,7 +234,7 @@ internal class ModSyncService(
                 val phase = if (resume?.scope == it.scope && resume.available && (resume.phase == "lobby") == lobby)
                     resume.phase else "unavailable"
                 DirectSyncRoom(it.scope, it.status, it.gameVersion, lobby, it.hostUnitsChecksum, it.mods,
-                    resume?.serverInstance.orEmpty(), phase, if (provider == null) 0 else 1)
+                    resume?.serverInstance.orEmpty(), phase, if (provider == null) 0 else 1, content = preparedContent?.artifact)
             }
         }
     }, object : DirectModSyncProtocol.LeaseAuthority {
@@ -246,9 +249,45 @@ internal class ModSyncService(
         else resumeProvider?.issue(scope, token) ?: RoomResult.Rejected(tserver.room.RoomFailure.UNSUPPORTED)
     })
 
-    /**
-     * 宿主循环调用。只在游戏线程采到 checksum 后开始打包；不在这里做文件 IO。
-     */
+    fun serveDirectV4(socket: java.net.Socket) = DirectModSyncProtocol.serveV4(socket, {
+        val provider = resumeProvider
+        val resume = provider?.status()
+        synchronized(mutex) {
+            if (closed.get() || !configuration.enabled) null else room?.let {
+                val lobby = it.lobby && startingKey != roomKey
+                val phase = if (resume?.scope == it.scope && resume.available && (resume.phase == "lobby") == lobby) resume.phase else "unavailable"
+                DirectSyncRoom(it.scope, it.status, it.gameVersion, lobby, it.hostUnitsChecksum, it.mods,
+                    resume?.serverInstance.orEmpty(), phase, if (provider == null) 0 else 3, preparedContent?.artifact)
+            }
+        }
+    }, object : DirectModSyncProtocol.LeaseAuthority {
+        override fun reserve(scope: String, token: String) = admissionLedger?.reserveSync(scope, token)
+            ?: RoomResult.Rejected(tserver.room.RoomFailure.NOT_READY)
+        override fun reserveContent(scope: String, token: String, revision: String) = if (!readyContent(scope, revision))
+            RoomResult.Rejected(tserver.room.RoomFailure.NOT_READY) else
+            admissionLedger?.reserveSync(scope, token, 4, revision.ifEmpty { null }) ?: RoomResult.Rejected(tserver.room.RoomFailure.NOT_READY)
+        override fun contentReady(scope: String, token: String, revision: String) = if (!readyContent(scope, revision))
+            RoomResult.Rejected(tserver.room.RoomFailure.NOT_READY) else
+            admissionLedger?.markContentReady(scope, token, revision) ?: RoomResult.Rejected(tserver.room.RoomFailure.NOT_READY)
+        override fun renew(scope: String, token: String) = admissionLedger?.renewSync(scope, token)
+            ?: RoomResult.Rejected(tserver.room.RoomFailure.NOT_FOUND)
+        override fun release(scope: String, token: String) = admissionLedger?.releaseSync(scope, token)
+            ?: RoomResult.Rejected(tserver.room.RoomFailure.NOT_FOUND)
+    }, object : DirectModSyncProtocol.ResumeAuthority {
+        override fun issue(scope: String, admittedSyncToken: String) =
+            if (closed.get() || !configuration.enabled) RoomResult.Rejected(tserver.room.RoomFailure.NOT_READY)
+            else resumeProvider?.issue(scope, admittedSyncToken) ?: RoomResult.Rejected(tserver.room.RoomFailure.UNSUPPORTED)
+        override fun check(scope: String, secret: String, attemptNonce: String) =
+            if (closed.get() || !configuration.enabled) RoomResult.Rejected(tserver.room.RoomFailure.NOT_READY)
+            else resumeProvider?.check(scope, secret, attemptNonce) ?: RoomResult.Rejected(tserver.room.RoomFailure.UNSUPPORTED)
+    })
+
+    private fun readyContent(scope: String, revision: String): Boolean = synchronized(mutex) {
+        !closed.get() && room?.let { it.scope == scope && it.status == "ready" && it.hostUnitsChecksum != null &&
+            preparedContent?.revision.orEmpty() == revision } == true
+    }
+
+    /** 宿主循环只捕获事实，资源验证和打包在独立IO工作者执行。 */
     fun observe(
         scope: String?,
         lobby: Boolean,
@@ -293,7 +332,9 @@ internal class ModSyncService(
             if (effective.status == "error") {
                 // 内容在一个房间代次内固定；空列表也不能清除失败，下一次开房才重试。
                 null
-            } else if (sources.isEmpty()) {
+            } else if (preparedContent != null && effective.status == "ready") {
+                null
+            } else if (sources.isEmpty() && preparedContent == null) {
                 room = effective.copy(status = "ready", pendingNames = emptyList())
                 null
             } else if (effective.hostUnitsChecksum == null) {
@@ -315,6 +356,14 @@ internal class ModSyncService(
             packer.execute {
                 val artifacts = mutableListOf<SyncArtifact>()
                 try {
+                    if (preparedContent != null) {
+                        sources.forEach { it.verify() }
+                        preparedContent.verifyLoaded(sources.associate { it.directory.fileName.toString() to it.directory })
+                        synchronized(mutex) {
+                            if (!closed.get() && room?.scope == scope) room = room!!.copy(status = "ready", pendingNames = emptyList(), mods = emptyList())
+                        }
+                        return@execute
+                    }
                     if (sources.size > 64) throw PackRejected(PackError.MOD_COUNT_EXCEEDED)
                     if (sources.any {
                         it.name.isBlank() || it.name.length > 512 || it.name.any(Char::isISOControl)
@@ -370,6 +419,7 @@ internal class ModSyncService(
 
     /** 加入者 `joining/waiting/downloading/applying` 时允许原版包 110 校验和暂时不一致。 */
     fun allowsChecksumMismatch(connection: Any, name: String?, ip: String?): Boolean = synchronized(mutex) {
+        if (preparedContent != null) return false
         prunePeers()
         val current = room ?: return false
         if (!current.lobby || startingKey == roomKey) return false
@@ -581,6 +631,9 @@ internal class ModSyncService(
             return false
         }
         val path = e.requestURI.path
+        if (preparedContent != null && path.startsWith("/api/")) {
+            json(e, 409, mapOf("error" to "upgrade_required")); return false
+        }
         require(path.length <= 512 && '\u0000' !in path)
         if (path == "/health" && e.requestMethod == "GET") {
             json(e, 200, mapOf("code" to 0, "data" to mapOf(

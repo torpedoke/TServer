@@ -5,6 +5,7 @@ import java.util.Properties
 /** Only names are reported: values might contain secrets. RoomSpec validates its own delegated keys. */
 internal fun unknownServerConfigurationKeys(properties: Properties): List<String> {
     val known = setOf(
+        "content.prepared_spec",
         "debug.allow_room_controller",
         "gameplay.server_only_actions",
         "gameplay.spawn_units",

@@ -39,6 +39,7 @@ internal data class ServerConfiguration(
     /** 独立单房模式下向官方引擎申请扩容的普通玩家槽位上限；null 表示沿用引擎默认。 */
     val capacity: Int? = null,
     val roomSpecInput: RoomSpecInput = RoomSpecInput.EMPTY,
+    val preparedContent: PreparedContent? = null,
 ) {
     /** Call before backend/socket creation. A room-wide boolean gate is not this capability. */
     fun validateConnectionAdmissionBackend(backend: String, deferredBackendSupported: Boolean = false) {
@@ -82,6 +83,16 @@ internal data class ServerConfiguration(
                     "# mods.sync.server_id=\nmods.sync.public_list=true\n",
                 Charsets.UTF_8, StandardOpenOption.CREATE_NEW)
             val properties = Properties().apply { Files.newBufferedReader(file, Charsets.UTF_8).use(::load) }
+            val preparedPath = System.getenv("TSERVER_PREPARED_CONTENT")?.takeIf { it.isNotBlank() }
+                ?: properties.getProperty("content.prepared_spec", "").trim().takeIf { it.isNotEmpty() }
+            val prepared = preparedPath?.let { PreparedContent.load(root.resolve(it).normalize()) }
+            if (prepared != null) {
+                require(System.getenv("TSERVER_ROOM_WORKER") == null && System.getenv("TSERVER_COORDINATOR") == null) {
+                    "Prepared content is supported only by independent direct rooms"
+                }
+                properties.setProperty("mods.enabled", prepared.enabledMods.sorted().joinToString(","))
+                require(properties.getProperty("mods.sync.enabled", "true") == "true") { "Prepared content requires Direct content transport" }
+            }
             unknownServerConfigurationKeys(properties).forEach { key ->
                 System.err.println("[WARN] 未识别的 server.properties 配置键：$key（不会生效）")
             }
@@ -170,7 +181,7 @@ internal data class ServerConfiguration(
                 autoReturnPolicy = autoReturn, policySelection = policySelection(properties),
                 connectionAdmissionSelection = connectionAdmissionSelection(properties),
                 capacity = capacity,
-                roomSpecInput = RoomSpecConfiguration.parse(properties))
+                roomSpecInput = RoomSpecConfiguration.parse(properties), preparedContent = prepared)
         }
 
         private fun connectionAdmissionSelection(properties: Properties): tserver.api.policy.ConnectionAdmissionSelection {

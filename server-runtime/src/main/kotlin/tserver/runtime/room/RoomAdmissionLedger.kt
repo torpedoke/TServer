@@ -18,6 +18,7 @@ class RoomAdmissionLedger(
     private val mode: AdmissionMode = AdmissionMode.HANDOFF_ONLY,
     private val maxRecords: Int = 4096,
     private val nanoTime: () -> Long = System::nanoTime,
+    val requiredContentRevision: String? = null,
 ) : AdmissionClient {
     private class Record(
         val request: ReservationRequest,
@@ -32,7 +33,8 @@ class RoomAdmissionLedger(
     data class SyncLeaseSnapshot(val scope: String, val remainingMillis: Long, val state: ReservationState,
         val capacity: RoomCapacity, val syncPending: Int)
     private class SyncRecord(val scope: String, val token: String, val created: Long,
-        var touched: Long, var state: ReservationState = ReservationState.RESERVED, var connection: ConnectionRef? = null)
+        var touched: Long, var state: ReservationState = ReservationState.RESERVED, var connection: ConnectionRef? = null,
+        val protocolVersion: Int = 2, val contentRevision: String? = null, var contentReady: Boolean = false)
     private var existingOccupancy = existingOccupancy
     private var existingRevision = 0L
     private var accepting = accepting
@@ -184,19 +186,21 @@ class RoomAdmissionLedger(
             .forEach { it.state = ReservationState.CANCELLED }
     }
 
-    @Synchronized fun reserveSync(scope: String, token: String): RoomResult<SyncLeaseSnapshot> {
+    @Synchronized fun reserveSync(scope: String, token: String, protocolVersion: Int = 2, contentRevision: String? = null): RoomResult<SyncLeaseSnapshot> {
         expire()
+        if (requiredContentRevision != null && (protocolVersion != 4 || contentRevision != requiredContentRevision))
+            return RoomResult.Rejected(RoomFailure.NOT_AUTHORIZED)
         if (!validSyncToken(token)) return RoomResult.Rejected(RoomFailure.INVALID_ARGUMENT)
         if (closed || scope != syncScope) return RoomResult.Rejected(RoomFailure.STALE_ROOM)
         syncRecords[token]?.let { old ->
-            if (old.scope != scope) return RoomResult.Rejected(RoomFailure.STALE_ROOM)
+            if (old.scope != scope || old.protocolVersion != protocolVersion || old.contentRevision != contentRevision) return RoomResult.Rejected(RoomFailure.STALE_ROOM)
             return syncResult(old)
         }
         if (!accepting || !gateFresh() || starting || mode == AdmissionMode.CLOSED) return RoomResult.Rejected(RoomFailure.NOT_READY)
         if (records.size + syncRecords.size >= maxRecords) return RoomResult.Rejected(RoomFailure.LIMIT_REACHED)
         if (capacitySnapshot().available == 0) return RoomResult.Rejected(RoomFailure.FULL)
         val now = nanoTime()
-        val record = SyncRecord(scope, token, now, now)
+        val record = SyncRecord(scope, token, now, now, protocolVersion = protocolVersion, contentRevision = contentRevision)
         syncRecords[token] = record
         return syncResult(record)
     }
@@ -220,10 +224,22 @@ class RoomAdmissionLedger(
         return RoomResult.Value(Unit)
     }
 
-    @Synchronized fun claimSync(token: String, connection: ConnectionRef): RoomResult<Unit> {
+    @Synchronized fun markContentReady(scope: String, token: String, revision: String): RoomResult<SyncLeaseSnapshot> {
+        expire()
+        val record = syncRecords[token] ?: return RoomResult.Rejected(RoomFailure.NOT_FOUND)
+        if (record.scope != scope || scope != syncScope || record.protocolVersion != 4 ||
+            record.contentRevision != revision || requiredContentRevision != revision ||
+            record.state != ReservationState.RESERVED) return RoomResult.Rejected(RoomFailure.NOT_AUTHORIZED)
+        record.contentReady = true
+        return syncResult(record)
+    }
+
+    @Synchronized fun claimSync(token: String, connection: ConnectionRef, protocolVersion: Int = 2): RoomResult<Unit> {
         expire()
         if (closed || connection.room != room) return RoomResult.Rejected(RoomFailure.STALE_ROOM)
         val record = syncRecords[token] ?: return RoomResult.Rejected(RoomFailure.NOT_FOUND)
+        if (requiredContentRevision != null && (protocolVersion != 4 || record.protocolVersion != 4 ||
+                record.contentRevision != requiredContentRevision || !record.contentReady)) return RoomResult.Rejected(RoomFailure.NOT_AUTHORIZED)
         if (record.scope != syncScope) return RoomResult.Rejected(RoomFailure.STALE_ROOM)
         if (record.connection == connection && (record.state == ReservationState.CLAIMED ||
                 record.state == ReservationState.ADMITTED && connection in admitted)) return RoomResult.Value(Unit)
@@ -318,6 +334,7 @@ class RoomAdmissionLedger(
 
     /** 公开房直连同样先占位，不能挤占已为 handoff 保留的容量。 */
     @Synchronized fun claimDirect(connection: ConnectionRef): RoomResult<Unit> {
+        if (requiredContentRevision != null) return RoomResult.Rejected(RoomFailure.NOT_AUTHORIZED)
         expire()
         if (closed || connection.room != room) return RoomResult.Rejected(RoomFailure.STALE_ROOM)
         if (connection in admitted || connection in directClaims) return RoomResult.Value(Unit)
@@ -336,6 +353,7 @@ class RoomAdmissionLedger(
         return record.connection?.takeIf { !closed && record.scope == scope &&
             record.state == ReservationState.ADMITTED && it in admitted }
     }
+    @Synchronized internal fun isAdmitted(connection: ConnectionId): Boolean = ConnectionRef(room, connection) in admitted
 
     /** A proven original participant consumes the same physical capacity as other handshakes. */
     @Synchronized internal fun claimResume(connection: ConnectionRef): RoomResult<Unit> {
@@ -371,6 +389,9 @@ class RoomAdmissionLedger(
         if (connection !in authenticatedReconnects && overCapacity()) return RoomResult.Rejected(RoomFailure.FULL)
         val record = records.values.firstOrNull { it.connection == connection && it.state == ReservationState.CLAIMED }
         val sync = syncRecords.values.firstOrNull { it.connection == connection && it.state == ReservationState.CLAIMED }
+        if (requiredContentRevision != null && connection !in resumeClaims &&
+            (sync == null || sync.protocolVersion != 4 || sync.contentRevision != requiredContentRevision || !sync.contentReady))
+            return RoomResult.Rejected(RoomFailure.NOT_AUTHORIZED)
         if (record == null && sync == null && connection !in directClaims) return RoomResult.Rejected(RoomFailure.NOT_FOUND)
         authenticatedReconnects.remove(connection)
         resumeClaims.remove(connection)
@@ -508,6 +529,7 @@ class RoomAdmissionLedger(
     private fun <T> rejected(reason: RoomFailure): RoomCall<T> = RoomCall.completed(RoomResult.Rejected(reason))
     companion object {
         const val SYNC_QUERY_PREFIX = "txjsmd2_"
+        const val CONTENT_QUERY_PREFIX = "txjsmd4_"
         const val SYNC_TTL_MILLIS = 90_000L
         const val SYNC_RENEW_MILLIS = 30_000L
         private const val SYNC_TTL_NANOS = SYNC_TTL_MILLIS * 1_000_000
