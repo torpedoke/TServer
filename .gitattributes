@@ -3,3 +3,4 @@ dev text eol=lf
 *.bat text eol=crlf
 *.kts text eol=lf
 *.sql text eol=lf
+tools/expansion-tools/start-with-expansion.sh text eol=lf
