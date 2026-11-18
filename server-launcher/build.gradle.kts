@@ -1,4 +1,6 @@
 import java.security.MessageDigest
+import java.util.Properties
+import java.util.jar.JarFile
 
 plugins {
     id("tserver.application")
@@ -28,6 +30,34 @@ tasks.withType<Test>().configureEach {
 // Explicit external credential-provider consumer fixture; not part of ordinary host regression.
 tasks.named<Test>("test") {
     useJUnitPlatform { excludeTags("external-entry-provider") }
+}
+
+// An operator can add Maker's provider to a standalone node without making it a host dependency.
+tasks.register<Zip>("rwjsAddonZip") {
+    group = "distribution"
+    description = "Package the selected RWJS provider and expansion launch tools for a standalone TServer home."
+    archiveFileName.set("tserver-rwjs-addon.zip")
+    destinationDirectory.set(layout.buildDirectory.dir("distributions"))
+    val providerJar = providers.gradleProperty("rwjsIdentityJar").map { rootProject.file(it) }
+    from(providerJar.map { listOf(it) }.orElse(emptyList())) {
+        into("plugins")
+        rename { "rwjs-uas-identity.jar" }
+    }
+    from(rootProject.file("tools/expansion-tools")) {
+        include("game_expansion.py", "start-with-expansion.sh", "start-with-expansion.ps1")
+        into("tools/expansion-tools")
+    }
+    from(rootProject.file("docs/RWJS区服接入.md"))
+    doFirst {
+        val jar = providerJar.orNull ?: error("Supply the Maker provider with -PrwjsIdentityJar=<jar>")
+        require(jar.isFile) { "RWJS provider JAR missing: $jar" }
+        JarFile(jar).use { archive ->
+            val entry = requireNotNull(archive.getJarEntry("tserver-plugin.properties")) { "Missing plugin descriptor" }
+            val descriptor = Properties()
+            archive.getInputStream(entry).use(descriptor::load)
+            require(descriptor.getProperty("id") == "rwjs-uas-identity") { "Expected rwjs-uas-identity" }
+        }
+    }
 }
 val externalEntryProviderTest by tasks.registering(Test::class) {
     group = "verification"

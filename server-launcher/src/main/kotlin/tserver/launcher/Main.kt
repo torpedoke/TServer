@@ -27,6 +27,10 @@ import java.net.NetworkInterface
 fun main() {
     installLogMirror()
     configureNativeTemp()
+    if (!System.getenv("TSERVER_PREPARED_CONTENT").isNullOrBlank() &&
+        !PreparedContent.supports(System.getenv())) {
+        System.err.println("Prepared content requires an independent direct server"); exitProcess(1)
+    }
     System.getenv("TSERVER_COORDINATOR")?.let { exitProcess(ClusterCoordinator.run(java.nio.file.Path.of(it))) }
     if (System.getenv("TSERVER_ROOM_WORKER") == null) {
         try { ServerDirectory.resolve()?.let { BuiltinPlugins.provision(it, BuiltinPlugins.distributionDirectory()) } }
@@ -102,6 +106,7 @@ private fun runServer(): Int {
             configuration.modSync,
             configuration.listenPort,
             modSyncRoot.resolve("cache/mod-sync").resolve(java.util.UUID.randomUUID().toString()),
+            preparedContent = configuration.preparedContent,
         )
     } else null
     var activeAdapter: Official115Adapter? = null
@@ -159,7 +164,7 @@ private fun runServer(): Int {
                 val adapter = Official115Adapter(EngineDirectory.resolve(), publicInfoQueryEnabled,
                     sharedDir?.resolve("maps"), configuration.officialMapsEnabled,
                     commandPrefixes, listenPort = configuration.listenPort,
-                    modsDir = sharedDir?.resolve("mods"), enabledMods = configuration.enabledMods,
+                    modsDir = configuration.preparedContent?.modsRoot ?: sharedDir?.resolve("mods"), enabledMods = configuration.enabledMods,
                     allowedUnitActions = configuration.allowedUnitActions, serverOnlyActions = configuration.serverOnlyUnitActions,
                     spawnUnitTypes = configuration.allowedSpawnTypes, requestedCapacity = workerControl?.configuredCapacity ?: configuration.capacity,
                     serverNamespace = System.getenv("TSERVER_SERVER_NAMESPACE"))
@@ -169,6 +174,7 @@ private fun runServer(): Int {
                     override fun handle(socket: java.net.Socket) = sync.serveDirect(socket)
                     override fun handleV2(socket: java.net.Socket) = sync.serveDirectV2(socket)
                     override fun handleV3(socket: java.net.Socket) = sync.serveDirectV3(socket)
+                    override fun handleV4(socket: java.net.Socket) = sync.serveDirectV4(socket)
                 }) }
                 if (workerControl?.entry == true) { adapter.disableMatchStart(); adapter.setEntryChat(workerControl::entryInput) }
                 val admissionRuntime = requireNotNull(composed.connectionAdmissionRuntime)
@@ -176,7 +182,7 @@ private fun runServer(): Int {
                 val ledger = workerControl?.ledger ?: tserver.runtime.room.RoomAdmissionLedger(
                     roomRef, tserver.room.CompatibilityKey("official-115", "local"),
                     tserver.room.RedirectEndpoint("127.0.0.1", configuration.listenPort), capacity = 0,
-                    mode = tserver.room.AdmissionMode.OPEN)
+                    mode = tserver.room.AdmissionMode.OPEN, requiredContentRevision = configuration.preparedContent?.revision)
                 modSync?.attachAdmission(ledger)
                 val resumeAuthority = if (workerControl == null) tserver.runtime.room.SessionResumeAuthority(ledger) else null
                 modSync?.attachResume(resumeAuthority?.let { authority -> object : tserver.launcher.modsync.ModSyncService.ResumeProvider {
@@ -196,6 +202,11 @@ private fun runServer(): Int {
                         }
                         return if (composed.acceptsRegistration && activeAdapter === adapter) result
                             else tserver.room.RoomResult.Rejected(tserver.room.RoomFailure.NOT_READY)
+                    }
+                    override fun check(scope: String, secret: String, attemptNonce: String): tserver.room.RoomResult<tserver.runtime.room.RoomAdmissionLedger.SyncLeaseSnapshot> {
+                        if (!composed.acceptsRegistration || activeAdapter !== adapter)
+                            return tserver.room.RoomResult.Rejected(tserver.room.RoomFailure.NOT_READY)
+                        return authority.checkResume(scope, secret, attemptNonce)
                     }
                 } })
                 val registration = tserver.runtime.room.LedgerRegistrationAdmission(ledger, admissionRuntime,
@@ -357,7 +368,7 @@ private fun runServer(): Int {
             modSync?.start()?.let {
                 println("[ModSync] 默认开启：${modSync.endpoint()}，room=${modSync.roomKey()}，列表=${modSync.endpoint()}/servers")
             }
-            if (modSync != null) println("[ModSync] Direct v1/v2/v3 已启用：游戏 TCP ${configuration.listenPort}，独立短连接；v2 同步预约，v3 独立会话恢复按清单能力协商")
+            if (modSync != null) println("[ModSync] Direct v1/v2/v3/v4 已启用：游戏 TCP ${configuration.listenPort}，独立短连接；内容预约及独立会话恢复按清单能力协商")
         } catch (error: Exception) {
             System.err.println("ModSync 启动失败：${error.message}")
             return 1

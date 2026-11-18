@@ -17,26 +17,32 @@ import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 
 class GamePortModSyncIngressTest {
-    @Test fun `v3 routes with header replay and near magic remains game traffic`() {
+    @Test fun `v3 and v4 route with header replay and near magic remains game traffic`() {
         ServerSocket(0, 16, InetAddress.getLoopbackAddress()).use { server ->
             val handler = object : Official115DirectModSyncHandler {
                 override fun handle(socket: Socket) { throw AssertionError("v1 handler") }
                 override fun handleV2(socket: Socket) { throw AssertionError("v2 handler") }
                 override fun handleV3(socket: Socket) {
                     assertArrayEquals(byteArrayOf(0, 0, 0, 0, 0, 0, 0, 1), socket.getInputStream().readNBytes(8))
-                    socket.getOutputStream().write(77)
+                    socket.getOutputStream().write(3)
+                }
+                override fun handleV4(socket: Socket) {
+                    assertArrayEquals(byteArrayOf(0, 0, 0, 0, 0, 0, 0, 1), socket.getInputStream().readNBytes(8))
+                    socket.getOutputStream().write(4)
                 }
             }
             GamePortModSyncIngress(server, handler).use { ingress ->
-                Socket(InetAddress.getLoopbackAddress(), server.localPort).use { client ->
-                    client.soTimeout = 3000
-                    client.getOutputStream().write(GamePortModSyncIngress.MAGIC_V3 + byteArrayOf(0, 0, 0, 0, 0, 0, 0, 1))
-                    assertEquals(77, client.getInputStream().read())
-                }
-                Socket(InetAddress.getLoopbackAddress(), server.localPort).use { client ->
-                    val bytes = "TXJSMD3x".toByteArray()
-                    client.getOutputStream().write(bytes)
-                    ingress.acceptGame().use { assertArrayEquals(bytes, it.getInputStream().readNBytes(bytes.size)) }
+                for (version in 3..4) {
+                    Socket(InetAddress.getLoopbackAddress(), server.localPort).use { client ->
+                        client.soTimeout = 3000
+                        client.getOutputStream().write("TXJSMD$version\n".toByteArray() + byteArrayOf(0, 0, 0, 0, 0, 0, 0, 1))
+                        assertEquals(version, client.getInputStream().read())
+                    }
+                    Socket(InetAddress.getLoopbackAddress(), server.localPort).use { client ->
+                        val bytes = "TXJSMD${version}x".toByteArray()
+                        client.getOutputStream().write(bytes)
+                        ingress.acceptGame().use { assertArrayEquals(bytes, it.getInputStream().readNBytes(bytes.size)) }
+                    }
                 }
             }
         }
@@ -46,6 +52,8 @@ class GamePortModSyncIngressTest {
         val secret = "a".repeat(64)
         assertEquals("Using query string:txjsmd3r_<redacted>", Official115QueryLogs.redact("Using query string: txjsmd3r_$secret"))
         assertEquals("Using query string:txjsmd2_<redacted>", Official115QueryLogs.redact("Using query string:txjsmd2_$secret"))
+        assertEquals("Using query string:txjsmd4_<redacted>", Official115QueryLogs.redact("Using query string:txjsmd4_$secret"))
+        assertEquals("Using query string:txjsmd4r_<redacted>", Official115QueryLogs.redact("Using query string:txjsmd4r_${secret}_${"b".repeat(32)}"))
         assertEquals("Using query string:ordinary", Official115QueryLogs.redact("Using query string:ordinary"))
     }
     @Test

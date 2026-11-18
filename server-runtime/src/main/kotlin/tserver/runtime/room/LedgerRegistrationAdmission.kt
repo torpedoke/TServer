@@ -43,8 +43,8 @@ class LedgerRegistrationAdmission(
                 else if (attempt.observedRemoteAddress != null) AdmissionIdentityTrust.HOST_OBSERVED else AdmissionIdentityTrust.UNKNOWN)
         val first = ConnectionAdmissionRequest("registration:$id", ledger.room, connection = connection,
             stage = if (attempt.query == null) ConnectionAdmissionStage.DIRECT else ConnectionAdmissionStage.CLAIM,
-            identity = identity, timeout = timeout, binding = if (attempt.query?.startsWith(SessionResumeAuthority.QUERY_PREFIX) == true)
-                SessionResumeAuthority.QUERY_PREFIX else attempt.query.orEmpty())
+            identity = identity, timeout = timeout, binding = if (SessionResumeAuthority.isResumeQuery(attempt.query))
+                "direct-resume" else if (attempt.query?.startsWith(RoomAdmissionLedger.CONTENT_QUERY_PREFIX) == true) "direct-content" else attempt.query.orEmpty())
         init { runtime?.submit(first) }
         private fun remaining() = Duration.ofNanos((timeout.toNanos() - (nanoTime() - accepted)).coerceAtLeast(0))
         override fun poll(): DeferredRegistrationDecision = synchronized(lock) {
@@ -93,6 +93,9 @@ class LedgerRegistrationAdmission(
         override fun cancel() = Unit
     }
     override fun enqueue(attempt: RegistrationAttempt): DeferredRegistrationTicket = synchronized(lock) {
+        if (ledger.requiredContentRevision != null && attempt.query?.let {
+                it.startsWith(RoomAdmissionLedger.CONTENT_QUERY_PREFIX) || it.startsWith(SessionResumeAuthority.CONTENT_QUERY_PREFIX)
+            } != true) return@synchronized denied("This server requires a current client and its complete content package; please upgrade")
         tickets[attempt.connection]?.let {
             if (it.attempt == attempt && !it.cancelled) return@synchronized it
             it.cancel(); return@synchronized denied("Conflicting registration request")
@@ -117,11 +120,23 @@ class LedgerRegistrationAdmission(
         if (runtime != null && ticket != null && !ticket.entered && !runtime.consume(ticket.finalRequest!!))
             return@synchronized "Request admission stale"
         val ref = ConnectionRef(ledger.room, connection)
-        val result = if (query?.startsWith(SessionResumeAuthority.QUERY_PREFIX) == true) {
+        if (ledger.requiredContentRevision != null && query?.let {
+                it.startsWith(RoomAdmissionLedger.CONTENT_QUERY_PREFIX) || it.startsWith(SessionResumeAuthority.CONTENT_QUERY_PREFIX)
+            } != true) return@synchronized "This server requires the complete content package; please upgrade"
+        val result = if (SessionResumeAuthority.isResumeQuery(query)) {
             if (authentication != null) return@synchronized "Resume unavailable"
-            val secret = query.removePrefix(SessionResumeAuthority.QUERY_PREFIX)
+            val content = query!!.startsWith(SessionResumeAuthority.CONTENT_QUERY_PREFIX)
+            val proof = query.removePrefix(if (content) SessionResumeAuthority.CONTENT_QUERY_PREFIX else SessionResumeAuthority.QUERY_PREFIX)
+            val parts = proof.split('_')
+            val secret = if (content) parts.first() else proof
+            val nonce = if (content && parts.size == 2) parts[1] else null
             if (!secret.matches(Regex("[0-9a-f]{64}"))) return@synchronized "Invalid resume credential"
-            resumeAuthority?.claim(secret, connection, existingSlot) ?: return@synchronized "Resume unavailable"
+            if (content && nonce?.matches(Regex("[0-9a-f]{32}")) != true) return@synchronized "Invalid resume attempt"
+            resumeAuthority?.claim(secret, connection, existingSlot, if (content) 4 else 3, nonce) ?: return@synchronized "Resume unavailable"
+        } else if (query?.startsWith(RoomAdmissionLedger.CONTENT_QUERY_PREFIX) == true) {
+            val token = query.removePrefix(RoomAdmissionLedger.CONTENT_QUERY_PREFIX)
+            if (!token.matches(Regex("[0-9a-f]{64}"))) return@synchronized "Invalid content lease"
+            ledger.claimSync(token, ref, 4)
         } else if (authentication?.reconnect(connection) == true) ledger.claimAuthenticatedReconnect(ref) else if (authentication != null) ledger.claimDirect(ref) else if (query == null) ledger.claimDirect(ref) else if (query.startsWith(RoomAdmissionLedger.SYNC_QUERY_PREFIX)) {
             val token = query.removePrefix(RoomAdmissionLedger.SYNC_QUERY_PREFIX)
             if (!token.matches(Regex("[0-9a-f]{64}"))) return@synchronized "Invalid sync lease"
@@ -132,7 +147,7 @@ class LedgerRegistrationAdmission(
         }
         when (result) {
             is RoomResult.Value -> {
-                if (query?.startsWith(SessionResumeAuthority.QUERY_PREFIX) == true) resumeConnections += connection
+                if (SessionResumeAuthority.isResumeQuery(query)) resumeConnections += connection
                 ticket?.entered = true; null
             }
             is RoomResult.Rejected -> "Admission denied: ${result.reason}"

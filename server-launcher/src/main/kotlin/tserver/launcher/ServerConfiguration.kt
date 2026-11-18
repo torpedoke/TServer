@@ -39,6 +39,7 @@ internal data class ServerConfiguration(
     /** 独立单房模式下向官方引擎申请扩容的普通玩家槽位上限；null 表示沿用引擎默认。 */
     val capacity: Int? = null,
     val roomSpecInput: RoomSpecInput = RoomSpecInput.EMPTY,
+    val preparedContent: PreparedContent? = null,
 ) {
     /** Call before backend/socket creation. A room-wide boolean gate is not this capability. */
     fun validateConnectionAdmissionBackend(backend: String, deferredBackendSupported: Boolean = false) {
@@ -51,8 +52,13 @@ internal data class ServerConfiguration(
         /** 官方 PC 1.15 的默认端口；旧配置缺少 server.port 时沿用它。 */
         const val DEFAULT_LISTEN_PORT: Int = 5123
 
-        fun load(root: Path?): ServerConfiguration {
-            if (root == null) return ServerConfiguration()
+        fun load(root: Path?, environment: Map<String, String> = System.getenv(),
+                 allowPreparedContent: Boolean = PreparedContent.supports(environment)): ServerConfiguration {
+            val preparedOverride = environment["TSERVER_PREPARED_CONTENT"]?.takeIf { it.isNotBlank() }
+            if (root == null) {
+                require(preparedOverride == null) { "Prepared content requires a server home" }
+                return ServerConfiguration()
+            }
             val file = root.resolve("config/server.properties")
             Files.createDirectories(file.parent)
             if (!Files.exists(file)) Files.writeString(file,
@@ -82,6 +88,18 @@ internal data class ServerConfiguration(
                     "# mods.sync.server_id=\nmods.sync.public_list=true\n",
                 Charsets.UTF_8, StandardOpenOption.CREATE_NEW)
             val properties = Properties().apply { Files.newBufferedReader(file, Charsets.UTF_8).use(::load) }
+            val preparedPath = preparedOverride
+                ?: properties.getProperty("content.prepared_spec", "").trim().takeIf { it.isNotEmpty() }
+            val prepared = preparedPath?.let {
+                require(allowPreparedContent) { "Prepared content requires an independent direct server" }
+                require(properties.getProperty("mods.sync.enabled", "true").trim() == "true") {
+                    "Prepared content requires Direct content transport"
+                }
+                PreparedContent.load(root.resolve(it).normalize())
+            }
+            if (prepared != null) {
+                properties.setProperty("mods.enabled", prepared.enabledMods.sorted().joinToString(","))
+            }
             unknownServerConfigurationKeys(properties).forEach { key ->
                 System.err.println("[WARN] 未识别的 server.properties 配置键：$key（不会生效）")
             }
@@ -170,7 +188,7 @@ internal data class ServerConfiguration(
                 autoReturnPolicy = autoReturn, policySelection = policySelection(properties),
                 connectionAdmissionSelection = connectionAdmissionSelection(properties),
                 capacity = capacity,
-                roomSpecInput = RoomSpecConfiguration.parse(properties))
+                roomSpecInput = RoomSpecConfiguration.parse(properties), preparedContent = prepared)
         }
 
         private fun connectionAdmissionSelection(properties: Properties): tserver.api.policy.ConnectionAdmissionSelection {
