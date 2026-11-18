@@ -62,11 +62,13 @@ sealed interface RoomEvent {
         val winners: List<ResultParticipant>,
         val losers: List<ResultParticipant>,
     ) : RoomEvent
+    /** 结束操作已受理，不是最终采样通知；延时内也可能无法读取单位/资源。 */
     data class ReturnStarted(
         override val scope: MessageScope,
         val operationId: Long,
         val delaySeconds: Int,
     ) : RoomEvent
+    /** 已确认返厅；不携带最终单位/资源帧，不能用作旧局补读入口。 */
     data class ReturnedToLobby(override val scope: MessageScope, val operationId: Long) : RoomEvent
     data class ReturnFailed(
         override val scope: MessageScope,

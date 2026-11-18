@@ -53,6 +53,24 @@ import java.util.jar.JarOutputStream
 import java.util.jar.JarEntry
 
 class Official115AdapterTest {
+    @Test fun `delayed return blocks resource reads at adapter even without session guard`(@TempDir dir: Path) {
+        val engine = KickEngine()
+        val adapter = kickAdapter(dir, engine)
+        try {
+            assertEquals(OperationResult.Accepted, adapter.startMatch())
+            val context = adapter.report().let { tserver.game.GameplayContext(it.sessionId, it.generation, it.epoch) }
+            val player = tserver.game.PlayerResourceQuery(1, setOf("credits"))
+            val unit = tserver.game.UnitResourceQuery(tserver.game.UnitRef(context, 10), setOf("l_cargo"))
+            assertTrue(adapter.readPlayerResources(player) is tserver.game.PlayerResourceResult.Available)
+            assertTrue(adapter.readUnitResources(unit) is tserver.game.UnitResourceResult.Available)
+            assertEquals(OperationResult.Accepted, adapter.returnToLobby(15))
+            assertEquals(EnginePhase.IN_MATCH, adapter.report().phase)
+            engine.resourceFailure = IllegalStateException("must not invoke engine during return")
+            assertEquals(tserver.game.PlayerResourceResult.Rejected(tserver.game.ResourceQueryFailure.NOT_READY), adapter.readPlayerResources(player))
+            assertEquals(tserver.game.UnitResourceResult.Rejected(tserver.game.ResourceQueryFailure.NOT_READY), adapter.readUnitResources(unit))
+        } finally { adapter.destroy() }
+    }
+
     @Test fun `resource adapter callbacks update epoch for current player samples and reject old unit refs`(@TempDir dir: Path) {
         val engine = KickEngine()
         val adapter = kickAdapter(dir, engine)

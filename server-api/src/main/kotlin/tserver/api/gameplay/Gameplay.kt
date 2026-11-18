@@ -100,7 +100,7 @@ enum class UnitGameplayFailure {
     /** 宿主未装配单位能力。 */
     UNSUPPORTED,
 
-    /** 引擎尚未进入可读写的对局状态。 */
+    /** 引擎不在可读写状态或结束屏障已生效；仍显示对局中也可能不可查询。 */
     NOT_READY,
 
     /** 上下文已过期（resync、返厅、新局或旧纪元）。 */

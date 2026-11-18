@@ -93,6 +93,8 @@ interface PluginRoomAutomation {
      * 从当前观察回调请求整局返回战役室。只允许使用同一次 observe 的快照；
      * 宿主持久化代次、阶段与租约校验，ACCEPTED 只代表进入宿主执行队列，完成以
      * [RoomEvent.ReturnedToLobby] 为准。
+     * 请求实际执行并被生命周期执行器受理后，延时倒计时内也会拒绝单位/资源读取；
+     * 依赖最终样本的业务应在提交前取样，按恢复需要保存。
      * 内部构建新增接口：插件 JAR 须与提供本方法的宿主同包升级。
      */
     fun requestReturnToLobby(snapshot: AutomationSnapshot, delaySeconds: Int = 0): RoomReturnResult =
