@@ -353,7 +353,16 @@ class RoomAdmissionLedger(
         return record.connection?.takeIf { !closed && record.scope == scope &&
             record.state == ReservationState.ADMITTED && it in admitted }
     }
-    @Synchronized internal fun isAdmitted(connection: ConnectionId): Boolean = ConnectionRef(room, connection) in admitted
+    @Synchronized internal fun resumeSnapshot(scope: String, connection: ConnectionId, remainingMillis: Long): SyncLeaseSnapshot? {
+        expire()
+        val ref = ConnectionRef(room, connection)
+        val state = when (ref) {
+            in admitted -> ReservationState.ADMITTED
+            in resumeClaims -> ReservationState.CLAIMED
+            else -> return null
+        }
+        return SyncLeaseSnapshot(scope, remainingMillis, state, sampleCapacity(), syncPendingCountInternal())
+    }
 
     /** A proven original participant consumes the same physical capacity as other handshakes. */
     @Synchronized internal fun claimResume(connection: ConnectionRef): RoomResult<Unit> {

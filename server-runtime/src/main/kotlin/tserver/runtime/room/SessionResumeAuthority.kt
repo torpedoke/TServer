@@ -121,10 +121,9 @@ class SessionResumeAuthority(private val ledger: RoomAdmissionLedger,
         val record = records[secret] ?: return RoomResult.Rejected(RoomFailure.NOT_AUTHORIZED)
         if (record.attemptNonce != attemptNonce || record.contentRevision != ledger.requiredContentRevision) return RoomResult.Rejected(RoomFailure.NOT_AUTHORIZED)
         val connection = record.connection ?: return RoomResult.Rejected(RoomFailure.NOT_READY)
-        if (!record.pending && !ledger.isAdmitted(connection)) return RoomResult.Rejected(RoomFailure.NOT_READY)
         val remaining = ((deadline - nanoTime()) / 1_000_000).coerceIn(1_000, 5_000)
-        return RoomResult.Value(RoomAdmissionLedger.SyncLeaseSnapshot(scope, remaining,
-            if (record.pending) ReservationState.CLAIMED else ReservationState.ADMITTED, ledger.capacitySnapshot(), ledger.syncPendingCount()))
+        val snapshot = ledger.resumeSnapshot(scope, connection, remaining) ?: return RoomResult.Rejected(RoomFailure.NOT_READY)
+        return RoomResult.Value(snapshot)
     }
     @Synchronized internal fun validateSlot(connection: ConnectionId, slot: Int?): Boolean =
         fresh() && publication.phase == "match" && records.values.any { it.connection == connection && it.pending && it.slot == slot && it.contentRevision == ledger.requiredContentRevision }

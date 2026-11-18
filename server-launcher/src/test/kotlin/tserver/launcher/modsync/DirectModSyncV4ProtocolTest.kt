@@ -53,6 +53,55 @@ class DirectModSyncV4ProtocolTest {
         exchange(room, frame(3) { write(ByteArray(32)); writeLong(0) }) { input -> input.readInt(); assertEquals(4, input.readInt()); assertEquals("NOT_FOUND", input.string()) }
     }
 
+    @Test fun `ordinary server advertises an empty revision and accepts a v4 reservation without a package`() {
+        val ledger = ledger()
+        ModSyncService(ModSyncConfiguration(httpEnabled = false), 5123, root).use { service ->
+            service.attachAdmission(ledger)
+            service.observe("scope", true, emptyList(), 123, "176")
+            val expected = frame(2) {
+                writeInt(4)
+                string("176")
+                string("scope")
+                string("ready")
+                writeBoolean(true)
+                writeLong(123)
+                writeInt(0)
+                string("")
+                string("unavailable")
+                writeInt(0)
+                string("")
+            }
+            exchange(frame(1), service::serveDirectV4) { assertArrayEquals(expected, it.readAllBytes()) }
+            val reserve = frame(6) { string("scope"); write(token.bytes()); string("") }
+            exchange(reserve, service::serveDirectV4) { input ->
+                input.readInt()
+                assertEquals(7, input.readInt())
+                assertEquals("scope", input.string())
+            }
+            val connection = ConnectionId("ordinary-player")
+            val gate = tserver.runtime.room.LedgerRegistrationAdmission(ledger)
+            assertNull(gate.beforeRegister(connection, "txjsmd4_$token"))
+            assertTrue(gate.registeredSlot(connection, 0))
+
+            val check = frame(14) { string("scope"); write(token.bytes()); write(ByteArray(16)) }
+            exchange(check, service::serveDirectV4) { input ->
+                input.readInt()
+                assertEquals(4, input.readInt())
+                assertEquals("RESUME_UNSUPPORTED", input.string())
+            }
+        }
+    }
+
+    @Test fun `resume status requires a UTF8 scope`() {
+        val room = DirectSyncRoom("scope", "ready", "176", true, 123, emptyList())
+        val check = frame(14) { writeInt(1); writeByte(0xff); write(ByteArray(32 + 16)) }
+        exchange(room, check) { input ->
+            input.readInt()
+            assertEquals(4, input.readInt())
+            assertEquals("BAD_REQUEST", input.string())
+        }
+    }
+
     @Test fun `reserve and ready pass revision while check resume binds nonce and does not allocate`() {
         val content = artifact()
         val room = DirectSyncRoom("scope", "ready", "176", true, 123, emptyList(), content = content)
@@ -98,12 +147,15 @@ class DirectModSyncV4ProtocolTest {
             override fun renew(scope: String, token: String): RoomResult<RoomAdmissionLedger.SyncLeaseSnapshot> = fail("Unexpected renew")
             override fun release(scope: String, token: String): RoomResult<Unit> = fail("Unexpected release")
         }
+        exchange(request, { socket ->
+            if (version == 4) DirectModSyncProtocol.serveV4(socket, { room }, authority, resume)
+            else DirectModSyncProtocol.serveV3(socket, { room }, authority, resume)
+        }, inspect)
+    }
+    private fun exchange(request: ByteArray, serve: (Socket) -> Unit, inspect: (DataInputStream) -> Unit) {
         ServerSocket(0, 8, InetAddress.getLoopbackAddress()).use { server ->
             val pool = Executors.newSingleThreadExecutor()
-            val task = pool.submit { server.accept().use { socket ->
-                if (version == 4) DirectModSyncProtocol.serveV4(socket, { room }, authority, resume)
-                else DirectModSyncProtocol.serveV3(socket, { room }, authority, resume)
-            } }
+            val task = pool.submit { server.accept().use(serve) }
             try { Socket(InetAddress.getLoopbackAddress(), server.localPort).use { socket ->
                 socket.soTimeout = 5000; socket.getOutputStream().apply { write(request); flush() }; inspect(DataInputStream(socket.getInputStream()))
             }; task.get(5, TimeUnit.SECONDS) } finally { pool.shutdownNow() }

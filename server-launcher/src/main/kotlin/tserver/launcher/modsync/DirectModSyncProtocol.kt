@@ -81,9 +81,7 @@ internal object DirectModSyncProtocol {
                 if (length !in 53..564) { error("BAD_REQUEST"); return }
                 val scopeLength = input.readInt()
                 if (scopeLength !in 1..512 || length != 4 + scopeLength + 32 + 16) { error("BAD_REQUEST"); return }
-                val scope = Charsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
-                    .decode(ByteBuffer.wrap(ByteArray(scopeLength).also(input::readFully))).toString()
-                if (scope.isBlank() || scope.any(Char::isISOControl)) { error("BAD_REQUEST"); return }
+                val scope = input.scope(scopeLength) ?: run { error("BAD_REQUEST"); return }
                 val secret = ByteArray(32).also(input::readFully).joinToString("") { "%02x".format(it) }
                 val nonce = ByteArray(16).also(input::readFully).joinToString("") { "%02x".format(it) }
                 when (val status = resumes?.check(scope, secret, nonce)) {
@@ -95,8 +93,9 @@ internal object DirectModSyncProtocol {
                             writeInt(lease.capacity.occupied + lease.capacity.pending); writeInt(lease.capacity.limit); writeInt(lease.syncPending) })
                         output.flush()
                     }
-                    is RoomResult.Rejected -> error(if (status.reason == RoomFailure.NOT_READY) "NOT_READY" else "RESUME_INVALID")
-                    else -> error("RESUME_UNSUPPORTED")
+                    is RoomResult.Rejected -> error(resumeError(status.reason))
+                    null -> error("RESUME_UNSUPPORTED")
+                    RoomResult.Unknown -> error("INTERNAL_ERROR")
                 }
                 return
             }
@@ -105,13 +104,12 @@ internal object DirectModSyncProtocol {
                 val revisionRequest = version == 4 && kind in setOf(RESERVE, CONTENT_READY)
                 if (length !in 37..(if (revisionRequest) 616 else 548)) { error("BAD_REQUEST"); return }
                 val scopeLength = input.readInt()
-                if (scopeLength !in 1..512 || !revisionRequest && length != 4 + scopeLength + 32) { error("BAD_REQUEST"); return }
-                val scopeBytes = ByteArray(scopeLength).also { input.readFully(it) }
-                val scope = try {
-                    Charsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
-                        .decode(ByteBuffer.wrap(scopeBytes)).toString()
-                } catch (_: java.nio.charset.CharacterCodingException) { error("BAD_REQUEST"); return }
-                if (scope.isBlank() || scope.any(Char::isISOControl)) { error("BAD_REQUEST"); return }
+                if (scopeLength !in 1..512) { error("BAD_REQUEST"); return }
+                val suffixLength = length - (4 + scopeLength + 32)
+                if (if (revisionRequest) suffixLength != 4 && suffixLength != 68 else suffixLength != 0) {
+                    error("BAD_REQUEST"); return
+                }
+                val scope = input.scope(scopeLength) ?: run { error("BAD_REQUEST"); return }
                 val token = ByteArray(32).also { input.readFully(it) }.joinToString("") { "%02x".format(it.toInt() and 255) }
                 val revision = if (revisionRequest) {
                     val size = input.readInt()
@@ -130,11 +128,7 @@ internal object DirectModSyncProtocol {
                             }
                             started = true; output.write(bytes); output.flush()
                         }
-                        is RoomResult.Rejected -> error(when (grant.reason) {
-                            RoomFailure.NOT_READY, RoomFailure.LIMIT_REACHED -> "NOT_READY"
-                            RoomFailure.UNSUPPORTED -> "RESUME_UNSUPPORTED"
-                            else -> "RESUME_INVALID"
-                        })
+                        is RoomResult.Rejected -> error(resumeError(grant.reason))
                         else -> error("INTERNAL_ERROR")
                     }
                     return
@@ -261,6 +255,22 @@ internal object DirectModSyncProtocol {
         } catch (_: Exception) {
             if (!started) runCatching { error("INTERNAL_ERROR") }
         }
+    }
+
+    private fun DataInputStream.scope(size: Int): String? {
+        val bytes = ByteArray(size).also(::readFully)
+        val value = try {
+            Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()
+        } catch (_: java.nio.charset.CharacterCodingException) {
+            return null
+        }
+        return value.takeIf { it.isNotBlank() && it.none(Char::isISOControl) }
+    }
+
+    private fun resumeError(reason: RoomFailure): String = when (reason) {
+        RoomFailure.NOT_READY, RoomFailure.LIMIT_REACHED -> "NOT_READY"
+        RoomFailure.UNSUPPORTED -> "RESUME_UNSUPPORTED"
+        else -> "RESUME_INVALID"
     }
 
     private fun frame(kind: Int, body: DataOutputStream.() -> Unit): ByteArray {
