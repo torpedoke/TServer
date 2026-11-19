@@ -24,7 +24,7 @@
 ## 插件项目的仓库归属（2026-11-08）
 
 - TServer 的源码集成以 `origin/master` 为唯一主线；当前同步结果与短期工作分支见[唯一路线的开发基线](组合式房间重构计划-2026-10-31.md#development-baseline)，历史分支不是新的开发起点。
-- **内置插件例外**：继续留在本仓 `plugins/`，与宿主、公共契约、SDK 一起审查、重编和发行。当前内置集合以 [settings.gradle.kts](../settings.gradle.kts) 与 [BuiltinPlugins.defaults](../server-launcher/src/main/kotlin/tserver/launcher/BuiltinPlugins.kt) 为准；不把内置源码拆到外部仓库。
+- **内置插件例外**：继续留在本仓 `plugins/`，与宿主、公共契约、SDK 一起审查、重编和发行。当前内置集合以 [settings.gradle.kts](../settings.gradle.kts) 与 [BuiltinPlugins.defaults](../server-launcher/src/main/kotlin/tserver/launcher/bootstrap/BuiltinPlugins.kt) 为准；不把内置源码拆到外部仓库。
 - **所有外部/推荐插件各自独立 Git 插件项目**：独立源码历史、版本、测试和发行；同一项目可含协作模块和多个 JAR。后续建立/补齐项目仓库前先保全现有源码，不按目录名、JAR 名或历史宿主分支猜测成果归属。
 - 外部插件只依赖匹配的公共 SDK/已发布契约，不依赖 runtime/headless 或 includeBuild 宿主实现。验收同时记录插件项目提交与 dirty、宿主/SDK 提交或源码指纹、API 代次及 SDK/JAR 散列；`0.1.0` 同名不证明同一构建。
 - 外部源码、插件业务数据、Mod、部署配置与宿主分别保全；独立 Git 不自动备份忽略数据。项目迁移/重编仍归既有 G1/G2，不以初始化 Git 或改 api-version 宣称完成。本轮只确认归属，不初始化、迁移、升级或部署外部插件。

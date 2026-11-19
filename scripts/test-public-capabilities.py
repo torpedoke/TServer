@@ -5,7 +5,7 @@ TSERVER_TEST_ENGINE_DIR (or dist/dev/tserver/engine/official115). JDK 21 require
 Uses the current source API baseline for installDist, or verified release metadata
 for a frozen candidate; the SDK must agree with that API level.
 Builds the external plugin using only the distributed SDK and JDK, exercises
-13-seat vanilla and 16-seat explicit-Mod workers, then stops only its own workers.
+vanilla and explicit-Mod workers with empty, selective and default spawn policies.
 Does not connect to production, does not prove client/effect ACK, and never
 silently converts UNKNOWN or a failed step to success.
 """
@@ -18,6 +18,7 @@ import shutil
 import socket
 import subprocess
 import time
+import urllib.error
 import urllib.request
 import uuid
 import zipfile
@@ -98,13 +99,13 @@ def build_probe(java_bin, sdk, install, run, api_level):
     return jar
 
 
-def exercise(capacity, java_bin, engine, install, probe, run, api_level):
+def exercise(capacity, spawn_policy, java_bin, engine, install, probe, run, api_level):
     home = run / f"capacity-{capacity}"
     (home / "config").mkdir(parents=True)
     plugin = home / "plugins" / PLUGIN_ID
     plugin.mkdir(parents=True)
     shutil.copy2(probe, home / "plugins/public-lobby-probe.jar")
-    allow_spawn = capacity == 16
+    use_mod = spawn_policy != "empty"
     settings = ["room.auto_open=true", "mods.sync.enabled=true", "mods.sync.bind=127.0.0.1",
                 "room.host_policy=none"]
     settings.extend(f"room.spec.writers.{domain}={PLUGIN_ID}"
@@ -113,16 +114,20 @@ def exercise(capacity, java_bin, engine, install, probe, run, api_level):
         f"room.spec.policies.lobby_action_gates={PLUGIN_ID}:deny-nukes",
         f"room.spec.grants.{PLUGIN_ID}.policy_domains=lobby_action_gates",
     ])
-    if allow_spawn:
+    if use_mod:
         shutil.copytree(ROOT / "test-mods/tserver-search-withdraw", home / "mods/tserver-search-withdraw")
-        settings.extend(["mods.enabled=tserver-search-withdraw", "gameplay.spawn_units=swDeployHelper"])
-        (plugin / "allow-spawn").write_text("Explicit test-only spawn whitelist", encoding="utf-8")
+        settings.append("mods.enabled=tserver-search-withdraw")
+    if spawn_policy != "default":
+        settings.append("gameplay.spawn_whitelist_enabled=true")
+    if spawn_policy == "selective":
+        settings.append("gameplay.spawn_units=swDeployHelper")
+    (plugin / "probe.properties").write_text(f"api.level={api_level}\nspawn.policy={spawn_policy}\n", encoding="utf-8")
     (home / "config/server.properties").write_text("\n".join(settings) + "\n", encoding="utf-8")
     used = set()
     game, control, sync = (reserve_candidate_port(used) for _ in range(3))
     target = {"cluster": f"isolated-public-api{api_level}", "server": "local", "instance": f"capacity-{capacity}"}
     envelope = {**target, "spec": "smoke", "role": "GAME", "mode": "REDIRECT", "protocol": "official115",
-                "content": "test-mod" if allow_spawn else "vanilla", "capacity": capacity,
+                "content": "test-mod" if use_mod else "vanilla", "capacity": capacity,
                 "controlPort": control, "pools": [], "endpoint": {"host": "127.0.0.1", "port": game}}
     env = os.environ.copy()
     token = uuid.uuid4().hex  # Never written to the evidence or source config.
@@ -136,14 +141,25 @@ def exercise(capacity, java_bin, engine, install, probe, run, api_level):
         java = java_bin / ("java.exe" if os.name == "nt" else "java")
         process = subprocess.Popen(
             [str(java), "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8",
-             f"-Dtserver.probe.apiLevel={api_level}",
              "-cp", str(install / "lib/*"), "tserver.launcher.MainKt"],
             cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         try:
             deadline = time.monotonic() + 150
+            lobby_ready = plugin / "lobby-ready"
             while time.monotonic() < deadline and process.poll() is None:
                 if (plugin / "FAIL.txt").exists():
                     raise AssertionError((plugin / "FAIL.txt").read_text(encoding="utf-8"))
+                if not lobby_ready.exists():
+                    try:
+                        initial = rpc(control, token, target, "snapshot").get("value") or {}
+                    except urllib.error.HTTPError:
+                        raise
+                    except (urllib.error.URLError, ConnectionError, TimeoutError):
+                        initial = {}
+                    if (initial.get("ready") and initial.get("phase") == "LOBBY" and
+                            initial.get("admission") == "OPEN" and initial.get("sampleRemainingNanos", 0) > 0):
+                        assert initial["engineCapacity"] == initial["configuredCapacity"] == initial["limit"] == capacity
+                        lobby_ready.touch()
                 if (plugin / "PASS.txt").exists():
                     break
                 time.sleep(0.2)
@@ -164,8 +180,8 @@ def exercise(capacity, java_bin, engine, install, probe, run, api_level):
             process.wait(timeout=30)
             assert process.returncode == 0, process.returncode
             print(f"PASS capacity={capacity} actual 2-AI READY + lobby plans + gate denial + history + tracked spawn; "
-                  f"spawnWhitelist={allow_spawn}", flush=True)
-            return {"capacity": capacity, "apiLevel": api_level, "spawnWhitelist": allow_spawn, "status": "PASS", "workerExit": 0}
+                  f"spawnPolicy={spawn_policy}", flush=True)
+            return {"capacity": capacity, "apiLevel": api_level, "spawnPolicy": spawn_policy, "status": "PASS", "workerExit": 0}
         finally:
             if process.poll() is None:
                 try:
@@ -208,8 +224,8 @@ def main():
     try:
         api_level = probe_api_level(install)
         probe = build_probe(java_bin, sdk, install, run, api_level)
-        for capacity in (13, 16):
-            summary.append(exercise(capacity, java_bin, engine, install, probe, run, api_level))
+        for capacity, policy in [(13, "empty"), (15, "default"), (16, "selective")]:
+            summary.append(exercise(capacity, policy, java_bin, engine, install, probe, run, api_level))
     except Exception as error:
         summary.append({"status": "FAIL", "error": str(error)})
         raise

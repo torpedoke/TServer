@@ -8,7 +8,7 @@ internal class Official115UnitGameplay(
     private val loader: ClassLoader,
     private val allowedActions: Set<String>,
     /** 允许宿主生成的 Mod 单位类型（typeKey）；只能命中 Mod 自定义类型。 */
-    private val allowedSpawns: Set<String> = emptySet(),
+    private val allowedSpawns: Set<String>? = null,
     private val queryLimits: Official115QueryLimits = Official115QueryLimits(),
     private val queryClock: () -> Long = System::nanoTime,
     private val ruleTable: UnitActionRuleTable = UnitActionRuleTable.compile(allowedActions, emptySet()),
@@ -40,7 +40,8 @@ internal class Official115UnitGameplay(
     private val controllerField = gameType.getField("cf")
     private val engineTick = gameType.getField("by")
     private val customMetadata = type("com.corrodinggames.rts.game.units.custom.l")
-    private val customTypeList = customMetadata.getField("c")
+    // Official d contains only active/networked custom types. The full catalogue c includes disabled mods.
+    private val activeCustomTypes = customMetadata.getField("d")
     private val customTypeName = customMetadata.getField("M")
     private val orderType = type("com.corrodinggames.rts.game.units.au")
     private val unitTypeBase = type("com.corrodinggames.rts.game.units.as")
@@ -50,9 +51,6 @@ internal class Official115UnitGameplay(
     private val spawnOrder = orderType.getMethod(
         "a", Float::class.javaPrimitiveType, Float::class.javaPrimitiveType, unitTypeBase, Int::class.javaPrimitiveType,
     )
-    // Explicit, process-wide escape hatch for isolated test servers only. It bypasses
-    // type allowlisting and terminal-player-state checks, not lockstep submission.
-    private val uncheckedSpawnTest = System.getenv("TSERVER_UNSAFE_TEST_SPAWN") == "1"
     private val outcomes by lazy { Official115MatchOutcomes(playerType) }
     private val slot = field(playerType, "k")
     private val team = field(playerType, "r")
@@ -242,7 +240,7 @@ internal class Official115UnitGameplay(
     }
 
     /**
-     * 在指定玩家位置生成一个白名单内的 Mod 单位。走官方锁步命令队列（与 action 提交同一条通道），
+     * 在指定玩家位置生成一个当前启用的自定义单位，按宿主配置过滤类型。走官方锁步命令队列（与 action 提交同一条通道），
      * 生成前确认该玩家仍在局内且未失败（未投降 / 未科技失败 / 未被判胜；全灭标记只作为观察事实）。
      */
     fun spawn(engine: Any, network: Any, context: GameplayContext, request: UnitSpawnRequest): UnitSpawnSubmission =
@@ -260,7 +258,7 @@ internal class Official115UnitGameplay(
     private fun spawnImpl(engine: Any, network: Any, context: GameplayContext, request: UnitSpawnRequest,
         expectedPlayer: Any?): UnitSpawnSubmission {
         if (!request.valid()) return UnitSpawnSubmission.Rejected(UnitGameplayFailure.INVALID_ARGUMENT)
-        if (!uncheckedSpawnTest && request.typeKey !in allowedSpawns) return UnitSpawnSubmission.Rejected(UnitGameplayFailure.NOT_AUTHORIZED)
+        if (allowedSpawns != null && request.typeKey !in allowedSpawns) return UnitSpawnSubmission.Rejected(UnitGameplayFailure.NOT_AUTHORIZED)
         val target = try {
             playerAt.invoke(null, request.ownerSlot)
         } catch (_: Exception) {
@@ -272,13 +270,16 @@ internal class Official115UnitGameplay(
         } catch (_: Exception) {
             return UnitSpawnSubmission.Rejected(UnitGameplayFailure.ENGINE_FAILURE)
         }
-        if (!uncheckedSpawnTest && spawnBlockedByPlayerState(state)) {
+        if (spawnBlockedByPlayerState(state)) {
             return UnitSpawnSubmission.Rejected(UnitGameplayFailure.NOT_AUTHORIZED)
         }
-        val metadata = runCatching {
-            (customTypeList.get(null) as Iterable<*>).filterNotNull()
-                .firstOrNull { customTypeName.get(it) == request.typeKey }
-        }.getOrNull() ?: return UnitSpawnSubmission.Rejected(UnitGameplayFailure.NOT_FOUND)
+        val metadata = try {
+            (activeCustomTypes.get(null) as Iterable<*>).singleOrNull {
+                it != null && customTypeName.get(it) == request.typeKey
+            }
+        } catch (_: Exception) {
+            return UnitSpawnSubmission.Rejected(UnitGameplayFailure.ENGINE_FAILURE)
+        } ?: return UnitSpawnSubmission.Rejected(UnitGameplayFailure.NOT_FOUND)
         return submitSpawnCommand(context, prepare = {
             val controller = controllerField.get(engine)
             val command = controller.javaClass.getMethod("b").invoke(controller)

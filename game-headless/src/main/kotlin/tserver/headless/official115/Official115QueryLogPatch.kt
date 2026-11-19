@@ -35,7 +35,8 @@ internal object Official115QueryLogs {
     @JvmStatic fun redact(message: String): String {
         if (!message.startsWith("Using query string:")) return message
         val query = message.substringAfter(':').trimStart()
-        val prefix = listOf("txjsmd2_", "txjsmd3r_", "txjsmd4_", "txjsmd4r_").firstOrNull { query.startsWith(it) } ?: return message
+        // An unprefixed query can itself be a room handoff credential.
+        val prefix = listOf("txjsmd2_", "txjsmd3r_", "txjsmd4_", "txjsmd4r_").firstOrNull { query.startsWith(it) }.orEmpty()
         return "Using query string:${prefix}<redacted>"
     }
 }

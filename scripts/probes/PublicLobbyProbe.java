@@ -12,12 +12,19 @@ public final class PublicLobbyProbe implements Plugin {
   private PluginLobbyAutomation lobby;
   private Registration subscription, gate;
   private LobbyOperationId pending;
+  private String spawnPolicy;
   private int step=0, ticks=0;
   private boolean failed=false, startSent=false, inMatchVerified=false;
   private final List<String> evidence=new ArrayList<>();
   public void onEnable(PluginContext c) {
-    require(PluginApiLevel.CURRENT == Integer.getInteger("tserver.probe.apiLevel", -1),
+    var settings=new Properties();
+    try(var reader=Files.newBufferedReader(c.getDataDirectory().resolve("probe.properties"))) {
+      settings.load(reader);
+    } catch(java.io.IOException error){throw new java.io.UncheckedIOException(error);}
+    require(PluginApiLevel.CURRENT == Integer.parseInt(settings.getProperty("api.level")),
             "SDK API level differs from the selected source/release baseline");
+    spawnPolicy=settings.getProperty("spawn.policy");
+    require(Set.of("empty","default","selective").contains(spawnPolicy),"invalid probe spawn policy");
     context=c; automation=c.getRoomAutomation(); lobby=automation.getLobbyAutomation();
     gate=c.getPolicies().registerLobbyActionGate("deny-nukes", facts -> {
       if (facts.getRequest() instanceof LobbyActionIntent.UpdateSettings) {
@@ -87,6 +94,8 @@ public final class PublicLobbyProbe implements Plugin {
     var ai=state.getMembers().stream().filter(m->Boolean.TRUE.equals(m.getAi())).toList();
     switch(step){
       case 0:
+        // The first lobby observation can precede the worker's initial admission publication.
+        if(!Files.exists(context.getDataDirectory().resolve("lobby-ready")))return;
         require(state.getSettings().getCapacity()!=null && state.getSettings().getCapacity()>=13,"configured engine capacity not published");
         var history=context.getEvents().matchHistory(0L,8,null);
         require(history instanceof tserver.api.match.MatchHistoryResult.Available,"production history unsupported "+history);
@@ -141,9 +150,21 @@ public final class PublicLobbyProbe implements Plugin {
     require(lookup instanceof tserver.api.gameplay.TrackedSpawnLookup.Found,"spawn lookup unavailable");
     var conflict=game.spawnTracked("probe-spawn",new tserver.api.gameplay.TrackedUnitSpawnRequest(ctx,participant.getParticipantId(),participant.getSlotAtStart(),"swDeployHelper",121.0,120.0));
     require(conflict instanceof tserver.api.gameplay.TrackedSpawnSubmission.Rejected && ((tserver.api.gameplay.TrackedSpawnSubmission.Rejected)conflict).getReason()==tserver.api.gameplay.TrackedSpawnFailure.KEY_CONFLICT,"spawn conflict unguarded");
-    boolean enabled=Files.exists(context.getDataDirectory().resolve("allow-spawn"));
-    if(enabled) require(operation.getOutcome() instanceof tserver.api.gameplay.TrackedSpawnOutcome.Queued,"whitelisted spawn not queued "+operation.getOutcome());
-    else require(operation.getOutcome() instanceof tserver.api.gameplay.TrackedSpawnOutcome.Rejected && ((tserver.api.gameplay.TrackedSpawnOutcome.Rejected)operation.getOutcome()).getReason()==tserver.api.gameplay.UnitGameplayFailure.NOT_AUTHORIZED,"default spawn whitelist bypass "+operation.getOutcome());
+    var ordinary=game.spawnUnit(participant.getSlotAtStart(),"swDeployHelper",130.0,120.0);
+    if(spawnPolicy.equals("empty")) {
+      require(operation.getOutcome() instanceof tserver.api.gameplay.TrackedSpawnOutcome.Rejected denied &&
+              denied.getReason()==tserver.api.gameplay.UnitGameplayFailure.NOT_AUTHORIZED,"tracked empty allowlist "+operation.getOutcome());
+      require(ordinary instanceof tserver.api.gameplay.UnitSpawnSubmission.Rejected denied &&
+              denied.getReason()==tserver.api.gameplay.UnitGameplayFailure.NOT_AUTHORIZED,"ordinary empty allowlist "+ordinary);
+    } else {
+      require(operation.getOutcome() instanceof tserver.api.gameplay.TrackedSpawnOutcome.Queued,"tracked "+spawnPolicy+" "+operation.getOutcome());
+      require(ordinary instanceof tserver.api.gameplay.UnitSpawnSubmission.Queued,"ordinary "+spawnPolicy+" "+ordinary);
+    }
+    var missing=game.spawnUnit(participant.getSlotAtStart(),"absentProbeUnit",130.0,120.0);
+    var missingReason=spawnPolicy.equals("default") ? tserver.api.gameplay.UnitGameplayFailure.NOT_FOUND
+                                               : tserver.api.gameplay.UnitGameplayFailure.NOT_AUTHORIZED;
+    require(missing instanceof tserver.api.gameplay.UnitSpawnSubmission.Rejected denied &&
+            denied.getReason()==missingReason,"unknown type under "+spawnPolicy+" "+missing);
     var wrong=game.spawnTracked("wrong-participant",new tserver.api.gameplay.TrackedUnitSpawnRequest(ctx,"unrelated-start-participant",participant.getSlotAtStart(),"swDeployHelper",120.0,120.0));
     require(wrong instanceof tserver.api.gameplay.TrackedSpawnSubmission.Recorded && ((tserver.api.gameplay.TrackedSpawnSubmission.Recorded)wrong).getOperation().getOutcome() instanceof tserver.api.gameplay.TrackedSpawnOutcome.Rejected && ((tserver.api.gameplay.TrackedSpawnOutcome.Rejected)((tserver.api.gameplay.TrackedSpawnSubmission.Recorded)wrong).getOperation().getOutcome()).getReason()==tserver.api.gameplay.UnitGameplayFailure.NOT_FOUND,"participant substitution not explicitly rejected "+wrong);
     record("SPAWN="+operation.getOutcome()+"; duplicateSameId=true; conflict=KEY_CONFLICT; wrongParticipant=REJECTED (Queued is not effect/client ACK)");

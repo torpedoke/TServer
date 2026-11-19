@@ -484,7 +484,7 @@ class ReleaseDistributionTest(unittest.TestCase):
         with self.assertRaisesRegex(ReleaseError, "PluginApiLevel"):
             inspect_package_abi(stale)
 
-    def test_fixed_teams_is_in_the_release_plugin_set(self) -> None:
+    def test_team_and_entry_plugins_are_in_the_release_plugin_set(self) -> None:
         repository_root = SCRIPT_DIR.parent
         convention = (
             repository_root
@@ -493,6 +493,8 @@ class ReleaseDistributionTest(unittest.TestCase):
         text = convention.read_text(encoding="utf-8")
         self.assertIn('project(":plugin-fixed-teams")', text)
         self.assertIn('"plugin-fixed-teams" to "tserver-fixed-teams.jar"', text)
+        self.assertIn('project(":plugin-entry-flow")', text)
+        self.assertIn('"plugin-entry-flow" to "tserver-entry-flow.jar"', text)
         self.assertIn('tasks.register("packageDistribution")', text)
 
     def test_package_cli_has_no_prebuilt_zip_shortcut(self) -> None:

@@ -31,6 +31,7 @@ import java.net.URLClassLoader
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -168,6 +169,43 @@ class PluginServiceBrokerTest {
             assertEquals(IoValue.Text("async"), (delivered.get() as IoResult.Completed).value)
             assertEquals(Thread.currentThread(), callbackThread.get())
         } finally {
+            broker.close()
+            runtime.close()
+            runtime.awaitTermination(2000)
+        }
+    }
+
+    @Test
+    fun `concurrent application requests are each delivered once while the host drains`() {
+        val count = 256
+        val broker = PluginServiceBroker(maxPendingPerConsumer = count, nanoTime = { 0L })
+        val runtime = runtime()
+        val worker = Executors.newSingleThreadExecutor()
+        try {
+            val publisher = broker.registry("application-owner", appOwner(runtime)) { true }
+            publisher.publish(id, PluginServiceHandler { call, context -> context.complete(call.payload) })
+            val consumer = appOwner(runtime)
+            val service = requireNotNull(broker.registry("consumer", consumer) { true }.find(id))
+            val target = applicationSink(consumer)
+            val deliveries = IntArray(count)
+            val receipts = worker.submit<List<TaskTicket>> {
+                List(count) { index ->
+                    val call = PluginServiceCall(id, "echo", IoValue.Text(index.toString()))
+                    val submission = service.request(call, target.sink<IoResult> { result ->
+                        assertEquals(IoResult.Completed(call.payload), result)
+                        deliveries[index]++
+                    }, IoOptions(maxResultBytes = 64))
+                    (submission as IoSubmission.Accepted).ticket
+                }
+            }
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (!receipts.isDone && System.nanoTime() < deadline) broker.drain()
+            val tickets = receipts.get(5, TimeUnit.SECONDS)
+            while (broker.drain().let { it.handled + it.delivered > 0 }) { /* drain the last batch */ }
+            assertTrue(deliveries.all { it == 1 })
+            assertTrue(tickets.all { it.snapshot().delivery == TaskDelivery.EXECUTED })
+        } finally {
+            worker.shutdownNow()
             broker.close()
             runtime.close()
             runtime.awaitTermination(2000)

@@ -192,13 +192,13 @@ interface PluginGameplay {
     fun submit(operationId: String, target: UnitRef, actionId: String): UnitActionSubmission
 
     /**
-     * 在指定玩家的位置上生成一个 Mod 单位。typeKey 必须在宿主 `gameplay.spawn_units` 白名单内，
+     * 在指定玩家的位置上生成一个当前启用的自定义单位。开启刷兵类型白名单时，typeKey 须在名单内。
      * 宿主会先确认该玩家仍在局内且未失败，再走官方锁步命令队列。
      */
     fun spawnUnit(ownerSlot: Int, typeKey: String, x: Double, y: Double): UnitSpawnSubmission =
         UnitSpawnSubmission.Rejected(UnitGameplayFailure.UNSUPPORTED)
 
-    /** 实际后端已接入最终上下文/参赛身份 guard 才为 true；不代表 typeKey 白名单已放行。 */
+    /** 实际后端已接入最终上下文/参赛身份 guard 才为 true；具体请求仍须通过宿主配置及玩家状态检查。 */
     fun supportsTrackedSpawns(): Boolean = false
 
     /**

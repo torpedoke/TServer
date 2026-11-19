@@ -48,13 +48,16 @@ class GamePortModSyncIngressTest {
         }
     }
 
-    @Test fun `resume secrets are redacted from query log`() {
+    @Test fun `registration log hides prefixed and bare credentials without changing unrelated logs`() {
         val secret = "a".repeat(64)
         assertEquals("Using query string:txjsmd3r_<redacted>", Official115QueryLogs.redact("Using query string: txjsmd3r_$secret"))
         assertEquals("Using query string:txjsmd2_<redacted>", Official115QueryLogs.redact("Using query string:txjsmd2_$secret"))
         assertEquals("Using query string:txjsmd4_<redacted>", Official115QueryLogs.redact("Using query string:txjsmd4_$secret"))
         assertEquals("Using query string:txjsmd4r_<redacted>", Official115QueryLogs.redact("Using query string:txjsmd4r_${secret}_${"b".repeat(32)}"))
-        assertEquals("Using query string:ordinary", Official115QueryLogs.redact("Using query string:ordinary"))
+        for (query in listOf(secret, "ordinary", " future_kind\nsecond line", "txjsmd4", "")) {
+            assertEquals("Using query string:<redacted>", Official115QueryLogs.redact("Using query string:$query"))
+        }
+        assertEquals("Client registered", Official115QueryLogs.redact("Client registered"))
     }
     @Test
     fun `fragmented prefix is routed only after all eight bytes and original bytes replay intact`() {

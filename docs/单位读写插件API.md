@@ -150,7 +150,9 @@ operationId由插件生成，为1..128字符的字母、数字及`._:-`（首字
 - `Rejected(reason)`：阶段、上下文、白名单、目标、可用性、线程或租约校验未通过。
 - `Unknown(context)`：异常或等待超时导致可能已经入队；不得自动换ID重发。先读取实际状态与业务记录对账。
 
-单位生成 `spawnUnit(ownerSlot, typeKey, x, y)` 同样区分 `Queued(targetTick)`、`Rejected(reason)` 和 `Unknown`。只有确定拒绝才可按“未受理”处理；入队调用、入队后回执读取或游戏线程等待异常都会保守返回 `Unknown`，禁止自动退款或重发。`Queued` 仍需重新采样确认效果，不是客户端执行回执。官方插件与宿主需一起构建更新，并在穷尽 `UnitSpawnSubmission` 的分支中处理 `Unknown`。
+单位生成的类型过滤由 [刷兵白名单配置](API11-公共能力使用与边界.md#6-可关联的安全-spawn) 控制，默认允许当前启用的自定义类型。
+
+`spawnUnit(ownerSlot, typeKey, x, y)` 同样区分 `Queued(targetTick)`、`Rejected(reason)` 和 `Unknown`。只有确定拒绝才可按“未受理”处理；入队调用、入队后回执读取或游戏线程等待异常都会保守返回 `Unknown`，禁止自动退款或重发。`Queued` 仍需重新采样确认效果，不是客户端执行回执。官方插件与宿主需一起构建更新，并在穷尽 `UnitSpawnSubmission` 的分支中处理 `Unknown`。
 
 插件停用后旧服务拒绝调用，跨线程拒绝调用。长计算在其他线程完成后，应在后续宿主回调重新查询并提交，不能把官方对象或游戏线程任务暴露给插件。第一版没有异步调度、因果回执流或崩溃恢复服务。
 

@@ -24,6 +24,15 @@ def port():
         return sock.getsockname()[1]
 
 
+def source_has_game(name, spec=None):
+    request = urllib.request.Request(f"http://127.0.0.1:{WEB_PORTS[name]}/admin/api/v1/status",
+                                     headers={"Authorization": "Bearer " + TOKEN})
+    with urllib.request.urlopen(request, timeout=5) as response:
+        rooms = json.load(response)["rooms"]
+    return any(r["role"] == "GAME" and r["phase"] == "LOBBY" and r["admission"] == "OPEN"
+               and (spec is None or r["specId"] == spec) for r in rooms)
+
+
 def rpc(control_port, op, **body):
     body.update(version=1, op=op, requestId=str(uuid.uuid4()))
     request = urllib.request.Request(f"http://127.0.0.1:{control_port}/v1/rooms", json.dumps(body).encode(),
@@ -54,13 +63,30 @@ def wait(predicate, seconds=90):
     raise AssertionError("Timed out; inspect " + str(RUN))
 
 
+def worker_plugins(control_port, room):
+    target = {key: room[key] for key in ("cluster", "server", "instance")}
+
+    def fresh_plugins():
+        report = rpc(control_port, "room-diagnostics", target=target)["value"]
+        if report["availability"] != "AVAILABLE" or report["quality"] != "FRESH":
+            return None
+        assert report["target"] == target and report["spec"] == room["spec"]
+        snapshot, = report["rooms"]
+        assert snapshot["room"] == target
+        return {plugin["id"]: plugin for plugin in snapshot["plugins"]}
+
+    return wait(fresh_plugins)
+
+
 def launch(name, control, rooms, peers, coordinator=None, extra_environment=None, room_configs=None):
     home = RUN / name
     home.mkdir(parents=True, exist_ok=True)
     for spec_id, properties in (room_configs or {}).items():
         config = home / "rooms" / spec_id / "config"
         config.mkdir(parents=True, exist_ok=True)
-        (config / "server.properties").write_text(properties, encoding="utf-8")
+        config_file = config / "server.properties"
+        if not config_file.exists():
+            config_file.write_text(properties, encoding="utf-8")
     web = port()
     WEB_PORTS[name] = web
     (home / "config").mkdir(exist_ok=True)
@@ -68,8 +94,11 @@ def launch(name, control, rooms, peers, coordinator=None, extra_environment=None
     (home / "plugins").mkdir(exist_ok=True)
     admin = next((ROOT / "plugins/admin-panel/build/libs").glob("*.jar"))
     shutil.copy2(admin, home / "plugins" / admin.name)
+    # These fixtures use the game listener; a single GAME template would also bind HTTP at gamePort + 2.
+    templates = [({"modSyncPort": 0, **room} if room.get("backend", "OFFICIAL") == "OFFICIAL" else room)
+                 for room in rooms]
     config = dict(cluster="test", server=name, publicHost="127.0.0.1", controlPort=control,
-                  tokenEnv="TSERVER_SMOKE_TOKEN", rooms=rooms, peers=peers)
+                  tokenEnv="TSERVER_SMOKE_TOKEN", rooms=templates, peers=peers)
     if coordinator is not None:
         config["coordinator"] = coordinator
     config_file = home / "deployment.json"
@@ -116,6 +145,25 @@ def receive(sock):
     return kind, read(size)
 
 
+def receive_managed_redirect(client, *ports, allow_questions=False):
+    deadline = time.monotonic() + 25
+    expected = {f"127.0.0.1:{port}" for port in ports}
+    while (remaining := deadline - time.monotonic()) > 0:
+        client.settimeout(remaining)
+        kind, body = receive(client)
+        if kind == 178:
+            length, = struct.unpack_from(">H", body, 10)
+            assert length == len(body) - 12
+            address, _, token = body[12:].decode("utf-8").partition("/")
+            assert address in expected and token, "unexpected redirect address or missing handoff token"
+            return
+        if kind == 108:
+            client.sendall(frame(109, body[:8] + bytes([1, 60])))
+        elif kind != 117 or not allow_questions:
+            raise AssertionError(f"unexpected packet while waiting for redirect: {kind}")
+    raise AssertionError("timed out waiting for managed redirect")
+
+
 def main():
     assert os.getenv("TSERVER_GAME_DIR"), "Set TSERVER_GAME_DIR"
     a, b, entry, game1, game2, lobby = [port() for _ in range(6)]
@@ -129,19 +177,28 @@ def main():
                                 room_configs={"game2-0": f"plugins.disabled={disabled}\n"}))
         processes.append(launch("a", a, [dict(id="entry", port=entry, role="ENTRY", backend="PROTOCOL",
                                               content="base", routePool="default")], [peer]))
-        rooms = wait(lambda: (r if len(r := rpc(b, "directory")["value"]) == 3 else None))
-        assert all(r["lifecycle"] == "READY" for r in rooms)
-        builtin = {"tserver-room-messages.jar", "tserver-room-commands.jar", "tserver-auto-start.jar", "tserver-unit-commands.jar"}
+        def ready_rooms():
+            rooms = rpc(b, "directory")["value"]
+            if (len(rooms) == 3 and all(r["lifecycle"] == "READY" for r in rooms)
+                    and all(r["phase"] == "LOBBY" for r in rooms if r["role"] == "GAME")):
+                return rooms
+
+        rooms = wait(ready_rooms)
+        builtin = {"tserver-room-messages.jar", "tserver-room-commands.jar", "tserver-auto-start.jar", "tserver-unit-commands.jar",
+                   "tserver-entry-flow.jar"}
         assert builtin <= {path.name for path in (RUN / "b/plugins").glob("*.jar")}
         assert not list((RUN / "b/plugins").glob("tserver-search-withdraw*.jar"))
-        log = RUN / "b/rooms/game1-0/worker.log"
-        wait(lambda: log.exists() and all(f"ID={name}" in log.read_text(encoding="utf-8", errors="replace") for name in
-            ["tserver-room-messages", "tserver-room-commands", "tserver-auto-start", "tserver-unit-commands"]))
-        print("PASS: fresh data home provisions and loads official room plugins, without example plugins")
-        clean_log = (RUN / "b/rooms/game2-0/worker.log").read_text(encoding="utf-8", errors="replace")
+        game1_room = next(r for r in rooms if r["spec"] == "game1-0")
+        game2_room = next(r for r in rooms if r["spec"] == "game2-0")
+        plugins = worker_plugins(b, game1_room)
         for plugin_id in disabled.split(","):
-            assert f"ID={plugin_id}" not in clean_log, f"disabled plugin unexpectedly enabled: {plugin_id}"
-        assert any(r["spec"] == "game2-0" and r["phase"] == "LOBBY" for r in rooms)
+            assert plugins[plugin_id]["enabled"] and plugins[plugin_id]["active"], plugins[plugin_id]
+        print("PASS: fresh data home provisions and loads official room plugins, without example plugins")
+        clean_plugins = worker_plugins(b, game2_room)
+        assert clean_plugins["tserver-fixed-teams"]["active"], clean_plugins["tserver-fixed-teams"]
+        for plugin_id in disabled.split(","):
+            plugin = clean_plugins.get(plugin_id)
+            assert plugin is None or (not plugin["enabled"] and not plugin["active"]), plugin
         print("PASS: room-specific disabled plugins leave a clean, usable official lobby")
         status_request = urllib.request.Request(f"http://127.0.0.1:{WEB_PORTS['b']}/admin/api/v1/status",
                                                 headers={"Authorization": "Bearer " + TOKEN})
@@ -163,32 +220,22 @@ def main():
                 return json.load(response)["state"] == "COMPLETED"
         wait(admin_completed, 15)
         print("PASS: scoped admin operation drains one worker and confirms its observed state")
-        def source_has_game():
-            request = urllib.request.Request(f"http://127.0.0.1:{WEB_PORTS['a']}/admin/api/v1/status",
-                                             headers={"Authorization": "Bearer " + TOKEN})
-            with urllib.request.urlopen(request, timeout=5) as response:
-                status = json.load(response)
-            return any(r["role"] == "GAME" and r["phase"] == "LOBBY" and r["admission"] == "OPEN" for r in status["rooms"])
-        wait(source_has_game)
+        wait(lambda: source_has_game("a"))
         with socket.create_connection(("127.0.0.1", entry), timeout=5) as client:
             client.settimeout(15)
             client.sendall(frame(160, utf("com.corrodinggames.rts") + struct.pack(">i", 4)))
             assert receive(client)[0] == 161
             client.sendall(registration_frame())
-            kind, body = receive(client)
-            assert kind == 178, (kind, body)
-            address_length = struct.unpack(">H", body[10:12])[0]
-            address = body[12:12 + address_length].decode()
-            assert address.startswith("127.0.0.1:") and "/" in address
+            receive_managed_redirect(client, game1, game2, allow_questions=True)
             print("PASS: real entry TCP -> remote HTTP reservation -> redirect packet (token hidden)")
-        target = {k: rooms[0][k] for k in ("cluster", "server", "instance")}
+        target = {k: game1_room[k] for k in ("cluster", "server", "instance")}
         result = rpc(b, "drain", target=target)
         assert result["status"] == "VALUE", result
         wait(lambda: any(r["instance"] == target["instance"] and r["lifecycle"] == "DRAINING" for r in rpc(b, "directory")["value"]))
         assert rpc(b, "drain", target={**target, "instance": "old-instance"})["status"] == "STALE_ROOM"
         print("PASS: drain reaches actual worker; stale instance rejected; second room remains ready")
-        sibling = next(r for r in rooms if r["spec"] == "game2-0")
-        victim = rooms[0]
+        sibling = game2_room
+        victim = game1_room
         if os.name == "nt":
             subprocess.run(["taskkill", "/PID", str(victim["pid"]), "/F"], check=True, stdout=subprocess.DEVNULL)
         else:

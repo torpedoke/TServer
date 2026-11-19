@@ -372,6 +372,9 @@ class PluginIoRuntime(
                                 val missed = ((now - task.due).coerceAtLeast(0) / task.interval) + 1
                                 task.due += missed * task.interval
                                 task.state = ScheduledTaskState.SCHEDULED
+                                // Put a rearmed timer behind its waiting siblings for the next drain.
+                                scheduled.remove(task.id)
+                                scheduled[task.id] = task
                             }
                         }
                     }

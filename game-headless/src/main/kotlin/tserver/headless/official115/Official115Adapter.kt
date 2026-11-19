@@ -85,7 +85,7 @@ class Official115Adapter internal constructor(
         commandPrefixes: List<String> = listOf(".", "/"), listenPort: Int = 5123,
         modsDir: Path? = null, enabledMods: Set<String> = emptySet(), allowedUnitActions: Set<String> = emptySet(),
         serverOnlyActions: Set<String> = allowedUnitActions,
-        spawnUnitTypes: Set<String> = emptySet(),
+        spawnUnitTypes: Set<String>? = null,
         requestedCapacity: Int? = null, serverNamespace: String? = null) : this(
         gameDir, customMapsDir, officialMapsEnabled, commandPrefixes, modsDir, enabledMods, serverOnlyActions, requestedCapacity,
         tserver.game.UnitActionRuleTable.compile(allowedUnitActions, serverOnlyActions), serverNamespace, { loader, checked ->
@@ -145,7 +145,7 @@ class Official115Adapter internal constructor(
     private val matchParticipants = linkedMapOf<Int, tserver.game.PlayerView>()
     private var participantMatchId: String? = null
     private var participantGeneration: MatchGeneration? = null
-    private var startTransition = false
+    @Volatile private var startTransition = false
     private val instanceId = UUID.randomUUID().toString()
     /** 每个适配器唯一；关房重建后的旧连接引用不会命中新会话。 */
     private val sessionId = SessionId("official-115-$instanceId")
@@ -155,8 +155,9 @@ class Official115Adapter internal constructor(
     @Volatile private var availablePlayerSlots: Int? = null
     /** 官方对局内槽位固定；用于重连后恢复控制角色和回调快速准入，不用作操作目标。 */
     @Volatile private var matchControllerSlot: Int? = null
-    @Volatile private var generation = MatchGeneration(0)
-    @Volatile private var epoch = tserver.game.SimulationEpoch(0)
+    @Volatile private var publishedReport = EngineReport(EnginePhase.ABSENT, sessionId, MatchGeneration(0), null)
+    private val generation get() = publishedReport.generation
+    private val epoch get() = publishedReport.epoch
     private val epochLock = Any()
     private var observedResyncCount = -1
     @Volatile private var pendingStart = false
@@ -247,29 +248,14 @@ class Official115Adapter internal constructor(
     private fun failedStart(): OperationResult.Rejected? = if (destroyed) null else
         engine?.startAttempt?.takeIf { it.rebuildRequired }?.rebuildRejection()
 
-    // 报告
+    /** Queue at most one lightweight game-thread refresh, then return a single immutable publication. */
     override fun report(): EngineReport {
-        // 只排队刷新；普通状态查询不等待游戏线程。snapshot/submit 在边界同步采样。
-        observeSimulationEpoch(await = false)
-        val runtime = engine
-        val phase = when {
-            destroyed -> EnginePhase.DESTROYED
-            returning -> EnginePhase.IN_MATCH
-            runtime?.inMatch == true -> EnginePhase.IN_MATCH
-            runtime?.lobbyOpen == true -> EnginePhase.LOBBY
-            ready -> EnginePhase.READY
-            else -> EnginePhase.ABSENT
+        refreshReport(await = false)
+        val last = publishedReport
+        if ((last.phase == EnginePhase.LOBBY || last.phase == EnginePhase.IN_MATCH) && engine?.gameThreadAlive == false) {
+            return last.copy(phase = EnginePhase.READY, tick = null, matchTimeOrigin = null)
         }
-        return EngineReport(
-            phase = phase,
-            sessionId = sessionId,
-            generation = generation,
-            tick = runtime?.tick,
-            epoch = epoch,
-            // 原点由真实模拟实例持有，不按 generation/epoch 缓存；受理开局不能开时钟。
-            matchTimeOrigin = if (phase == EnginePhase.IN_MATCH) runtime?.matchTimeOrigin else null,
-            startAttempt = runtime?.startAttempt,
-        )
+        return last
     }
 
     @Synchronized
@@ -278,19 +264,11 @@ class Official115Adapter internal constructor(
         // Other host lifecycle calls serialize on this monitor; the game task never takes it.
         if (startTransition) return MatchSnapshot(sessionId, generation, null, emptyList())
         val runtime = if (ready && !destroyed) engine else null
-        val observation = runtime?.observe { gameplayContext(it) }
+        val scope = generation
+        var report = publishedReport
+        val observation = runtime?.observe { facts -> report = publishReport(runtime, scope, facts) }
         availablePlayerSlots = observation?.registrationCapacity
-        val matching = returning || observation?.inMatch == true
-        val report = EngineReport(
-            phase = when {
-                destroyed -> EnginePhase.DESTROYED
-                matching -> EnginePhase.IN_MATCH
-                observation?.lobbyOpen == true -> EnginePhase.LOBBY
-                ready -> EnginePhase.READY
-                else -> EnginePhase.ABSENT
-            },
-            sessionId = sessionId, generation = generation, tick = observation?.tick, epoch = epoch,
-        )
+        val matching = report.phase == EnginePhase.IN_MATCH
         val start = observation?.start?.takeIf { matching && it.facts?.generation == generation }
         val records = observation?.connections.orEmpty()
         reconcileIdentities(records)
@@ -400,7 +378,7 @@ class Official115Adapter internal constructor(
             teamsLocked = observation?.teamsLocked,
             lobbySettings = observation?.lobbySettings,
             lobbyRules = observation?.lobbyRules,
-            startAttempt = observation?.startAttempt,
+            startAttempt = report.startAttempt,
             matchRules = observation?.matchRules,
             startFacts = start?.facts,
             startParticipants = start?.participants,
@@ -458,8 +436,12 @@ class Official115Adapter internal constructor(
             mapEntries = Official115MapCatalog.scanDirectories(dir, customMapsDir, officialMapsEnabled)
             runtime.installCallbacks(callbacksFor(runtime))
             engineDir = dir
-            ready = true
-            observeSimulationEpoch()
+            lateinit var initial: Official115ReportFacts
+            runtime.observeReport(await = true) { initial = requireNotNull(it) }
+            synchronized(epochLock) {
+                publishedReport = reportFrom(generation, initial, sampledEpoch(initial.resyncCount))
+                ready = true
+            }
             OperationResult.Accepted
         } catch (error: Throwable) {
             // 中断状态待清理完成后恢复，避免 awaitTermination 立刻中断。
@@ -470,7 +452,7 @@ class Official115Adapter internal constructor(
             } catch (cleanup: Exception) {
                 error.addSuppressed(cleanup)
                 // 清理未完成时禁止重载，保留资源引用供 destroy() 重试。
-                destroyed = true
+                markDestroyed()
             } finally {
                 if (interrupted) Thread.currentThread().interrupt()
             }
@@ -495,8 +477,6 @@ class Official115Adapter internal constructor(
                 if (!rawInputs.offer(tserver.game.PlayerTextCommand(identity.id, sessionId, identity.generation, "", "",
                     dispatchCommand = false, captureSequence = textCaptureSequence.incrementAndGet(), historyComplete = false))) rawInputGap.set(true)
             }
-            // 官方 ad 的调用点：ac.a(connection, player.v, message)；第一个字符串是玩家名。
-            if (SAMPLING) println("[采样/聊天] name=[$first] text=[$rawText]")
             val route = Official115ChatRouting.route(rawText, chatPrefixes)
             if (route is Official115ChatRouting.Route.HostCommand) {
                 // Authentication and non-blocking submission stay with the adapter.
@@ -690,7 +670,12 @@ class Official115Adapter internal constructor(
         }
         override fun startSucceeded() { if (runtime.startAttempt?.rebuildRequired != true) pendingStart = true }
         override fun startFailed(attempt: tserver.game.MatchStartAttempt) {
-            // Cached fact is owned by the engine; never acquire adapter/identity locks here.
+            synchronized(epochLock) {
+                if (runtime === engine && ready && !destroyed && attempt.generation == generation) {
+                    val phase = if (publishedReport.phase == EnginePhase.IN_MATCH) EnginePhase.LOBBY else publishedReport.phase
+                    publishedReport = EngineReport(phase, sessionId, generation, null, epoch, startAttempt = attempt)
+                }
+            }
             LOG.warning("Start attempt failed: attempt=" + attempt.attemptId + " generation=" + attempt.generation.value +
                 " code=" + attempt.failureCode + " rebuildRequired=true reason=" + attempt.failureReason)
         }
@@ -762,12 +747,12 @@ class Official115Adapter internal constructor(
             val opened = requireNotNull(initialization).call(
                 timeoutMillis = Official115OperationTimeouts.OPEN_LOBBY_CALL_MILLIS,
             ) { runtime.openLobbyResult() }
-            if (opened == OperationResult.Accepted && runtime.lobbyOpen) OperationResult.Accepted
+            if (opened == OperationResult.Accepted && refreshReport(await = true)?.lobbyOpen == true) OperationResult.Accepted
             else if (opened is OperationResult.Rejected) opened
             else OperationResult.Rejected(RejectReason.OPEN_FAILED)
         } catch (error: Throwable) {
             // 超时后不确定请求是否已执行；关闭整个会话，禁止自动重发或报告开房成功。
-            destroyed = true
+            markDestroyed()
             val wasInterrupted = Thread.interrupted()
             try { releaseResources() } catch (cleanup: Exception) { error.addSuppressed(cleanup) }
             if (wasInterrupted || error is InterruptedException) Thread.currentThread().interrupt()
@@ -840,7 +825,10 @@ class Official115Adapter internal constructor(
         discardConnectionEventsForGenerationChange()
         synchronized(matchParticipants) { matchParticipants.clear() }
         synchronized(identities) {
-            generation = MatchGeneration(generation.value + 1)
+            synchronized(epochLock) {
+                returning = false
+                advanceGeneration()
+            }
             invalidateRoomRequests(generation)
             identities.replaceAll { _, identity -> identity.copy(generation = generation) }
         }
@@ -853,13 +841,12 @@ class Official115Adapter internal constructor(
         controllerConnection = null
         matchControllerSlot = null
         pendingStart = false
-        returning = false
     }
 
     /** 停止官方线程，再释放初始化线程和加载器。失败时保留引用供再次清理。 */
     @Synchronized
     override fun destroy(): OperationResult {
-        destroyed = true
+        markDestroyed()
         synchronized(identities) { closeRoomRequests() }
         synchronized(matchParticipants) { matchParticipants.clear() }
         return try {
@@ -875,7 +862,10 @@ class Official115Adapter internal constructor(
     }
 
     private fun releaseResources() {
-        ready = false
+        synchronized(epochLock) {
+            ready = false
+            if (!destroyed) publishedReport = EngineReport(EnginePhase.ABSENT, sessionId, generation, null, epoch)
+        }
         synchronized(identities) {
             if (destroyed) closeRoomRequests() else invalidateRoomRequests()
         }
@@ -919,19 +909,69 @@ class Official115Adapter internal constructor(
             operationRejectionDetail(code, "adapter", values))
     }
 
-    private fun observeSimulationEpoch(await: Boolean = true) {
-        if (!ready || destroyed) return
-        engine?.observeResyncCount(await) { current ->
-            gameplayContext(current)
+    private fun markDestroyed() = synchronized(epochLock) {
+        destroyed = true
+        publishedReport = EngineReport(EnginePhase.DESTROYED, sessionId, generation, null, epoch)
+    }
+
+    /** Both accepted start and confirmed return begin in a hosted room. Loading supplies its own origin. */
+    private fun advanceGeneration(start: EngineReport? = null, attempt: tserver.game.MatchStartAttempt? = null) {
+        val next = MatchGeneration(generation.value + 1)
+        publishedReport = when {
+            start == null || attempt?.rebuildRequired == true ->
+                EngineReport(EnginePhase.LOBBY, sessionId, next, null, epoch, startAttempt = attempt?.takeIf { it.generation == next })
+            start.epoch != epoch -> start.copy(epoch = epoch, tick = null)
+            else -> start
         }
     }
 
-    private fun gameplayContext(current: Int): tserver.game.GameplayContext = synchronized(epochLock) {
-        if (observedResyncCount >= 0 && current != observedResyncCount) {
-            epoch = tserver.game.SimulationEpoch(epoch.value +
-                if (current > observedResyncCount) (current - observedResyncCount).toLong() else 1L)
+    private fun refreshReport(await: Boolean): Official115ReportFacts? {
+        val runtime = engine ?: return null
+        val scope = generation
+        if (!ready || destroyed || startTransition) return null
+        var sampled: Official115ReportFacts? = null
+        runtime.observeReport(await) { facts ->
+            publishReport(runtime, scope, facts)
+            if (await) sampled = facts
         }
+        return sampled
+    }
+
+    private fun publishReport(runtime: Official115Engine, scope: MatchGeneration, facts: Official115ReportFacts?): EngineReport =
+        synchronized(epochLock) {
+            if (runtime !== engine || !ready || destroyed || startTransition || scope != generation) return publishedReport
+            if (facts == null) {
+                publishedReport = publishedReport.copy(phase = EnginePhase.READY, tick = null, matchTimeOrigin = null)
+                return publishedReport
+            }
+            if (publishedReport.startAttempt?.rebuildRequired == true && facts.startAttempt?.rebuildRequired != true) return publishedReport
+            reportFrom(scope, facts, sampledEpoch(facts.resyncCount)).also { publishedReport = it }
+        }
+
+    private fun reportFrom(scope: MatchGeneration, facts: Official115ReportFacts, sampled: tserver.game.SimulationEpoch): EngineReport {
+        val phase = when {
+            (returning || facts.inMatch) && facts.startAttempt?.rebuildRequired != true -> EnginePhase.IN_MATCH
+            facts.lobbyOpen -> EnginePhase.LOBBY
+            else -> EnginePhase.READY
+        }
+        val origin = if (returning) facts.origin ?: publishedReport.matchTimeOrigin else facts.origin
+        return EngineReport(phase, sessionId, scope, facts.tick.takeIf { phase == EnginePhase.IN_MATCH },
+            sampled, origin.takeIf { phase == EnginePhase.IN_MATCH }, facts.startAttempt)
+    }
+
+    private fun sampledEpoch(current: Int): tserver.game.SimulationEpoch {
+        val previous = observedResyncCount
         observedResyncCount = current
+        if (previous < 0 || previous == current) return epoch
+        return tserver.game.SimulationEpoch(epoch.value + if (current > previous) (current - previous).toLong() else 1L)
+    }
+
+    private fun gameplayContext(current: Int): tserver.game.GameplayContext = synchronized(epochLock) {
+        if (!ready || destroyed) return tserver.game.GameplayContext(sessionId, generation, epoch)
+        val sampled = sampledEpoch(current)
+        // A gameplay guard observes the epoch before returning to its caller. Its count alone
+        // cannot date the previous tick in the new epoch.
+        if (sampled != epoch) publishedReport = publishedReport.copy(epoch = sampled, tick = null)
         tserver.game.GameplayContext(sessionId, generation, epoch)
     }
 
@@ -1128,10 +1168,9 @@ class Official115Adapter internal constructor(
 
     override fun submit(command: LockstepCommand): Submission {
         val lifecycleReason = reason()
-        if (lifecycleReason != RejectReason.UNSUPPORTED || !ready || destroyed || engine?.inMatch != true) {
+        if (lifecycleReason != RejectReason.UNSUPPORTED || refreshReport(await = true)?.inMatch != true) {
             return Submission.Rejected(lifecycleReason)
         }
-        observeSimulationEpoch()
         if (command.generation != generation || command.epoch != epoch) {
             return Submission.Rejected(RejectReason.STALE_GENERATION)
         }
@@ -1230,7 +1269,7 @@ class Official115Adapter internal constructor(
     @Synchronized
     override fun assignController(assignment: RoomControllerAssignment): OperationResult {
         if (destroyed) return OperationResult.Rejected(RejectReason.DESTROYED)
-        if (report().phase != EnginePhase.LOBBY || assignment.generation != generation) {
+        if (pendingStart || returning || report().phase != EnginePhase.LOBBY || assignment.generation != generation) {
             return OperationResult.Rejected(RejectReason.INVALID_STATE)
         }
         val connection = assignment.player?.let { id -> synchronized(identities) { identities.entries.firstOrNull { it.value.id == id }?.key } }
@@ -1300,29 +1339,39 @@ class Official115Adapter internal constructor(
         }
         runtime.prepareMatchStart(Official115StartContext(nextGeneration, startIdentities))
         startTransition = true
-        val started = try {
-            if (asController) runtime.startMatchAsControllerResult(connection) else runtime.startMatchResult()
-        } catch (error: Throwable) {
-            runtime.prepareMatchStart(null)
-            throw error
-        } finally { startTransition = false }
-        if (started is OperationResult.Rejected && runtime.startAttempt?.rebuildRequired != true) {
-            runtime.prepareMatchStart(null)
+        try {
+            var startReport: EngineReport? = null
+            val capture: (Official115ReportFacts) -> Unit = { facts ->
+                synchronized(epochLock) {
+                    if (startTransition && nextGeneration.value == generation.value + 1 && !destroyed) {
+                        startReport = reportFrom(nextGeneration, facts, gameplayContext(facts.resyncCount).epoch)
+                    }
+                }
+            }
+            val started = try {
+                if (asController) runtime.startMatchAsControllerResult(connection, capture) else runtime.startMatchResult(capture)
+            } catch (error: Throwable) {
+                runtime.prepareMatchStart(null)
+                throw error
+            }
+            if (started is OperationResult.Rejected && runtime.startAttempt?.rebuildRequired != true) {
+                runtime.prepareMatchStart(null)
+                return started
+            }
+            matchControllerSlot = controllerSlot
+            // 新对局即新代次：旧代次的玩家身份与未完成请求立即失效，不重放到新对局。
+            synchronized(matchParticipants) { matchParticipants.clear() }
+            engine?.invalidateDeferredRegistrations()
+            discardConnectionEventsForGenerationChange()
+            synchronized(identities) {
+                synchronized(epochLock) { advanceGeneration(startReport, runtime.startAttempt) }
+                invalidateRoomRequests(generation)
+                callbackClosed.clear()
+                identities.replaceAll { _, identity -> identity.copy(generation = generation) }
+            }
+            pendingStart = true
             return started
-        }
-        matchControllerSlot = controllerSlot
-        // 新对局即新代次：旧代次的玩家身份与未完成请求立即失效，不重放到新对局。
-        synchronized(matchParticipants) { matchParticipants.clear() }
-        engine?.invalidateDeferredRegistrations()
-        discardConnectionEventsForGenerationChange()
-        synchronized(identities) {
-            generation = MatchGeneration(generation.value + 1)
-            invalidateRoomRequests(generation)
-            callbackClosed.clear()
-            identities.replaceAll { _, identity -> identity.copy(generation = generation) }
-        }
-        pendingStart = true
-        return started
+        } finally { startTransition = false }
     }
 
     override fun disconnect(player: PlayerId, generation: MatchGeneration): OperationResult = unavailable()
@@ -1540,6 +1589,7 @@ class Official115Adapter internal constructor(
         if (destroyed) return OperationResult.Rejected(RejectReason.DESTROYED)
         if (report().phase != EnginePhase.LOBBY) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         if (request.generation != generation) return OperationResult.Rejected(RejectReason.STALE_GENERATION)
+        if (pendingStart || returning) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         val actor = request.actor
         val action = request.action
         val targetId = when (action) {
@@ -1785,8 +1835,5 @@ class Official115Adapter internal constructor(
     private companion object {
         private const val MAX_TRACKED_IDENTITIES = 4096
         val LOG: Logger = Logger.getLogger(Official115Adapter::class.java.name)
-
-        /** 诊断采样开关；默认关闭，不进入正常运行输出。 */
-        val SAMPLING: Boolean = System.getenv("TSERVER_SAMPLE") == "1"
     }
 }

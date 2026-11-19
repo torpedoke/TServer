@@ -37,6 +37,34 @@ class PluginSchedulerTest {
         } finally { runtime.close(); runtime.awaitTermination(1000) }
     }
 
+    @Test fun `due siblings rotate across drains while each lease keeps its quota`() {
+        var now = 0L
+        val runtime = PluginIoRuntime(nanoTime = { now })
+        try {
+            val owner = runtime.owner(false, { true }) { IoScope("room") }
+            val other = runtime.owner(false, { true }) { IoScope("room") }
+            val target = owner.roomTarget()
+            val calls = mutableListOf<String>()
+            owner.scheduler.every(target, 100) { calls += "first" }.ticket()
+            owner.scheduler.every(target, 100) { calls += "second" }.ticket()
+            val once = owner.scheduler.after(target, 100) { calls += "once" }.ticket()
+            owner.scheduler.every(target, 100) { calls += "third" }.ticket()
+            other.scheduler.every(other.roomTarget(), 100) { calls += "other" }.ticket()
+
+            fun nextDrain(): List<String> {
+                calls.clear()
+                now += 100_000_000L
+                assertEquals(3, runtime.drain())
+                return calls.toList()
+            }
+            assertEquals(listOf("first", "other", "second"), nextDrain())
+            assertEquals(listOf("other", "once", "third"), nextDrain())
+            assertEquals(ScheduledTaskState.FINISHED, once.snapshot().state)
+            assertEquals(listOf("other", "first", "second"), nextDrain())
+            assertEquals(listOf("other", "third", "first"), nextDrain())
+        } finally { runtime.close(); assertTrue(runtime.awaitTermination(1000)) }
+    }
+
     @Test fun capturedCutIsSingleUseAndDoesNotIncludeLaterTimers() {
         val runtime = PluginIoRuntime(nanoTime = { 0L })
         try {
