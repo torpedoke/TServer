@@ -14,6 +14,7 @@ import tserver.game.LobbyAction
 import tserver.game.LobbyAssignment
 import tserver.game.LobbyRequest
 import tserver.game.LobbyTeam
+import tserver.game.LobbyWritePrecondition
 import tserver.game.RoomActor
 import tserver.game.PlayerView
 import tserver.game.LockstepCommand
@@ -764,14 +765,20 @@ class Official115Adapter internal constructor(
 
     /** 可信服务端入口；玩家必须使用带身份与代次的 startMatchAsController。 */
     @Synchronized
-    override fun startMatch(): OperationResult {
+    override fun startMatch(): OperationResult = startMatchInternal(null)
+
+    /** Conditional server start; expected facts are checked at the final official game-thread boundary. */
+    @Synchronized
+    override fun startMatch(expected: LobbyWritePrecondition): OperationResult = startMatchInternal(expected)
+
+    private fun startMatchInternal(expected: LobbyWritePrecondition?): OperationResult {
         failedStart()?.let { return it }
         if (destroyed) return OperationResult.Rejected(RejectReason.DESTROYED)
         if (report().phase != EnginePhase.LOBBY) return OperationResult.Rejected(RejectReason.INVALID_STATE)
         val controllerSlot = synchronized(identities) {
             identities[controllerConnection]?.takeIf { it.connected && it.remoteHuman && !it.ai }?.slot
         }
-        return beginMatch(controllerSlot)
+        return beginMatch(controllerSlot, expected = expected)
     }
 
     /**
@@ -1300,7 +1307,14 @@ class Official115Adapter internal constructor(
     }
 
     @Synchronized
-    override fun startMatchAsController(request: ControllerStartRequest): OperationResult {
+    override fun startMatchAsController(request: ControllerStartRequest): OperationResult =
+        startMatchAsControllerInternal(request, null)
+
+    @Synchronized
+    override fun startMatchAsController(request: ControllerStartRequest, expected: LobbyWritePrecondition): OperationResult =
+        startMatchAsControllerInternal(request, expected)
+
+    private fun startMatchAsControllerInternal(request: ControllerStartRequest, expected: LobbyWritePrecondition?): OperationResult {
         failedStart()?.let { return it }
         if (destroyed) return OperationResult.Rejected(RejectReason.DESTROYED)
         if (report().phase != EnginePhase.LOBBY || request.generation != generation || request.actor != controller) {
@@ -1311,11 +1325,12 @@ class Official115Adapter internal constructor(
         val controllerSlot = synchronized(identities) { identities[controllerConnection]?.slot }
             ?: return startRejection(OperationFailureCode.POLICY_DENIED,
                 mapOf("reason" to "controller_slot_unavailable"))
-        return beginMatch(controllerSlot, asController = true)
+        return beginMatch(controllerSlot, asController = true, expected = expected)
     }
 
     /** 两种入口共用代次推进和上局身份清理，不将请求受理当作地图加载完成。 */
-    private fun beginMatch(controllerSlot: Int?, asController: Boolean = false): OperationResult {
+    private fun beginMatch(controllerSlot: Int?, asController: Boolean = false,
+                           expected: LobbyWritePrecondition? = null): OperationResult {
         failedStart()?.let { return it }
         if (!matchStartEnabled) return startRejection(OperationFailureCode.POLICY_DENIED,
             mapOf("reason" to "match_start_disabled"))
@@ -1324,6 +1339,12 @@ class Official115Adapter internal constructor(
         val connection = if (asController) controllerConnection else null
         val runtime = engine ?: return startRejection(OperationFailureCode.WRONG_PHASE,
             mapOf("reason" to "engine_unavailable"))
+        val expectedGuard = if (expected == null) null else {
+            if (!runtime.guardedLobbySupported) return startRejection(OperationFailureCode.FACTS_UNAVAILABLE,
+                mapOf("reason" to "guarded_start_unsupported"))
+            lobbyGuard(expected, runtime.connections()) ?: return startRejection(OperationFailureCode.STALE_FACTS,
+                mapOf("reason" to "start_precondition_changed"))
+        }
         // Freeze only host-copied identities before entering the game thread. No capture callback
         // takes identities while official locks are held. Acceptance still advances generation once.
         val nextGeneration = MatchGeneration(generation.value + 1)
@@ -1349,7 +1370,12 @@ class Official115Adapter internal constructor(
                 }
             }
             val started = try {
-                if (asController) runtime.startMatchAsControllerResult(connection, capture) else runtime.startMatchResult(capture)
+                when {
+                    asController && expectedGuard != null -> runtime.startMatchAsControllerResult(connection, expectedGuard, capture)
+                    asController -> runtime.startMatchAsControllerResult(connection, capture)
+                    expectedGuard != null -> runtime.startMatchResult(expectedGuard, capture)
+                    else -> runtime.startMatchResult(capture)
+                }
             } catch (error: Throwable) {
                 runtime.prepareMatchStart(null)
                 throw error

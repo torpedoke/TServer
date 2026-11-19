@@ -70,6 +70,38 @@ class OfficialGameComponentTest {
         builder.close()
     }
 
+    @Test fun `detailed stale start facts map to public stale result`() {
+        val game = FakeGame().apply {
+            startResult = OperationResult.Rejected(tserver.game.RejectReason.INVALID_STATE,
+                tserver.game.OperationRejectionDetail(tserver.game.OperationFailureCode.STALE_FACTS,
+                    "start-guard", mapOf(tserver.game.EXECUTION_NOT_STARTED to "true")))
+        }
+        val builder = RoomCompositionBuilder()
+        builder.registerHostComponent(OfficialGameComponent.definition(OfficialRoomMode.GAME)) {
+            OfficialGameComponent(OfficialRoomMode.GAME, OfficialRoomFactory { _, _ ->
+                HostedGameRoom(GameSession(game.ports()), null, null)
+            })
+        }
+        lateinit var start: RoomStartGameCapability
+        lateinit var state: RoomAuthoritativeGameCapability
+        val probe = RoomComponentDefinition(RoomComponentId("core.start-probe"), emptySet(),
+            setOf(StandardRoomCapabilityContracts.START_GAME, StandardRoomCapabilityContracts.AUTHORITATIVE_GAME))
+        builder.registerHostComponent(probe) {
+            object : RoomComponent {
+                override fun start(context: RoomComponentContext) {
+                    start = context.require(StandardRoomCapabilityContracts.START_GAME)
+                    state = context.require(StandardRoomCapabilityContracts.AUTHORITATIVE_GAME)
+                }
+                override fun close(context: RoomCleanupContext) {}
+            }
+        }
+        val host = ComposedRoomHost(server, builder.plan(StandardRoomTypes.GAME, setOf(probe.id)))
+        assertTrue(host.open() is RoomResult.Value)
+        assertEquals(RoomStartResult.STALE, start.requestStart(state.state().context!!))
+        assertTrue(host.shutdown() is RoomResult.Value)
+        builder.close()
+    }
+
     @Test fun `legacy and composition plugins enable exactly once`(@org.junit.jupiter.api.io.TempDir root: java.nio.file.Path) {
         val directory = root.resolve("plugins")
         tserver.runtime.PluginTestJars.write(directory, "legacy.jar", "legacy", example.plugin.CompositionProbePlugin::class.java)

@@ -2999,6 +2999,25 @@ class Official115AdapterTest {
         assertEquals(OperationResult.Accepted, adapter.destroy())
     }
     @Test
+    fun `guarded start forwards final facts and preserves an execution not started rejection`(@TempDir dir: Path) {
+        val engine = LobbySettingsEngine()
+        val adapter = lobbySettingsAdapter(dir, engine)
+        try {
+            val expected = lobbySettingsGuard(adapter)
+            val stale = OperationResult.Rejected(RejectReason.INVALID_STATE, operationRejectionDetail(
+                OperationFailureCode.STALE_FACTS, "start-guard",
+                mapOf(EXECUTION_NOT_STARTED to "true", "reason" to "precondition_changed")))
+            engine.guardedStartResult = stale
+            val generation = adapter.report().generation
+
+            assertEquals(stale, adapter.startMatch(expected))
+            assertEquals(1, engine.guardedStartCalls)
+            assertEquals(0, engine.unguardedStartCalls)
+            assertEquals(generation, adapter.report().generation)
+        } finally { adapter.destroy() }
+    }
+
+    @Test
     fun `lobby settings reject invalid or empty batches without entering either writer`(@TempDir dir: Path) {
         val engine = LobbySettingsEngine()
         val adapter = lobbySettingsAdapter(dir, engine)
@@ -3202,6 +3221,9 @@ class Official115AdapterTest {
         val applied = mutableListOf<Map<String, String>>()
         val selected = mutableListOf<Official115MapEntry>()
         var guardCalls = 0
+        var guardedStartCalls = 0
+        var unguardedStartCalls = 0
+        var guardedStartResult: OperationResult? = null
         var rulesResult = true
         var ruleFailure: Exception? = null
         var guardResult: OperationResult? = null
@@ -3220,14 +3242,27 @@ class Official115AdapterTest {
         }
         override fun guardedLobbyOperation(expected: Official115LobbyGuard, op: () -> OperationResult): OperationResult {
             guardCalls++
+            assertExpectedGuard(expected)
+            guardResult?.let { return it }
+            guardFailure?.let { throw it }
+            return op()
+        }
+        override fun startMatchResult(expected: Official115LobbyGuard,
+            observe: (Official115ReportFacts) -> Unit): OperationResult {
+            guardedStartCalls++
+            assertExpectedGuard(expected)
+            return guardedStartResult ?: OperationResult.Rejected(RejectReason.UNSUPPORTED)
+        }
+        override fun startMatchResult(observe: (Official115ReportFacts) -> Unit): OperationResult {
+            unguardedStartCalls++
+            return OperationResult.Accepted
+        }
+        private fun assertExpectedGuard(expected: Official115LobbyGuard) {
             assertTrue(expected.members.isEmpty())
             assertNull(expected.controller)
             assertEquals(lobbySettings, expected.settings)
             assertEquals(teamsLocked, expected.teamsLocked)
             assertEquals(rules, expected.rules)
-            guardResult?.let { return it }
-            guardFailure?.let { throw it }
-            return op()
         }
         override fun close() { hosting = false }
     }

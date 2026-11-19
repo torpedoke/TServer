@@ -28,6 +28,11 @@ class ConnectionAdmissionSelection(policies: Set<PolicyId> = emptySet()) {
 
 enum class ConnectionAdmissionStage { RESERVE, DIRECT, CLAIM, FINAL_REGISTER }
 
+/** Host-issued opaque correlation for one admission attempt across its policy stages. */
+data class ConnectionAdmissionAttemptId(val value: String) {
+    init { require(value.matches(Regex("[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}"))) { "Invalid connection admission attempt id" } }
+}
+
 /** A connection id, name, fingerprint or IP address is not an authenticated account. */
 enum class AdmissionIdentityTrust { UNKNOWN, CLIENT_DECLARED, HOST_OBSERVED, AUTHENTICATED }
 data class AdmissionIdentity(
@@ -47,6 +52,7 @@ data class AdmissionIdentity(
 
 /** Host-created immutable request facts, never the roster of already admitted players. */
 data class ConnectionAdmissionFacts(
+    /** Stage-local request evidence retained for existing consumers. */
     val requestId: String,
     val target: RoomRef,
     val source: ConnectionRef?,
@@ -63,6 +69,8 @@ data class ConnectionAdmissionFacts(
     val deadline: Instant,
     val remaining: Duration,
     val sampleRemaining: Duration,
+    /** Stable for DIRECT/CLAIM and its FINAL_REGISTER stage. RESERVE is a separate attempt. */
+    val attemptId: ConnectionAdmissionAttemptId = ConnectionAdmissionAttemptId(requestId),
 )
 
 enum class ConnectionAdmissionReason {
@@ -73,6 +81,26 @@ sealed interface ConnectionAdmissionDecision {
     /** Policy evidence only: does not reserve capacity, claim a token, or prove ADMITTED. */
     data object Allow : ConnectionAdmissionDecision
     data class Deny(val reason: ConnectionAdmissionReason) : ConnectionAdmissionDecision
+}
+
+/** A successful RESERVE is GRANTED. ADMITTED is emitted only after the client registration commits. */
+enum class ConnectionAdmissionOutcomeState { GRANTED, ADMITTED, DENIED, EXPIRED, CANCELLED, STALE, UNKNOWN }
+
+/** Host-thread terminal fact. It contains no client name, fingerprint, address or authenticated subject. */
+data class ConnectionAdmissionOutcome(
+    val attemptId: ConnectionAdmissionAttemptId,
+    val target: RoomRef,
+    val source: ConnectionRef?,
+    val connection: ConnectionRef?,
+    val scope: MessageScope?,
+    val stage: ConnectionAdmissionStage,
+    val state: ConnectionAdmissionOutcomeState,
+    val reason: ConnectionAdmissionReason? = null,
+)
+
+/** Optional per-provider outcome consumer. Delivery is bounded and occurs at a later host boundary. */
+fun interface ConnectionAdmissionOutcomeListener {
+    fun onOutcome(outcome: ConnectionAdmissionOutcome)
 }
 interface ConnectionAdmissionCompletion {
     val cancellation: CancellationSignal
@@ -87,6 +115,12 @@ interface PluginConnectionAdmission {
     /** True only for a host capability backed by deferred registration; not a per-request Allow. */
     val supported: Boolean get() = true
     fun register(name: String, policy: ConnectionAdmissionPolicy): Registration
+    /** Registers the same provider and an optional host-thread terminal observer. */
+    fun register(
+        name: String,
+        policy: ConnectionAdmissionPolicy,
+        outcomes: ConnectionAdmissionOutcomeListener,
+    ): Registration = throw UnsupportedCapabilityException(HostCapability.CONNECTION_ADMISSION)
     object Unsupported : PluginConnectionAdmission {
         override val supported: Boolean get() = false
         override fun register(name: String, policy: ConnectionAdmissionPolicy): Registration =

@@ -522,6 +522,11 @@ class RoomCompositionPluginHost(
         } else PluginConnectionAdmission.Unsupported
         val ownedAdmission = if (admission === PluginConnectionAdmission.Unsupported) admission else object : PluginConnectionAdmission {
             override fun register(name: String, policy: ConnectionAdmissionPolicy): Registration = own(lease) { admission.register(name, policy) }
+            override fun register(
+                name: String,
+                policy: ConnectionAdmissionPolicy,
+                outcomes: ConnectionAdmissionOutcomeListener,
+            ): Registration = own(lease) { admission.register(name, policy, outcomes) }
         }
         val rawIntents = policyRuntime?.forOwnerIntents(descriptor.id) { lease.active } ?: AutomaticEndIntents.Unsupported
         val intents = if (rawIntents === AutomaticEndIntents.Unsupported) rawIntents else object : AutomaticEndIntents by rawIntents {

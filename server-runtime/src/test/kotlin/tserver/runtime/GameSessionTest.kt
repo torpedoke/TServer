@@ -9,6 +9,10 @@ import tserver.game.LobbyAssignment
 import tserver.game.LobbyRequest
 import tserver.game.LobbyPosition
 import tserver.game.LobbyTeam
+import tserver.game.LobbyWritePrecondition
+import tserver.game.HostLifecycle
+import tserver.game.RoomControl
+import tserver.game.ControllerStartRequest
 import tserver.game.RoomActor
 import tserver.game.LockstepCommand
 import tserver.game.MatchGeneration
@@ -103,6 +107,49 @@ class GameSessionTest {
         ready = true
         assertEquals(OperationResult.Accepted, session.requestStartMatch(actor, fake.generation))
         assertEquals(1, fake.startCalls)
+    }
+
+    @Test
+    fun `selected start gate binds sampled lobby facts through server and controller entries`() {
+        val actor = PlayerId("host")
+        val game = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            controller = actor
+            players = listOf(PlayerView(actor, generation, 0, true, true, 0, ai = false, spectator = false,
+                team = LobbyTeam.Fixed(0)))
+        }
+        val roomRef = tserver.room.RoomRef(tserver.room.ServerRef(tserver.room.ClusterId("test"),
+            tserver.room.ServerId("test")), tserver.room.RoomInstanceId("test"))
+        val policies = tserver.runtime.policy.RoomPolicyRuntime(roomRef,
+            tserver.api.policy.PolicySelection(startGates = setOf(tserver.api.policy.PolicyId("gate", "ready"))))
+        policies.forOwner("gate") { true }.registerStartGate("ready") { tserver.api.policy.GateDecision.Allow }
+        val observed = mutableListOf<LobbyWritePrecondition>()
+        val bound = object : HostLifecycle by game, RoomControl by game {
+            override fun startMatch(expected: LobbyWritePrecondition): OperationResult {
+                observed += expected
+                return game.startMatch(expected)
+            }
+
+            override fun startMatchAsController(request: ControllerStartRequest, expected: LobbyWritePrecondition): OperationResult {
+                observed += expected
+                return game.startMatchAsController(request, expected)
+            }
+        }
+        val session = GameSession(game.ports().copy(lifecycle = bound, room = bound), policyRuntime = policies)
+
+        assertEquals(OperationResult.Accepted, session.startMatch())
+        game.phase = EnginePhase.LOBBY
+        assertEquals(OperationResult.Accepted, session.requestStartMatch(actor, game.generation))
+
+        assertEquals(2, observed.size)
+        observed.forEach { expected ->
+            assertEquals(game.report().sessionId, expected.sessionId)
+            assertEquals(game.generation, expected.generation)
+            assertEquals(actor, expected.controller)
+            assertEquals(listOf(actor), expected.members.map { it.player })
+            assertEquals(listOf(0), expected.members.map { it.slot })
+            assertEquals(listOf(LobbyTeam.Fixed(0)), expected.members.map { it.team })
+        }
     }
 
     @Test

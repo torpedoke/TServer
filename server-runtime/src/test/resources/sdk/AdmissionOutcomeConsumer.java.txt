@@ -1,0 +1,35 @@
+package example.sdk;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
+import tserver.api.Plugin;
+import tserver.api.PluginContext;
+import tserver.api.policy.*;
+
+/** An independent consumer that holds a single seat through the policy and registration stages. */
+public final class AdmissionOutcomeConsumer implements Plugin {
+  private ConnectionAdmissionAttemptId held;
+
+  @Override public void onEnable(PluginContext context) {
+    context.getConnectionAdmission().register("one-seat", (facts, completion) -> {
+      var attempt = facts.getAttemptId();
+      if (facts.getStage() == ConnectionAdmissionStage.DIRECT && held == null) {
+        held = attempt;
+      }
+      completion.complete(attempt.equals(held) ? ConnectionAdmissionDecision.Allow.INSTANCE
+        : new ConnectionAdmissionDecision.Deny(ConnectionAdmissionReason.CAPACITY));
+    }, outcome -> {
+      if (!outcome.getAttemptId().equals(held)) {
+        return;
+      }
+      held = null;
+      try {
+        Files.writeString(context.getDataDirectory().resolve("outcomes.txt"), outcome.getState().name() + "\n",
+          StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+      } catch (IOException error) {
+        throw new IllegalStateException(error);
+      }
+    });
+  }
+}

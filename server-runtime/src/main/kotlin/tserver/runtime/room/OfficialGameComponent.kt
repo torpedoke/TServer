@@ -5,6 +5,7 @@ import tserver.api.application.RoomContext
 import tserver.api.application.RoomState
 import tserver.api.room.*
 import tserver.game.OperationResult
+import tserver.game.OperationFailureCode
 import tserver.game.RejectReason
 import tserver.room.*
 import tserver.runtime.application.HostedGameRoom
@@ -54,10 +55,11 @@ class OfficialGameComponent(private val mode: OfficialRoomMode, private val fact
                     if (snapshot.state != RoomState.LOBBY) return RoomStartResult.WRONG_PHASE
                     return when (val result = target.session.startMatch()) {
                         OperationResult.Accepted -> RoomStartResult.ACCEPTED
-                        is OperationResult.Rejected -> when (result.reason) {
-                            RejectReason.STALE_GENERATION, RejectReason.DESTROYED -> RoomStartResult.STALE
-                            RejectReason.INVALID_STATE -> RoomStartResult.WRONG_PHASE
-                            RejectReason.UNSUPPORTED -> RoomStartResult.UNAVAILABLE
+                        is OperationResult.Rejected -> when {
+                            result.reason == RejectReason.STALE_GENERATION || result.reason == RejectReason.DESTROYED ||
+                                result.detail?.code == OperationFailureCode.STALE_FACTS -> RoomStartResult.STALE
+                            result.reason == RejectReason.INVALID_STATE -> RoomStartResult.WRONG_PHASE
+                            result.reason == RejectReason.UNSUPPORTED -> RoomStartResult.UNAVAILABLE
                             else -> RoomStartResult.FAILED
                         }
                     }

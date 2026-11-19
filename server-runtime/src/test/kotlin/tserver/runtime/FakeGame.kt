@@ -9,6 +9,7 @@ import tserver.game.GamePorts
 import tserver.game.HostLifecycle
 import tserver.game.LobbyAssignment
 import tserver.game.LobbyRequest
+import tserver.game.LobbyWritePrecondition
 import tserver.game.LockstepCommand
 import tserver.game.LockstepSubmitter
 import tserver.game.MatchGeneration
@@ -39,6 +40,7 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
     var rejectOpen: Boolean = false
     var startResult: OperationResult? = null
     var startCalls: Int = 0
+    val guardedStartExpectations: MutableList<LobbyWritePrecondition> = mutableListOf()
     var submitCalls: Int = 0
     var players: List<PlayerView> = emptyList()
     var controller: PlayerId? = null
@@ -159,7 +161,14 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
         return OperationResult.Accepted
     }
 
-    override fun startMatch(): OperationResult {
+    override fun startMatch(): OperationResult = startMatchInternal()
+
+    override fun startMatch(expected: LobbyWritePrecondition): OperationResult {
+        guardedStartExpectations += expected
+        return startMatchInternal()
+    }
+
+    private fun startMatchInternal(): OperationResult {
         startCalls += 1
         startResult?.let { return it }
         if (phase != EnginePhase.LOBBY) {
@@ -234,12 +243,17 @@ internal class FakeGame : HostLifecycle, MatchObservation, LockstepSubmitter, Ro
         return OperationResult.Accepted
     }
 
-    override fun startMatchAsController(request: ControllerStartRequest): OperationResult {
+    override fun startMatchAsController(request: ControllerStartRequest): OperationResult = startAsControllerInternal(request, null)
+
+    override fun startMatchAsController(request: ControllerStartRequest, expected: LobbyWritePrecondition): OperationResult =
+        startAsControllerInternal(request, expected)
+
+    private fun startAsControllerInternal(request: ControllerStartRequest, expected: LobbyWritePrecondition?): OperationResult {
         if (request.generation != generation) return OperationResult.Rejected(RejectReason.STALE_GENERATION)
         if (controller != request.actor || players.none { it.id == request.actor && it.connected && it.remoteHuman }) {
             return OperationResult.Rejected(RejectReason.NOT_AUTHORIZED)
         }
-        return startMatch()
+        return expected?.let { startMatch(it) } ?: startMatch()
     }
 
     override fun drainStartRequests(): List<ControllerStartRequest> = pendingStartRequests.toList().also {
