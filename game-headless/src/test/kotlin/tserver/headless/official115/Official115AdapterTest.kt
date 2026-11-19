@@ -760,7 +760,7 @@ class Official115AdapterTest {
     }
 
     @Test
-    fun `success callback before generation advance preserves engine origin`(@TempDir dir: Path) {
+    fun `success callback before generation advance publishes origin only in the new generation`(@TempDir dir: Path) {
         val engine = KickEngine().apply { completeMatchOnStart = false }
         val adapter = kickAdapter(dir, engine)
         val origin = MatchTimeOrigin("synchronous-simulation", Instant.parse("2026-11-02T12:00:00Z"), 789L)
@@ -774,7 +774,8 @@ class Official115AdapterTest {
             assertEquals(OperationResult.Accepted, adapter.startMatchAsController(
                 ControllerStartRequest(requireNotNull(lobby.controller), lobby.generation)))
             assertEquals(lobby.generation, requireNotNull(duringStart).generation)
-            assertSame(origin, requireNotNull(duringStart).matchTimeOrigin)
+            assertEquals(EnginePhase.LOBBY, requireNotNull(duringStart).phase)
+            assertNull(requireNotNull(duringStart).matchTimeOrigin)
             val started = adapter.report()
             assertEquals(MatchGeneration(lobby.generation.value + 1), started.generation)
             assertSame(origin, started.matchTimeOrigin)
@@ -825,6 +826,91 @@ class Official115AdapterTest {
         engine.matchTimeOrigin = origin
         assertEquals(EnginePhase.DESTROYED, adapter.report().phase)
         assertNull(adapter.report().matchTimeOrigin)
+    }
+
+    @Test
+    fun `report only consumes copied facts and drops queued reports after return and destroy`(@TempDir dir: Path) {
+        prepareDirectory(dir)
+        val first = MatchTimeOrigin("first", Instant.EPOCH, 1)
+        var facts = Official115ReportFacts(false, false, null, 8, null, null)
+        var queued: ((Official115ReportFacts?) -> Unit)? = null
+        lateinit var adapter: Official115Adapter
+        val engine = object : Official115Engine {
+            override var gameThreadAlive = true
+            override val inMatch get(): Boolean = error("caller sampled native phase")
+            override val lobbyOpen get(): Boolean = error("caller sampled native listener")
+            override val tick get(): Long? = error("caller sampled native tick")
+            override val matchTimeOrigin get(): MatchTimeOrigin? = error("caller sampled native origin")
+            override fun start() {
+                assertEquals(EnginePhase.ABSENT, adapter.report().phase)
+                assertNull(queued)
+            }
+            override fun openLobby(): Boolean { facts = facts.copy(lobbyOpen = true); return true }
+            override fun startMatch(): Boolean = true
+            override fun returnToLobby(delaySeconds: Int) = true
+            override fun pollReturnToLobby() = true
+            override fun observeReport(await: Boolean, observer: (Official115ReportFacts?) -> Unit) {
+                if (await) observer(facts) else if (queued == null) queued = observer
+            }
+            override fun close() = Unit
+        }
+        adapter = Official115Adapter(dir) { _, _ -> engine }
+        try {
+            assertEquals(OperationResult.Accepted, adapter.load())
+            assertEquals(OperationResult.Accepted, adapter.openLobby())
+            val lobby = adapter.report()
+            assertEquals(EnginePhase.LOBBY, lobby.phase)
+            val oldRequest = requireNotNull(queued)
+            assertEquals(OperationResult.Accepted, adapter.startMatch())
+            queued = null
+            val loading = adapter.report()
+            assertEquals(lobby.generation.value + 1, loading.generation.value)
+            assertNull(loading.matchTimeOrigin)
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE),
+                adapter.assignController(RoomControllerAssignment(null, loading.generation)))
+            assertEquals(OperationResult.Rejected(RejectReason.INVALID_STATE),
+                adapter.applyLobbyAction(LobbyRequest(RoomActor.Server, loading.generation, LobbyAction.AddAi)))
+            facts = facts.copy(inMatch = true, tick = 42, resyncCount = 10, origin = first)
+            oldRequest(facts)
+            assertEquals(loading, adapter.report())
+            // snapshot synchronously observes this same batch, even when the ordinary refresh is held.
+            adapter.snapshot()
+            val running = adapter.report()
+            assertEquals(EnginePhase.IN_MATCH, running.phase)
+            assertEquals(42L, running.tick)
+            assertEquals(loading.epoch.value + 2, running.epoch.value)
+            assertSame(first, running.matchTimeOrigin)
+            assertEquals(OperationResult.Accepted, adapter.returnToLobby(0))
+            val oldMatchRequest = requireNotNull(queued)
+            queued = null
+            adapter.pollLifecycle()
+            val returned = adapter.report()
+            assertEquals(EnginePhase.LOBBY, returned.phase)
+            assertEquals(running.generation.value + 1, returned.generation.value)
+            assertNull(returned.tick)
+            assertNull(returned.matchTimeOrigin)
+            oldMatchRequest(facts.copy(resyncCount = 20))
+            assertEquals(returned, adapter.report())
+            val failedSample = requireNotNull(queued)
+            queued = null
+            failedSample(null) // Failed sampling withdraws the advertised lobby until a successful refresh.
+            assertEquals(EnginePhase.READY, adapter.report().phase)
+            val retriedSample = requireNotNull(queued)
+            queued = null
+            retriedSample(facts.copy(inMatch = false, tick = null, origin = null))
+            assertEquals(EnginePhase.LOBBY, adapter.report().phase)
+            val lastRequest = requireNotNull(queued)
+            engine.gameThreadAlive = false // The already queued refresh can never run.
+            assertEquals(EnginePhase.READY, adapter.report().phase)
+            assertFalse(adapter.acceptsPreJoinModSync())
+            assertEquals(OperationResult.Accepted, adapter.destroy())
+            lastRequest(facts)
+            val closed = adapter.report()
+            assertEquals(EnginePhase.DESTROYED, closed.phase)
+            assertNull(closed.tick)
+            assertNull(closed.matchTimeOrigin)
+            assertEquals(returned.epoch, closed.epoch)
+        } finally { adapter.destroy() }
     }
 
     @Test
@@ -1526,9 +1612,10 @@ class Official115AdapterTest {
             return true
         }
         var detailedStartResult: OperationResult? = null
-        override fun startMatchResult(): OperationResult = super<Official115Engine>.startMatchResult().let { detailedStartResult ?: it }
-        override fun startMatchAsControllerResult(connection: Any?): OperationResult =
-            super<Official115Engine>.startMatchAsControllerResult(connection).let { detailedStartResult ?: it }
+        override fun startMatchResult(observe: (Official115ReportFacts) -> Unit): OperationResult =
+            super<Official115Engine>.startMatchResult(observe).let { detailedStartResult ?: it }
+        override fun startMatchAsControllerResult(connection: Any?, observe: (Official115ReportFacts) -> Unit): OperationResult =
+            super<Official115Engine>.startMatchAsControllerResult(connection, observe).let { detailedStartResult ?: it }
         override var startAttempt: tserver.game.MatchStartAttempt? = null
         var resourceFailure: Exception? = null
         var beforeResourceSample: () -> Unit = {}
@@ -1602,14 +1689,15 @@ class Official115AdapterTest {
         var captureRoster: ((Official115StartContext, MatchTimeOrigin) -> List<tserver.game.PlayerView>?)? = null
         var beforeObserve: (() -> Unit)? = null
         override fun prepareMatchStart(context: Official115StartContext?) { preparedStartContext = context }
-        override fun observe(resyncObserver: (Int) -> Unit): Official115Observation {
+        override fun observe(reportObserver: (Official115ReportFacts) -> Unit): Official115Observation {
             beforeObserve?.invoke()
-            return super<Official115Engine>.observe(resyncObserver).copy(start = observedMatchStart)
+            return super<Official115Engine>.observe(reportObserver).copy(start = observedMatchStart)
         }
         var resyncs = 0
         var deferAsyncResync = false
-        override fun observeResyncCount(await: Boolean, observer: (Int) -> Unit) {
-            if (await || !deferAsyncResync) observer(resyncs)
+        override fun observeReport(await: Boolean, observer: (Official115ReportFacts?) -> Unit) {
+            if (await || !deferAsyncResync) observer(Official115ReportFacts(inMatch, lobbyOpen, tick,
+                resyncs, matchTimeOrigin, startAttempt))
         }
         var rejectSampling = false
         var kickError: Exception? = null
@@ -3109,8 +3197,8 @@ class Official115AdapterTest {
             LobbyMapSelection(LobbyMapType.SKIRMISH, LobbyMapId("maps/skirmish/x.tmx")),
             AiDifficulty.NORMAL, StartingUnitsId("1"), FogMode.BASIC, StartingCredits.Default, 1f, false, false)
         private val rules = LobbyRulesObservation(fixedTeams = false, allowSpectators = true, capacity = 10)
-        override fun observe(resyncObserver: (Int) -> Unit) =
-            super<Official115Engine>.observe(resyncObserver).copy(lobbyRules = rules)
+        override fun observe(reportObserver: (Official115ReportFacts) -> Unit) =
+            super<Official115Engine>.observe(reportObserver).copy(lobbyRules = rules)
         val applied = mutableListOf<Map<String, String>>()
         val selected = mutableListOf<Official115MapEntry>()
         var guardCalls = 0

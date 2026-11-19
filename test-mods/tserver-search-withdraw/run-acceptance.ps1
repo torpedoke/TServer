@@ -172,6 +172,7 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     "gameplay.unit_actions=$actions"
     # 需要原生 P0（PR #23）：把同一批 action 标成服务器专用，客户端点击会被宿主丢弃。
     "gameplay.server_only_actions=$actions"
+    "gameplay.spawn_whitelist_enabled=true"
     "gameplay.spawn_units=swDeployHelper"
     'debug.allow_room_controller=false'
     'room.host_policy=first_player'

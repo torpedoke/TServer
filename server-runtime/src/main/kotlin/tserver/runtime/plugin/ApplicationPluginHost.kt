@@ -124,14 +124,21 @@ class ApplicationPluginHost(
      * 释放全部租约；失败的租约保留在列表中，后续 [close] 会重试。
      * 所有租约都会尝试一次，最后汇总抛出首个失败（其余作为 suppressed）。
      */
-    @Synchronized
     override fun close() {
+        check(closeLeases(deferNativeWork = false)) { "Application plugin cleanup not confirmed" }
+    }
+
+    /** Revoke all leases before native shutdown. False retains loaders with work still on the stack. */
+    fun beginClose(): Boolean = closeLeases(deferNativeWork = true)
+
+    @Synchronized
+    private fun closeLeases(deferNativeWork: Boolean): Boolean {
         closeRequested = true
         val failures = ArrayList<Throwable>()
         for (index in leases.indices.reversed()) {
             val lease = leases[index]
             try {
-                lease.close()
+                lease.close(deferNativeWork)
                 if (lease.isFullyClosed) leases.removeAt(index)
             } catch (error: Throwable) {
                 rethrowFatalPluginError(error)
@@ -140,7 +147,7 @@ class ApplicationPluginHost(
                 if (lease.isFullyClosed) leases.removeAt(index)
             }
         }
-        if (failures.isEmpty()) return
+        if (failures.isEmpty()) return leases.isEmpty()
         val primary = failures.first()
         failures.drop(1).forEach { if (it !== primary) primary.addSuppressed(it) }
         throw primary
@@ -153,7 +160,7 @@ class ApplicationPluginHost(
     private inner class Lease(
         val descriptor: PluginDescriptor,
         private val loader: URLClassLoader,
-    ) : AutoCloseable {
+    ) {
         @Volatile
         private var active = true
 
@@ -275,7 +282,7 @@ class ApplicationPluginHost(
         }
 
         @Synchronized
-        override fun close() {
+        fun close(deferNativeWork: Boolean = false) {
             if (fullyClosed) return
             // 先撤销租约，防止 onDisable、服务撤销与资源清理期间产生新登记。
             active = false
@@ -322,7 +329,11 @@ class ApplicationPluginHost(
             }
             // 服务关闭可能持续失败；资源和服务的清理是独立进度，不能被另一项失败挡住。
             // 只有两者都确认完成后才关闭加载器，避免把仍可重试的服务和插件对象一并丢弃。
-            if (ioOwner?.isDrained() == false) throw tserver.runtime.io.PluginWorkDrainingException()
+            if (ioOwner?.isDrained() == false) {
+                if (!deferNativeWork) failure = combine(failure, tserver.runtime.io.PluginWorkDrainingException())
+                if (failure != null) throw failure
+                return
+            }
             if (services == null && scope.isEmpty()) {
                 try {
                     loader.close()

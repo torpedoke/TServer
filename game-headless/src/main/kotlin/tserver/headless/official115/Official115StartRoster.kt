@@ -27,20 +27,26 @@ internal class Official115MatchStart(
     val participants: List<PlayerView>? = participants?.let { Collections.unmodifiableList(ArrayList(it)) }
 }
 
-/** One game-thread observation, not a join of an earlier report and a later member sample. */
-internal data class Official115Observation(
-    val connections: List<Official115Connection>,
+/** Lightweight scalar facts copied together on the game thread. */
+internal data class Official115ReportFacts(
     val inMatch: Boolean,
     val lobbyOpen: Boolean,
     val tick: Long?,
-    val resyncCount: Int? = null,
+    val resyncCount: Int,
+    val origin: MatchTimeOrigin?,
+    val startAttempt: MatchStartAttempt?,
+)
+
+/** One game-thread observation, not a join of an earlier report and a later member sample. */
+internal data class Official115Observation(
+    val connections: List<Official115Connection>,
+    val report: Official115ReportFacts,
     val start: Official115MatchStart? = null,
     val registrationCapacity: Int? = null,
     val teamsLocked: Boolean? = null,
     val lobbySettings: LobbySettings? = null,
     val lobbyRules: LobbyRulesObservation? = null,
     val matchRules: MatchRules? = null,
-    val startAttempt: MatchStartAttempt? = null,
 )
 
 /**

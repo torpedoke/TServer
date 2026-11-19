@@ -6,7 +6,10 @@ plugins {
     id("tserver.application")
 }
 
+val bundledEntryFlow by configurations.creating { isTransitive = false }
+
 dependencies {
+    bundledEntryFlow(project(":plugin-entry-flow"))
     implementation(project(":server-runtime"))
     implementation(project(":server-storage-jdbc"))
     implementation(project(":game-headless"))
@@ -29,6 +32,8 @@ tasks.withType<Test>().configureEach {
 
 // Explicit external credential-provider consumer fixture; not part of ordinary host regression.
 tasks.named<Test>("test") {
+    inputs.files(bundledEntryFlow)
+    doFirst { systemProperty("bundledEntryFlowJar", bundledEntryFlow.singleFile.absolutePath) }
     useJUnitPlatform { excludeTags("external-entry-provider") }
 }
 
@@ -65,7 +70,7 @@ val externalEntryProviderTest by tasks.registering(Test::class) {
     testClassesDirs = sourceSets["test"].output.classesDirs
     classpath = sourceSets["test"].runtimeClasspath
     useJUnitPlatform { includeTags("external-entry-provider") }
-    filter { includeTestsMatching("tserver.launcher.ExternalEntryProviderIntegrationTest"); isFailOnNoMatchingTests = true }
+    filter { includeTestsMatching("tserver.launcher.entry.ExternalEntryProviderIntegrationTest"); isFailOnNoMatchingTests = true }
     val providerJar = providers.gradleProperty("entryProviderJar").orElse(providers.environmentVariable("ENTRY_PROVIDER_JAR"))
     val providerSha = providers.gradleProperty("entryProviderSha256").orElse(providers.environmentVariable("ENTRY_PROVIDER_SHA256"))
     inputs.property("entryProviderJar", providerJar.orElse(""))

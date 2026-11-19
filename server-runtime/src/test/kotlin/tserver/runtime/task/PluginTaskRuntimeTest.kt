@@ -44,6 +44,20 @@ class PluginTaskRuntimeTest {
         assertEquals(IoValue.Text("override"), f.snapshot(ref).result?.value)
     }
 
+    @Test fun taskPumpAdvancesBehindTwoContinuouslyDueTimers() = Fixture().use { f ->
+        var periodicCalls = 0
+        repeat(2) {
+            assertTrue(f.owner.scheduler.every(f.target, 100) { periodicCalls++ } is tserver.api.schedule.ScheduleSubmission.Accepted)
+        }
+        f.define(reducer = TaskReducer { TaskDecision.Finish(TaskResult(TaskResultKind.SUCCESS)) })
+        val root = f.start()
+        f.tick()
+        assertEquals(2, periodicCalls)
+        assertNull(f.snapshot(root).result)
+        f.tick()
+        assertEquals(TaskResultKind.SUCCESS, f.snapshot(root).result?.kind)
+    }
+
     @Test fun equalInputsDeduplicateAndChangedInputsConflict() = Fixture().use { f ->
         f.define()
         val first = f.start(input = IoValue.Record(mapOf("n" to IoValue.Number(2.0))))

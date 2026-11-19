@@ -18,6 +18,9 @@ class LauncherAppPlugin : ApplicationPlugin {
         context.web.get(PING_PATH, WebAccess.Permission("server.read")) { WebResponse.text("pong") }
         context.web.assets("/", "panel/", WebAccess.Public)
         context.resources.own(ProbeResource())
+        @Suppress("UNCHECKED_CAST")
+        val probe = System.getProperties()[ENABLE_PROBE] as? java.util.function.BiConsumer<ApplicationPluginContext, ClassLoader>
+        probe?.accept(context, javaClass.classLoader)
     }
 
     override fun onDisable() {
@@ -47,6 +50,7 @@ class LauncherAppPlugin : ApplicationPlugin {
 
     companion object {
         const val ID = "launcher-test-app"
+        const val ENABLE_PROBE = "tserver.test.launcher.enableProbe"
         const val PING_PATH = "/ping"
         const val ENABLED_COUNT = "tserver.test.launcher.pluginEnabled"
         const val DISABLED_COUNT = "tserver.test.launcher.pluginDisabled"
