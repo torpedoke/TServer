@@ -54,10 +54,20 @@ internal interface Official115Engine : AutoCloseable {
     fun startMatchResult(observe: (Official115ReportFacts) -> Unit = {}): tserver.game.OperationResult =
         if (startMatch()) tserver.game.OperationResult.Accepted.also { observeReport(true) { facts -> facts?.let(observe) } }
         else tserver.game.OperationResult.Rejected(tserver.game.RejectReason.INVALID_STATE)
+    fun startMatchResult(expected: Official115LobbyGuard,
+        observe: (Official115ReportFacts) -> Unit = {}): tserver.game.OperationResult =
+        tserver.game.OperationResult.Rejected(tserver.game.RejectReason.UNSUPPORTED, operationRejectionDetail(
+            OperationFailureCode.FACTS_UNAVAILABLE, "start-guard",
+            mapOf(EXECUTION_NOT_STARTED to "true", "reason" to "guarded_start_unsupported")))
     fun startMatchAsController(connection: Any?): Boolean = false
     fun startMatchAsControllerResult(connection: Any?, observe: (Official115ReportFacts) -> Unit = {}): tserver.game.OperationResult =
         if (startMatchAsController(connection)) tserver.game.OperationResult.Accepted.also { observeReport(true) { facts -> facts?.let(observe) } }
         else tserver.game.OperationResult.Rejected(tserver.game.RejectReason.INVALID_STATE)
+    fun startMatchAsControllerResult(connection: Any?, expected: Official115LobbyGuard,
+        observe: (Official115ReportFacts) -> Unit = {}): tserver.game.OperationResult =
+        tserver.game.OperationResult.Rejected(tserver.game.RejectReason.UNSUPPORTED, operationRejectionDetail(
+            OperationFailureCode.FACTS_UNAVAILABLE, "start-guard",
+            mapOf(EXECUTION_NOT_STARTED to "true", "reason" to "guarded_start_unsupported")))
     fun setGamePaused(paused: Boolean, actor: Any?): tserver.game.GamePauseResult = tserver.game.GamePauseResult.UNSUPPORTED
     fun returnToLobby(delaySeconds: Int = 0): Boolean = false
     fun pollReturnToLobby(): Boolean = false
@@ -478,6 +488,10 @@ internal class Official115EngineRuntime(
     private val reloadMapField = bindings.engineClass.getField("bH")
     private val stoppedField = bindings.engineClass.getField("aq")
     private val networkReadyField = networkType.getField("bd")
+    // 1.15 sets connection.w on every native rebind, including battleroom re-entry.
+    private val nativeMatchStarted = networkType.getField("aW")
+    private val connectionNeedsSnapshot = connectionType.getField("w")
+    private val quickResyncQueued = networkType.getDeclaredField("br").apply { check(trySetAccessible()) }
     private val resyncCountField = networkType.getField("ar").apply {
         require(type == Int::class.javaPrimitiveType && !Modifier.isStatic(modifiers))
     }
@@ -673,6 +687,11 @@ internal class Official115EngineRuntime(
                 connection != null && connection === assignedController && isOnline(connection) && sink.controller(connection)
             override fun chat(connection: Any?, first: String?, second: String?): Boolean = sink.chat(connection, first, second)
             override fun playerRegistered(connection: Any?, name: String?, previousName: String?) {
+                // Native registration holds the network lock here. A lobby client will load
+                // the new map with everyone else. Keep the native in-match snapshot request.
+                if (connection != null && previousName != null && !nativeMatchStarted.getBoolean(net)) {
+                    connectionNeedsSnapshot.setBoolean(connection, false)
+                }
                 // 官方注册回调在本引擎装载的类里执行；先记录连接线程，再交给上层 sink。
                 val controller = deferredRegistrations
                 if (controller != null && connection != null) {
@@ -941,16 +960,23 @@ internal class Official115EngineRuntime(
         startMatchAsControllerResult(connection) == OperationResult.Accepted
 
     override fun startMatchResult(observe: (Official115ReportFacts) -> Unit): OperationResult =
-        invokeStart(null, false, observe)
+        invokeStart(null, false, null, observe)
+
+    override fun startMatchResult(expected: Official115LobbyGuard,
+        observe: (Official115ReportFacts) -> Unit): OperationResult = invokeStart(null, false, expected, observe)
 
     override fun startMatchAsControllerResult(connection: Any?, observe: (Official115ReportFacts) -> Unit): OperationResult =
-        invokeStart(connection, true, observe)
+        invokeStart(connection, true, null, observe)
 
-    private fun invokeStart(connection: Any?, asController: Boolean, observe: (Official115ReportFacts) -> Unit): OperationResult = withLoader {
+    override fun startMatchAsControllerResult(connection: Any?, expected: Official115LobbyGuard,
+        observe: (Official115ReportFacts) -> Unit): OperationResult = invokeStart(connection, true, expected, observe)
+
+    private fun invokeStart(connection: Any?, asController: Boolean, expected: Official115LobbyGuard?,
+        observe: (Official115ReportFacts) -> Unit): OperationResult = withLoader {
         val generation = preparedStart?.generation ?: return@withLoader rejection(RejectReason.INVALID_STATE,
             OperationFailureCode.FACTS_UNAVAILABLE, "start-lifecycle", mapOf("reason" to "missing-start-context"))
         try { onGameThread {
-            val result = startMatchOnGameThread(connection, asController)
+            val result = startMatchOnGameThread(connection, asController, expected)
             if (result == OperationResult.Accepted) {
                 // A missing diagnostic sample cannot turn an accepted native start into a failed attempt.
                 val sampled = try { sampleReport(requireNotNull(network)) } catch (_: Exception) { null }
@@ -979,7 +1005,8 @@ internal class Official115EngineRuntime(
         }
     }
 
-    private fun startMatchOnGameThread(connection: Any?, asController: Boolean): OperationResult {
+    private fun startMatchOnGameThread(connection: Any?, asController: Boolean,
+        expected: Official115LobbyGuard? = null): OperationResult {
         startAttempts.current?.takeIf { it.rebuildRequired }?.let { return it.rebuildRejection() }
         val net = network ?: return rejection(RejectReason.INVALID_STATE, OperationFailureCode.WRONG_PHASE,
             "engine", mapOf("reason" to "network_unavailable"))
@@ -1043,42 +1070,78 @@ internal class Official115EngineRuntime(
                     "engineCapacity" to capacity.toString()))
         }
 
-        networkMapPathField.set(net, if (mapKind == tserver.game.LobbyMapType.SKIRMISH) selected.enginePath
-            else Official115MapPaths.customFile(source))
         val context = preparedStart ?: return rejection(RejectReason.INVALID_STATE, OperationFailureCode.FACTS_UNAVAILABLE,
             "start-lifecycle", mapOf("reason" to "missing-start-context"))
-        val attempt = startAttempts.begin(context.generation, selected.enginePath)
-        startPending = true
-        return try {
-            if (networkType.getMethod("ae").invoke(net) == true) OperationResult.Accepted
-            else {
-                startPending = false
-                val after = startAttempts.current
-                // A callback may already have loaded/failed after sending start packets.
-                if (after?.state in setOf(tserver.game.MatchStartState.RUNNING, tserver.game.MatchStartState.FAILED)) OperationResult.Accepted
+        val start = {
+            networkMapPathField.set(net, if (mapKind == tserver.game.LobbyMapType.SKIRMISH) selected.enginePath
+                else Official115MapPaths.customFile(source))
+            val attempt = startAttempts.begin(context.generation, selected.enginePath)
+            startPending = true
+            try {
+                if (networkType.getMethod("ae").invoke(net) == true) OperationResult.Accepted
                 else {
-                    startAttempts.rejectedWithoutStart(attempt.attemptId)
-                    rejection(RejectReason.INVALID_STATE, OperationFailureCode.ENGINE_START_REJECTED,
-                        "engine", mapOf("operation" to "start", "mapType" to mapKind.name.lowercase(),
-                            "mapId" to selected.enginePath))
+                    startPending = false
+                    val after = startAttempts.current
+                    // A callback may already have loaded/failed after sending start packets.
+                    if (after?.state in setOf(tserver.game.MatchStartState.RUNNING, tserver.game.MatchStartState.FAILED)) OperationResult.Accepted
+                    else {
+                        startAttempts.rejectedWithoutStart(attempt.attemptId)
+                        rejection(RejectReason.INVALID_STATE, OperationFailureCode.ENGINE_START_REJECTED,
+                            "engine", mapOf("operation" to "start", "mapType" to mapKind.name.lowercase(),
+                                "mapId" to selected.enginePath))
+                    }
                 }
+            } catch (error: Throwable) {
+                startPending = false
+                // Native post-callback work may throw after RUNNING was published; the caller still has no outcome.
+                startAttempts.uncertain(context.generation, error)
+                simulationLoaded = false
+                clearMatchFacts()
+                runCatching { stoppedField.setBoolean(engine, true) }
+                if (error is VirtualMachineError || error is ThreadDeath) throw error
+                System.err.println("开局调用异常，执行结果不明，房间必须重建：" + error.message)
+                error.printStackTrace()
+                OperationResult.Rejected(RejectReason.LOAD_FAILED, operationRejectionDetail(
+                    OperationFailureCode.START_EXECUTION_UNCERTAIN, "start-lifecycle", mapOf(
+                        "attemptId" to attempt.attemptId.toString(), "rebuildRequired" to "true",
+                        "reason" to (startAttempts.current?.failureReason ?: "start invocation failed"))))
             }
-        } catch (error: Throwable) {
-            startPending = false
-            // Native post-callback work may throw after RUNNING was published; the caller still has no outcome.
-            startAttempts.uncertain(context.generation, error)
-            simulationLoaded = false
-            clearMatchFacts()
-            runCatching { stoppedField.setBoolean(engine, true) }
-            if (error is VirtualMachineError || error is ThreadDeath) throw error
-            System.err.println("开局调用异常，执行结果不明，房间必须重建：" + error.message)
-            error.printStackTrace()
-            OperationResult.Rejected(RejectReason.LOAD_FAILED, operationRejectionDetail(
-                OperationFailureCode.START_EXECUTION_UNCERTAIN, "start-lifecycle", mapOf(
-                    "attemptId" to attempt.attemptId.toString(), "rebuildRequired" to "true",
-                    "reason" to (startAttempts.current?.failureReason ?: "start invocation failed"))))
+        }
+        return if (expected == null) start() else guardedStartOnGameThread(net, expected, start)
+    }
+
+    /** The detached gate facts are compared under the same final roster/rules lock as guarded lobby writes. */
+    internal fun guardedStartOnGameThread(net: Any, expected: Official115LobbyGuard,
+        start: () -> OperationResult): OperationResult {
+        if (!guardedLobbySupported) return rejection(RejectReason.INVALID_STATE,
+            OperationFailureCode.FACTS_UNAVAILABLE, "start-guard", mapOf("reason" to "guarded_start_unsupported"))
+        connectionRetirements?.drainReady()
+        try {
+            return synchronized(net) { synchronized(memberLock.get(net)) {
+                val match = try {
+                    lobbyOpen && !inMatch && !simulationLoaded && !startPending && !returnRequested &&
+                        serverFlagField.getBoolean(net) && networkType.getMethod("n").invoke(net) != true &&
+                        matchesLobbyGuard(net, expected)
+                } catch (error: Exception) {
+                    if (error is InterruptedException) Thread.currentThread().interrupt()
+                    return@synchronized rejection(RejectReason.INVALID_STATE, OperationFailureCode.FACTS_UNAVAILABLE,
+                        "start-guard", mapOf("reason" to "precondition_unavailable", "failure" to error.javaClass.simpleName))
+                }
+                if (!match) staleStartFacts()
+                else {
+                    check(guardedLobbyDepth == 0) { "nested guarded lobby operation" }
+                    guardedLobbyDepth++
+                    // Once submit begins, any exception must retain the native start's UNKNOWN semantics.
+                    try { start() } finally { guardedLobbyDepth-- }
+                }
+            } }
+        } finally {
+            connectionRetirements?.drainReady()
         }
     }
+
+    private fun staleStartFacts(): OperationResult = rejection(RejectReason.INVALID_STATE,
+        OperationFailureCode.STALE_FACTS, "start-guard", mapOf("reason" to "precondition_changed"))
 
     /** 官方系统聊天广播必须在游戏线程执行，且引擎当前必须是服务端。 */
     override fun sendChat(text: String): Boolean = withLoader {
@@ -1792,6 +1855,9 @@ internal class Official115EngineRuntime(
             lastMatchRosterSampleNanos = 0L
             reloadMapField.setBoolean(instance, false)
             stoppedField.setBoolean(instance, false)
+            // A successful initial map load discarded the previous command queue. Release
+            // its deduplication latch before ticking this world. Never reset it on live resync.
+            quickResyncQueued.setBoolean(net, false)
             networkReadyField.setBoolean(net, true)
             simulationLoaded = true
         } }

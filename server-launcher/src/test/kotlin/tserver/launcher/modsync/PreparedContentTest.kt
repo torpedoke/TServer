@@ -53,7 +53,7 @@ class PreparedContentTest {
         val configuration = ServerConfiguration.load(home)
         assertNull(configuration.preparedContent)
         assertTrue(configuration.enabledMods.isEmpty())
-        assertEquals(27, tserver.api.PluginApiLevel.CURRENT)
+        assertEquals(28, tserver.api.PluginApiLevel.CURRENT)
     }
 
     @Test fun `both prepared inputs reject deployment roles before touching the spec`() {

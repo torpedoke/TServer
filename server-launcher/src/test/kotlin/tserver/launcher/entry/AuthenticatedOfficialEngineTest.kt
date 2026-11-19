@@ -22,6 +22,15 @@ import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import tserver.api.MessageScope
+import tserver.api.RoomPhase
+import tserver.api.policy.ConnectionAdmissionAttemptId
+import tserver.api.policy.ConnectionAdmissionDecision
+import tserver.api.policy.ConnectionAdmissionOutcome
+import tserver.api.policy.ConnectionAdmissionOutcomeState
+import tserver.api.policy.ConnectionAdmissionSelection
+import tserver.api.policy.ConnectionAdmissionStage
+import tserver.api.policy.PolicyId
 import tserver.game.AuthenticatedPlayerAccount
 import tserver.game.EnginePhase
 import tserver.game.LobbyAction
@@ -36,6 +45,7 @@ import tserver.headless.official115.Official115Adapter
 import tserver.headless.official115.Official115RuntimeHome
 import tserver.room.*
 import tserver.room.ConnectionIdentity
+import tserver.runtime.room.ConnectionAdmissionRuntime
 import tserver.runtime.room.LedgerRegistrationAdmission
 import tserver.runtime.room.RoomAdmissionLedger
 
@@ -44,7 +54,7 @@ class AuthenticatedOfficialEngineTest {
     fun `real game handshake requires a one use account ticket and retains account on lobby reconnect`(@TempDir temporary: Path) {
         runProbe(temporary, "lobby", listOf(
             "REAL_AUTH_NO_TICKET_REJECTED", "REAL_AUTH_ACCOUNT_ADMITTED",
-            "REAL_AUTH_REPLAY_REJECTED", "REAL_AUTH_LOBBY_RECONNECT_OK",
+            "REAL_AUTH_REPLAY_REJECTED", "REAL_AUTH_LOBBY_RECONNECT_OK", "REAL_AUTH_ADMISSION_OUTCOMES_OK",
         ))
     }
 
@@ -102,6 +112,7 @@ object AuthenticatedOfficialEngineProbe {
     @JvmStatic
     fun main(arguments: Array<String>) {
         var adapter: Official115Adapter? = null
+        var admission: ConnectionAdmissionRuntime? = null
         var succeeded = false
         try {
             require(arguments.size == 2)
@@ -113,16 +124,38 @@ object AuthenticatedOfficialEngineProbe {
                 RedirectEndpoint("127.0.0.1", port), capacity = 0, mode = AdmissionMode.OPEN)
             val engine = Official115Adapter(Path.of(arguments[0]), listenPort = port, serverNamespace = namespace)
             adapter = engine
-            engine.setRegistrationAdmission(LedgerRegistrationAdmission(ledger, authentication = authority))
+            val evaluated = mutableMapOf<ConnectionAdmissionAttemptId, MutableList<Pair<ConnectionAdmissionStage, String>>>()
+            val outcomes = mutableListOf<ConnectionAdmissionOutcome>()
+            if (arguments[1] == "lobby") {
+                val policy = PolicyId("socket-probe", "allow")
+                admission = ConnectionAdmissionRuntime(room, ConnectionAdmissionSelection(setOf(policy)), supported = true).also { runtime ->
+                    runtime.forOwner(policy.owner) { true }.register(policy.name, { facts, completion ->
+                        evaluated.getOrPut(facts.attemptId, ::mutableListOf).add(facts.stage to facts.requestId)
+                        completion.complete(ConnectionAdmissionDecision.Allow)
+                    }, { outcome -> outcomes.add(outcome) })
+                }
+            }
+            engine.setRegistrationAdmission(LedgerRegistrationAdmission(ledger, admission, authentication = authority))
             check(engine.load() == OperationResult.Accepted) { "Official engine load failed" }
             check(engine.supportsDeferredRegistration()) { "Real backend did not install deferred admission" }
             check(engine.openLobby() == OperationResult.Accepted) { "Official lobby open failed" }
             check(engine.report().phase == EnginePhase.LOBBY)
             check(requireNotNull(engine.modExports()).isEmpty()) { "Expected isolated no-Mod lobby" }
             ledger.updateCapacity(requireNotNull(engine.registrationCapacity()))
-            val exercise = Exercise(engine, ledger, authority, port, namespace)
+            val exercise = Exercise(engine, ledger, authority, port, namespace, admission)
             when (arguments[1]) {
-                "lobby" -> exercise.runLobby()
+                "lobby" -> {
+                    exercise.runLobby()
+                    val admitted = outcomes.filter { it.state == ConnectionAdmissionOutcomeState.ADMITTED }
+                    check(admitted.size == 2 && admitted.map { requireNotNull(it.connection) }.toSet().size == 2)
+                    admitted.forEach { outcome ->
+                        val stages = evaluated.getValue(outcome.attemptId)
+                        check(outcome.stage == ConnectionAdmissionStage.FINAL_REGISTER && stages.size == 2 &&
+                            stages.first().first in setOf(ConnectionAdmissionStage.DIRECT, ConnectionAdmissionStage.CLAIM) &&
+                            stages.last().first == ConnectionAdmissionStage.FINAL_REGISTER && stages.first().second != stages.last().second)
+                    }
+                    println("REAL_AUTH_ADMISSION_OUTCOMES_OK")
+                }
                 "in-match" -> exercise.runInMatch()
                 else -> error("Unknown authenticated engine scenario: ${arguments[1]}")
             }
@@ -136,6 +169,7 @@ object AuthenticatedOfficialEngineProbe {
                     check(it.report().phase == EnginePhase.DESTROYED)
                     println("REAL_AUTH_DESTROY_OK")
                 }
+                admission?.close()
             } catch (failure: Throwable) { failure.printStackTrace(); succeeded = false }
         }
         kotlin.system.exitProcess(if (succeeded) 0 else 1)
@@ -147,7 +181,9 @@ object AuthenticatedOfficialEngineProbe {
         private val authority: AuthenticatedGameAdmission,
         private val port: Int,
         private val namespace: String,
+        private val admission: ConnectionAdmissionRuntime?,
     ) {
+        private var admissionRevision = 0L
         private val runtime = field(adapter, "engine")
         private val network = field(runtime, "network")
         private val game = field(runtime, "engine")
@@ -174,6 +210,12 @@ object AuthenticatedOfficialEngineProbe {
             val admitting = !ledger.startInProgress() && (inLobby || snapshot.startFacts != null)
             authority.publish(snapshot, inLobby = inLobby, admitting = admitting, reconnectInMatch = true)
             ledger.publish(admitting, snapshot.players.count { it.connected && !it.remoteHuman }, Duration.ofSeconds(5))
+            admission?.let { runtime ->
+                val message = requireNotNull(adapter.messageSnapshot())
+                runtime.attach(MessageScope(report.sessionId.value, message.instanceId, report.generation.value, RoomPhase.LOBBY),
+                    GamePhase.LOBBY, RoomSampleQuality.FRESH, ++admissionRevision)
+                runtime.step()
+            }
             adapter.pollDeferredRegistrations()
             return snapshot
         }
@@ -261,6 +303,7 @@ object AuthenticatedOfficialEngineProbe {
                 println("REAL_AUTH_LOBBY_RECONNECT_OK")
             }
             await("reconnected socket cleanup") { online(it).isEmpty() && ledger.capacitySnapshot().occupied == 0 }
+            tick() // Deliver any terminal callback queued after this loop's policy step.
         }
 
         fun runInMatch() {
@@ -272,6 +315,11 @@ object AuthenticatedOfficialEngineProbe {
             val newcomerFingerprint = newFingerprint()
             val newcomerIdentity = ConnectionIdentity(newcomer.subject, newcomerFingerprint)
 
+            Client(port).use { beforeStart ->
+                register(beforeStart, issue())
+                await("initial lobby registration before reconnect") { online(it).size == 1 }
+            }
+            await("release lobby connection before starting") { online(it).isEmpty() && ledger.capacitySnapshot().occupied == 0 }
             Client(port).use { owner ->
                 register(owner, issue())
                 await("first real match entrant") {
@@ -378,6 +426,10 @@ object AuthenticatedOfficialEngineProbe {
                             rebound.participantId != null && rebound.clientFingerprint == fingerprint && rebound.authenticatedAccount == expected)
                         val restoredLive = listOf(rebound, guard)
                         assertMatchUnchanged(restored, started, restoredLive)
+                        await("native world save delivered to the restored socket", timeoutSeconds = 25) {
+                            reconnected.checkHealthy()
+                            reconnected.receivedWorld.get()
+                        }
                         println("REAL_AUTH_MATCH_RECONNECT_OK")
                         rejectAttempt(reconnectToken, account, fingerprint, restoredLive)
                         reconnected.checkHealthy(); otherClient.checkHealthy()
@@ -483,6 +535,7 @@ object AuthenticatedOfficialEngineProbe {
         private val failure = AtomicReference<Throwable?>()
         val closed = AtomicBoolean()
         val rejected = AtomicBoolean()
+        val receivedWorld = AtomicBoolean()
         private val reader = Thread({
             try {
                 val input = DataInputStream(socket.getInputStream())
@@ -496,6 +549,17 @@ object AuthenticatedOfficialEngineProbe {
                         108 -> {
                             val ping = DataInputStream(bytes.inputStream()).readLong()
                             send(109) { writeLong(ping); writeByte(1); writeByte(60) }
+                        }
+                        35 -> {
+                            // Native resync payload contains two ticks, rates and a gameSave block.
+                            DataInputStream(bytes.inputStream()).use { data ->
+                                data.readByte(); val tick = data.readInt(); data.readInt()
+                                data.readFloat(); data.readFloat(); data.readBoolean()
+                                check(!data.readBoolean() && data.readUTF() == "gameSave")
+                                val length = data.readInt()
+                                check(tick > 0 && length > 0 && data.available() == length)
+                                receivedWorld.set(true)
+                            }
                         }
                         150, 111 -> rejected.set(true)
                         161 -> check(frames.offer(Frame(kind, bytes))) { "Probe response queue full" }

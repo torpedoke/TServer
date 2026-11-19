@@ -24,6 +24,14 @@ interface HostLifecycle {
     fun startMatch(): OperationResult
 
     /**
+     * Conditional start for a StartGate decision. The adapter must compare this detached lobby
+     * precondition with the authoritative roster and rules at the final game-thread boundary.
+     * Implementations without that boundary reject without starting.
+     */
+    fun startMatch(expected: LobbyWritePrecondition): OperationResult =
+        OperationResult.Rejected(RejectReason.UNSUPPORTED)
+
+    /**
      * 请求在 delaySeconds 秒后返回战役室（0–3600）；0 表示下一次官方更新立即处理。
      * Accepted 只表示请求被接收，完成须以 report 为准。
      * 完成时报告 LOBBY，并推进 generation，使上局引用及排队请求失效。

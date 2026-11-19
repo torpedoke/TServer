@@ -40,6 +40,34 @@ class Official115LobbyGuardTest {
         }
     }
 
+    @Test fun `start guard rejects a late roster change before invoking start`() {
+        withRuntime { runtime, net, _, human, _, expected, _, _ ->
+            var starts = 0
+            assertEquals(OperationResult.Accepted, runtime.guardedStartOnGameThread(net, expected) {
+                assertTrue(Thread.holdsLock(net))
+                val memberLock = net.javaClass.getDeclaredField("bC").apply { isAccessible = true }.get(net)
+                assertTrue(Thread.holdsLock(memberLock))
+                // Official map-load callbacks reenter the same net -> member monitors on this thread.
+                synchronized(net) { synchronized(memberLock) { starts++ } }
+                OperationResult.Accepted
+            })
+            val submitted = IllegalStateException("after native submission")
+            assertSame(submitted, assertThrows(IllegalStateException::class.java) {
+                runtime.guardedStartOnGameThread(net, expected) { throw submitted }
+            })
+            human.getConstructor(Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
+                .newInstance(2, true)
+            val rejected = runtime.guardedStartOnGameThread(net, expected) {
+                starts++
+                OperationResult.Accepted
+            } as OperationResult.Rejected
+            assertEquals(OperationFailureCode.STALE_FACTS, rejected.detail?.code)
+            assertEquals("start-guard", rejected.detail?.layer)
+            assertEquals("true", rejected.detail?.context?.get(EXECUTION_NOT_STARTED))
+            assertEquals(1, starts)
+        }
+    }
+
     @Test fun `guard invokes only under official locks and failures after entry stay uncertain`() {
         withRuntime { runtime, net, _, _, _, expected, _, _ ->
             val lock = net.javaClass.getDeclaredField("bC").apply { isAccessible = true }.get(net)

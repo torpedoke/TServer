@@ -40,6 +40,57 @@ class DeferredLedgerRegistrationAdmissionTest {
         assertEquals(1, l.capacitySnapshot().occupied)
         gate.closed(ConnectionId("a")); assertEquals(0, l.capacitySnapshot().occupied)
     }
+    @Test fun outcomeIsAdmittedOnlyAfterLedgerRegistration() {
+        val l = ledger(); val r = runtime(); val outcomes = mutableListOf<ConnectionAdmissionOutcome>()
+        r.forOwner("p") { true }.register("check", { _, done ->
+            done.complete(ConnectionAdmissionDecision.Allow)
+        }, ConnectionAdmissionOutcomeListener { outcomes += it })
+        val gate = LedgerRegistrationAdmission(l, r, nanoTime = { now }); val ticket = gate.enqueue(attempt())
+        r.step(); r.step(); ticket.poll(); r.step(); r.step()
+        assertEquals(DeferredRegistrationDecision.Allow, ticket.poll())
+        assertNull(gate.beforeRegister(ConnectionId("a"), null))
+        assertTrue(outcomes.isEmpty(), "ledger claim is not ADMITTED")
+        assertTrue(gate.registered(ConnectionId("a")))
+        r.step()
+        val outcome = outcomes.single()
+        assertEquals(ConnectionAdmissionOutcomeState.ADMITTED, outcome.state)
+        assertEquals(ConnectionRef(room, ConnectionId("a")), outcome.connection)
+        assertEquals(ConnectionAdmissionState.ADMITTED, r.status("final:" + outcome.attemptId.value.removePrefix("admission:"))!!.state)
+    }
+
+    @Test fun failedFinalSubmissionPublishesFinalStageDenialToFirstStageObserver() {
+        val l = ledger()
+        val r = ConnectionAdmissionRuntime(room, ConnectionAdmissionSelection(setOf(PolicyId("p", "check"))),
+            supported = true, maxPending = 1, maxHistory = 1, nanoTime = { now }).also {
+            it.attach(MessageScope("s", "i", 1, RoomPhase.LOBBY), GamePhase.LOBBY, RoomSampleQuality.FRESH, 1)
+        }
+        val outcomes = mutableListOf<ConnectionAdmissionOutcome>()
+        r.forOwner("p") { true }.register("check", { _, done -> done.complete(ConnectionAdmissionDecision.Allow) },
+            ConnectionAdmissionOutcomeListener { outcomes += it })
+        val gate = LedgerRegistrationAdmission(l, r, nanoTime = { now }); val ticket = gate.enqueue(attempt())
+        r.step(); r.step()
+        assertTrue(ticket.poll() is DeferredRegistrationDecision.Deny)
+        r.step()
+        assertEquals(ConnectionAdmissionOutcomeState.DENIED, outcomes.single().state)
+        assertEquals(ConnectionAdmissionReason.QUEUE_FULL, outcomes.single().reason)
+        assertEquals(ConnectionAdmissionStage.FINAL_REGISTER, outcomes.single().stage)
+    }
+
+    @Test fun ledgerClaimRejectionPublishesDeniedOutcome() {
+        val l = ledger(); val r = runtime(); val outcomes = mutableListOf<ConnectionAdmissionOutcome>()
+        r.forOwner("p") { true }.register("check", { _, done ->
+            done.complete(ConnectionAdmissionDecision.Allow)
+        }, ConnectionAdmissionOutcomeListener { outcomes += it })
+        val gate = LedgerRegistrationAdmission(l, r, nanoTime = { now }); val ticket = gate.enqueue(attempt())
+        r.step(); r.step(); ticket.poll(); r.step(); r.step()
+        assertEquals(DeferredRegistrationDecision.Allow, ticket.poll())
+        l.publish(true, 1)
+        assertNotNull(gate.beforeRegister(ConnectionId("a"), null))
+        r.step()
+        assertEquals(ConnectionAdmissionOutcomeState.DENIED, outcomes.single().state)
+        assertEquals(ConnectionAdmissionReason.CAPACITY, outcomes.single().reason)
+    }
+
     @Test fun finalStageDenialAndDisconnectNeverClaimCapacity() {
         for (disconnect in listOf(false, true)) {
             val l = ledger(); val r = runtime()

@@ -42,6 +42,25 @@ class DeferredReservationQueueTest {
         assertEquals(RoomResult.Rejected(RoomFailure.NOT_FOUND), l.claim(result.value.token, ConnectionRef(room, ConnectionId("late"))))
         assertEquals(ReservationState.EXPIRED, (l.lookup(room, TransferId("one")).poll() as RoomResult.Value).value.state)
     }
+    @Test fun observerReceivesGrantedOnlyAfterReservationCommit() {
+        val l = ledger(); val q = DeferredReservationQueue(l, nanoTime = { now }); val r = runtime()
+        val outcomes = mutableListOf<ConnectionAdmissionOutcome>()
+        r.forOwner("plugin") { true }.register("check", { _, completion ->
+            completion.complete(ConnectionAdmissionDecision.Allow)
+        }, ConnectionAdmissionOutcomeListener { outcomes += it })
+        q.attach(r)
+        q.submit("op", request()); q.step(); r.step(); r.step()
+        assertTrue(outcomes.isEmpty())
+        q.step()
+        assertEquals(1, l.capacitySnapshot().pending)
+        assertTrue(outcomes.isEmpty(), "policy Allow is not a completed reservation")
+        r.step()
+        assertEquals(ConnectionAdmissionOutcomeState.GRANTED, outcomes.single().state)
+        assertEquals(ConnectionAdmissionStage.RESERVE, outcomes.single().stage)
+        assertNull(outcomes.single().connection)
+        assertEquals(request().source, outcomes.single().source)
+    }
+
     @Test fun cancelBeforeGrantInvalidatesLateAllow() {
         val l = ledger(); val q = DeferredReservationQueue(l, nanoTime = { now }); val r = runtime()
         var done: ConnectionAdmissionCompletion? = null

@@ -232,6 +232,129 @@ class ConnectionAdmissionRuntimeTest {
         assertTrue(done!!.cancellation.isCancellationRequested())
         assertFalse(r.validate(req)); assertEquals(ConnectionAdmissionState.STALE, r.status("one")!!.state)
     }
+    @Test fun legacyRegistrationDoesNotReserveOutcomeDelivery() {
+        val r = runtime()
+        r.forOwner("plugin") { true }.register("check") { _, done ->
+            done.complete(ConnectionAdmissionDecision.Deny(ConnectionAdmissionReason.POLICY))
+        }
+        r.submit(request("legacy")); r.step(); r.step()
+        val outcomes = ConnectionAdmissionRuntime::class.java.getDeclaredField("pendingOutcomes").apply { isAccessible = true }
+        assertTrue((outcomes.get(r) as Collection<*>).isEmpty())
+        assertEquals(ConnectionAdmissionState.DENIED, r.status("legacy")!!.state)
+    }
+
+    @Test fun observedAttemptUsesStableIdAndWaitsForRealAdmission() {
+        val r = runtime(); val factsSeen = mutableListOf<ConnectionAdmissionFacts>(); val outcomes = mutableListOf<ConnectionAdmissionOutcome>()
+        r.forOwner("plugin") { true }.register("check", { facts, done ->
+            factsSeen += facts
+            done.complete(ConnectionAdmissionDecision.Allow)
+        }, ConnectionAdmissionOutcomeListener { outcomes += it })
+        val first = request("one")
+        r.submit(first); r.step(); r.step(); assertTrue(r.consume(first))
+        val final = first.copy(requestId = "final-one", stage = ConnectionAdmissionStage.FINAL_REGISTER)
+        r.submit(final); r.step(); r.step(); assertTrue(r.consume(final))
+        assertEquals(listOf("one", "final-one"), factsSeen.map { it.requestId })
+        assertEquals(listOf(first.attemptId, first.attemptId), factsSeen.map { it.attemptId })
+        assertTrue(outcomes.isEmpty(), "policy Allow and CONSUMED are not admission outcomes")
+        assertTrue(r.beginCommit(final))
+        r.invalidateFacts()
+        assertTrue(r.settle(final, ConnectionAdmissionOutcomeState.ADMITTED, admitted = final.connection))
+        r.step()
+        assertEquals(1, outcomes.size)
+        assertEquals(ConnectionAdmissionOutcomeState.ADMITTED, outcomes.single().state)
+        assertEquals(first.attemptId, outcomes.single().attemptId)
+        assertEquals(final.connection, outcomes.single().connection)
+        assertEquals(ConnectionAdmissionState.ADMITTED, r.status("final-one")!!.state)
+    }
+
+    @Test fun onlyProvidersAlreadyInvokedReceiveTerminalOutcome() {
+        val ids = linkedSetOf(PolicyId("plugin", "first"), PolicyId("plugin", "second"))
+        val r = ConnectionAdmissionRuntime(room, ConnectionAdmissionSelection(ids), true,
+            maxRequestsPerStep = 1, nanoTime = { now }).also {
+            it.attach(scope(), GamePhase.LOBBY, RoomSampleQuality.FRESH, 1)
+        }
+        val firstOutcomes = mutableListOf<ConnectionAdmissionOutcome>(); val secondOutcomes = mutableListOf<ConnectionAdmissionOutcome>()
+        var secondEvaluated = false
+        r.forOwner("plugin") { true }.register("first", { _, done ->
+            done.complete(ConnectionAdmissionDecision.Deny(ConnectionAdmissionReason.POLICY))
+        }, ConnectionAdmissionOutcomeListener { firstOutcomes += it })
+        r.forOwner("plugin") { true }.register("second", { _, done ->
+            secondEvaluated = true; done.complete(ConnectionAdmissionDecision.Allow)
+        }, ConnectionAdmissionOutcomeListener { secondOutcomes += it })
+        r.submit(request("denied")); r.step(); r.step(); r.step()
+        assertFalse(secondEvaluated)
+        assertEquals(1, firstOutcomes.size)
+        assertEquals(ConnectionAdmissionOutcomeState.DENIED, firstOutcomes.single().state)
+        assertTrue(secondOutcomes.isEmpty())
+    }
+
+    @Test fun disconnectBeforeRegistrationIsCancelled() {
+        val r = runtime(); val outcomes = mutableListOf<ConnectionAdmissionOutcome>()
+        r.forOwner("plugin") { true }.register("check", { _, done ->
+            done.complete(ConnectionAdmissionDecision.Allow)
+        }, ConnectionAdmissionOutcomeListener { outcomes += it })
+        val request = request("disconnect")
+        r.submit(request); r.step(); r.step(); assertTrue(r.consume(request))
+        r.disconnected(request.connection!!)
+        r.step()
+        assertEquals(listOf(ConnectionAdmissionOutcomeState.CANCELLED), outcomes.map { it.state })
+        assertEquals(ConnectionAdmissionState.CANCELLED, r.status("disconnect")!!.state)
+    }
+
+    @Test fun revokedProviderDropsQueuedOutcome() {
+        val r = runtime(); val outcomes = mutableListOf<ConnectionAdmissionOutcome>()
+        val registration = r.forOwner("plugin") { true }.register("check", { _, done ->
+            done.complete(ConnectionAdmissionDecision.Allow)
+        }, ConnectionAdmissionOutcomeListener { outcomes += it })
+        val request = request("revoked")
+        r.submit(request); r.step(); r.step(); assertTrue(r.consume(request))
+        r.disconnected(request.connection!!)
+        registration.close()
+        r.step()
+        assertTrue(outcomes.isEmpty())
+    }
+
+    @Test fun consumedWithoutFinalStageExpiresWithoutStatusPolling() {
+        val r = runtime(); val outcomes = mutableListOf<ConnectionAdmissionOutcome>()
+        r.forOwner("plugin") { true }.register("check", { _, done ->
+            done.complete(ConnectionAdmissionDecision.Allow)
+        }, ConnectionAdmissionOutcomeListener { outcomes += it })
+        val request = request("orphan", Duration.ofSeconds(2))
+        r.submit(request); r.step(); r.step(); assertTrue(r.consume(request))
+        now = Duration.ofSeconds(2).toNanos()
+        r.step()
+        assertEquals(ConnectionAdmissionState.EXPIRED, r.status("orphan")!!.state)
+        r.step()
+        assertEquals(ConnectionAdmissionOutcomeState.EXPIRED, outcomes.single().state)
+    }
+
+    @Test fun sampledScopeChangePublishesStaleOutcomeAtNextBoundary() {
+        val r = runtime(); val outcomes = mutableListOf<ConnectionAdmissionOutcome>()
+        r.forOwner("plugin") { true }.register("check", { _, done ->
+            done.complete(ConnectionAdmissionDecision.Allow)
+        }, ConnectionAdmissionOutcomeListener { outcomes += it })
+        r.submit(request("scope")); r.step(); r.step()
+        r.attach(scope(2), GamePhase.LOBBY, RoomSampleQuality.FRESH, 1)
+        r.step(); r.step()
+        assertEquals(listOf(ConnectionAdmissionOutcomeState.STALE), outcomes.map { it.state })
+        assertEquals(ConnectionAdmissionReason.STALE, outcomes.single().reason)
+    }
+
+    @Test fun deadlinePublishesExpiredOnlyAfterPolicyWasEvaluated() {
+        val r = runtime(); val outcomes = mutableListOf<ConnectionAdmissionOutcome>()
+        r.forOwner("plugin") { true }.register("check", { _, done ->
+            done.complete(ConnectionAdmissionDecision.Allow)
+        }, ConnectionAdmissionOutcomeListener { outcomes += it })
+        val request = request("expires", Duration.ofSeconds(2))
+        r.submit(request); r.step(); r.step()
+        now = Duration.ofSeconds(2).toNanos()
+        assertEquals(ConnectionAdmissionState.EXPIRED, r.status("expires")!!.state)
+        assertTrue(outcomes.isEmpty())
+        r.step()
+        assertEquals(ConnectionAdmissionOutcomeState.EXPIRED, outcomes.single().state)
+        assertEquals(request.attemptId, outcomes.single().attemptId)
+    }
+
     private class FatalVm : VirtualMachineError("test")
     @Test fun fatalProviderAndHandlerErrorsPropagateInsteadOfFailingClosedSilently() {
         for (error in listOf<Error>(FatalVm(), ThreadDeath())) {
