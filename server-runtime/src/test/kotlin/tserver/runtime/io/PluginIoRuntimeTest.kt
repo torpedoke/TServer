@@ -473,8 +473,11 @@ class PluginIoRuntimeTest {
                     IoWork { value }) as IoSubmission.Accepted).ticket
             }
             until { tickets.all { it.snapshot().execution == TaskExecution.FINISHED } }
-            repeat(2) { runtime.drain() }
-            assertEquals(4, replies.size)
+            until {
+                runtime.drain()
+                replies.size == values.size
+            }
+            assertEquals(values.size, replies.size)
             assertTrue(replies.all { it == IoResult.Failed(IoFailure.RESULT_TOO_LARGE) })
         } finally { runtime.close(); assertTrue(runtime.awaitTermination(1000)) }
     }
