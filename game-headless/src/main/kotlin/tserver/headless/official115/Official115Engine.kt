@@ -478,6 +478,10 @@ internal class Official115EngineRuntime(
     private val reloadMapField = bindings.engineClass.getField("bH")
     private val stoppedField = bindings.engineClass.getField("aq")
     private val networkReadyField = networkType.getField("bd")
+    // 1.15 sets connection.w on every native rebind, including battleroom re-entry.
+    private val nativeMatchStarted = networkType.getField("aW")
+    private val connectionNeedsSnapshot = connectionType.getField("w")
+    private val quickResyncQueued = networkType.getDeclaredField("br").apply { check(trySetAccessible()) }
     private val resyncCountField = networkType.getField("ar").apply {
         require(type == Int::class.javaPrimitiveType && !Modifier.isStatic(modifiers))
     }
@@ -673,6 +677,11 @@ internal class Official115EngineRuntime(
                 connection != null && connection === assignedController && isOnline(connection) && sink.controller(connection)
             override fun chat(connection: Any?, first: String?, second: String?): Boolean = sink.chat(connection, first, second)
             override fun playerRegistered(connection: Any?, name: String?, previousName: String?) {
+                // Native registration holds the network lock here. A lobby client will load
+                // the new map with everyone else. Keep the native in-match snapshot request.
+                if (connection != null && previousName != null && !nativeMatchStarted.getBoolean(net)) {
+                    connectionNeedsSnapshot.setBoolean(connection, false)
+                }
                 // 官方注册回调在本引擎装载的类里执行；先记录连接线程，再交给上层 sink。
                 val controller = deferredRegistrations
                 if (controller != null && connection != null) {
@@ -1792,6 +1801,9 @@ internal class Official115EngineRuntime(
             lastMatchRosterSampleNanos = 0L
             reloadMapField.setBoolean(instance, false)
             stoppedField.setBoolean(instance, false)
+            // A successful initial map load discarded the previous command queue. Release
+            // its deduplication latch before ticking this world. Never reset it on live resync.
+            quickResyncQueued.setBoolean(net, false)
             networkReadyField.setBoolean(net, true)
             simulationLoaded = true
         } }

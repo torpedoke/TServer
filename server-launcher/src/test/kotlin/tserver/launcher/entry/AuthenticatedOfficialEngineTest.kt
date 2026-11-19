@@ -272,6 +272,11 @@ object AuthenticatedOfficialEngineProbe {
             val newcomerFingerprint = newFingerprint()
             val newcomerIdentity = ConnectionIdentity(newcomer.subject, newcomerFingerprint)
 
+            Client(port).use { beforeStart ->
+                register(beforeStart, issue())
+                await("initial lobby registration before reconnect") { online(it).size == 1 }
+            }
+            await("release lobby connection before starting") { online(it).isEmpty() && ledger.capacitySnapshot().occupied == 0 }
             Client(port).use { owner ->
                 register(owner, issue())
                 await("first real match entrant") {
@@ -378,6 +383,10 @@ object AuthenticatedOfficialEngineProbe {
                             rebound.participantId != null && rebound.clientFingerprint == fingerprint && rebound.authenticatedAccount == expected)
                         val restoredLive = listOf(rebound, guard)
                         assertMatchUnchanged(restored, started, restoredLive)
+                        await("native world save delivered to the restored socket", timeoutSeconds = 25) {
+                            reconnected.checkHealthy()
+                            reconnected.receivedWorld.get()
+                        }
                         println("REAL_AUTH_MATCH_RECONNECT_OK")
                         rejectAttempt(reconnectToken, account, fingerprint, restoredLive)
                         reconnected.checkHealthy(); otherClient.checkHealthy()
@@ -483,6 +492,7 @@ object AuthenticatedOfficialEngineProbe {
         private val failure = AtomicReference<Throwable?>()
         val closed = AtomicBoolean()
         val rejected = AtomicBoolean()
+        val receivedWorld = AtomicBoolean()
         private val reader = Thread({
             try {
                 val input = DataInputStream(socket.getInputStream())
@@ -496,6 +506,17 @@ object AuthenticatedOfficialEngineProbe {
                         108 -> {
                             val ping = DataInputStream(bytes.inputStream()).readLong()
                             send(109) { writeLong(ping); writeByte(1); writeByte(60) }
+                        }
+                        35 -> {
+                            // Native resync payload contains two ticks, rates and a gameSave block.
+                            DataInputStream(bytes.inputStream()).use { data ->
+                                data.readByte(); val tick = data.readInt(); data.readInt()
+                                data.readFloat(); data.readFloat(); data.readBoolean()
+                                check(!data.readBoolean() && data.readUTF() == "gameSave")
+                                val length = data.readInt()
+                                check(tick > 0 && length > 0 && data.available() == length)
+                                receivedWorld.set(true)
+                            }
                         }
                         150, 111 -> rejected.set(true)
                         161 -> check(frames.offer(Frame(kind, bytes))) { "Probe response queue full" }
