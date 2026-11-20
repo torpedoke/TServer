@@ -29,7 +29,8 @@ MAX_FILES = 65536
 ID = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
 VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+\-]{0,63}\Z")
 SHA = re.compile(r"[0-9a-f]{64}\Z")
-SLOTS = {"room.player.background", "room.player.frame", "room.player.badges", "room.player.info"}
+BACKGROUND_SLOTS = {"room.player.background", "room.player.card.background", "room.player.slot.background"}
+SLOTS = BACKGROUND_SLOTS | {"room.player.slot.frame", "room.player.frame", "room.player.badges", "room.player.info"}
 MEDIA_TYPE = "application/vnd.rwjs.game-expansion+zip"
 
 
@@ -174,13 +175,22 @@ def theme_catalog(root: Path):
         for variant_id, variant in choices.items():
             require(ID.fullmatch(variant_id), "Invalid variant ID")
             variants.append({"slot": slot, "variant_id": variant_id})
-            if slot == "room.player.background" and variant.get("image"):
+            if slot in BACKGROUND_SLOTS and variant.get("image"):
                 paths.add(safe_name(variant["image"]))
+            if slot == "room.player.frame" and variant.get("avatarFrameImage"):
+                paths.add(safe_name(variant["avatarFrameImage"]))
+            if slot == "room.player.slot.frame":
+                image = variant.get("slotBorder", {}).get("image")
+                if image:
+                    path = safe_name(image)
+                    if path.lower().endswith(".png"):
+                        paths.add(path)
             if slot in {"room.player.badges", "room.player.info"}:
                 for row in variant.get("content", {}).get("rows", []):
                     for cell in row.get("cells", []):
                         if cell.get("iconImage"):
                             paths.add(safe_name(cell["iconImage"]))
+    require(len(variants) <= 256, "Too many personalization variants")
     require(len(paths) <= 256, "Too many personalization resources")
     assets, total = {}, 0
     for path in sorted(paths, key=lambda p: p.encode("utf-8")):
