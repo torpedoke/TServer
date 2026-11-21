@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicReference
 internal object EngineProcess {
     private const val WORKER = "TSERVER_ENGINE_WORKER"
     private const val SUPERVISED = "TSERVER_ENGINE_SUPERVISED"
-    /** 只有显式控制台重启且清理成功才返回；其他错误退出不会自动重试。 */
+    /** 只有受控重启且清理成功才返回；其他错误退出不会自动重试。 */
     const val RESTART_EXIT_CODE = 75
     /** 关闭钩子里先给 worker 自己的清理留出的有界时间。 */
     private const val GRACEFUL_SHUTDOWN_SECONDS = 10L
@@ -61,7 +61,9 @@ internal object EngineProcess {
                 if (System.getProperty("os.name").startsWith("Windows")) "java.exe" else "java")
             val classpath = System.getProperty("java.class.path").split(File.pathSeparator)
                 .joinToString(File.pathSeparator) { Path.of(it).toAbsolutePath().normalize().toString() }
-            val builder = ProcessBuilder(executable.toString(), "-Dfile.encoding=UTF-8",
+            // Parent removes the worker's extracted SQLite libraries only after the JVM has exited.
+            val nativeTemp = Files.createDirectory(home.resolve("sqlite-native"))
+            val builder = ProcessBuilder(executable.toString(), "-Dfile.encoding=UTF-8", "-Dorg.sqlite.tmpdir=$nativeTemp",
                 "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8", "-cp", classpath,
                 "tserver.launcher.MainKt").directory(home.toFile()).inheritIO()
             builder.environment()[WORKER] = "1"
