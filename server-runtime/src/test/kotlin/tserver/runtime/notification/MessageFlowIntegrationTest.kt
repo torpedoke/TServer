@@ -47,6 +47,9 @@ class MessageFlowIntegrationTest {
             join.announcement.text=PUBLIC:{name}
             welcome.personal.text=PRIVATE:{name}
             welcome.rules.enabled=false
+            welcome.start.label=开始规则
+            welcome.start.text=READY:{name}
+            welcome.support.enabled=false
             match.started.text=START:{number}
             return.completed.text=RETURNED
         """.trimIndent(), Charsets.UTF_8)
@@ -101,8 +104,18 @@ class MessageFlowIntegrationTest {
                 .map { it.first.player.value }.toSet())
             assertEquals(listOf("B"), game.messageFrames.filter { it.second.text == "PRIVATE:B" }
                 .map { it.first.player.value })
-            assertEquals(listOf("PRIVATE:B", "PUBLIC:B"), game.messageFrames
-                .filter { it.first.player == PlayerId("B") }.map { it.second.text })
+            // 发送者标签跟着消息一起到引擎：默认 SERVER，配置改名后就是配置的名字。
+            assertEquals(
+                listOf(
+                    "SERVER" to "PRIVATE:B",
+                    "开始规则" to "READY:B",
+                    "SERVER" to "PUBLIC:B",
+                ),
+                game.messageFrames.filter { it.first.player == PlayerId("B") }
+                    .map { frame ->
+                        (frame.second.appearance as MessageAppearance.ServerLabel).label to frame.second.text
+                    },
+            )
             game.messageFrames.clear()
 
             for (number in 1L..3L) {
