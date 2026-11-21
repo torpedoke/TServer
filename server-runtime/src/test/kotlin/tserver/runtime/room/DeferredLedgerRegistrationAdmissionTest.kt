@@ -19,6 +19,29 @@ class DeferredLedgerRegistrationAdmissionTest {
         it.attach(MessageScope("s", "i", 1, RoomPhase.LOBBY), GamePhase.LOBBY, RoomSampleQuality.FRESH, 1)
     }
     private fun attempt(id: String = "a", query: String? = null) = RegistrationAttempt(ConnectionId(id), query, id, "client-fingerprint", "127.0.0.1")
+    @Test fun maintenanceRequiresNoTicketsOrGrantsAndSurvivesPublication() {
+        val ledger = ledger()
+        ledger.publish(true, 0, Duration.ofSeconds(5))
+        ledger.publishSyncScope("pack")
+        val gate = LedgerRegistrationAdmission(ledger, nanoTime = { now })
+        val epoch = requireNotNull(gate.quietEpoch())
+        val ticket = gate.enqueue(attempt())
+        assertNull(gate.quietEpoch())
+        ticket.cancel()
+        assertFalse(gate.pauseIfQuiet(epoch))
+        val token = "a".repeat(64)
+        assertTrue(ledger.reserveSync("pack", token) is RoomResult.Value)
+        assertNull(gate.quietEpoch())
+        ledger.releaseSync("pack", token)
+        assertTrue(gate.pauseIfQuiet(requireNotNull(gate.quietEpoch())))
+        ledger.publish(true, 0, Duration.ofSeconds(5))
+        assertTrue(gate.enqueue(attempt("new")).poll() is DeferredRegistrationDecision.Deny)
+        assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), ledger.tryBeginStart())
+        assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), ledger.reserveSync("pack", "b".repeat(64)))
+        gate.resumeAdmission()
+        assertTrue(ledger.reserveSync("pack", "b".repeat(64)) is RoomResult.Value)
+    }
+
     @Test fun stagedEvidenceDoesNotClaimOrAdmitEarly() {
         val l = ledger(); val r = runtime(); val stages = mutableListOf<ConnectionAdmissionStage>()
         r.forOwner("p") { true }.register("check") { f, c -> stages += f.stage; assertNull(f.identity.verifiedSubject); c.complete(ConnectionAdmissionDecision.Allow) }

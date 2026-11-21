@@ -78,6 +78,12 @@ private fun runServer(): Int {
     try { configuration.validateConnectionAdmissionBackend("OFFICIAL", deferredBackendSupported = true) }
     catch (error: IllegalArgumentException) { System.err.println("准入配置无效：" + error.message); return 1 }
     val workerControl = WorkerControl.fromEnvironment()
+    val recycle = if (configuration.autoOpen && workerControl == null && EngineProcess.isSupervisedWorker() &&
+        System.getProperty("os.name") == "Linux") {
+        try { IdleRecyclePolicy.load(System.getenv())?.let(::IdleWorkerRecycle) }
+        catch (error: RuntimeException) { System.err.println(error.message); return 1 }
+    } else null
+    var localRegistration: tserver.runtime.room.LedgerRegistrationAdmission? = null
     println(effectiveConfiguration(configuration, serverDir, workerControl?.configuredCapacity ?: configuration.capacity))
     val sharedDir = System.getenv("TSERVER_SHARED_HOME")?.let(java.nio.file.Path::of) ?: serverDir
     // Web 配置独立于官方引擎配置；非法值在启动前明确失败，且不回显 token。
@@ -217,6 +223,7 @@ private fun runServer(): Int {
                 } })
                 val registration = tserver.runtime.room.LedgerRegistrationAdmission(ledger, admissionRuntime,
                     authentication = workerControl?.authentication, resumeAuthority = resumeAuthority)
+                if (recycle != null) localRegistration = registration
                 adapter.setRegistrationAdmission(object : tserver.game.DeferredRegistrationAdmission {
                     override fun enqueue(attempt: tserver.game.RegistrationAttempt): tserver.game.DeferredRegistrationTicket {
                         val ticket = registration.enqueue(attempt)
@@ -495,6 +502,19 @@ private fun runServer(): Int {
                 if (workerControl == null) localAdmission?.step()
                 host.room?.stepConnectionAdmission()
                 activeAdapter?.pollDeferredRegistrations()
+                if (recycle != null) {
+                    val registration = localRegistration
+                    val generation = localAdmission?.emptyLobbyGeneration
+                    val epoch = if (host.state == HostState.OPEN && generation != null) registration?.quietEpoch() else null
+                    val scope = if (epoch != null) Triple(registration, generation, epoch) else null
+                    recycle.step(scope, ready = { epoch != null && registration?.quietEpoch() == epoch && nativeServices.runtime.stats().outstanding == 0 },
+                        pause = { epoch != null && registration?.pauseIfQuiet(epoch) == true },
+                        resume = { registration?.resumeAdmission() }, restart = {
+                            val accepted = restartServer?.invoke() == Accepted || host.state == HostState.CLOSING
+                            if (accepted) println("[宿主] 空大厅复核通过，正在清理并替换 worker。")
+                            accepted
+                        })
+                }
                 idle.await(100, TimeUnit.MILLISECONDS)
             }
         }
