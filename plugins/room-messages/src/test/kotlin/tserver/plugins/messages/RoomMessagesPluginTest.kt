@@ -48,8 +48,8 @@ class RoomMessagesPluginTest {
         assertTrue(Files.isRegularFile(file))
         val config = Files.readString(file, StandardCharsets.UTF_8)
         assertTrue(config.contains("welcome.personal.text="))
-        assertTrue(config.contains("welcome.start.label=开始规则"))
-        assertTrue(config.contains("welcome.support.text="))
+        assertTrue(config.contains("welcome.start.label=SERVER"))
+        assertTrue(config.contains("welcome.support.text=技术支持："))
         assertTrue(config.contains("server.name=TServer"))
         assertTrue(config.contains("return.completed.text="))
         assertTrue(config.contains("join.announcement.enabled=true"))
@@ -73,7 +73,7 @@ class RoomMessagesPluginTest {
     }
 
     @Test
-    fun `lobby join splits the welcome into the blocks its labels ask for`(@TempDir dir: Path) {
+    fun `the preset sends the whole welcome as one private message`(@TempDir dir: Path) {
         val running = start(dir)
         val lobby = scope(RoomPhase.LOBBY)
         val joined = member("小明")
@@ -86,18 +86,43 @@ class RoomMessagesPluginTest {
         assertEquals("SERVER", announcement.senderLabel)
         assertEquals(lobby, announcement.scope)
 
+        // 预设只用一个发送名，段落名写在正文里：一次进房是一条私信加一条全房公告。
         assertEquals(
             listOf(
-                "SERVER" to "欢迎 小明 加入 TServer。",
-                "开始规则" to "准备就绪后，房主可以开始对局。",
-                "基本规则" to "公平游戏，请勿刷屏或恶意退出。",
-                "技术支持" to "此服以 TServer 框架开发，由 TKZH 提供技术支持。",
+                "SERVER" to listOf(
+                    "欢迎 小明 加入 TServer。",
+                    "开始规则：准备就绪后，房主可以开始对局。",
+                    "基本规则：公平游戏，请勿刷屏或恶意退出。",
+                    "技术支持：此服以 TServer 框架开发，由 TKZH 提供技术支持。",
+                ),
             ),
-            running.outbox.directMessages.map { it.second.senderLabel to it.second.text },
+            running.outbox.directMessages.map { it.second.senderLabel to it.second.text.lines() },
         )
         assertTrue(running.outbox.directMessages.all { it.first == joined.target })
         assertTrue(running.outbox.directMessages.all { it.second.scope == lobby })
         assertTrue(running.outbox.directMessages.all { it.second.color == MessageColor.DEFAULT })
+    }
+
+    @Test
+    fun `renaming one welcome label moves just that line into its own message`(@TempDir dir: Path) {
+        val running = startWith(dir, "welcome.support.label=技术支持\n")
+
+        running.fire(RoomEvent.PlayerJoined(scope(), member("小明")))
+
+        // 分段是可选项：改一个 label 只把那一行拆出去，其余同标签行仍合成一条。
+        assertEquals(
+            listOf(
+                "SERVER" to listOf(
+                    "欢迎 小明 加入 TServer。",
+                    "开始规则：准备就绪后，房主可以开始对局。",
+                    "基本规则：公平游戏，请勿刷屏或恶意退出。",
+                ),
+                "技术支持" to listOf(
+                    "技术支持：此服以 TServer 框架开发，由 TKZH 提供技术支持。",
+                ),
+            ),
+            running.outbox.directMessages.map { it.second.senderLabel to it.second.text.lines() },
+        )
     }
 
     @Test
@@ -376,10 +401,16 @@ class RoomMessagesPluginTest {
 
         running.fire(RoomEvent.PlayerJoined(scope(), member("长".repeat(200))))
         assertTrue(running.outbox.roomMessages.isEmpty(), "超长昵称的全房公告被拒绝")
-        // 只有用到昵称的那一段被丢掉，其余同标签块照常发出，绝不截断。
+        // 只有用到昵称的那一段被丢掉，同一消息块里的其余行合成一条照常发出，绝不截断。
         assertEquals(
-            listOf("准备就绪后，房主可以开始对局。", "公平游戏，请勿刷屏或恶意退出。", "此服以 TServer 框架开发，由 TKZH 提供技术支持。"),
-            running.outbox.directTexts(),
+            listOf(
+                listOf(
+                    "开始规则：准备就绪后，房主可以开始对局。",
+                    "基本规则：公平游戏，请勿刷屏或恶意退出。",
+                    "技术支持：此服以 TServer 框架开发，由 TKZH 提供技术支持。",
+                ),
+            ),
+            running.outbox.directMessages.map { it.second.text.lines() },
         )
 
         running.fire(RoomEvent.PlayerJoined(scope(), member("小明")))
@@ -423,8 +454,14 @@ class RoomMessagesPluginTest {
         running.fire(RoomEvent.PlayerJoined(scope(), member("坏\uD83D名字")))
         assertTrue(running.outbox.roomMessages.isEmpty(), "坏文本的公告被拒绝")
         assertEquals(
-            listOf("准备就绪后，房主可以开始对局。", "公平游戏，请勿刷屏或恶意退出。", "此服以 TServer 框架开发，由 TKZH 提供技术支持。"),
-            running.outbox.directTexts(),
+            listOf(
+                listOf(
+                    "开始规则：准备就绪后，房主可以开始对局。",
+                    "基本规则：公平游戏，请勿刷屏或恶意退出。",
+                    "技术支持：此服以 TServer 框架开发，由 TKZH 提供技术支持。",
+                ),
+            ),
+            running.outbox.directMessages.map { it.second.text.lines() },
         )
         assertTrue(running.outbox.all().none { it.text.contains("\uD83D") }, "坏文本没有进入任何已发送文本")
 

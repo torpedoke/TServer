@@ -56,17 +56,19 @@ class WelcomeGroupValidationTest {
 
     @Test
     fun `different labels split the same text into separate blocks that each fit`(@TempDir dir: Path) {
-        // 同样 13 行，只因标签各不相同分成三块，每块都合法。
+        // 同样 13 行，改成三个各不相同的标签就分成三块，每块都合法。
         write(
             dir,
-            "welcome.start.text=${lines("开局", 11)}\n" +
+            "welcome.start.label=怎么开始\n" +
+                "welcome.start.text=${lines("开局", 11)}\n" +
+                "welcome.rules.label=基本规则\n" +
                 "welcome.support.enabled=false\n",
         )
 
         val catalog = MessageCatalog.load(dir, logger)
 
         assertEquals(
-            listOf("SERVER" to 1, "开始规则" to 11, "基本规则" to 1),
+            listOf("SERVER" to 1, "怎么开始" to 11, "基本规则" to 1),
             catalog.labelBlocks(MessageCatalog.WELCOME_PARTS).map { block ->
                 val text = block.parts.joinToString("\n") { part ->
                     catalog.render(part, mapOf(MessageVariable.NAME to "示例玩家")).orEmpty()
@@ -156,13 +158,13 @@ class WelcomeGroupValidationTest {
         val catalog = MessageCatalog.load(dir, logger)
 
         assertEquals("SERVER", catalog.label(TemplateText.WELCOME_PERSONAL))
-        assertEquals("技术支持", catalog.label(TemplateText.WELCOME_SUPPORT))
+        assertEquals("SERVER", catalog.label(TemplateText.WELCOME_SUPPORT))
         assertEquals(
-            listOf("SERVER", "开始规则", "技术支持"),
+            listOf("SERVER"),
             catalog.labelBlocks(MessageCatalog.WELCOME_PARTS).map { block -> block.label },
         )
         assertEquals(
-            "欢迎 小明\n准备就绪后，房主可以开始对局。\n此服以 TServer 框架开发，由 TKZH 提供技术支持。",
+            "欢迎 小明\n开始规则：准备就绪后，房主可以开始对局。\n技术支持：此服以 TServer 框架开发，由 TKZH 提供技术支持。",
             catalog.labelBlocks(MessageCatalog.WELCOME_PARTS)
                 .joinToString("\n") { block ->
                     block.parts.joinToString("\n") { catalog.render(it, mapOf(MessageVariable.NAME to "小明")).orEmpty() }
