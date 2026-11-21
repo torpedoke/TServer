@@ -98,6 +98,8 @@ internal const val DEFAULT_SENDER_LABEL = "SERVER"
  *
  * [defaultLabel] 是这条消息在官方聊天里的发送者显示名（配置键把 `.text` 换成 `.label`）。
  * 它只是展示名，不是认证身份；相邻且标签相同的启用模板会合成同一条消息。
+ * 预设让所有欢迎段共用 `SERVER`、把段落名写在正文里，因为每换一个标签就多一次宿主发送；
+ * 服主改 [TemplateText.labelKey] 就能把某段拆成独立发送名，代价是占一条发送配额。
  */
 internal enum class TemplateText(
     val key: String,
@@ -119,13 +121,11 @@ internal enum class TemplateText(
         "welcome.start.text",
         setOf(MessageVariable.NAME, MessageVariable.SERVER),
         TemplateSwitch.WELCOME_START,
-        defaultLabel = "开始规则",
     ),
     WELCOME_RULES(
         "welcome.rules.text",
         setOf(MessageVariable.NAME, MessageVariable.SERVER),
         TemplateSwitch.WELCOME_RULES,
-        defaultLabel = "基本规则",
     ),
     WELCOME_NOTICE(
         "welcome.notice.text",
@@ -141,7 +141,6 @@ internal enum class TemplateText(
         "welcome.support.text",
         setOf(MessageVariable.NAME, MessageVariable.SERVER, MessageVariable.PROVIDER),
         TemplateSwitch.WELCOME_SUPPORT,
-        defaultLabel = "技术支持",
     ),
     MATCH_JOINED("match.joined.text", setOf(MessageVariable.NAME), TemplateSwitch.MATCH_JOINED),
     MATCH_JOINED_PUBLIC(
@@ -528,15 +527,15 @@ internal class MessageCatalog private constructor(
             "welcome.personal.enabled" to "true",
             "welcome.personal.text" to "欢迎 {name} 加入 {server}。",
             "welcome.start.enabled" to "true",
-            "welcome.start.text" to "准备就绪后，房主可以开始对局。",
+            "welcome.start.text" to "开始规则：准备就绪后，房主可以开始对局。",
             "welcome.rules.enabled" to "true",
-            "welcome.rules.text" to "公平游戏，请勿刷屏或恶意退出。",
+            "welcome.rules.text" to "基本规则：公平游戏，请勿刷屏或恶意退出。",
             "welcome.notice.enabled" to "false",
             "welcome.notice.text" to "服务器公告：暂无。",
             "welcome.leaderboard.enabled" to "false",
             "welcome.leaderboard.text" to "排行榜：当前未接入排行榜数据源。",
             "welcome.support.enabled" to "true",
-            "welcome.support.text" to "此服以 {server} 框架开发，由 {provider} 提供技术支持。",
+            "welcome.support.text" to "技术支持：此服以 {server} 框架开发，由 {provider} 提供技术支持。",
             "match.joined.enabled" to "true",
             "match.joined.text" to "你已接入进行中的对局。",
             "match.joined.public.enabled" to "false",
@@ -576,6 +575,8 @@ internal class MessageCatalog private constructor(
                 listOf(
                     "个人欢迎（只发给本人）。每项一个 label 一个 text；",
                     "相邻且 label 相同的启用项合成一条消息，label 一变就另起一条。",
+                    "预设全用 SERVER、段落名写在正文里，一次进房只发一条私信加一条全房公告；",
+                    "想让某段用别的发送名就改它的 label，代价是每次进房多占一条发送配额。",
                     "改名不能留空，也不能含换行或控制字符；开关 false 表示不发送该项。",
                 ),
                 listOf(
@@ -644,6 +645,7 @@ internal class MessageCatalog private constructor(
             builder.append("# 模板只支持本用途声明的有限变量，按一次扫描替换，昵称里的 {name} 不会被再次展开。\n")
             builder.append("# label 是官方聊天里的发送者显示名（不是认证身份），最长 $MAX_LABEL_LENGTH 个字符；\n")
             builder.append("# 相邻且 label 相同的启用模板会合成一条消息，label 不同就另起一条。\n")
+            builder.append("# 每多一种 label 就多发一条消息；宿主对发送频率有限额，拆分过多时队尾可能被丢弃。\n")
             builder.append("# 每行最多 ${MessageBudget.MAX_FRAME_LENGTH} 字符，整条消息最多 ${MessageBudget.MAX_FRAMES} 行")
             builder.append("且不超过 ${MessageBudget.MAX_TEXT_LENGTH} 字符；\n")
             builder.append("# 替换后超限的消息会被拒绝并记录日志，不会静默截断。\n")
