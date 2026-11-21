@@ -98,13 +98,30 @@ class RoomAdmissionLedger(
         validForNanos = 0
     }
 
-    private fun gateFresh(): Boolean = publishedAt?.let { nanoTime() - it < validForNanos } ?: true
+    private var idleMaintenance = false
+
+    @Synchronized internal fun quietForMaintenance(): Boolean = !closed && !starting && accepting &&
+        (publishedAt?.let { nanoTime() - it < validForNanos } == true) && admitted.isEmpty() &&
+        directClaims.isEmpty() && retiringConnections.isEmpty() &&
+        records.values.none { it.state == ReservationState.RESERVED || it.state == ReservationState.CLAIMED } &&
+        syncRecords.values.none { it.state == ReservationState.RESERVED || it.state == ReservationState.CLAIMED || it.connection != null }
+
+    @Synchronized internal fun pauseForMaintenance(): Boolean {
+        if (idleMaintenance || !quietForMaintenance()) return false
+        idleMaintenance = true
+        return true
+    }
+
+    @Synchronized internal fun endMaintenance() { idleMaintenance = false }
+
+    private fun gateFresh(): Boolean = !idleMaintenance && (publishedAt?.let { nanoTime() - it < validForNanos } ?: true)
 
     /** Legacy draining primitive; production start callers must use tryBeginStart via StartAdmissionGuard. */
     @Synchronized
     fun beginStart(): RoomResult<Unit> {
         expire()
         if (closed) return RoomResult.Rejected(RoomFailure.STALE_ROOM)
+        if (idleMaintenance) return RoomResult.Rejected(RoomFailure.NOT_READY)
         // A synchronizing client owns real capacity and must finish/cancel/expire before starting.
         // Unlike the short handoff reservations below it cannot be silently cancelled by start.
         if (syncPendingCountInternal() > 0) return RoomResult.Rejected(RoomFailure.NOT_READY)

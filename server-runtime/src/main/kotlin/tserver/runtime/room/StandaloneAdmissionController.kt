@@ -32,7 +32,11 @@ class StandaloneAdmissionController(
         resumeAuthority?.invalidate()
         return startGuard.start(start)
     }
+    var emptyLobbyGeneration: tserver.game.MatchGeneration? = null
+        private set
+
     fun step() {
+        emptyLobbyGeneration = null
         owner()
         if (closed) return
         val began = nanoTime()
@@ -67,6 +71,10 @@ class StandaloneAdmissionController(
                 resumeAuthority?.publish(report, snapshot, freshness, began)
             else resumeAuthority?.invalidate()
             ledger.maintain()
+            if (allowed && snapshot.lobbySettings != null && snapshot.tick == null && snapshot.controller == null &&
+                snapshot.startAttempt == null && snapshot.players.all { it.ai == true && !it.remoteHuman }) {
+                emptyLobbyGeneration = report.generation
+            }
         } catch (error: Throwable) {
             ledger.invalidatePublication()
             resumeAuthority?.invalidate()

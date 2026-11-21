@@ -103,7 +103,24 @@ class LedgerRegistrationAdmission(
         override fun validateAllow() = false
         override fun cancel() = Unit
     }
+    private var maintenance = false
+    private var admissionEpoch = 0L
+
+    /** Observe and freeze under the same locks as registration and seat allocation. */
+    fun quietEpoch(): Long? = synchronized(lock) {
+        if (tickets.values.any { !it.cancelled } || admittedConnections.isNotEmpty() || !ledger.quietForMaintenance()) null
+        else admissionEpoch
+    }
+
+    fun pauseIfQuiet(epoch: Long): Boolean = synchronized(lock) {
+        (quietEpoch() == epoch && ledger.pauseForMaintenance()).also { if (it) maintenance = true }
+    }
+
+    fun resumeAdmission() = synchronized(lock) { ledger.endMaintenance(); maintenance = false }
+
     override fun enqueue(attempt: RegistrationAttempt): DeferredRegistrationTicket = synchronized(lock) {
+        admissionEpoch++
+        if (maintenance) return@synchronized denied("Room maintenance")
         if (ledger.requiredContentRevision != null && attempt.query?.let {
                 it.startsWith(RoomAdmissionLedger.CONTENT_QUERY_PREFIX) || it.startsWith(SessionResumeAuthority.CONTENT_QUERY_PREFIX)
             } != true) return@synchronized denied("This server requires a current client and its complete content package; please upgrade")
@@ -124,6 +141,7 @@ class LedgerRegistrationAdmission(
     }
     override fun beforeRegister(connection: ConnectionId, query: String?): String? = beforeRegisterExisting(connection, query, null)
     override fun beforeRegisterExisting(connection: ConnectionId, query: String?, existingSlot: Int?): String? = synchronized(lock) {
+        if (maintenance) return@synchronized "Room maintenance"
         val ticket = tickets[connection]
         if ((runtime != null || authentication != null) && ticket == null) return@synchronized "Request admission not authorized"
         if (ticket != null && (ticket.attempt.query != query || !ticket.validateAllow()))
