@@ -1,5 +1,6 @@
 package tserver.runtime.room
 
+import tserver.api.policy.ConnectionAdmissionOutcomeState
 import tserver.api.policy.ConnectionAdmissionReason
 import tserver.api.policy.ConnectionAdmissionStage
 import tserver.room.*
@@ -50,13 +51,22 @@ class DeferredReservationQueue(
         pendingOrder.addLast(r)
         null
     }
-    fun status(operationId: String): RoomResult<ReservationGrant>? = synchronized(lock) {
-        val r = records[operationId] ?: return@synchronized null
-        if (r.result == null && remaining(r).isZero) {
-            complete(r, RoomResult.Rejected(RoomFailure.EXPIRED))
-            r.admission?.let { runtime?.cancel(it.requestId) }
+    fun status(operationId: String): RoomResult<ReservationGrant>? {
+        val expired = synchronized(lock) {
+            val r = records[operationId] ?: return@synchronized null
+            if (r.result == null && remaining(r).isZero) {
+                complete(r, RoomResult.Rejected(RoomFailure.EXPIRED))
+                r to r.admission
+            } else null
         }
-        r.result
+        if (expired != null) {
+            val (r, request) = expired
+            if (request != null &&
+                runtime?.settle(request, ConnectionAdmissionOutcomeState.EXPIRED, ConnectionAdmissionReason.EXPIRED) != true)
+                runtime?.cancel(request.requestId)
+            return r.result
+        }
+        return synchronized(lock) { records[operationId]?.result }
     }
     fun contains(operationId: String): Boolean = synchronized(lock) { operationId in records }
     fun cancel(transfer: TransferId): RoomResult<Unit> = synchronized(lock) {
@@ -111,7 +121,7 @@ class DeferredReservationQueue(
                 when (val receipt = evaluator.status(req.requestId) ?: r.initialReceipt) {
                     null -> rejection = RoomFailure.OUTCOME_UNKNOWN
                     else -> when (receipt.state) {
-                        ConnectionAdmissionState.QUEUED, ConnectionAdmissionState.WAITING -> return@forEach
+                        ConnectionAdmissionState.QUEUED, ConnectionAdmissionState.WAITING, ConnectionAdmissionState.COMMITTING -> return@forEach
                         ConnectionAdmissionState.ALLOWED -> if (!evaluator.consume(req)) rejection = RoomFailure.NOT_READY
                         else -> rejection = when (receipt.reason) {
                             ConnectionAdmissionReason.EXPIRED -> RoomFailure.EXPIRED
@@ -123,12 +133,47 @@ class DeferredReservationQueue(
                     }
                 }
             }
-            // This lock protects cancel versus final local ledger reserve, not plugin evaluation.
+            // This lock protects cancel, the authoritative RESERVE commit and its terminal publication.
             synchronized(lock) {
-                if (r.result == null) complete(r, rejection?.let { RoomResult.Rejected(it) }
-                    ?: ledger.reserveWithRemaining(r.request, remaining(r)).poll() ?: RoomResult.Unknown)
+                if (r.result == null) {
+                    val request = r.admission
+                    val result = rejection?.let { RoomResult.Rejected(it) }
+                        ?: if (evaluator != null && request != null && !evaluator.beginCommit(request))
+                            RoomResult.Rejected(RoomFailure.NOT_READY)
+                        else ledger.reserveWithRemaining(r.request, remaining(r)).poll() ?: RoomResult.Unknown
+                    complete(r, result)
+                    settleReservation(r, result)
+                }
             }
         }
+    }
+    private fun settleReservation(r: Record, result: RoomResult<ReservationGrant>) {
+        val request = synchronized(lock) { r.admission } ?: return
+        val evaluator = runtime ?: return
+        when (result) {
+            is RoomResult.Value -> evaluator.settle(request, ConnectionAdmissionOutcomeState.GRANTED)
+            is RoomResult.Rejected -> when (result.reason) {
+                RoomFailure.EXPIRED -> evaluator.settle(request, ConnectionAdmissionOutcomeState.EXPIRED,
+                    ConnectionAdmissionReason.EXPIRED)
+                RoomFailure.STALE_ROOM -> evaluator.settle(request, ConnectionAdmissionOutcomeState.STALE,
+                    ConnectionAdmissionReason.STALE)
+                RoomFailure.OUTCOME_UNKNOWN -> evaluator.settle(request, ConnectionAdmissionOutcomeState.UNKNOWN,
+                    ConnectionAdmissionReason.HANDLER_FAILED)
+                else -> evaluator.settle(request, ConnectionAdmissionOutcomeState.DENIED,
+                    result.reason.toAdmissionReason())
+            }
+            RoomResult.Unknown -> evaluator.settle(request, ConnectionAdmissionOutcomeState.UNKNOWN)
+        }
+    }
+    private fun RoomFailure.toAdmissionReason(): ConnectionAdmissionReason = when (this) {
+        RoomFailure.FULL, RoomFailure.LIMIT_REACHED -> ConnectionAdmissionReason.CAPACITY
+        RoomFailure.STALE_ROOM, RoomFailure.STALE_CONNECTION -> ConnectionAdmissionReason.STALE
+        RoomFailure.NOT_READY, RoomFailure.UNAVAILABLE -> ConnectionAdmissionReason.NOT_READY
+        RoomFailure.UNSUPPORTED -> ConnectionAdmissionReason.UNSUPPORTED
+        RoomFailure.EXPIRED -> ConnectionAdmissionReason.EXPIRED
+        RoomFailure.NOT_AUTHORIZED -> ConnectionAdmissionReason.POLICY
+        RoomFailure.OUTCOME_UNKNOWN, RoomFailure.FAILED -> ConnectionAdmissionReason.HANDLER_FAILED
+        else -> ConnectionAdmissionReason.POLICY
     }
     fun close() = synchronized(lock) {
         closed = true
@@ -139,11 +184,17 @@ class DeferredReservationQueue(
     }
 
     /** Confirmed room release retires pending work and detaches the old scope's evaluator. */
-    fun resetAfterConfirmedRoomRelease() = synchronized(lock) {
-        records.values.filter { it.result == null }.forEach {
-            complete(it, RoomResult.Rejected(RoomFailure.STALE_ROOM))
-            it.admission?.let { request -> runtime?.cancel(request.requestId) }
+    fun resetAfterConfirmedRoomRelease() {
+        val evaluator = runtime
+        val retired = synchronized(lock) {
+            records.values.filter { it.result == null }.map {
+                complete(it, RoomResult.Rejected(RoomFailure.STALE_ROOM))
+                it.admission
+            }.also { runtime = null }
         }
-        runtime = null
+        retired.forEach { request -> request?.let {
+            if (evaluator?.settle(it, ConnectionAdmissionOutcomeState.STALE, ConnectionAdmissionReason.STALE) != true)
+                evaluator?.cancel(it.requestId)
+        } }
     }
 }

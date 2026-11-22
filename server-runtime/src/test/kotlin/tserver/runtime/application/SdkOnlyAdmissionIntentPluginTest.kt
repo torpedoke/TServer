@@ -19,11 +19,64 @@ import tserver.runtime.plugin.PluginCatalog
 import tserver.runtime.plugin.PluginHost
 import tserver.runtime.policy.RoomPolicyRuntime
 import tserver.runtime.room.*
+import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
 
 /** Fresh current SDK-only Java bytes, with production descriptor/host/private classloader. Fake backend only. */
 class SdkOnlyAdmissionIntentPluginTest {
+    @Test fun `independent plugin holds a seat until registration has a terminal outcome`(@TempDir directory: Path) {
+        val owner = "sdk-admission-outcomes"
+        val plugins = directory.resolve("plugins")
+        CurrentSdkPluginJar.compile(plugins, "/sdk/AdmissionOutcomeConsumer.java.txt", owner, "example.sdk.AdmissionOutcomeConsumer",
+            requiredHostCapabilities = setOf("core.room.connection-admission"))
+        val server = ServerRef(ClusterId("test"), ServerId("server"))
+        val ref = RoomRef(server, RoomInstanceId("room"))
+        val game = FakeGame()
+        lateinit var room: ComposedGameRoom
+        room = ComposedGameRoom(server, { ref }, OfficialRoomMode.GAME, OfficialRoomFactory { _, _ ->
+            val policies = requireNotNull(room.roomPolicyRuntime)
+            HostedGameRoom(GameSession(game.ports(), policyRuntime = policies), directory, applicationCatalog = null,
+                roomRef = ref, policyRuntime = policies)
+        }, ComposedRoomPlugins(plugins, PluginCatalog.scan(plugins), required = setOf(owner),
+            connectionAdmissionSelection = ConnectionAdmissionSelection(setOf(PolicyId(owner, "one-seat")))),
+            deferredRegistrationSupported = true)
+        try {
+            assertEquals(OperationResult.Accepted, room.open())
+            val ledger = RoomAdmissionLedger(ref, CompatibilityKey("p", "c"), RedirectEndpoint("localhost", 5123), 1,
+                accepting = true, mode = AdmissionMode.OPEN)
+            val gate = LedgerRegistrationAdmission(ledger, requireNotNull(room.connectionAdmissionRuntime))
+            val results = plugins.resolve(owner).resolve("outcomes.txt")
+            fun awaitPolicy(connection: ConnectionId) {
+                val ticket = gate.enqueue(RegistrationAttempt(connection, null, connection.value, null, null))
+                repeat(16) {
+                    room.stepConnectionAdmission()
+                    if (ticket.poll() == DeferredRegistrationDecision.Allow) return
+                }
+                fail<Unit>("Registration policy did not allow $connection")
+            }
+
+            val closed = ConnectionId("closed-before-registration")
+            awaitPolicy(closed)
+            assertFalse(Files.exists(results))
+            gate.closed(closed)
+            repeat(4) { room.stepConnectionAdmission() }
+            assertEquals(listOf("CANCELLED"), Files.readAllLines(results))
+
+            val admitted = ConnectionId("registered-after-release")
+            awaitPolicy(admitted)
+            assertNull(gate.beforeRegister(admitted, null))
+            room.stepConnectionAdmission()
+            assertEquals(listOf("CANCELLED"), Files.readAllLines(results))
+            assertTrue(gate.registered(admitted))
+            assertEquals(1, ledger.capacitySnapshot().occupied)
+            repeat(4) { room.stepConnectionAdmission() }
+            assertEquals(listOf("CANCELLED", "ADMITTED"), Files.readAllLines(results))
+        } finally {
+            assertEquals(OperationResult.Accepted, room.close())
+        }
+    }
+
     @Test fun `independent plugin distinguishes applicants and cancels protected accepted plan`(@TempDir directory: Path) {
         CurrentSdkPluginJar.compile(directory, "/sdk/AdmissionIntentPlugin.java.txt",
             OWNER, "example.sdk.AdmissionIntentPlugin",
@@ -50,7 +103,7 @@ class SdkOnlyAdmissionIntentPluginTest {
                     admission.attach(scope, GamePhase.IN_MATCH, RoomSampleQuality.FRESH, 1)
                     allowed = ConnectionAdmissionRequest("allow", room, connection = ConnectionRef(room, ConnectionId("a")),
                         stage = ConnectionAdmissionStage.DIRECT, identity = AdmissionIdentity(declaredName = "allowed", trust = AdmissionIdentityTrust.CLIENT_DECLARED))
-                    val denied = allowed.copy(requestId = "deny", connection = ConnectionRef(room, ConnectionId("b")),
+                    val denied = allowed.copy(requestId = "deny", attemptId = ConnectionAdmissionAttemptId("deny"), connection = ConnectionRef(room, ConnectionId("b")),
                         identity = AdmissionIdentity(declaredName = "denied", trust = AdmissionIdentityTrust.CLIENT_DECLARED))
                     admission.submit(allowed); admission.submit(denied)
                     admission.step()

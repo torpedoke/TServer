@@ -28,8 +28,8 @@ Direct 协议由 Maker 的 TServer PR #55 引入。平台 URL、区服密钥、U
 
 开放平台节点可直接使用 Maker 随包的启动器。它会按节点的 `gameAppId` 读取平台目录，检查 `serverId` 属于该游戏，并比对该游戏当前要求的整包。准备一个新目录，按下列顺序组装，各区服使用独立目录。
 
-1. 从 Maker 压缩包的 `rwjs-tserver-test/` 下取出 `java/`、`tools/`、`start.py`、`start.sh` 和 `server.properties.example`，保留原执行权限。
-2. 在新目录中解压本仓生成的 `tserver.zip`，得到 `tserver/bin/` 和 `tserver/lib/`。在 `tserver/` 内解压 `tserver-rwjs-addon.zip`。
+1. 从 Maker 压缩包的 `rwjs-tserver-test/` 下取出 `java/`、`start.py`、`start.sh` 和 `server.properties.example`，保留原执行权限。
+2. 在新目录中解压本仓生成的 `tserver.zip`，再到 `tserver/` 内解压 `tserver-rwjs-addon.zip`。回到与 `start.py` 同级的新目录，运行 `install -Dm644 tserver/tools/expansion-tools/game_expansion.py tools/game_expansion.py`，让该启动器使用本版的缓存校验和恢复逻辑。
 3. 从区服卡片取得 `zone.properties`，在新目录运行下面的命令。普通节点省略 `--expansion`。先加 `--check` 可只准备并校验，正式启动时去掉该参数。
 
 ```sh

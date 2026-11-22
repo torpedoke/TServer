@@ -61,9 +61,9 @@ object StandardRoomComponents {
     val OFFICIAL_GAME = RoomComponentId("core.game.official")
     /** 官方引擎 + 战役室，但不提供开局与权威对局能力；用于“带 UI 的入口房”。 */
     val OFFICIAL_LOBBY = RoomComponentId("core.game.official-lobby")
-    /** 入口等待/选房流程；只消费连接、问答能力，可被插件流程替换。 */
+    /** 旧部署配置标识；PROTOCOL 发行预设解析为可替换插件组件。 */
     val ENTRY_FLOW = RoomComponentId("core.entry.flow")
-    /** Host authentication session and controlled transfer capabilities; no login business flow. */
+    /** Host-controlled pool routing. Authenticated placements also provide authentication sessions. */
     val ENTRY_SERVICES = RoomComponentId("core.entry.services")
 }
 

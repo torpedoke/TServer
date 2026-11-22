@@ -59,8 +59,10 @@ def safe_name(value: str) -> str:
 
 
 def real(path: Path):
-    require(not path.is_symlink() and not getattr(path, "is_junction", lambda: False)(), "Links and junctions are forbidden")
-    require(path.is_file() or path.is_dir(), "Only ordinary files/directories are supported")
+    info = path.lstat()
+    require(not stat.S_ISLNK(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT),
+            "Links and junctions are forbidden")
+    require(stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode), "Only ordinary files/directories are supported")
 
 
 def extract(archive: Path, target: Path, maximum=MAX_EXPANDED):
@@ -358,7 +360,10 @@ def prepare(args):
     require(archive.is_file() and 0 < archive.stat().st_size <= MAX_ARCHIVE, "Invalid/oversized expansion archive")
     home = Path(args.home).resolve()
     cache = home / "cache" / "prepared-content"
-    cache.mkdir(parents=True, exist_ok=True)
+    home.mkdir(parents=True, exist_ok=True)
+    for directory in (cache.parent, cache):
+        directory.mkdir(exist_ok=True)
+        real(directory)
     digest = sha(archive)
     destination = cache / digest
     with tempfile.TemporaryDirectory(prefix="pending-", dir=cache) as temp:
@@ -385,9 +390,15 @@ def prepare(args):
                              "version": version, "size": archive.stat().st_size, "sha256": digest}}
         atomic_json(final / "prepared.json", spec)
         if destination.exists():
-            require((destination / "prepared.json").is_file() and sha(destination / "content.zip") == digest, "Existing prepared cache is damaged")
+            real(destination)
+            real(destination / "content.zip")
+            real(destination / "mods")
+            require(sha(destination / "content.zip") == digest and
+                    {p.name for p in (destination / "mods").iterdir()} == set(spec["enabledMods"]), "Existing prepared cache is damaged")
             for item in data["mods"]:
                 require(tree_sha(destination / "mods" / item["id"]) == item["tree_sha256"], "Existing prepared mod is damaged")
+            # Replace the directory entry; never write through a cached link or trust stale metadata.
+            os.replace(final / "prepared.json", destination / "prepared.json")
         else: os.replace(final, destination)
         output = destination / "prepared.json"
         if args.spec_pointer:

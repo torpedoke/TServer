@@ -41,7 +41,7 @@ internal class ModSyncService(
     private val gamePort: Int,
     private val cache: Path,
     private val clock: () -> Long = System::nanoTime,
-    private val preparedContent: tserver.launcher.PreparedContent? = null,
+    private val preparedContent: PreparedContent? = null,
 ) : AutoCloseable {
     private data class Room(
         val scope: String,

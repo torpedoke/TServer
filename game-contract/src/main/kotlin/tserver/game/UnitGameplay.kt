@@ -79,8 +79,8 @@ sealed interface UnitCountResult {
 data class UnitActionRequest(val target: UnitRef, val actionId: String)
 
 /**
- * 由宿主在指定玩家的位置上生成一个 Mod 单位。typeKey 必须在宿主白名单 `gameplay.spawn_units` 内，
- * 且只能命中 Mod 自定义类型（原版内置类型不走这条入口）。
+ * 由宿主在指定玩家的位置上生成一个当前启用的自定义单位。开启刷兵类型白名单时，typeKey 须在名单内。
+ * 原版枚举类型不走这条入口。
  */
 data class UnitSpawnRequest(
     val ownerSlot: Int,
@@ -98,7 +98,7 @@ data class UnitSpawnRequest(
 
 /**
  * 受最终 game-thread guard 保护的生成请求；不得退化为仅按槽位定位的旧 UnitSpawnRequest。
- * 后端须证明当前 context、可信开局参赛身份与当前槽位目标仍一致，然后沿既有白名单锁步通道提交。
+ * 后端须证明当前 context、可信开局参赛身份与当前槽位目标仍一致，然后沿既有锁步通道提交。
  */
 data class GuardedUnitSpawnRequest(
     val expectedContext: GameplayContext,

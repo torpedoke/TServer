@@ -9,7 +9,7 @@ import tserver.room.*
 
 class ResolvedRoomSpecTest {
     @Test fun defaultsSnapshotAllCallerOwnedCollections() {
-        val components = mutableSetOf(StandardRoomComponents.ENTRY_FLOW)
+        val components = mutableSetOf(StandardRoomComponents.ENTRY_SERVICES)
         val gates = mutableSetOf(PolicyId("p", "ready"))
         val consume = mutableSetOf(StandardRoomCapabilities.CONNECTION)
         val authorization = RoomPluginAuthorization(consume)
@@ -17,7 +17,7 @@ class ResolvedRoomSpecTest {
         val defaults = RoomSpecDefaults(components = components, authorizations = owners,
             policySelection = PolicySelection(startGates = gates), lobbyActionGates = gates)
         components.clear(); gates.clear(); consume.clear(); owners.clear()
-        assertEquals(setOf(StandardRoomComponents.ENTRY_FLOW), defaults.components)
+        assertEquals(setOf(StandardRoomComponents.ENTRY_SERVICES), defaults.components)
         assertEquals(setOf(PolicyId("p", "ready")), defaults.policySelection.startGates)
         assertEquals(setOf(PolicyId("p", "ready")), defaults.lobbyActionGates)
         assertThrows(UnsupportedOperationException::class.java) { (defaults.lobbyActionGates as MutableSet<*>).clear() }

@@ -100,7 +100,7 @@ enum class UnitGameplayFailure {
     /** 宿主未装配单位能力。 */
     UNSUPPORTED,
 
-    /** 引擎尚未进入可读写的对局状态。 */
+    /** 引擎不在可读写状态或结束屏障已生效；仍显示对局中也可能不可查询。 */
     NOT_READY,
 
     /** 上下文已过期（resync、返厅、新局或旧纪元）。 */
@@ -192,13 +192,13 @@ interface PluginGameplay {
     fun submit(operationId: String, target: UnitRef, actionId: String): UnitActionSubmission
 
     /**
-     * 在指定玩家的位置上生成一个 Mod 单位。typeKey 必须在宿主 `gameplay.spawn_units` 白名单内，
+     * 在指定玩家的位置上生成一个当前启用的自定义单位。开启刷兵类型白名单时，typeKey 须在名单内。
      * 宿主会先确认该玩家仍在局内且未失败，再走官方锁步命令队列。
      */
     fun spawnUnit(ownerSlot: Int, typeKey: String, x: Double, y: Double): UnitSpawnSubmission =
         UnitSpawnSubmission.Rejected(UnitGameplayFailure.UNSUPPORTED)
 
-    /** 实际后端已接入最终上下文/参赛身份 guard 才为 true；不代表 typeKey 白名单已放行。 */
+    /** 实际后端已接入最终上下文/参赛身份 guard 才为 true；具体请求仍须通过宿主配置及玩家状态检查。 */
     fun supportsTrackedSpawns(): Boolean = false
 
     /**

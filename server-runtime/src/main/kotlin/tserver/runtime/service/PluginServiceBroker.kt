@@ -554,21 +554,17 @@ class PluginServiceBroker(
         return handled
     }
 
-    private fun expire(now: Long) {
-        pending.values.toList().forEach { request ->
+    private fun expire(now: Long) = synchronized(lock) {
+        pending.values.forEach { request ->
             if (now < request.deadline) return@forEach
             when (request.state) {
-                State.QUEUED -> synchronized(lock) {
-                    if (request.state == State.QUEUED) {
-                        handlers.remove(request)
-                        finishLocked(request, IoResult.CancelledBeforeStart)
-                    }
+                State.QUEUED -> {
+                    handlers.remove(request)
+                    finishLocked(request, IoResult.CancelledBeforeStart)
                 }
-                State.HANDLING -> synchronized(lock) {
-                    if (request.state == State.HANDLING) {
-                        request.cancellationRequested = true
-                        finishLocked(request, IoResult.OutcomeUnknown(request.id))
-                    }
+                State.HANDLING -> {
+                    request.cancellationRequested = true
+                    finishLocked(request, IoResult.OutcomeUnknown(request.id))
                 }
                 else -> Unit
             }

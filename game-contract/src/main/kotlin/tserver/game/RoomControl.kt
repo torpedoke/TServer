@@ -126,6 +126,10 @@ interface RoomControl {
     /** 执行前在游戏线程再次校验代次、战役室状态、连接及当前控制权，防止快照之后失效。 */
     fun startMatchAsController(request: ControllerStartRequest): OperationResult
 
+    /** Conditional controller start. The same detached facts are tested under the final start lock. */
+    fun startMatchAsController(request: ControllerStartRequest, expected: LobbyWritePrecondition): OperationResult =
+        OperationResult.Rejected(RejectReason.UNSUPPORTED)
+
     /** 服务端主动发送官方系统消息广播；不是冒用某个玩家身份发言。欢迎内容由插件决定。 */
     fun sendChat(text: String): OperationResult
 

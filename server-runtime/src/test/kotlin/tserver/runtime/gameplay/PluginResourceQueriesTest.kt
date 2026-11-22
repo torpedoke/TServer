@@ -130,6 +130,89 @@ class PluginResourceQueriesTest {
         assertEquals(PlayerResourceResult.Rejected(ResourceQueryFailure.ENGINE_FAILURE), adapter.readPlayerResources(PlayerResourceQuery(1, setOf("credits"))))
         assertEquals(UnitResourceResult.Rejected(ResourceQueryFailure.ENGINE_FAILURE), adapter.readUnitResources(unitQuery(game)))
     }
+    @Test fun `accepted delayed return blocks live reads while phase remains in match`() {
+        val game = game().apply { deferReturn = true }
+        game.playerResourceRead = { player(game, it) }
+        game.unitResourceRead = { unit(game, it) }
+        val session = GameSession(game.ports())
+        val adapter = PluginGameplayAdapter(session, { true })
+        val saved = (adapter.readPlayerResources(PlayerResourceQuery(1, setOf("credits"))) as PlayerResourceResult.Available).snapshot
+        assertInstanceOf(UnitResourceResult.Available::class.java, adapter.readUnitResources(unitQuery(game)))
+        assertEquals(tserver.game.OperationResult.Accepted, session.returnToLobby(15))
+        assertEquals(1, game.returnCalls)
+        assertEquals(15, game.lastReturnDelay)
+        assertEquals(EnginePhase.IN_MATCH, session.phase())
+        assertEquals(tserver.runtime.SessionEndState.PENDING, session.lifecycleStatus()?.state)
+        game.playerResourceRead = { error("must not read through lifecycle barrier") }
+        game.unitResourceRead = { error("must not read through lifecycle barrier") }
+        game.unitRead = { error("must not read through lifecycle barrier") }
+        game.unitCount = { error("must not read through lifecycle barrier") }
+        assertEquals(PlayerResourceResult.Rejected(ResourceQueryFailure.NOT_READY), adapter.readPlayerResources(PlayerResourceQuery(1, setOf("credits"))))
+        assertEquals(UnitResourceResult.Rejected(ResourceQueryFailure.NOT_READY), adapter.readUnitResources(unitQuery(game)))
+        assertEquals(UnitQueryResult.Rejected(UnitGameplayFailure.NOT_READY), adapter.readUnits())
+        assertEquals(UnitCountResult.Rejected(UnitGameplayFailure.NOT_READY), adapter.count(UnitCountQuery(setOf("tank"), setOf(1))))
+        assertEquals(tserver.game.OperationResult.Accepted, game.completeDeferredReturn())
+        session.pollLifecycle()
+        assertEquals(tserver.runtime.SessionEndState.COMPLETED, session.lifecycleStatus()?.state)
+        assertEquals(ResourceAmount(2.5, ResourceScope.PLAYER), saved.resources["credits"])
+        assertEquals(42L, saved.tick)
+        assertNotEquals(apiContext(game), saved.context)
+    }
+
+    @Test fun `return accepted during resource sample rejects both late observations`() {
+        for (playerQuery in listOf(true, false)) {
+            val game = game().apply { deferReturn = true }
+            val session = GameSession(game.ports())
+            val adapter = PluginGameplayAdapter(session, { true })
+            if (playerQuery) {
+                game.playerResourceRead = { query ->
+                    val sampled = player(game, query)
+                    assertEquals(tserver.game.OperationResult.Accepted, session.returnToLobby(15))
+                    sampled
+                }
+                assertEquals(PlayerResourceResult.Rejected(ResourceQueryFailure.NOT_READY), adapter.readPlayerResources(PlayerResourceQuery(1, setOf("credits"))))
+            } else {
+                game.unitResourceRead = { query ->
+                    val sampled = unit(game, query)
+                    assertEquals(tserver.game.OperationResult.Accepted, session.returnToLobby(15))
+                    sampled
+                }
+                assertEquals(UnitResourceResult.Rejected(ResourceQueryFailure.NOT_READY), adapter.readUnitResources(unitQuery(game)))
+            }
+            assertEquals(EnginePhase.IN_MATCH, session.phase())
+            assertEquals(tserver.runtime.SessionEndState.PENDING, session.lifecycleStatus()?.state)
+        }
+    }
+
+    @Test fun `known no effect return rejection does not close resource reads`() {
+        val game = game()
+        game.playerResourceRead = { player(game, it) }
+        game.unitResourceRead = { unit(game, it) }
+        val host = object : tserver.game.HostLifecycle by game {
+            override fun returnToLobby(delaySeconds: Int) = tserver.game.OperationResult.Rejected(tserver.game.RejectReason.UNSUPPORTED)
+        }
+        val session = GameSession(game.ports().copy(lifecycle = host))
+        val adapter = PluginGameplayAdapter(session, { true })
+        assertInstanceOf(tserver.game.OperationResult.Rejected::class.java, session.returnToLobby(15))
+        assertEquals(true, session.lifecycleStatus()?.retrySafe)
+        assertInstanceOf(PlayerResourceResult.Available::class.java, adapter.readPlayerResources(PlayerResourceQuery(1, setOf("credits"))))
+        assertInstanceOf(UnitResourceResult.Available::class.java, adapter.readUnitResources(unitQuery(game)))
+    }
+
+    @Test fun `uncertain return rejection keeps resources blocked despite in match phase`() {
+        val game = game().apply { rejectReturn = true }
+        game.playerResourceRead = { error("must not read after uncertain return") }
+        game.unitResourceRead = { error("must not read after uncertain return") }
+        val session = GameSession(game.ports())
+        val adapter = PluginGameplayAdapter(session, { true })
+        assertEquals(tserver.game.OperationResult.Rejected(tserver.game.RejectReason.INVALID_STATE), session.returnToLobby(15))
+        assertEquals(tserver.runtime.SessionEndState.FAILED, session.lifecycleStatus()?.state)
+        assertEquals(true, session.lifecycleStatus()?.uncertain)
+        assertEquals(EnginePhase.IN_MATCH, session.phase())
+        assertEquals(PlayerResourceResult.Rejected(ResourceQueryFailure.NOT_READY), adapter.readPlayerResources(PlayerResourceQuery(1, setOf("credits"))))
+        assertEquals(UnitResourceResult.Rejected(ResourceQueryFailure.NOT_READY), adapter.readUnitResources(unitQuery(game)))
+    }
+
     @Test fun `unsupported and lobby are explicit rejections not empty maps`() {
         val game = game(); val adapter = PluginGameplayAdapter(GameSession(game.ports()), { true })
         assertEquals(PlayerResourceResult.Rejected(ResourceQueryFailure.UNSUPPORTED), adapter.readPlayerResources(PlayerResourceQuery(1, setOf("credits"))))

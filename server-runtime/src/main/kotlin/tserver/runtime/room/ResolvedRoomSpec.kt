@@ -87,7 +87,7 @@ class RoomSpecDefaults(
     connectionAdmissionSelection: ConnectionAdmissionSelection = ConnectionAdmissionSelection(),
     supportedTypes: Set<RoomTypeId> = setOf(StandardRoomTypes.ROOM, StandardRoomTypes.ENTRY, StandardRoomTypes.GAME),
     builtinComponents: Set<RoomComponentId> = setOf(StandardRoomComponents.ENTRY_PROTOCOL,
-        StandardRoomComponents.OFFICIAL_GAME, StandardRoomComponents.OFFICIAL_LOBBY, StandardRoomComponents.ENTRY_FLOW),
+        StandardRoomComponents.OFFICIAL_GAME, StandardRoomComponents.OFFICIAL_LOBBY, StandardRoomComponents.ENTRY_SERVICES),
     val connectionAdmissionSupported: Boolean = true,
     val limits: RoomSpecBudgets = RoomSpecBudgets(),
     val hardBudgetLimits: RoomSpecBudgets = RoomSpecBudgets(),

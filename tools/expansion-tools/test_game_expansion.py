@@ -118,5 +118,27 @@ edgeDp = 8
             (folder / "version.txt").write_text(text, "utf-8")
             with self.assertRaises(ValueError): tool.read_version(folder)
 
+    def test_retry_rebuilds_cached_spec_from_verified_archive(self):
+        archive = self.build()
+        spec = self.prepare(archive)
+        canonical = spec.read_bytes()
+        for stale in (b"{", b'{"artifact":{"version":"wrong"}}', None):
+            with self.subTest(stale=stale):
+                if stale is None:
+                    spec.unlink()
+                else:
+                    spec.write_bytes(stale)
+                self.assertEqual(self.prepare(archive), spec)
+                self.assertEqual(spec.read_bytes(), canonical)
+
+        # Even a link to an ordinary file must not receive the replacement bytes.
+        external = self.root / "external.json"
+        external.write_bytes(b"keep")
+        spec.unlink()
+        spec.hardlink_to(external)
+        self.prepare(archive)
+        self.assertEqual(external.read_bytes(), b"keep")
+        self.assertEqual(spec.read_bytes(), canonical)
+
 
 if __name__ == "__main__": unittest.main()

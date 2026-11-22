@@ -94,7 +94,18 @@ PluginEvents.matchHistory(afterSequence=0, limit=32, expectedSession=null) 返�
 
 ## 6. 可关联的安全 spawn
 
-先读取 supportsTrackedSpawns，再从实际当前单位事实取得 GameplayContext，从可信开局名册取得 participantId/slot；调用 spawnTracked(operationKey, TrackedUnitSpawnRequest)。后端最终同时检查 context、参赛者和当前槽位对象，防止换代、resync 或同槽换人继承旧权限。仍须显式启用对应 Mod 和 gameplay.spawn_units 白名单；支持该 API 不会默认开放生成。
+先读取 supportsTrackedSpawns，再从实际当前单位事实取得 GameplayContext，从可信开局名册取得 participantId/slot；调用 spawnTracked(operationKey, TrackedUnitSpawnRequest)。后端最终同时检查 context、参赛者和当前槽位对象，防止换代、resync 或同槽换人继承旧权限。普通和跟踪生成都只接受当前官方同步列表中的自定义类型，并检查玩家终局状态。
+
+服主可在 `config/server.properties` 设置刷兵类型过滤，重启后生效：
+
+| 配置 | 生效规则 |
+| --- | --- |
+| 两个键都省略 | 允许当前启用的自定义类型 |
+| `gameplay.spawn_whitelist_enabled=true` | 只允许 `gameplay.spawn_units` 列出的精确 typeKey，省略或留空名单均拒绝全部 |
+| `gameplay.spawn_whitelist_enabled=false` | 关闭类型过滤，即使保留了旧名单也按关闭处理 |
+| 只设置 `gameplay.spawn_units` | 沿用旧配置的限制，逗号分隔的非空名单只允许列出类型，显式空名单拒绝全部 |
+
+开关接受小写 `true` 和 `false`。开启过滤时会校验名单，非空名单要求启用 Mod。显式关闭时忽略保留的名单。
 
 返回 TrackedSpawnSubmission.Recorded 表示已登记，必须继续检查 operation.outcome：
 

@@ -24,6 +24,7 @@ data class ConnectionAdmissionRequest(
     val timeout: Duration = Duration.ofSeconds(5),
     /** Opaque stable request/token fingerprint. Not exposed to plugins. */
     val binding: String = "",
+    val attemptId: ConnectionAdmissionAttemptId = ConnectionAdmissionAttemptId(requestId),
 ) {
     init {
         require(requestId.matches(Regex("[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")))
@@ -33,7 +34,7 @@ data class ConnectionAdmissionRequest(
         require(stage == ConnectionAdmissionStage.RESERVE || connection != null)
     }
 }
-enum class ConnectionAdmissionState { QUEUED, WAITING, ALLOWED, CONSUMED, DENIED, EXPIRED, CANCELLED, STALE }
+enum class ConnectionAdmissionState { QUEUED, WAITING, ALLOWED, CONSUMED, COMMITTING, ADMITTED, GRANTED, DENIED, EXPIRED, CANCELLED, STALE, UNKNOWN }
 data class ConnectionAdmissionReceipt(
     val requestId: String,
     val state: ConnectionAdmissionState,
@@ -45,9 +46,9 @@ data class ConnectionAdmissionReceipt(
 )
 
 /**
- * Bounded request policy evidence, not a capacity ledger. Only submit/status/cancel/disconnected may
- * run off the owner thread. No plugin closure is invoked with the inbox lock held. A completion
- * never recursively resumes registration: evidence is applied at the next step boundary.
+ * Bounded request policy evidence, not a capacity ledger. Metadata methods may run off the owner thread.
+ * Policy, lease and outcome listeners run only from step on the owner thread and never under the inbox lock.
+ * A completion never recursively resumes registration: evidence is applied at the next step boundary.
  */
 class ConnectionAdmissionRuntime(
     val room: RoomRef,
@@ -59,6 +60,8 @@ class ConnectionAdmissionRuntime(
     private val maxPendingPerConnection: Int = 4,
     private val maxPendingPerOwner: Int = 32,
     private val maxRequestsPerStep: Int = 8,
+    private val maxOutcomesPerStep: Int = 8,
+    private val maxPendingOutcomes: Int = maxPending * 128,
     private val stepBudget: Duration = Duration.ofMillis(2),
     private val nanoTime: () -> Long = System::nanoTime,
     private val instant: () -> Instant = Instant::now,
@@ -68,7 +71,11 @@ class ConnectionAdmissionRuntime(
     private data class Sample(val scope: MessageScope, val phase: GamePhase?, val quality: RoomSampleQuality,
         val revision: Long, val at: Long, val validFor: Long)
     private data class Provider(val id: PolicyId, val publication: Long, val active: () -> Boolean,
-        val policy: ConnectionAdmissionPolicy)
+        val policy: ConnectionAdmissionPolicy, val outcomes: ConnectionAdmissionOutcomeListener?)
+    private data class PendingOutcome(val provider: Provider, val outcome: ConnectionAdmissionOutcome)
+    private class Attempt(var latest: ConnectionAdmissionRequest) {
+        val outcomeProviders = linkedSetOf<Provider>()
+    }
     private class Record(val request: ConnectionAdmissionRequest, val sample: Sample?, val config: Long,
         val registry: Long, val accepted: Long, val deadline: Instant, val bytes: Int) {
         var state = ConnectionAdmissionState.QUEUED
@@ -81,6 +88,8 @@ class ConnectionAdmissionRuntime(
     }
     private val providers = linkedMapOf<PolicyId, Provider>()
     private val records = linkedMapOf<String, Record>()
+    private val attempts = linkedMapOf<ConnectionAdmissionAttemptId, Attempt>()
+    private val pendingOutcomes = ArrayDeque<PendingOutcome>()
     private var selected = selection.policies.toSet()
     private var configurationRevision = 0L
     private var registryRevision = 0L
@@ -90,7 +99,8 @@ class ConnectionAdmissionRuntime(
     private var closed = false
     private var lastDecision: PolicyDecisionDiagnostic? = null
 
-    init { require(maxPending > 0 && maxPendingBytes > 0 && maxHistory >= maxPending && maxRequestsPerStep > 0 && maxPendingPerConnection > 0 && maxPendingPerOwner > 0 && !stepBudget.isNegative && !stepBudget.isZero) }
+    init { require(maxPending > 0 && maxPendingBytes > 0 && maxHistory >= maxPending && maxRequestsPerStep > 0 &&
+        maxOutcomesPerStep > 0 && maxPendingOutcomes >= maxPending * 64 && maxPendingPerConnection > 0 && maxPendingPerOwner > 0 && !stepBudget.isNegative && !stepBudget.isZero) }
     private fun rethrowFatal(error: Throwable) {
         if (error is VirtualMachineError || error is ThreadDeath) throw error
     }
@@ -102,21 +112,36 @@ class ConnectionAdmissionRuntime(
         owner(); PolicyId(owner, "validation")
         if (!supported) return PluginConnectionAdmission.Unsupported
         return object : PluginConnectionAdmission {
-            override fun register(name: String, policy: ConnectionAdmissionPolicy): Registration {
+            private fun registerProvider(name: String, policy: ConnectionAdmissionPolicy,
+                outcomes: ConnectionAdmissionOutcomeListener?): Registration {
                 owner(); check(!closed && active()) { "Admission owner is inactive" }
                 val id = PolicyId(owner, name)
-                check(id !in providers) { "Duplicate connection admission policy: $id" }
-                val provider = Provider(id, ++nextPublication, active, policy)
-                providers[id] = provider
-                synchronized(lock) { registryRevision++ }
+                val provider = synchronized(lock) {
+                    check(id !in providers) { "Duplicate connection admission policy: $id" }
+                    Provider(id, ++nextPublication, active, policy, outcomes).also {
+                        providers[id] = it
+                        registryRevision++
+                    }
+                }
                 return Registration {
                     owner()
-                    if (providers[id] === provider) {
-                        providers.remove(id)
-                        synchronized(lock) { registryRevision++ }
+                    synchronized(lock) {
+                        if (providers[id] === provider) {
+                            providers.remove(id)
+                            registryRevision++
+                            pendingOutcomes.removeAll { it.provider === provider }
+                            attempts.values.forEach { it.outcomeProviders.remove(provider) }
+                        }
                     }
                 }
             }
+            override fun register(name: String, policy: ConnectionAdmissionPolicy): Registration =
+                registerProvider(name, policy, null)
+            override fun register(
+                name: String,
+                policy: ConnectionAdmissionPolicy,
+                outcomes: ConnectionAdmissionOutcomeListener,
+            ): Registration = registerProvider(name, policy, outcomes)
         }
     }
     internal fun matchesSelection(selection: ConnectionAdmissionSelection): Boolean {
@@ -161,6 +186,18 @@ class ConnectionAdmissionRuntime(
         providersUnavailable -> ConnectionAdmissionReason.PROVIDER_UNAVAILABLE
         else -> null
     }
+    private fun terminalAttempt(r: Record, state: ConnectionAdmissionOutcomeState,
+        reason: ConnectionAdmissionReason?, admitted: ConnectionRef? = null,
+        outcomeStage: ConnectionAdmissionStage = r.request.stage) {
+        val attempt = attempts[r.request.attemptId] ?: return
+        if (attempt.latest.requestId != r.request.requestId) return
+        attempts.remove(r.request.attemptId)
+        val outcome = ConnectionAdmissionOutcome(r.request.attemptId, room, r.request.source,
+            admitted ?: r.request.connection, r.sample?.scope, outcomeStage, state, reason)
+        // Each entry already owned an observation slot while the attempt was active.
+        attempt.outcomeProviders.filter { providers[it.id] === it && it.outcomes != null }
+            .forEach { provider -> pendingOutcomes.addLast(PendingOutcome(provider, outcome)) }
+    }
     private fun stop(r: Record, reason: ConnectionAdmissionReason) {
         r.reason = reason
         r.state = when (reason) {
@@ -170,9 +207,60 @@ class ConnectionAdmissionRuntime(
             else -> ConnectionAdmissionState.DENIED
         }
         r.enqueued.clear()
+        terminalAttempt(r, when (r.state) {
+            ConnectionAdmissionState.EXPIRED -> ConnectionAdmissionOutcomeState.EXPIRED
+            ConnectionAdmissionState.CANCELLED -> ConnectionAdmissionOutcomeState.CANCELLED
+            ConnectionAdmissionState.STALE -> ConnectionAdmissionOutcomeState.STALE
+            else -> ConnectionAdmissionOutcomeState.DENIED
+        }, reason)
+    }
+    /** Makes the final native/ledger commit authoritative against concurrent metadata invalidation. */
+    internal fun beginCommit(request: ConnectionAdmissionRequest): Boolean = synchronized(lock) {
+        val r = records[request.requestId] ?: return@synchronized false
+        if (r.request != request || attempts[request.attemptId]?.latest?.requestId != request.requestId ||
+            r.state !in setOf(ConnectionAdmissionState.ALLOWED, ConnectionAdmissionState.CONSUMED)) return@synchronized false
+        invalid(r, nanoTime())?.let { reason ->
+            stop(r, reason)
+            return@synchronized false
+        }
+        r.state = ConnectionAdmissionState.COMMITTING
+        true
+    }
+    /** Publishes the downstream result of a policy-approved RESERVE or client registration. */
+    internal fun settle(request: ConnectionAdmissionRequest, state: ConnectionAdmissionOutcomeState,
+        reason: ConnectionAdmissionReason? = null, admitted: ConnectionRef? = null,
+        outcomeStage: ConnectionAdmissionStage = request.stage): Boolean = synchronized(lock) {
+        val r = records[request.requestId] ?: return@synchronized false
+        if (r.request != request) return@synchronized false
+        val stageMatchesResult = when (state) {
+            ConnectionAdmissionOutcomeState.GRANTED -> outcomeStage == ConnectionAdmissionStage.RESERVE
+            ConnectionAdmissionOutcomeState.ADMITTED -> outcomeStage != ConnectionAdmissionStage.RESERVE
+            else -> true
+        }
+        if (!stageMatchesResult) return@synchronized false
+        if (r.state !in setOf(ConnectionAdmissionState.ALLOWED, ConnectionAdmissionState.CONSUMED,
+                ConnectionAdmissionState.COMMITTING)) return@synchronized false
+        val attempt = attempts[request.attemptId] ?: return@synchronized false
+        if (attempt.latest.requestId != request.requestId) return@synchronized false
+        if (state == ConnectionAdmissionOutcomeState.ADMITTED && admitted == null && request.connection == null) return@synchronized false
+        r.reason = reason
+        r.state = when (state) {
+            ConnectionAdmissionOutcomeState.GRANTED -> ConnectionAdmissionState.GRANTED
+            ConnectionAdmissionOutcomeState.ADMITTED -> ConnectionAdmissionState.ADMITTED
+            ConnectionAdmissionOutcomeState.EXPIRED -> ConnectionAdmissionState.EXPIRED
+            ConnectionAdmissionOutcomeState.CANCELLED -> ConnectionAdmissionState.CANCELLED
+            ConnectionAdmissionOutcomeState.STALE -> ConnectionAdmissionState.STALE
+            ConnectionAdmissionOutcomeState.UNKNOWN -> ConnectionAdmissionState.UNKNOWN
+            ConnectionAdmissionOutcomeState.DENIED -> ConnectionAdmissionState.DENIED
+        }
+        terminalAttempt(r, state, reason, admitted, outcomeStage)
+        true
     }
     private fun receipt(r: Record, now: Long) = ConnectionAdmissionReceipt(r.request.requestId, r.state, r.reason,
         r.sample?.scope, r.config, r.sample?.revision ?: 0, Duration.ofNanos(remaining(r, now)))
+    private fun sameAttempt(a: ConnectionAdmissionRequest, b: ConnectionAdmissionRequest): Boolean =
+        a.attemptId == b.attemptId && a.target == b.target && a.source == b.source && a.connection == b.connection &&
+            a.requestedSeats == b.requestedSeats && a.identity == b.identity && a.binding == b.binding
     /** No policy code or lease closure is executed here, including on duplicate requests. */
     fun submit(request: ConnectionAdmissionRequest): ConnectionAdmissionReceipt = synchronized(lock) {
         val now = nanoTime()
@@ -182,6 +270,15 @@ class ConnectionAdmissionRuntime(
             return@synchronized if (it.request == request) receipt(it, now)
             else ConnectionAdmissionReceipt(request.requestId, ConnectionAdmissionState.DENIED, ConnectionAdmissionReason.CONFLICT)
         }
+        attempts[request.attemptId]?.let { existing ->
+            if (!sameAttempt(existing.latest, request) || request.stage.ordinal < existing.latest.stage.ordinal)
+                return@synchronized ConnectionAdmissionReceipt(request.requestId, ConnectionAdmissionState.DENIED,
+                    ConnectionAdmissionReason.CONFLICT)
+        }
+        // Expire or invalidate live evidence before capacity and history decisions. A CONSUMED
+        // first stage without a submitted final must not pin history merely because no poll arrives.
+        records.values.filter { it.pending() || it.state in setOf(ConnectionAdmissionState.ALLOWED,
+                ConnectionAdmissionState.CONSUMED) }.forEach { r -> invalid(r, now)?.let { stop(r, it) } }
         val bytes = 512 + request.binding.toByteArray(Charsets.UTF_8).size +
             listOf(request.identity.declaredName, request.identity.declaredFingerprint, request.identity.observedAddress,
                 request.identity.verifiedSubject).sumOf { it?.toByteArray(Charsets.UTF_8)?.size ?: 0 }
@@ -194,13 +291,16 @@ class ConnectionAdmissionRuntime(
         // Only terminal records may be retired. Pending/allowed evidence is never forgotten for capacity.
         if (records.size >= maxHistory) {
             val terminal = records.entries.firstOrNull { !it.value.pending() && it.value.state != ConnectionAdmissionState.ALLOWED &&
-                now - it.value.accepted >= Duration.ofMinutes(5).toNanos() }
+                attempts[it.value.request.attemptId] == null && now - it.value.accepted >= Duration.ofMinutes(5).toNanos() }
             if (terminal == null) return@synchronized ConnectionAdmissionReceipt(request.requestId, ConnectionAdmissionState.DENIED, ConnectionAdmissionReason.QUEUE_FULL)
             records.remove(terminal.key)
         }
         val r = Record(request, sample, configurationRevision, registryRevision, now, instant().plus(request.timeout), bytes)
-        invalid(r, now)?.let { stop(r, it) }
         records[request.requestId] = r
+        attempts[request.attemptId]?.let { attempt ->
+            if (request.stage.ordinal >= attempt.latest.stage.ordinal) attempt.latest = request
+        } ?: run { attempts[request.attemptId] = Attempt(request) }
+        invalid(r, now)?.let { stop(r, it) }
         receipt(r, now)
     }
     fun status(requestId: String): ConnectionAdmissionReceipt? = synchronized(lock) {
@@ -228,6 +328,13 @@ class ConnectionAdmissionRuntime(
     }
     fun cancel(requestId: String): Boolean = synchronized(lock) {
         val r = records[requestId] ?: return@synchronized false
+        if (r.state == ConnectionAdmissionState.COMMITTING) {
+            r.reason = ConnectionAdmissionReason.HANDLER_FAILED
+            r.state = ConnectionAdmissionState.UNKNOWN
+            r.enqueued.clear()
+            terminalAttempt(r, ConnectionAdmissionOutcomeState.UNKNOWN, r.reason)
+            return@synchronized true
+        }
         if (!r.pending() && r.state !in setOf(ConnectionAdmissionState.ALLOWED, ConnectionAdmissionState.CONSUMED)) return@synchronized false
         stop(r, ConnectionAdmissionReason.CANCELLED); true
     }
@@ -236,7 +343,15 @@ class ConnectionAdmissionRuntime(
             (it.pending() || it.state in setOf(ConnectionAdmissionState.ALLOWED, ConnectionAdmissionState.CONSUMED)) }.forEach { stop(it, ConnectionAdmissionReason.CANCELLED) }
     }
     fun revokeOwner(owner: String) {
-        owner(); if (providers.keys.removeAll { it.owner == owner }) synchronized(lock) { registryRevision++ }
+        owner()
+        synchronized(lock) {
+            val removed = providers.values.filter { it.id.owner == owner }
+            if (removed.isEmpty()) return
+            providers.entries.removeAll { it.value in removed }
+            registryRevision++
+            attempts.values.forEach { attempt -> removed.forEach(attempt.outcomeProviders::remove) }
+            pendingOutcomes.removeAll { it.provider in removed }
+        }
     }
     fun diagnosticProviders(): List<PolicyProviderDiagnostic> {
         owner()
@@ -261,14 +376,31 @@ class ConnectionAdmissionRuntime(
             reason?.name, configurationRevision, instant())
     }
 
+    private fun observationSlotsLocked(): Int =
+        pendingOutcomes.size + attempts.values.sumOf { it.outcomeProviders.size }
+    private fun dispatchOutcomes() {
+        owner()
+        val began = nanoTime()
+        var examined = 0
+        while (examined < maxOutcomesPerStep && (examined == 0 || nanoTime() - began < stepBudget.toNanos())) {
+            val pending = synchronized(lock) { pendingOutcomes.removeFirstOrNull() ?: return }
+            examined++
+            val provider = pending.provider
+            if (!providerActive(provider) || synchronized(lock) { providers[provider.id] !== provider }) continue
+            try { provider.outcomes?.onOutcome(pending.outcome) }
+            catch (error: Throwable) { rethrowFatal(error) }
+        }
+    }
+
     fun step() {
         owner()
+        dispatchOutcomes()
         // Lease callbacks belong exclusively to the host thread and never run under the inbox lock.
         val available = providers.values.toList().filter { providerActive(it) }.associateBy { it.id }
         val tasks = synchronized(lock) {
             val now = nanoTime()
             providersUnavailable = selected.any { it !in available }
-            records.values.filter { it.pending() || it.state == ConnectionAdmissionState.ALLOWED }.forEach { r ->
+            records.values.filter { it.pending() || it.state in setOf(ConnectionAdmissionState.ALLOWED, ConnectionAdmissionState.CONSUMED) }.forEach { r ->
                 invalid(r, now)?.let { stop(r, it) }
                 if (r.pending() || r.state == ConnectionAdmissionState.ALLOWED) {
                     if (selected.any { it !in available }) {
@@ -307,10 +439,19 @@ class ConnectionAdmissionRuntime(
                 if (executed >= maxRequestsPerStep || (executed > 0 && nanoTime() - began >= stepBudget.toNanos())) return@policyLoop
                 val facts = synchronized(lock) {
                     invalid(r, nanoTime())?.let { stop(r, it) }
-                    if (!r.pending() || providers[provider.id] !== provider) null else r.sample?.let { s -> ConnectionAdmissionFacts(r.request.requestId, room,
-                        r.request.source, r.request.connection, r.request.stage, r.request.requestedSeats, r.request.identity,
-                        s.scope, s.phase, s.quality, s.revision, r.config, r.deadline, Duration.ofNanos(remaining(r, nanoTime())),
-                        Duration.ofNanos((s.validFor - (nanoTime() - s.at)).coerceAtLeast(0))) }
+                    if (!r.pending() || providers[provider.id] !== provider) null else r.sample?.let { s ->
+                        val attempt = attempts[r.request.attemptId]
+                        val newObserver = provider.outcomes != null && attempt?.outcomeProviders?.contains(provider) != true
+                        val observerBlocked = newObserver && (attempt == null || observationSlotsLocked() >= maxPendingOutcomes)
+                        if (observerBlocked) null else {
+                            if (newObserver) attempt!!.outcomeProviders.add(provider)
+                            ConnectionAdmissionFacts(r.request.requestId, room,
+                                r.request.source, r.request.connection, r.request.stage, r.request.requestedSeats,
+                                r.request.identity, s.scope, s.phase, s.quality, s.revision, r.config, r.deadline,
+                                Duration.ofNanos(remaining(r, nanoTime())),
+                                Duration.ofNanos((s.validFor - (nanoTime() - s.at)).coerceAtLeast(0)), r.request.attemptId)
+                        }
+                    }
                 } ?: return@policyLoop
                 r.invoked += provider.id
                 executed++
@@ -338,5 +479,5 @@ class ConnectionAdmissionRuntime(
             }
         }
     }
-    override fun close() { owner(); synchronized(lock) { closed = true; records.values.filter { it.pending() || it.state in setOf(ConnectionAdmissionState.ALLOWED, ConnectionAdmissionState.CONSUMED) }.forEach { stop(it, ConnectionAdmissionReason.CANCELLED) } }; providers.clear() }
+    override fun close() { owner(); synchronized(lock) { closed = true; records.values.filter { it.pending() || it.state in setOf(ConnectionAdmissionState.ALLOWED, ConnectionAdmissionState.CONSUMED) }.forEach { stop(it, ConnectionAdmissionReason.CANCELLED) }; pendingOutcomes.clear(); attempts.clear() }; providers.clear() }
 }
