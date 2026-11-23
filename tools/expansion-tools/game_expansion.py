@@ -354,11 +354,11 @@ def verify_platform(base, data, expected):
     require(game["app_id"] == data["game_app_id"] and projected == expected, "Approved platform expansion differs from this archive")
 
 
-def prepare(args):
-    archive = Path(args.archive).resolve()
+def prepare_archive(archive, home, platform_url):
+    archive = Path(archive).resolve()
     real(archive)
     require(archive.is_file() and 0 < archive.stat().st_size <= MAX_ARCHIVE, "Invalid/oversized expansion archive")
-    home = Path(args.home).resolve()
+    home = Path(home).resolve()
     cache = home / "cache" / "prepared-content"
     home.mkdir(parents=True, exist_ok=True)
     for directory in (cache.parent, cache):
@@ -374,7 +374,7 @@ def prepare(args):
         actual_mods.mkdir()
         data, version, _ = validate_package(package, actual_mods)
         expected = binding(data, version, archive)
-        if args.platform_url: verify_platform(args.platform_url, data, expected)
+        if platform_url: verify_platform(platform_url, data, expected)
         immutable_version(cache / "versions.json", data["game_app_id"], version, digest)
         require(sha(archive) == digest, "Archive changed during preparation")
         final = staging / "published"
@@ -400,12 +400,16 @@ def prepare(args):
             # Replace the directory entry; never write through a cached link or trust stale metadata.
             os.replace(final / "prepared.json", destination / "prepared.json")
         else: os.replace(final, destination)
-        output = destination / "prepared.json"
-        if args.spec_pointer:
-            pointer = Path(args.spec_pointer).resolve()
-            pointer.parent.mkdir(parents=True, exist_ok=True)
-            pointer.write_text(str(output) + "\n", "utf-8")
-        print(str(output))
+    return destination / "prepared.json", spec["artifact"]
+
+
+def prepare(args):
+    output, _ = prepare_archive(args.archive, args.home, args.platform_url)
+    if args.spec_pointer:
+        pointer = Path(args.spec_pointer).resolve()
+        pointer.parent.mkdir(parents=True, exist_ok=True)
+        pointer.write_text(str(output) + "\n", "utf-8")
+    print(str(output))
 
 
 def main():

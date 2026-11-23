@@ -49,7 +49,7 @@ tasks.register<Zip>("rwjsAddonZip") {
         rename { "rwjs-uas-identity.jar" }
     }
     from(rootProject.file("tools/expansion-tools")) {
-        include("game_expansion.py", "start-with-expansion.sh", "start-with-expansion.ps1")
+        include("game_expansion.py", "serve_expansion.py", "start-with-expansion.sh", "start-with-expansion.ps1", "README.md", "开发指南.md")
         into("tools/expansion-tools")
     }
     from(rootProject.file("docs/RWJS区服接入.md"))
