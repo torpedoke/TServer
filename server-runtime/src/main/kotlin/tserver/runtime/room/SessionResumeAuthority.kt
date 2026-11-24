@@ -74,12 +74,14 @@ class SessionResumeAuthority(private val ledger: RoomAdmissionLedger,
             val roster = snapshot.startParticipants
             if (facts == null || roster == null || facts.generation != report.generation || facts.origin != report.matchTimeOrigin) { invalidate(); return }
             val humans = roster.filter { it.remoteHuman }
-            val starterIds = humans.map { it.registrationConnection }
-            if (starterIds.any { it == null } || starterIds.filterNotNull().distinct().size != starterIds.size ||
-                humans.any { it.participantId == null } || humans.map { it.participantId }.distinct().size != humans.size ||
+            if (humans.any { it.participantId == null || it.connected && it.registrationConnection == null } ||
+                humans.distinctBy { it.participantId }.size != humans.size ||
                 roster.map { it.slot }.distinct().size != roster.size) { invalidate(); return }
+            // An offline entrant may have no original registration. Only a proven binding can own a grant.
+            val boundStarters = humans.filter { it.registrationConnection != null }
+            val frozen = boundStarters.associate { it.registrationConnection!! to (it.slot to it.participantId!!) }
+            if (frozen.size != boundStarters.size || (humans.isNotEmpty() && frozen.isEmpty())) { invalidate(); return }
             if (match != null && (match != facts.origin || matchGeneration != facts.generation)) clearRecords()
-            val frozen = humans.associate { it.registrationConnection!! to (it.slot to it.participantId!!) }
             if (match != null && frozenPlayers != frozen) { invalidate(); return }
             if (match == null) {
                 records.entries.removeIf { (_, record) -> record.original !in frozen }

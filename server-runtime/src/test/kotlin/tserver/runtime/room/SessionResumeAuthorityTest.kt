@@ -79,8 +79,18 @@ class SessionResumeAuthorityTest {
         admitted(); assertEquals(RoomResult.Value(Unit), ledger.beginStart())
         sample(EnginePhase.IN_MATCH, emptyList(), listOf(player(connection = null)))
         assertFalse(authority.status().available)
-        sample(EnginePhase.IN_MATCH, emptyList(), listOf(player(), player(slot = 1)))
-        assertFalse(authority.status().available)
+        val starter = player()
+        val offline = player(1, null).copy(participantId = MatchParticipantId("other"))
+        for (ambiguous in listOf(
+            offline.copy(connected = true),
+            offline.copy(slot = starter.slot),
+            offline.copy(participantId = null),
+            offline.copy(participantId = starter.participantId),
+            offline.copy(registrationConnection = owner),
+        )) {
+            sample(EnginePhase.IN_MATCH, listOf(starter), listOf(starter, ambiguous))
+            assertFalse(authority.status().available)
+        }
     }
 
     @Test fun originalProofRemainsIdempotentAcrossGenerationTransition() {
@@ -162,6 +172,34 @@ class SessionResumeAuthorityTest {
         assertEquals(first.secret, (authority.issue(scope, token) as RoomResult.Value).value.secret)
         assertTrue(authority.issue(scope, secondToken) is RoomResult.Rejected)
         assertNotNull(gate.beforeRegisterExisting(ConnectionId("not-starter"), SessionResumeAuthority.QUERY_PREFIX + second.secret, 1))
+    }
+
+    @Test fun offlineStarterWithoutOriginalConnectionCannotBlockOrClaimAnotherStartersSlot() {
+        val grant = admitted()
+        val other = ConnectionId("other")
+        val otherPlayer = player(1, other).copy(id = PlayerId("other"), participantId = MatchParticipantId("other"))
+        sample(EnginePhase.LOBBY, listOf(player(), otherPlayer))
+        val otherToken = "b".repeat(64)
+        assertTrue(ledger.reserveSync(scope, otherToken) is RoomResult.Value)
+        assertNull(gate.beforeRegister(other, "txjsmd2_$otherToken"))
+        assertTrue(gate.registeredSlot(other, 1))
+        val otherGrant = (authority.issue(scope, otherToken) as RoomResult.Value).value
+
+        assertEquals(RoomResult.Value(Unit), ledger.beginStart())
+        gate.closed(other)
+        val roster = listOf(player(), otherPlayer.copy(connected = false, registrationConnection = null))
+        sample(EnginePhase.IN_MATCH, listOf(player()), roster)
+        assertEquals("match", authority.status().phase)
+        gate.closed(owner)
+        sample(EnginePhase.IN_MATCH, emptyList(), roster)
+        val query = SessionResumeAuthority.QUERY_PREFIX + grant.secret
+        for (slot in 0..1) {
+            assertNotNull(gate.beforeRegisterExisting(ConnectionId("unbound-$slot"), SessionResumeAuthority.QUERY_PREFIX + otherGrant.secret, slot))
+        }
+        assertNotNull(gate.beforeRegisterExisting(ConnectionId("wrong-slot"), query, 1))
+        val restored = ConnectionId("restored")
+        assertNull(gate.beforeRegisterExisting(restored, query, 0))
+        assertTrue(gate.registeredSlot(restored, 0))
     }
 
     @Test fun publicationUsesOriginalSamplingDeadline() {
