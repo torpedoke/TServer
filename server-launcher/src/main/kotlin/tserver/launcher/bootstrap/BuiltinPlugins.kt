@@ -16,6 +16,9 @@ internal object BuiltinPlugins {
         "tserver-auto-start.jar" to "tserver-auto-start",
         "tserver-fixed-teams.jar" to "tserver-fixed-teams",
         "tserver-entry-flow.jar" to "tserver-entry-flow",
+        // Keep deployed IDs: both per-room configuration and duplicate detection are keyed by ID.
+        "tserver-rwjs-identity.jar" to "the-extraction-identity",
+        "tserver-rwjs-listing.jar" to "the-extraction-listing",
     )
 
     fun distributionDirectory(): Path? {

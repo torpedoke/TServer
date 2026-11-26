@@ -40,9 +40,12 @@ class BuiltinPluginsTest {
         val plugins = Files.createDirectory(home.resolve("plugins"))
         BuiltinPlugins.defaults.forEach { (name, id) -> jar(distribution.resolve(name), id) }
         jar(plugins.resolve("custom-messages.jar"), "tserver-room-messages")
+        jar(plugins.resolve("old-identity.jar"), "the-extraction-identity")
         BuiltinPlugins.provision(home, distribution)
         assertFalse(Files.exists(plugins.resolve("tserver-room-messages.jar")))
         assertTrue(Files.exists(plugins.resolve("custom-messages.jar")))
+        assertFalse(Files.exists(plugins.resolve("tserver-rwjs-identity.jar")))
+        assertTrue(Files.exists(plugins.resolve("tserver-rwjs-listing.jar")))
         assertTrue(Files.exists(plugins.resolve("tserver-room-commands.jar")))
     }
 
