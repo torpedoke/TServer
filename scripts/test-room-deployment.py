@@ -185,7 +185,7 @@ def main():
 
         rooms = wait(ready_rooms)
         builtin = {"tserver-room-messages.jar", "tserver-room-commands.jar", "tserver-auto-start.jar", "tserver-unit-commands.jar",
-                   "tserver-entry-flow.jar"}
+                   "tserver-entry-flow.jar", "tserver-rwjs-identity.jar", "tserver-rwjs-listing.jar"}
         assert builtin <= {path.name for path in (RUN / "b/plugins").glob("*.jar")}
         assert not list((RUN / "b/plugins").glob("tserver-search-withdraw*.jar"))
         game1_room = next(r for r in rooms if r["spec"] == "game1-0")

@@ -34,6 +34,8 @@ dependencies {
     add(builtinPlugins.name, project(":plugin-auto-start"))
     add(builtinPlugins.name, project(":plugin-fixed-teams"))
     add(builtinPlugins.name, project(":plugin-entry-flow"))
+    add(builtinPlugins.name, project(":plugin-rwjs-identity"))
+    add(builtinPlugins.name, project(":plugin-rwjs-listing"))
 }
 
 // 每个内置插件按项目名映射到发行包内的固定文件名。
@@ -46,6 +48,8 @@ val builtinPluginFileNames = mapOf(
     "plugin-auto-start" to "tserver-auto-start.jar",
     "plugin-fixed-teams" to "tserver-fixed-teams.jar",
     "plugin-entry-flow" to "tserver-entry-flow.jar",
+    "plugin-rwjs-identity" to "tserver-rwjs-identity.jar",
+    "plugin-rwjs-listing" to "tserver-rwjs-listing.jar",
 )
 
 distributions {
