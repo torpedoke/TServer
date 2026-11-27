@@ -42,6 +42,42 @@ class DeferredLedgerRegistrationAdmissionTest {
         assertTrue(ledger.reserveSync("pack", "b".repeat(64)) is RoomResult.Value)
     }
 
+    @Test fun replacementPausesNewAdmissionWhileKeepingCurrentPlayers() {
+        val ledger = ledger()
+        ledger.publish(true, 0, Duration.ofSeconds(5))
+        val gate = LedgerRegistrationAdmission(ledger, nanoTime = { now })
+        val ticket = gate.enqueue(attempt())
+        assertEquals(DeferredRegistrationDecision.Allow, ticket.poll())
+        assertNull(gate.beforeRegister(ConnectionId("a"), null))
+        assertTrue(gate.registered(ConnectionId("a")))
+        assertEquals(1, ledger.capacitySnapshot().occupied)
+
+        assertTrue(gate.pauseForReplacement())
+        assertTrue(gate.enqueue(attempt("new")).poll() is DeferredRegistrationDecision.Deny)
+        assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), ledger.tryBeginStart())
+        assertEquals(1, ledger.capacitySnapshot().occupied)
+
+        gate.resumeAdmission()
+        assertTrue(gate.enqueue(attempt("after")).poll() is DeferredRegistrationDecision.Allow)
+    }
+
+    @Test fun replacementWaitsForAnInFlightRegistration() {
+        val ledger = ledger()
+        ledger.publish(true, 0, Duration.ofSeconds(5))
+        val gate = LedgerRegistrationAdmission(ledger, nanoTime = { now })
+        val ticket = gate.enqueue(attempt())
+        assertEquals(DeferredRegistrationDecision.Allow, ticket.poll())
+        assertNull(gate.beforeRegister(ConnectionId("a"), null))
+
+        assertFalse(gate.pauseForReplacement())
+        assertTrue(ticket.validateAllow())
+
+        ticket.cancel()
+        gate.closed(ConnectionId("a"))
+        assertTrue(gate.pauseForReplacement())
+        assertFalse(gate.registeredSlot(ConnectionId("a"), 0))
+    }
+
     @Test fun stagedEvidenceDoesNotClaimOrAdmitEarly() {
         val l = ledger(); val r = runtime(); val stages = mutableListOf<ConnectionAdmissionStage>()
         r.forOwner("p") { true }.register("check") { f, c -> stages += f.stage; assertNull(f.identity.verifiedSubject); c.complete(ConnectionAdmissionDecision.Allow) }

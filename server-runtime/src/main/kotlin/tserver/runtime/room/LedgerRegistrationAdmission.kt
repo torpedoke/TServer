@@ -87,7 +87,7 @@ class LedgerRegistrationAdmission(
             }
         }
         override fun validateAllow(): Boolean = synchronized(lock) {
-            !cancelled && !remaining().isZero && authentication?.valid(attempt.connection) != false && (runtime == null ||
+            !maintenance && !cancelled && !remaining().isZero && authentication?.valid(attempt.connection) != false && (runtime == null ||
                 (finalRequest != null && runtime.validate(first) && runtime.validate(finalRequest!!)))
         }
         override fun cancel() = synchronized(lock) {
@@ -114,6 +114,12 @@ class LedgerRegistrationAdmission(
 
     fun pauseIfQuiet(epoch: Long): Boolean = synchronized(lock) {
         (quietEpoch() == epoch && ledger.pauseForMaintenance()).also { if (it) maintenance = true }
+    }
+
+    /** Atomically closes registration while preserving current players for the bounded shutdown handoff. */
+    fun pauseForReplacement(): Boolean = synchronized(lock) {
+        (!maintenance && tickets.values.none { !it.cancelled } && ledger.pauseForReplacement())
+            .also { if (it) maintenance = true }
     }
 
     fun resumeAdmission() = synchronized(lock) { ledger.endMaintenance(); maintenance = false }
@@ -194,6 +200,7 @@ class LedgerRegistrationAdmission(
         }
     }
     override fun registeredSlot(connection: ConnectionId, slot: Int?): Boolean = synchronized(lock) {
+        if (maintenance) return@synchronized false
         if (connection in resumeConnections && resumeAuthority?.validateSlot(connection, slot) != true) {
             tickets[connection]?.cancel()
             ledger.revokeRegistration(ConnectionRef(ledger.room, connection))
@@ -210,6 +217,7 @@ class LedgerRegistrationAdmission(
     }
     override fun registered(connection: ConnectionId): Boolean = synchronized(lock) {
         if (connection in admittedConnections) return@synchronized true
+        if (maintenance) return@synchronized false
         val ticket = tickets[connection]
         if (connection in resumeConnections && connection !in validatedResumeSlots) return@synchronized false
         if (((runtime != null || authentication != null) && ticket == null) || (ticket != null && (!ticket.entered || !ticket.validateAllow()))) {
