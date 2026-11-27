@@ -232,6 +232,7 @@ class RoomPolicyRuntime(
         matchElapsed: Duration? = null, matchId: String? = null, factsRevision: Long = 0,
         protectionFacts: List<AutomaticEndProtection> = emptyList(),
         continuousEmptyDuration: Duration = Duration.ZERO,
+        supportedActions: Set<AutomaticEndAction> = AutomaticEndAction.entries.toSet() - AutomaticEndAction.RECYCLE_WORKER,
     ): AutomaticEndEvaluation {
         checkThread()
         val configurationRevision = revision
@@ -240,7 +241,7 @@ class RoomPolicyRuntime(
         val facts = AutomaticEndFacts(room, scope, factsRevision, phase, quality, immutable(players), currentOperation,
             resultSource, recordedResult?.copy(winners = immutable(recordedResult.winners), losers = immutable(recordedResult.losers)),
             emptyDuration, matchStartedAt, matchElapsed, matchId, configurationRevision,
-            immutable(protectionFacts), continuousEmptyDuration)
+            immutable(protectionFacts), continuousEmptyDuration, Collections.unmodifiableSet(LinkedHashSet(supportedActions)))
         if (id == null) return recordAutomatic(AutomaticEndEvaluation(default(), configurationRevision, usedDefault = true, registryRevision = registryRevision))
         val entry = registry.selected<AutomaticEndPolicy>(PolicyDomain.AUTOMATIC_END, id)
             ?: return recordAutomatic(AutomaticEndEvaluation(AutomaticEndDecision.Wait, configurationRevision, PolicyFailure.NOT_SELECTED, id, registryRevision = registryRevision))

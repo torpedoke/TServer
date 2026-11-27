@@ -4,8 +4,8 @@
 
 ## 当前基线
 
-- `PluginApiLevel.CURRENT = 28`，`MINIMUM = CURRENT`。28 是内部接口代次，不代表产品成熟度或正式版本号。
-- 宿主只接受 `api-version=28` 的插件；旧版和未来版均在初始化插件入口前以 `API_MISMATCH` 拒绝，并明确提示匹配 SDK 重编译。
+- `PluginApiLevel.CURRENT = 29`，`MINIMUM = CURRENT`。29 是内部接口代次，不代表产品成熟度或正式版本号。
+- 宿主只接受 `api-version=29` 的插件；旧版和未来版均在初始化插件入口前以 `API_MISMATCH` 拒绝，并明确提示匹配 SDK 重编译。
 - 同仓内置插件统一编译、打包为当前基线。外部插件同步升级源码/依赖后重新编译，**不能只修改旧 JAR 的 api-version**。已有服务器目录中的旧内置/外部插件也要替换为重新构建的 JAR；启动时自动补齐机制不会覆盖用户现有插件。
 - 发行版本号仍是 `0.1.0`，本轮不进行发布命名重整。每次取 SDK 必须同时核对开发基线和具体构建，不只看文件名。
 
@@ -28,6 +28,12 @@
 - **所有外部/推荐插件各自独立 Git 插件项目**：独立源码历史、版本、测试和发行；同一项目可含协作模块和多个 JAR。后续建立/补齐项目仓库前先保全现有源码，不按目录名、JAR 名或历史宿主分支猜测成果归属。
 - 外部插件只依赖匹配的公共 SDK/已发布契约，不依赖 runtime/headless 或 includeBuild 宿主实现。验收同时记录插件项目提交与 dirty、宿主/SDK 提交或源码指纹、API 代次及 SDK/JAR 散列；`0.1.0` 同名不证明同一构建。
 - 外部源码、插件业务数据、Mod、部署配置与宿主分别保全；独立 Git 不自动备份忽略数据。项目迁移/重编仍归既有 G1/G2，不以初始化 Git 或改 api-version 宣称完成。本轮只确认归属，不初始化、迁移、升级或部署外部插件。
+
+## 2026-11-27 API29
+
+自动结束策略新增 `AutomaticEndAction.RECYCLE_WORKER`，宿主只在确实具备受监督 worker 替换能力时把它放入 `AutomaticEndFacts.supportedActions`。业务策略应在结算、持久化或其他恢复数据已经安全后提出该动作；它表示结束当前对局并替换承载房间的 worker，不表示旧 JVM 已经看到新大厅恢复。
+
+`AutomaticEndIntentBlocker.WORKER_BUSY` 表示当前进程仍在处理准入、预留、原生 IO 或房间提交，尚未形成可替换屏障。`AutomaticEndIntentFailure.UNSUPPORTED_ACTION` 表示当前房间组装不具备该能力。收到 `ACCEPTED` 只证明 launcher 已接受替换请求；新 worker 的 PID、端口和大厅就绪必须由 launcher 日志或进程状态验证。旧 API28 插件和 JAR 必须用 API29 SDK 重新编译并成套替换。
 
 ## 2026-11-19 API28
 

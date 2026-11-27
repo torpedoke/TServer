@@ -4,13 +4,18 @@ import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import tserver.api.MessageScope
 import tserver.api.RoomPhase
+import tserver.api.policy.AutomaticEndAction
 import tserver.api.policy.AutomaticEndDecision
+import tserver.api.policy.AutomaticEndIntentFailure
+import tserver.api.policy.AutomaticEndIntentState
 import tserver.api.policy.AutomaticEndProtectionKind
 import tserver.api.policy.AutomaticEndProtectionRequest
 import tserver.api.policy.AutomaticEndPolicy
 import tserver.api.policy.PolicyId
 import tserver.api.policy.PolicySelection
 import tserver.game.*
+import tserver.runtime.application.WorkerReplacementRequest
+import tserver.runtime.application.WorkerReplacementSubmission
 import tserver.room.ClusterId
 import tserver.room.RoomInstanceId
 import tserver.room.RoomRef
@@ -28,14 +33,28 @@ class RoomAutoReturnTest {
         policy: RoomAutoReturnPolicy = RoomAutoReturnPolicy(emptyGrace = Duration.ofSeconds(30)),
         outcomePolicy: MatchOutcomePolicy = MatchOutcomePolicy.STANDARD_ELIMINATION,
         withPolicies: Boolean = false,
+        replacementResult: WorkerReplacementSubmission? = null,
     ) {
         val game = FakeGame().apply { phase = EnginePhase.IN_MATCH; deferReturn = true }
         var now = 0L
+        var replacementCalls = 0
+        var phaseWhenReplacementRequested: EnginePhase? = null
+        var replacementScope: MessageScope? = null
+        var replacementOperationId: String? = null
+        val replacement = replacementResult?.let { result ->
+            WorkerReplacementRequest { scope, operationId ->
+                replacementCalls++
+                phaseWhenReplacementRequested = game.phase
+                replacementScope = scope
+                replacementOperationId = operationId
+                result
+            }
+        }
         val runtime: RoomPolicyRuntime? = if (withPolicies) RoomPolicyRuntime(
             ROOM, clock = Clock.fixed(Instant.EPOCH, ZoneOffset.UTC), nanoTime = { now },
         ) else null
         val session = GameSession(game.ports(), outcomePolicy = outcomePolicy, policyRuntime = runtime, lifecycleNanoTime = { now })
-        val auto = RoomAutoReturn(policy, { now }, runtime)
+        val auto = RoomAutoReturn(policy, { now }, runtime, replacement)
         val scope = MessageScope("fake", game.messageInstanceId, game.generation.value, RoomPhase.IN_MATCH)
 
         fun player(slot: Int = 0, connected: Boolean = true, human: Boolean = true, spectator: Boolean = false) = PlayerView(
@@ -44,9 +63,9 @@ class RoomAutoReturnTest {
             participantId = MatchParticipantId("participant-$slot"),
             matchState = PlayerMatchState(false, false, false, sampledTick = 4),
         )
-        fun observe(snapshot: MatchSnapshot = game.snapshot().copy(matchRules = MatchRules(false))) {
+        fun observe(snapshot: MatchSnapshot = game.snapshot().copy(matchRules = MatchRules(false))): Boolean {
             session.pollMatchEvents(snapshot)
-            auto.observe(session, snapshot)
+            return auto.observe(session, snapshot)
         }
         fun infer(draw: Boolean = false) {
             game.players = listOf(player(0), player(1))
@@ -115,6 +134,20 @@ class RoomAutoReturnTest {
     }
 
     @Test
+    fun `ordinary restart keeps the same worker even when replacement is available`() {
+        val f = Fixture(RoomAutoReturnPolicy(
+            ResultReturnPolicy.STANDARD_ELIMINATION,
+            delaySeconds = 0,
+            endMode = BuiltInEndModes.RESTART_ROOM,
+        ), replacementResult = WorkerReplacementSubmission.ACCEPTED)
+        f.infer()
+        f.observe()
+
+        assertEquals(0, f.replacementCalls)
+        assertEquals(PendingRoomTransition.RESTART, f.auto.consumeRoomTransition())
+    }
+
+    @Test
     fun `settlement protection prevents restart until durable completion releases it`() {
         val f = Fixture(RoomAutoReturnPolicy(
             ResultReturnPolicy.STANDARD_ELIMINATION,
@@ -179,6 +212,47 @@ class RoomAutoReturnTest {
         assertEquals(SessionEndTarget.CLOSE, f.session.lifecycleStatus()?.request?.target)
         assertEquals(3, f.session.lifecycleStatus()?.request?.returnDelaySeconds)
         assertEquals(SessionEndReason.POLICY, f.session.lifecycleStatus()?.request?.reason)
+    }
+
+    @Test
+    fun `worker recycle is requested before close without a same-JVM transition`() {
+        val f = Fixture(withPolicies = true, replacementResult = WorkerReplacementSubmission.ACCEPTED)
+        f.runtime!!.select(PolicySelection(automaticEnd = PolicyId("example", "recycle")))
+        f.runtime.forOwner(PLUGIN_OWNER) { true }.registerAutomaticEnd("recycle", AutomaticEndPolicy { facts ->
+            assertTrue(AutomaticEndAction.RECYCLE_WORKER in facts.supportedActions)
+            if (facts.recordedResult == null) AutomaticEndDecision.Wait
+            else AutomaticEndDecision.Propose(AutomaticEndAction.RECYCLE_WORKER, operationKey = "example-recycle")
+        })
+        f.infer()
+        assertTrue(f.observe())
+
+        assertEquals(1, f.replacementCalls)
+        assertEquals(EnginePhase.IN_MATCH, f.phaseWhenReplacementRequested)
+        assertEquals(f.scope, f.replacementScope)
+        assertTrue(f.replacementOperationId.orEmpty().startsWith("worker-"))
+        val receipt = f.runtime.forOwnerIntents(PLUGIN_OWNER) { true }.find(f.scope, "example-recycle")
+        assertEquals(AutomaticEndIntentState.PENDING, receipt?.state)
+        assertEquals(f.replacementOperationId, receipt?.attempts?.single()?.operationId)
+        assertNull(f.session.lifecycleStatus())
+        assertNull(f.auto.consumeRoomTransition())
+    }
+
+    @Test
+    fun `worker recycle is rejected when the room has no supervised worker handoff`() {
+        val f = Fixture(withPolicies = true)
+        f.runtime!!.select(PolicySelection(automaticEnd = PolicyId("example", "recycle-unsupported")))
+        f.runtime.forOwner(PLUGIN_OWNER) { true }.registerAutomaticEnd("recycle-unsupported", AutomaticEndPolicy { facts ->
+            assertFalse(AutomaticEndAction.RECYCLE_WORKER in facts.supportedActions)
+            if (facts.recordedResult == null) AutomaticEndDecision.Wait
+            else AutomaticEndDecision.Propose(AutomaticEndAction.RECYCLE_WORKER, operationKey = "example-recycle-unsupported")
+        })
+        f.infer()
+        f.observe()
+
+        assertNull(f.session.lifecycleStatus())
+        val receipt = f.runtime.forOwnerIntents(PLUGIN_OWNER) { true }.find(f.scope, "example-recycle-unsupported")
+        assertEquals(AutomaticEndIntentState.REJECTED, receipt?.state)
+        assertEquals(AutomaticEndIntentFailure.UNSUPPORTED_ACTION, receipt?.failure)
     }
 
     @Test
