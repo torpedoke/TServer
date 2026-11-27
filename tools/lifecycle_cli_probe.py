@@ -44,7 +44,7 @@ def main():
     for jar in (args.installation.resolve() / "plugins").glob("*.jar"):
         shutil.copy2(jar, home / "plugins" / jar.name)
     env = os.environ.copy()
-    for name in ("TSERVER_ENGINE_WORKER", "TSERVER_ENGINE_SUPERVISED", "TSERVER_ONCE", "TSERVER_LOG_FILE", "TSERVER_COMMAND_PREFIXES", "TSERVER_SAMPLE"):
+    for name in ("TSERVER_ENGINE_WORKER", "TSERVER_ENGINE_SUPERVISED", "TSERVER_ENGINE_CONTROL_DIR", "TSERVER_ONCE", "TSERVER_LOG_FILE", "TSERVER_COMMAND_PREFIXES", "TSERVER_SAMPLE"):
         env.pop(name, None)
     env.update(TSERVER_HOME=str(home), TSERVER_GAME_DIR=str(args.engine_dir.resolve()),
                TSERVER_PUBLIC_INFO_QUERY="false")
@@ -155,7 +155,8 @@ def main():
                 wait_for("[命令] 重建房间：已完成")
                 previous_worker = run_info["worker_pid"]
                 send("server restart")
-                wait_for("[命令] 已请求重启服务端")
+                wait_for("[命令] 已提交服务端重启请求")
+                wait_for(f"oldPid={previous_worker} exit=")
                 opened()
                 wait_for("控制台：")
                 assert proc.poll() is None, "重启服错误地退出了 launcher"
