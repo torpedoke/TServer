@@ -42,6 +42,7 @@ class HostedGameRoom(
     private val roomRef: RoomRef? = null,
     private val policyRuntime: RoomPolicyRuntime? = null,
     private val connectionAdmission: tserver.runtime.room.ConnectionAdmissionRuntime? = null,
+    workerReplacement: WorkerReplacementRequest? = null,
 ) : ApplicationHostedRoom {
     private var pluginsManagedExternally = false
     private var openedPublished = false
@@ -77,7 +78,7 @@ class HostedGameRoom(
     private val roster = RoomRosterWatch()
     private val outcomes = MatchOutcomeWatch()
     private val units = RoomUnitWatch(unitSampleInterval, unitSampleClock, unitSampleNanoTime)
-    private val autoReturn = RoomAutoReturn(autoReturnPolicy, autoReturnNanoTime, policyRuntime)
+    private val autoReturn = RoomAutoReturn(autoReturnPolicy, autoReturnNanoTime, policyRuntime, workerReplacement)
     private val lifecycleCountdown = LifecycleCountdown()
     private var lastEndOperation: Pair<Long, tserver.runtime.SessionEndState>? = null
     private var ioDraining = false
@@ -321,7 +322,7 @@ class HostedGameRoom(
         messages.drain()
         // Commands/UI may mutate the roster or scope; automatic decisions must use fresh facts.
         val decisionSnapshot = session.snapshot()
-        stage("automatic-end") { autoReturn.observe(session, decisionSnapshot) }
+        if (stage("automatic-end") { autoReturn.observe(session, decisionSnapshot) }) return
         autoReturn.consumeRoomTransition()?.let { transition ->
             roomTransitionRequested = transition
             roomTransitionOperationId = session.lifecycleStatus()?.id

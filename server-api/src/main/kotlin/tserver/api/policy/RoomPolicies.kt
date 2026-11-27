@@ -115,7 +115,11 @@ data class AdmissionFacts(
 typealias AdmissionGateDecision = GateDecision
 fun interface AdmissionGatePolicy { fun decide(facts: AdmissionFacts): AdmissionGateDecision }
 
-enum class AutomaticEndAction { RETURN_TO_LOBBY, CLOSE_ROOM, RESTART_ROOM }
+enum class AutomaticEndAction {
+    RETURN_TO_LOBBY, CLOSE_ROOM, RESTART_ROOM,
+    /** End this match and replace its supervised room worker. Only propose after business recovery data is safe. */
+    RECYCLE_WORKER,
+}
 
 data class AutomaticEndFacts(
     val room: RoomRef,
@@ -140,6 +144,10 @@ data class AutomaticEndFacts(
     val protections: List<AutomaticEndProtection> = emptyList(),
     /** Raw observed empty interval, including protected time. Unknown gaps restart this evidence. */
     val continuousEmptyDuration: Duration = Duration.ZERO,
+    /** Host-supported actions for this room assembly. Availability and authority are checked again at execution. */
+    val supportedActions: Set<AutomaticEndAction> = setOf(
+        AutomaticEndAction.RETURN_TO_LOBBY, AutomaticEndAction.CLOSE_ROOM, AutomaticEndAction.RESTART_ROOM,
+    ),
 )
 
 data class RecordedMatchResult(

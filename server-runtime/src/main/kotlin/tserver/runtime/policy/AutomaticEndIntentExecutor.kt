@@ -16,11 +16,14 @@ import tserver.runtime.MatchResultSource
 import tserver.runtime.SessionEndRequest
 import tserver.runtime.SessionEndState
 import tserver.runtime.SessionEndTarget
+import tserver.runtime.application.WorkerReplacementRequest
+import tserver.runtime.application.WorkerReplacementSubmission
 
 /** The only automatic lifecycle submitter. Sources may propose but never bypass protection here. */
 internal object AutomaticEndIntentExecutor {
     fun execute(session: GameSession, runtime: RoomPolicyRuntime?, ledger: AutomaticEndIntentLedger,
-                plan: AutomaticEndIntentLedger.Plan, scope: MessageScope): Boolean {
+                plan: AutomaticEndIntentLedger.Plan, scope: MessageScope,
+                workerReplacement: WorkerReplacementRequest? = null): Boolean {
         if (plan.state != AutomaticEndIntentState.PLANNED) return false
         val report = session.report()
         val room = try { session.messageSnapshot() } catch (_: Exception) { null }
@@ -61,10 +64,37 @@ internal object AutomaticEndIntentExecutor {
             return false
         }
         val remaining = ledger.remaining(plan)
+        if (plan.proposal.action == AutomaticEndAction.RECYCLE_WORKER) {
+            if (workerReplacement == null) {
+                ledger.workerReplacementUnavailable(plan)
+                return false
+            }
+            if (!remaining.isZero) return false
+            val operationId = "worker-${plan.id}"
+            return when (workerReplacement.request(scope, operationId)) {
+                WorkerReplacementSubmission.ACCEPTED -> {
+                    ledger.workerReplacementSubmitted(plan, operationId)
+                    true
+                }
+                WorkerReplacementSubmission.BUSY -> {
+                    ledger.block(plan, AutomaticEndIntentBlocker.WORKER_BUSY)
+                    false
+                }
+                WorkerReplacementSubmission.UNAVAILABLE -> {
+                    ledger.workerReplacementUnavailable(plan, supported = true)
+                    false
+                }
+                WorkerReplacementSubmission.UNKNOWN -> {
+                    ledger.workerReplacementSubmitted(plan, operationId, uncertain = true)
+                    true
+                }
+            }
+        }
         val seconds = (remaining.seconds + if (remaining.nano == 0) 0 else 1).coerceIn(0, 3600).toInt()
         val target = when (plan.proposal.action) {
             AutomaticEndAction.RETURN_TO_LOBBY -> SessionEndTarget.RETURN_TO_LOBBY
             AutomaticEndAction.CLOSE_ROOM, AutomaticEndAction.RESTART_ROOM -> SessionEndTarget.CLOSE
+            AutomaticEndAction.RECYCLE_WORKER -> error("Worker replacement is handled by the launcher")
         }
         val result = session.requestEnd(SessionEndRequest(report.sessionId, report.generation, target, plan.reason, seconds))
         val outcome = session.lifecycleLastRequestOutcome()?.takeIf { it.result == result }

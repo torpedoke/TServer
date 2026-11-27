@@ -3709,6 +3709,7 @@ public final class tserver/api/policy/AdmissionIdentityTrust : java/lang/Enum {
 
 public final class tserver/api/policy/AutomaticEndAction : java/lang/Enum {
 	public static final field CLOSE_ROOM Ltserver/api/policy/AutomaticEndAction;
+	public static final field RECYCLE_WORKER Ltserver/api/policy/AutomaticEndAction;
 	public static final field RESTART_ROOM Ltserver/api/policy/AutomaticEndAction;
 	public static final field RETURN_TO_LOBBY Ltserver/api/policy/AutomaticEndAction;
 	public static fun getEntries ()Lkotlin/enums/EnumEntries;
@@ -3765,8 +3766,8 @@ public final class tserver/api/policy/AutomaticEndDecision$Wait : tserver/api/po
 }
 
 public final class tserver/api/policy/AutomaticEndFacts {
-	public fun <init> (Ltserver/room/RoomRef;Ltserver/api/MessageScope;JLtserver/room/GamePhase;Ltserver/room/RoomSampleQuality;Ljava/util/List;Ltserver/api/policy/AutomaticEndOperation;Ltserver/api/RoomResultSource;Ltserver/api/policy/RecordedMatchResult;Ljava/time/Duration;Ljava/time/Instant;Ljava/time/Duration;Ljava/lang/String;JLjava/util/List;Ljava/time/Duration;)V
-	public synthetic fun <init> (Ltserver/room/RoomRef;Ltserver/api/MessageScope;JLtserver/room/GamePhase;Ltserver/room/RoomSampleQuality;Ljava/util/List;Ltserver/api/policy/AutomaticEndOperation;Ltserver/api/RoomResultSource;Ltserver/api/policy/RecordedMatchResult;Ljava/time/Duration;Ljava/time/Instant;Ljava/time/Duration;Ljava/lang/String;JLjava/util/List;Ljava/time/Duration;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun <init> (Ltserver/room/RoomRef;Ltserver/api/MessageScope;JLtserver/room/GamePhase;Ltserver/room/RoomSampleQuality;Ljava/util/List;Ltserver/api/policy/AutomaticEndOperation;Ltserver/api/RoomResultSource;Ltserver/api/policy/RecordedMatchResult;Ljava/time/Duration;Ljava/time/Instant;Ljava/time/Duration;Ljava/lang/String;JLjava/util/List;Ljava/time/Duration;Ljava/util/Set;)V
+	public synthetic fun <init> (Ltserver/room/RoomRef;Ltserver/api/MessageScope;JLtserver/room/GamePhase;Ltserver/room/RoomSampleQuality;Ljava/util/List;Ltserver/api/policy/AutomaticEndOperation;Ltserver/api/RoomResultSource;Ltserver/api/policy/RecordedMatchResult;Ljava/time/Duration;Ljava/time/Instant;Ljava/time/Duration;Ljava/lang/String;JLjava/util/List;Ljava/time/Duration;Ljava/util/Set;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public final fun component1 ()Ltserver/room/RoomRef;
 	public final fun component10 ()Ljava/time/Duration;
 	public final fun component11 ()Ljava/time/Instant;
@@ -3775,6 +3776,7 @@ public final class tserver/api/policy/AutomaticEndFacts {
 	public final fun component14 ()J
 	public final fun component15 ()Ljava/util/List;
 	public final fun component16 ()Ljava/time/Duration;
+	public final fun component17 ()Ljava/util/Set;
 	public final fun component2 ()Ltserver/api/MessageScope;
 	public final fun component3 ()J
 	public final fun component4 ()Ltserver/room/GamePhase;
@@ -3783,8 +3785,8 @@ public final class tserver/api/policy/AutomaticEndFacts {
 	public final fun component7 ()Ltserver/api/policy/AutomaticEndOperation;
 	public final fun component8 ()Ltserver/api/RoomResultSource;
 	public final fun component9 ()Ltserver/api/policy/RecordedMatchResult;
-	public final fun copy (Ltserver/room/RoomRef;Ltserver/api/MessageScope;JLtserver/room/GamePhase;Ltserver/room/RoomSampleQuality;Ljava/util/List;Ltserver/api/policy/AutomaticEndOperation;Ltserver/api/RoomResultSource;Ltserver/api/policy/RecordedMatchResult;Ljava/time/Duration;Ljava/time/Instant;Ljava/time/Duration;Ljava/lang/String;JLjava/util/List;Ljava/time/Duration;)Ltserver/api/policy/AutomaticEndFacts;
-	public static synthetic fun copy$default (Ltserver/api/policy/AutomaticEndFacts;Ltserver/room/RoomRef;Ltserver/api/MessageScope;JLtserver/room/GamePhase;Ltserver/room/RoomSampleQuality;Ljava/util/List;Ltserver/api/policy/AutomaticEndOperation;Ltserver/api/RoomResultSource;Ltserver/api/policy/RecordedMatchResult;Ljava/time/Duration;Ljava/time/Instant;Ljava/time/Duration;Ljava/lang/String;JLjava/util/List;Ljava/time/Duration;ILjava/lang/Object;)Ltserver/api/policy/AutomaticEndFacts;
+	public final fun copy (Ltserver/room/RoomRef;Ltserver/api/MessageScope;JLtserver/room/GamePhase;Ltserver/room/RoomSampleQuality;Ljava/util/List;Ltserver/api/policy/AutomaticEndOperation;Ltserver/api/RoomResultSource;Ltserver/api/policy/RecordedMatchResult;Ljava/time/Duration;Ljava/time/Instant;Ljava/time/Duration;Ljava/lang/String;JLjava/util/List;Ljava/time/Duration;Ljava/util/Set;)Ltserver/api/policy/AutomaticEndFacts;
+	public static synthetic fun copy$default (Ltserver/api/policy/AutomaticEndFacts;Ltserver/room/RoomRef;Ltserver/api/MessageScope;JLtserver/room/GamePhase;Ltserver/room/RoomSampleQuality;Ljava/util/List;Ltserver/api/policy/AutomaticEndOperation;Ltserver/api/RoomResultSource;Ltserver/api/policy/RecordedMatchResult;Ljava/time/Duration;Ljava/time/Instant;Ljava/time/Duration;Ljava/lang/String;JLjava/util/List;Ljava/time/Duration;Ljava/util/Set;ILjava/lang/Object;)Ltserver/api/policy/AutomaticEndFacts;
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getConfigurationRevision ()J
 	public final fun getContinuousEmptyDuration ()Ljava/time/Duration;
@@ -3802,6 +3804,7 @@ public final class tserver/api/policy/AutomaticEndFacts {
 	public final fun getRoom ()Ltserver/room/RoomRef;
 	public final fun getSampleQuality ()Ltserver/room/RoomSampleQuality;
 	public final fun getScope ()Ltserver/api/MessageScope;
+	public final fun getSupportedActions ()Ljava/util/Set;
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
 }
@@ -3842,6 +3845,7 @@ public final class tserver/api/policy/AutomaticEndIntentBlocker : java/lang/Enum
 	public static final field PROTECTION Ltserver/api/policy/AutomaticEndIntentBlocker;
 	public static final field RETRY_BACKOFF Ltserver/api/policy/AutomaticEndIntentBlocker;
 	public static final field RETRY_EVIDENCE Ltserver/api/policy/AutomaticEndIntentBlocker;
+	public static final field WORKER_BUSY Ltserver/api/policy/AutomaticEndIntentBlocker;
 	public static fun getEntries ()Lkotlin/enums/EnumEntries;
 	public static fun valueOf (Ljava/lang/String;)Ltserver/api/policy/AutomaticEndIntentBlocker;
 	public static fun values ()[Ltserver/api/policy/AutomaticEndIntentBlocker;
@@ -3887,6 +3891,7 @@ public final class tserver/api/policy/AutomaticEndIntentFailure : java/lang/Enum
 	public static final field RETRY_EXHAUSTED Ltserver/api/policy/AutomaticEndIntentFailure;
 	public static final field STALE_SCOPE Ltserver/api/policy/AutomaticEndIntentFailure;
 	public static final field TIMED_OUT Ltserver/api/policy/AutomaticEndIntentFailure;
+	public static final field UNSUPPORTED_ACTION Ltserver/api/policy/AutomaticEndIntentFailure;
 	public static fun getEntries ()Lkotlin/enums/EnumEntries;
 	public static fun valueOf (Ljava/lang/String;)Ltserver/api/policy/AutomaticEndIntentFailure;
 	public static fun values ()[Ltserver/api/policy/AutomaticEndIntentFailure;

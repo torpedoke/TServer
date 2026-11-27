@@ -11,10 +11,14 @@ import java.time.Instant
 /** Source is bound by the host. A plugin cannot label an automatic action administrative. */
 enum class AutomaticEndIntentSource { SELECTED_POLICY, DEFAULT_POLICY, LEGACY_AUTOMATION }
 enum class AutomaticEndIntentState { REJECTED, PLANNED, PENDING, COMPLETED, FAILED, CANCELLED, STALE, UNKNOWN }
-enum class AutomaticEndIntentBlocker { NONE, PROTECTION, EXISTING_OPERATION, FACTS_UNAVAILABLE, RETRY_BACKOFF, RETRY_EVIDENCE }
+enum class AutomaticEndIntentBlocker {
+    NONE, PROTECTION, EXISTING_OPERATION, FACTS_UNAVAILABLE, RETRY_BACKOFF, RETRY_EVIDENCE,
+    /** The supervisor cannot take over until the admission and host work barriers are clear. */
+    WORKER_BUSY,
+}
 enum class AutomaticEndIntentFailure {
     CAPACITY, PARAMETER_CONFLICT, OWNER_REVOKED, CONFIGURATION_CHANGED, STALE_SCOPE,
-    FACTS_CHANGED, BACKEND_REJECTED, EXECUTION_FAILED, TIMED_OUT, CANCELLED, RETRY_EXHAUSTED,
+    FACTS_CHANGED, BACKEND_REJECTED, EXECUTION_FAILED, TIMED_OUT, CANCELLED, RETRY_EXHAUSTED, UNSUPPORTED_ACTION,
 }
 
 data class AutomaticEndIntentIdentity(val owner: String, val scope: MessageScope, val operationKey: String)
