@@ -1,6 +1,6 @@
 # 文档导航
 
-**当前源码使用 API 28。** 宿主只加载与本代匹配的插件。当前代次取自 [PluginApiLevel.kt](../server-api/src/main/kotlin/tserver/api/PluginApiLevel.kt)。插件开发见[早期开发 API 演进约定](早期开发API演进约定.md)和[连接准入终态](插件开发指南.md#connection-admission-outcomes)。[API 27 交接与验证](2026-11-14-API27交接与验证.md)保留为历史记录。
+**当前源码使用 API 29。** 宿主只加载与本代匹配的插件。当前代次取自 [PluginApiLevel.kt](../server-api/src/main/kotlin/tserver/api/PluginApiLevel.kt)。插件开发见[早期开发 API 演进约定](早期开发API演进约定.md)和[连接准入终态](插件开发指南.md#connection-admission-outcomes)。[API 27 交接与验证](2026-11-14-API27交接与验证.md)保留为历史记录。
 
 **开发与审查必读（2026-11-12 生效）：** [TS 框架开发宪法](TS框架开发宪法.md)规定业务/本体边界，[本体改动提交守则](TServer本体改动提交守则.md)规定提交门禁；与[对局一致性原则](《对局一致性原则》.md)共同适用。人类与 AI 均须遵守；规范生效不代表既有耦合已整改，也不表示 CI 已自动执行全部门禁。根目录 [AGENTS.md](../AGENTS.md)提供开发入口。
 
@@ -75,6 +75,7 @@
 | 房主换位、换队与观战测试入口 | [战役室成员管理实现与验收](战役室成员管理实现与验收.md) |
 | 生命周期、胜负事件手测、关房和返厅框架 | [生命周期架构与结束流程](生命周期架构与结束流程.md)、[延时结束与资源查询边界核对](2026-11-18-延时结束与资源查询边界核对.md) |
 | 管理员/控制台踢人及协议验收 | [踢人能力与管理员权限](踢人能力与管理员权限设计.md)、[关房与生命周期验收](关房重建与命令诊断验收.md) |
+| 同进程重建、worker 回收与运维缺口 | [十堰房间假死与恢复复盘](2026-11-27-线上事故复盘.md) |
 | 插件加载、默认返厅命令及配置 | [插件框架与返厅插件](插件框架与返厅插件.md) |
 | 默认单位命令插件 `units` / `unit show` / `unit action` | [Unit Commands](../plugins/unit-commands/README.md) |
 | 官方人满自动开插件 `autostart` | [Auto Start](../plugins/auto-start/README.md) |
