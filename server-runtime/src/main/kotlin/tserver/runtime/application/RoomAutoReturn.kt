@@ -7,6 +7,7 @@ import tserver.api.RoomPhase
 import tserver.api.RoomResultSource
 import tserver.api.policy.AutomaticEndAction
 import tserver.api.policy.AutomaticEndDecision
+import tserver.api.policy.AutomaticEndIntentBlocker
 import tserver.api.policy.AutomaticEndOperation
 import tserver.api.policy.AutomaticEndOperationState
 import tserver.api.policy.AutomaticEndProtection
@@ -187,7 +188,7 @@ internal class RoomAutoReturn(
         for (plan in ledger.planned(currentScope)) {
             if (plan.proposal.action == AutomaticEndAction.RECYCLE_WORKER &&
                 (offered !== plan || decision != plan.proposal)) {
-                ledger.block(plan, tserver.api.policy.AutomaticEndIntentBlocker.FACTS_UNAVAILABLE)
+                ledger.block(plan, AutomaticEndIntentBlocker.FACTS_UNAVAILABLE)
                 continue
             }
             val submitted = AutomaticEndIntentExecutor.execute(session, policyRuntime, ledger, plan, currentScope, workerReplacement)
