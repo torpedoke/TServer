@@ -98,7 +98,7 @@ class RoomAdmissionLedger(
         validForNanos = 0
     }
 
-    private var idleMaintenance = false
+    private var maintenance = false
 
     @Synchronized internal fun quietForMaintenance(): Boolean = !closed && !starting && accepting &&
         (publishedAt?.let { nanoTime() - it < validForNanos } == true) && admitted.isEmpty() &&
@@ -106,22 +106,27 @@ class RoomAdmissionLedger(
         records.values.none { it.state == ReservationState.RESERVED || it.state == ReservationState.CLAIMED } &&
         syncRecords.values.none { it.state == ReservationState.RESERVED || it.state == ReservationState.CLAIMED || it.connection != null }
 
-    @Synchronized internal fun pauseForMaintenance(): Boolean {
-        if (idleMaintenance || !quietForMaintenance()) return false
-        idleMaintenance = true
+    @Synchronized internal fun pauseForMaintenance(): Boolean = quietForMaintenance() && pauseForReplacement()
+
+    /** Keep admitted players while preventing new handshakes, reservations and starts. */
+    @Synchronized
+    internal fun pauseForReplacement(): Boolean {
+        expire()
+        if (closed || maintenance || sampleCapacity().pending != 0) return false
+        maintenance = true
         return true
     }
 
-    @Synchronized internal fun endMaintenance() { idleMaintenance = false }
+    @Synchronized internal fun endMaintenance() { maintenance = false }
 
-    private fun gateFresh(): Boolean = !idleMaintenance && (publishedAt?.let { nanoTime() - it < validForNanos } ?: true)
+    private fun gateFresh(): Boolean = !maintenance && (publishedAt?.let { nanoTime() - it < validForNanos } ?: true)
 
     /** Legacy draining primitive; production start callers must use tryBeginStart via StartAdmissionGuard. */
     @Synchronized
     fun beginStart(): RoomResult<Unit> {
         expire()
         if (closed) return RoomResult.Rejected(RoomFailure.STALE_ROOM)
-        if (idleMaintenance) return RoomResult.Rejected(RoomFailure.NOT_READY)
+        if (maintenance) return RoomResult.Rejected(RoomFailure.NOT_READY)
         // A synchronizing client owns real capacity and must finish/cancel/expire before starting.
         // Unlike the short handoff reservations below it cannot be silently cancelled by start.
         if (syncPendingCountInternal() > 0) return RoomResult.Rejected(RoomFailure.NOT_READY)

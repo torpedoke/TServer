@@ -64,6 +64,7 @@ class PluginServiceBroker(
     private var reservedBytes = 0L
     private var draining = false
     private var closed = false
+    private var submissionsPaused = false
 
     init {
         require(maxRequestBytes in 1..MAX_REQUEST_BYTES)
@@ -140,6 +141,18 @@ class PluginServiceBroker(
         } finally {
             draining = false
         }
+    }
+
+    internal fun pauseSubmissionsIfDrained(): Boolean = synchronized(lock) {
+        check(Thread.currentThread() === hostThread)
+        if (closed || draining || submissionsPaused || pending.isNotEmpty()) return@synchronized false
+        submissionsPaused = true
+        true
+    }
+
+    internal fun resumeSubmissions() = synchronized(lock) {
+        check(Thread.currentThread() === hostThread)
+        submissionsPaused = false
     }
 
     /** 撤销所有发布并丢弃未完成请求；已有消费者的过期代理会保持失效。 */
@@ -281,6 +294,7 @@ class PluginServiceBroker(
                     publication.revoked || publication.handler == null) {
                     return@synchronized IoSubmission.Rejected(IoFailure.OWNER_CLOSED)
                 }
+                if (submissionsPaused) return@synchronized IoSubmission.Rejected(IoFailure.UNAVAILABLE)
                 val budget = consumerBudgets.getOrPut(consumer) { ConsumerBudget() }
                 val reservation = prepared.bytes.toLong() + options.maxResultBytes
                 if (pending.size >= maxPendingRequests ||
