@@ -173,20 +173,23 @@ internal class RoomAutoReturn(
         )
         val decision = (evaluation?.decision ?: default()) as? AutomaticEndDecision.Propose
         val evidence = AutomaticEndEvidence(origin?.matchId, snapshot.connections(), recorded)
-        if (decision != null) {
+        val offered = decision?.let {
             val usedDefault = evaluation?.usedDefault ?: true
             val reason = if (usedDefault) defaultReason else SessionEndReason.POLICY
-            if (reason != null) {
-                val owner = if (usedDefault) "@host" else requireNotNull(evaluation?.provider).owner
-                ledger.offer(owner, currentScope, evaluation?.provider,
-                    if (usedDefault) AutomaticEndIntentSource.DEFAULT_POLICY else AutomaticEndIntentSource.SELECTED_POLICY,
-                    decision, reason, factsRevision, policyRuntime?.revision() ?: 0, evidence,
-                    authority = { evaluation == null || policyRuntime?.isCurrent(evaluation) == true })
-            }
+            if (reason == null) return@let null
+            val owner = if (usedDefault) "@host" else requireNotNull(evaluation?.provider).owner
+            ledger.offer(owner, currentScope, evaluation?.provider,
+                if (usedDefault) AutomaticEndIntentSource.DEFAULT_POLICY else AutomaticEndIntentSource.SELECTED_POLICY,
+                it, reason, factsRevision, policyRuntime?.revision() ?: 0, evidence,
+                authority = { evaluation == null || policyRuntime?.isCurrent(evaluation) == true })
         }
-        // Wait creates nothing, but an already accepted plan keeps its first deadline until explicitly cancelled.
-        // Re-evaluation cannot erase accepted/unknown identities or reset a protected countdown.
+        // Recycling requires a fresh endorsement at handoff. The original plan still owns its deadline.
         for (plan in ledger.planned(currentScope)) {
+            if (plan.proposal.action == AutomaticEndAction.RECYCLE_WORKER &&
+                (offered !== plan || decision != plan.proposal)) {
+                ledger.block(plan, tserver.api.policy.AutomaticEndIntentBlocker.FACTS_UNAVAILABLE)
+                continue
+            }
             val submitted = AutomaticEndIntentExecutor.execute(session, policyRuntime, ledger, plan, currentScope, workerReplacement)
             if (!submitted) continue
             when (plan.proposal.action) {

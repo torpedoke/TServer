@@ -238,6 +238,28 @@ class RoomAutoReturnTest {
     }
 
     @Test
+    fun `worker recycle waits for a fresh matching proposal after its deadline`() {
+        val f = Fixture(withPolicies = true, replacementResult = WorkerReplacementSubmission.ACCEPTED)
+        val runtime = requireNotNull(f.runtime)
+        val proposal = AutomaticEndDecision.Propose(AutomaticEndAction.RECYCLE_WORKER, Duration.ofSeconds(2), "retire")
+        var decision: AutomaticEndDecision = proposal
+        runtime.select(PolicySelection(automaticEnd = PolicyId("example", "fresh")))
+        runtime.forOwner(PLUGIN_OWNER) { true }.registerAutomaticEnd("fresh", AutomaticEndPolicy { decision })
+        assertFalse(f.observe())
+
+        f.now += Duration.ofSeconds(3).toNanos()
+        decision = AutomaticEndDecision.Wait
+        assertFalse(f.observe())
+        decision = proposal.copy(delay = Duration.ZERO)
+        assertFalse(f.observe())
+        assertEquals(0, f.replacementCalls)
+
+        decision = proposal
+        assertTrue(f.observe())
+        assertEquals(1, f.replacementCalls)
+    }
+
+    @Test
     fun `worker recycle is rejected when the room has no supervised worker handoff`() {
         val f = Fixture(withPolicies = true)
         f.runtime!!.select(PolicySelection(automaticEnd = PolicyId("example", "recycle-unsupported")))
