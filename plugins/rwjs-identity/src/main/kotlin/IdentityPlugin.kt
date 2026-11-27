@@ -35,7 +35,7 @@ class IdentityPlugin : Plugin {
             runtime?.close(); runtime = null
             throw failure
         }
-        context.logger.info("the-extraction identity: API 28 RWJS proof bridge enabled; awaiting configuration and heartbeat")
+        context.logger.info("the-extraction identity: API 29 RWJS proof bridge enabled; awaiting configuration and heartbeat")
     }
 
     override fun onDisable() {

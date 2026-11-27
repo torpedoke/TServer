@@ -32,6 +32,7 @@ internal class IdentityRuntime(
     @Volatile private var loadedConfiguration: IdentityConfiguration? = null
     private var transport: IdentityTransport? = null
     private var live = emptyMap<MessageTarget, Live>()
+    private val readyNotified = mutableSetOf<MessageTarget>()
     private var snapshot: RoomViewSnapshot? = null
     private var room = roomIdFactory()
     private var leaseExpiresAt = 0L
@@ -109,7 +110,7 @@ internal class IdentityRuntime(
             val challenge = PlatformResponses.challenge(value.values, nowSeconds())
             if (challenge == null) { ledger.rejected(attempt); return@submit }
             ledger.created(attempt, challenge.id, challenge.observer, challenge.expiresAt)
-            val message = RoomMessage("[RWJSID1] ${attempt.nonce}:${challenge.id}:${challenge.observer}", null, senderLabel = "RWJS-ID")
+            val message = RoomMessage("[RWJSID1] ${attempt.nonce} ${challenge.id} ${challenge.observer}", null, senderLabel = "RWJS-ID")
             val accepted = try { context.messages.toPlayer(target, message) is PluginMessageSubmission.Accepted }
                 catch (_: Exception) { false }
             if (!accepted) ledger.rejected(attempt)
@@ -148,6 +149,7 @@ internal class IdentityRuntime(
         if (changedRoom) {
             ledger.revocableConnections().forEach { queueRevocation(room, it.playerId) }
             ledger.retain(emptySet(), nanoTime())
+            readyNotified.clear()
             room = roomIdFactory(); leaseExpiresAt = 0; publishedRevision = 0
             rosterRunning = false
         }
@@ -169,6 +171,7 @@ internal class IdentityRuntime(
         ledger.revocableConnections().filter { it in oldTargets && it !in nextLive }
             .forEach { queueRevocation(room, it.playerId) }
         live = nextLive
+        readyNotified.retainAll(nextLive.keys)
         ledger.retain(live.keys, nanoTime())
         snapshot = next
         rosterDirty = true
@@ -197,8 +200,21 @@ internal class IdentityRuntime(
             val players = view?.connections?.count { it.remoteHuman && it.ai != true }?.coerceAtMost(256) ?: 0
             heartbeat(platform, view != null, players)
         }
-        if (ready() && rosterDirty && !rosterRunning) publish(platform)
+        if (ready()) {
+            notifyReadyConnections()
+            if (rosterDirty && !rosterRunning) publish(platform)
+        }
         if (!revokeRunning && revocations.isNotEmpty()) revoke(platform)
+    }
+
+    private fun notifyReadyConnections() {
+        val notice = RoomMessage("已连接，支持玩家专属外观。", null, senderLabel = "RWJS-ID")
+        for (connection in live.keys) {
+            if (connection in readyNotified) continue
+            val submission = try { context.messages.toPlayer(connection, notice) }
+                catch (_: Exception) { continue }
+            if (submission is PluginMessageSubmission.Accepted) readyNotified.add(connection)
+        }
     }
 
     private fun maybeLoadConfig() {
@@ -309,6 +325,7 @@ internal class IdentityRuntime(
         heartbeatTicket?.cancel(); heartbeatTicket = null
         expansionProbe = null
         snapshot = null
+        readyNotified.clear()
         loadedConfiguration = null
     }
 
