@@ -33,6 +33,8 @@
 
 自动结束策略新增 `AutomaticEndAction.RECYCLE_WORKER`，宿主只在确实具备受监督 worker 替换能力时把它放入 `AutomaticEndFacts.supportedActions`。业务策略应在结算、持久化或其他恢复数据已经安全后提出该动作；它表示结束当前对局并替换承载房间的 worker，不表示旧 JVM 已经看到新大厅恢复。
 
+宿主在满足延迟与执行屏障的当轮还会核对所选策略是否再次提出相同的动作、延迟和操作键。策略返回 `Wait` 时保留原计划及截止时间，等到再次确认才提交回收。
+
 `AutomaticEndIntentBlocker.WORKER_BUSY` 表示当前进程仍在处理准入、预留、原生 IO 或房间提交，尚未形成可替换屏障。`AutomaticEndIntentFailure.UNSUPPORTED_ACTION` 表示当前房间组装不具备该能力。收到 `ACCEPTED` 只证明 launcher 已接受替换请求；新 worker 的 PID、端口和大厅就绪必须由 launcher 日志或进程状态验证。旧 API28 插件和 JAR 必须用 API29 SDK 重新编译并成套替换。
 
 ## 2026-11-19 API28
