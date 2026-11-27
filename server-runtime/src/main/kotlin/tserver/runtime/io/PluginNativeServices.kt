@@ -245,6 +245,19 @@ class PluginNativeServices(private val backend: StorageBackend? = null, val runt
         } finally { drainingCallbacks = false }
     }
 
+    /** Freeze both native work queues after their accepted work and callbacks have drained. */
+    fun pauseSubmissionsIfDrained(): Boolean {
+        if (!serviceBroker.pauseSubmissionsIfDrained()) return false
+        if (runtime.pauseSubmissionsIfDrained()) return true
+        serviceBroker.resumeSubmissions()
+        return false
+    }
+
+    fun resumeSubmissions() {
+        runtime.resumeSubmissions()
+        serviceBroker.resumeSubmissions()
+    }
+
     /**
      * 只发起非阻塞关闭。该方法不满足 AutoCloseable 的完整释放语义；
      * 必须继续调用 [finishClose] 等待 worker 排空并关闭存储后端。

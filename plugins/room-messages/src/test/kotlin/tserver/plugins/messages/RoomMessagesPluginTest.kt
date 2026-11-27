@@ -48,6 +48,9 @@ class RoomMessagesPluginTest {
         assertTrue(Files.isRegularFile(file))
         val config = Files.readString(file, StandardCharsets.UTF_8)
         assertTrue(config.contains("welcome.personal.text="))
+        assertTrue(config.contains("welcome.start.label=SERVER"))
+        assertTrue(config.contains("welcome.support.text=技术支持："))
+        assertTrue(config.contains("server.name=TServer"))
         assertTrue(config.contains("return.completed.text="))
         assertTrue(config.contains("join.announcement.enabled=true"))
         first.plugin.onDisable()
@@ -59,6 +62,8 @@ class RoomMessagesPluginTest {
                 welcome.personal.enabled=true
                 welcome.personal.text=自定义欢迎 {name}
                 welcome.rules.enabled=false
+                welcome.start.enabled=false
+                welcome.support.enabled=false
             """.trimIndent() + "\n",
             StandardCharsets.UTF_8,
         )
@@ -68,7 +73,7 @@ class RoomMessagesPluginTest {
     }
 
     @Test
-    fun `lobby join announces to the room in green and welcomes only that player`(@TempDir dir: Path) {
+    fun `the preset sends the whole welcome as one private message`(@TempDir dir: Path) {
         val running = start(dir)
         val lobby = scope(RoomPhase.LOBBY)
         val joined = member("小明")
@@ -78,19 +83,103 @@ class RoomMessagesPluginTest {
         val announcement = running.outbox.roomMessages.single()
         assertEquals("小明 加入了房间。", announcement.text)
         assertEquals(MessageColor.GREEN, announcement.color)
+        assertEquals("SERVER", announcement.senderLabel)
         assertEquals(lobby, announcement.scope)
 
-        val welcome = running.outbox.directMessages.single()
-        assertEquals(joined.target, welcome.first)
-        assertEquals(lobby, welcome.second.scope)
-        assertEquals(MessageColor.DEFAULT, welcome.second.color)
+        // 预设只用一个发送名，段落名写在正文里：一次进房是一条私信加一条全房公告。
         assertEquals(
             listOf(
-                "欢迎 小明 加入 TServer。",
-                "准备就绪后，房主可以开始对局。",
-                "基本规则：公平游戏，请勿刷屏或恶意退出。",
+                "SERVER" to listOf(
+                    "欢迎 小明 加入 TServer。",
+                    "开始规则：准备就绪后，房主可以开始对局。",
+                    "基本规则：公平游戏，请勿刷屏或恶意退出。",
+                    "技术支持：此服以 TServer 框架开发，由 TKZH 提供技术支持。",
+                ),
             ),
-            welcome.second.text.lines(),
+            running.outbox.directMessages.map { it.second.senderLabel to it.second.text.lines() },
+        )
+        assertTrue(running.outbox.directMessages.all { it.first == joined.target })
+        assertTrue(running.outbox.directMessages.all { it.second.scope == lobby })
+        assertTrue(running.outbox.directMessages.all { it.second.color == MessageColor.DEFAULT })
+    }
+
+    @Test
+    fun `renaming one welcome label moves just that line into its own message`(@TempDir dir: Path) {
+        val running = startWith(dir, "welcome.support.label=技术支持\n")
+
+        running.fire(RoomEvent.PlayerJoined(scope(), member("小明")))
+
+        // 分段是可选项：改一个 label 只把那一行拆出去，其余同标签行仍合成一条。
+        assertEquals(
+            listOf(
+                "SERVER" to listOf(
+                    "欢迎 小明 加入 TServer。",
+                    "开始规则：准备就绪后，房主可以开始对局。",
+                    "基本规则：公平游戏，请勿刷屏或恶意退出。",
+                ),
+                "技术支持" to listOf(
+                    "技术支持：此服以 TServer 框架开发，由 TKZH 提供技术支持。",
+                ),
+            ),
+            running.outbox.directMessages.map { it.second.senderLabel to it.second.text.lines() },
+        )
+    }
+
+    @Test
+    fun `welcome labels and server names come from the config`(@TempDir dir: Path) {
+        val running = startWith(
+            dir,
+            """
+                server.name=鱼雷的战役室
+                server.provider=邻居老王
+                welcome.personal.label=公告
+                welcome.start.label=怎么开始
+                welcome.start.text={server} 由房主带队，准备好就开局。
+                welcome.rules.enabled=false
+                welcome.notice.enabled=true
+                welcome.notice.text=今天打
+                welcome.notice.label=公告
+                welcome.support.enabled=false
+            """.trimIndent(),
+        )
+
+        running.fire(RoomEvent.PlayerJoined(scope(), member("小明")))
+
+        // 标签从配置取，{server} 也一样替换；同名标签只合并相邻段，中间换了名字就另起一条。
+        assertEquals(
+            listOf(
+                "公告" to "欢迎 小明 加入 鱼雷的战役室。",
+                "怎么开始" to "鱼雷的战役室 由房主带队，准备好就开局。",
+                "公告" to "今天打",
+            ),
+            running.outbox.directMessages.map { it.second.senderLabel to it.second.text },
+        )
+    }
+
+    @Test
+    fun `same label merges adjacent parts while a new label starts a new message`(@TempDir dir: Path) {
+        val running = startWith(
+            dir,
+            """
+                welcome.personal.label=规则
+                welcome.personal.text=第一行\n第二行
+                welcome.start.label=规则
+                welcome.start.text=第三条
+                welcome.rules.label=提示
+                welcome.rules.text=第四条
+                welcome.support.enabled=false
+            """.trimIndent(),
+        )
+
+        running.fire(RoomEvent.PlayerJoined(scope(), member("小明")))
+
+        // 相邻同标签合成一条；标签一变就另起一条，未启用项不占任何额度。
+        assertEquals(
+            listOf(
+                "规则" to listOf("第一行", "第二行", "第三条"),
+                "提示" to listOf("第四条"),
+            ),
+            running.outbox.directMessages.map { it.second.senderLabel to it.second.text.lines() },
         )
     }
 
@@ -144,16 +233,38 @@ class RoomMessagesPluginTest {
     }
 
     @Test
+    fun `invalid labels and undeclared variables fail enable instead of dropping the message later`(
+        @TempDir dir: Path,
+    ) {
+        // 宿主会用同一规则把非法标签的整条消息判 INVALID_CONTENT，所以启用阶段就必须报错。
+        val cases = listOf(
+            "welcome.start.label=\n" to "welcome.start.label",
+            "welcome.rules.label=" + "字".repeat(65) + "\n" to "welcome.rules.label",
+            "server.name=\n" to "server.name",
+            "welcome.support.text=第 {number} 局由 {provider} 支持\n" to "welcome.support.text",
+        )
+        cases.forEachIndexed { index, (config, expectedKey) ->
+            val case = dir.resolve("case-$index")
+            Files.createDirectories(case)
+            Files.writeString(case.resolve("messages.properties"), config, StandardCharsets.UTF_8)
+            val context = TestContext(case)
+            val error = assertThrows(IllegalStateException::class.java) { RoomMessagesPlugin().onEnable(context) }
+            assertTrue(error.message.orEmpty().contains(expectedKey), "$config -> ${error.message}")
+            assertEquals(0, context.bus.subscriptions)
+        }
+    }
+
+    @Test
     fun `templates expand each variable once and never rescan the nickname`(@TempDir dir: Path) {
         val running = start(dir)
 
         running.fire(RoomEvent.PlayerJoined(scope(), member("{number}")))
 
         assertEquals("{number} 加入了房间。", running.outbox.roomMessages.single().text)
-        val welcome = running.outbox.directMessages.single().second.text
-        assertTrue(welcome.startsWith("欢迎 {number} 加入 TServer。"))
-        assertFalse(welcome.contains("第 1 局"))
-        assertFalse(welcome.contains("秒"))
+        // 昵称里的 {number}/{server} 只是普通文字，不会被后续段落二次展开。
+        assertTrue(running.outbox.directMessages.first().second.text.startsWith("欢迎 {number} 加入 TServer。"))
+        assertTrue(running.outbox.directMessages.all { !it.second.text.contains("第 1 局") })
+        assertTrue(running.outbox.directMessages.all { !it.second.text.contains("秒") })
     }
 
     @Test
@@ -290,9 +401,17 @@ class RoomMessagesPluginTest {
 
         running.fire(RoomEvent.PlayerJoined(scope(), member("长".repeat(200))))
         assertTrue(running.outbox.roomMessages.isEmpty(), "超长昵称的全房公告被拒绝")
-        val welcome = running.outbox.directMessages.single().second.text
-        assertEquals("基本规则：公平游戏，请勿刷屏或恶意退出。", welcome)
-        assertFalse(welcome.contains("长".repeat(200)), "超长的欢迎行被拒绝，没有截断")
+        // 只有用到昵称的那一段被丢掉，同一消息块里的其余行合成一条照常发出，绝不截断。
+        assertEquals(
+            listOf(
+                listOf(
+                    "开始规则：准备就绪后，房主可以开始对局。",
+                    "基本规则：公平游戏，请勿刷屏或恶意退出。",
+                    "技术支持：此服以 TServer 框架开发，由 TKZH 提供技术支持。",
+                ),
+            ),
+            running.outbox.directMessages.map { it.second.text.lines() },
+        )
 
         running.fire(RoomEvent.PlayerJoined(scope(), member("小明")))
         assertEquals(1, running.outbox.roomMessages.size, "拒绝超长文本后插件仍继续工作")
@@ -334,9 +453,17 @@ class RoomMessagesPluginTest {
 
         running.fire(RoomEvent.PlayerJoined(scope(), member("坏\uD83D名字")))
         assertTrue(running.outbox.roomMessages.isEmpty(), "坏文本的公告被拒绝")
-        val welcome = running.outbox.directMessages.single().second.text
-        assertEquals("基本规则：公平游戏，请勿刷屏或恶意退出。", welcome)
-        assertFalse(welcome.contains("\uD83D"), "坏文本没有进入任何已发送文本")
+        assertEquals(
+            listOf(
+                listOf(
+                    "开始规则：准备就绪后，房主可以开始对局。",
+                    "基本规则：公平游戏，请勿刷屏或恶意退出。",
+                    "技术支持：此服以 TServer 框架开发，由 TKZH 提供技术支持。",
+                ),
+            ),
+            running.outbox.directMessages.map { it.second.text.lines() },
+        )
+        assertTrue(running.outbox.all().none { it.text.contains("\uD83D") }, "坏文本没有进入任何已发送文本")
 
         running.fire(RoomEvent.PlayerJoined(scope(), member("小明")))
         assertEquals(1, running.outbox.roomMessages.size, "拒绝坏文本后插件仍继续工作")

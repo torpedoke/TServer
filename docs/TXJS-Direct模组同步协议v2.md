@@ -52,6 +52,8 @@ admitted 后释放租约不释放游戏连接的实际容量；只有真实断�
 
 ## 唯一容量与开局门控
 
+开局日志里的 `occupied` 是已占用席位数（含 AI），`pending` 是待处理的准入总数。`layer=admission` 的拒绝原因和计数来自同一次检查。`blocker=sync_reserved` 表示有预约尚未被游戏连接认领，`sync_registering` 表示已认领并等待正式注册，`connection_closing` 表示旧连接尚待确认关闭。已经完成注册的连接不再计入它自己的同步预约。多种情况并存时可通过日志里的分类计数核对。对已认领的席位，取消或超时会撤销注册资格，实际关闭确认才释放席位。
+
 `RoomAdmissionLedger` 是唯一容量权威。单服在真实房间创建时建立账本，通过 `StandaloneAdmissionController` 发布后端确认的普通槽位容量；集群 worker 使用原有同一账本，先按配置扩容，再回读实际容量，不允许配置高于引擎已确认容量时继续开放准入。两个模式都保留 API11 deferred registration 和动态容量发布，不在 ModSync 的每轮循环替换账本。同步 RESERVE、普通 claimDirect、handoff reserve/claim、AI 增加在同一锁下竞争最后一个槽位。
 
 AI 增加在真实游戏线程执行，原子预占容量后调用官方添加方法，成功立即记入 existingOccupancy；采样发布使用 occupancy revision，不能用之前的 AI 数覆盖刚发生的添加。真人观战连接在账本中仍保守计为一个普通容量，因此回参战不会新增可抢占的空位；这可能使只含观战者的房间更早显示满员，但不会超卖预约。

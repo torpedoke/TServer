@@ -22,6 +22,9 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import tserver.game.EXECUTION_NOT_STARTED
+import tserver.game.OperationFailureCode
+import tserver.game.OperationRejectionDetail
 import tserver.game.OperationResult
 import tserver.game.RejectReason
 import tserver.web.transport.JvmHttpDefaults
@@ -82,7 +85,23 @@ internal class ModSyncService(
     )
 
     /** Presence 可过期，但已放行的游戏连接必须一直受到开局门控。 */
-    private data class AdmittedConnection(val peerId: String, val secret: String, val name: String, val ip: String)
+    private data class AdmittedConnection(val peerId: String, val secret: String, val name: String, val ip: String) {
+        fun matches(peer: Peer): Boolean = peerId == peer.id && secret == peer.secret && name == peer.name && ip == peer.ip
+    }
+
+    private data class PendingSync(
+        val presences: Int = 0,
+        val connections: List<String> = emptyList(),
+        val reservations: Int = 0,
+    ) {
+        val total: Int get() = presences + connections.size + reservations
+        val blocker: String? get() = when {
+            presences > 0 -> SYNC_PRESENCE
+            connections.isNotEmpty() -> SYNC_CONNECTION
+            reservations > 0 -> SYNC_RESERVED
+            else -> null
+        }
+    }
 
     private class PeerForbidden : RuntimeException()
 
@@ -155,7 +174,7 @@ internal class ModSyncService(
     @Volatile private var resumeProvider: ResumeProvider? = null
     fun attachResume(provider: ResumeProvider?) { resumeProvider = provider }
     fun attachAdmission(ledger: RoomAdmissionLedger?) { admissionLedger = ledger }
-    fun syncPending(): Int = admissionLedger?.syncPendingCount() ?: 0
+    fun syncPending(): Int = synchronized(mutex) { pendingSync().total }
 
     fun start(): InetSocketAddress? = synchronized(mutex) {
         if (!configuration.enabled || !configuration.httpEnabled) return null
@@ -448,31 +467,29 @@ internal class ModSyncService(
 
     /** 同步状态门控；准入的原子开局边界只由外层 StartAdmissionGuard 持有，不能重复 beginStart。 */
     fun guardStart(start: () -> OperationResult): OperationResult {
-        val (pendingSync, guarded) = synchronized(mutex) {
-            prunePeers()
+        val guarded = synchronized(mutex) {
             val current = room
-            if (current == null || !current.lobby) return@synchronized 0 to false
-            val unsynced = peers.values.filter { it.phase != PHASE_SYNCED }.map(::view)
-            val reservations = syncPending()
-            if (unsynced.isNotEmpty() || admitted.isNotEmpty() || reservations > 0) {
+            if (current == null || !current.lobby) return@synchronized false
+            val pending = pendingSync()
+            val blocker = pending.blocker
+            if (blocker != null) {
                 val now = clock()
                 if (lastBlockedLog?.let { now - it < TimeUnit.SECONDS.toNanos(5) } != true) {
                     System.out.println(
-                        "[ModSync] 暂缓开局：${unsynced.joinToString { "${it.displayName}(${it.phase})" }}" +
-                            "，待同步连接=${admitted.size}，同步预约=$reservations"
+                        "[ModSync] 暂缓开局：未完成 Presence=${pending.presences}" +
+                            "，等待 Presence 确认的连接=${pending.connections.size}，同步预约=${pending.reservations}"
                     )
                     lastBlockedLog = now
                 }
-                (unsynced.size + admitted.size + reservations) to false
-            } else {
-                startingKey = roomKey
-                room = current.copy(lobby = false)
-                0 to true
+                return OperationResult.Rejected(RejectReason.INVALID_STATE, OperationRejectionDetail(
+                    OperationFailureCode.MOD_SYNC_PENDING, "mod-sync",
+                    mapOf(EXECUTION_NOT_STARTED to "true", "pending" to pending.total.toString(), "blocker" to blocker),
+                ))
             }
+            startingKey = roomKey
+            room = current.copy(lobby = false)
+            true
         }
-        if (pendingSync > 0) return OperationResult.Rejected(RejectReason.INVALID_STATE,
-            tserver.game.OperationRejectionDetail(tserver.game.OperationFailureCode.MOD_SYNC_PENDING, "mod-sync",
-                mapOf(tserver.game.EXECUTION_NOT_STARTED to "true", "pending" to pendingSync.toString())))
         if (!guarded) return start()
         var accepted = false
         try {
@@ -557,10 +574,7 @@ internal class ModSyncService(
     }
 
     private fun releaseSyncedConnections(peer: Peer) {
-        admitted.entries.removeIf { (_, connection) ->
-            connection.peerId == peer.id && connection.secret == peer.secret &&
-                connection.name == peer.name && connection.ip == peer.ip
-        }
+        admitted.entries.removeIf { (_, connection) -> connection.matches(peer) }
     }
 
     internal fun deletePeer(key: String, peerId: String, peerSecret: String?, roomSecret: String?): Boolean =
@@ -593,7 +607,7 @@ internal class ModSyncService(
 
     /** 供本机调试页/控制台读取，不包含任何 secret。 */
     fun status(): Map<String, Any?> = synchronized(mutex) {
-        prunePeers()
+        val pending = pendingSync()
         val current = room
         linkedMapOf<String, Any?>(
             "enabled" to configuration.enabled,
@@ -618,6 +632,12 @@ internal class ModSyncService(
                     "updated_at" to it.updatedAt,
                 )
             },
+            "sync_pending" to pending.total,
+            "sync_blockers" to mapOf(
+                SYNC_PRESENCE to pending.presences,
+                SYNC_CONNECTION to pending.connections.size,
+                SYNC_RESERVED to pending.reservations,
+            ),
             "pending_connections" to admitted.values.map { mapOf("display_name" to it.name) },
             "client_config" to mapOf(
                 "roomListApiUrls" to endpoint(),
@@ -627,6 +647,22 @@ internal class ModSyncService(
         ).apply {
             current?.packError?.let { put("error_code", it.code) }
         }
+    }
+
+    /** Called under mutex. Count each connection without a matching, unfinished Presence separately. */
+    private fun pendingSync(): PendingSync {
+        prunePeers()
+        if (room?.lobby != true) return PendingSync()
+        val connections = admitted.values.mapNotNull { connection ->
+            val peer = peers[connection.peerId]
+            connection.name.takeUnless { peer != null && peer.phase != PHASE_SYNCED && connection.matches(peer) }
+        }
+        return PendingSync(
+            presences = peers.values.count { it.phase != PHASE_SYNCED },
+            connections = connections,
+            // Admission owns the lifecycle and the finer-grained reasons for Direct leases.
+            reservations = admissionLedger?.syncPendingCount() ?: 0,
+        )
     }
 
     private fun prunePeers() {
@@ -987,6 +1023,9 @@ internal class ModSyncService(
     companion object {
         const val GAME_VERSION = "176"
         private const val PHASE_SYNCED = "synced"
+        private const val SYNC_PRESENCE = "sync_presence"
+        private const val SYNC_CONNECTION = "sync_connection"
+        private const val SYNC_RESERVED = "direct_sync_pending"
         private val PHASES = setOf("joining", "waiting_host", "downloading", "applying", PHASE_SYNCED)
         private val PEER_TTL = Duration.ofSeconds(45).toNanos()
         private const val MAX_PEERS = 64

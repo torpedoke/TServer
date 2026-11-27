@@ -36,6 +36,7 @@ class PluginIoRuntime(
     private var nextScheduleId = 0L
     private var preferScheduled = false
     private var reservedBytes = 0L
+    private var submissionsPaused = false
     @Volatile private var closed = false
     @Volatile private var fatalFailure: Throwable? = null
     private var draining = false
@@ -188,6 +189,7 @@ class PluginIoRuntime(
             if (!activeSafely()) return IoSubmission.Rejected(IoFailure.OWNER_CLOSED)
             return synchronized(lock) {
                 if (closed || revoked) return@synchronized IoSubmission.Rejected(IoFailure.OWNER_CLOSED)
+                if (submissionsPaused) return@synchronized IoSubmission.Rejected(IoFailure.UNAVAILABLE)
                 val target = targetsByIdentity[sink.target] ?: return@synchronized IoSubmission.Rejected(IoFailure.STALE_TARGET)
                 if (!target.isCurrent()) return@synchronized IoSubmission.Rejected(IoFailure.STALE_TARGET)
                 if (tasks.size >= maxTasks || tasks.values.count { it.owner === this } >= perOwner ||
@@ -670,6 +672,21 @@ class PluginIoRuntime(
 
     fun stats(): IoRuntimeStats = synchronized(lock) {
         IoRuntimeStats(tasks.size, tasks.values.count { it.execution == TaskExecution.RUNNING }, reservedBytes, owners.size)
+    }
+
+    /** Freeze admission and task accounting at the same boundary, including submissions from HTTP threads. */
+    internal fun pauseSubmissionsIfDrained(): Boolean = synchronized(lock) {
+        check(Thread.currentThread() === hostThread)
+        if (closed || submissionsPaused || tasks.isNotEmpty() || owners.any { it.scheduledCallbacksInFlight != 0 }) {
+            return@synchronized false
+        }
+        submissionsPaused = true
+        true
+    }
+
+    internal fun resumeSubmissions() = synchronized(lock) {
+        check(Thread.currentThread() === hostThread)
+        submissionsPaused = false
     }
 
     private companion object {

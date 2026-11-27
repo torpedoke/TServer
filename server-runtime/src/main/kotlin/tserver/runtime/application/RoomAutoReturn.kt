@@ -7,6 +7,7 @@ import tserver.api.RoomPhase
 import tserver.api.RoomResultSource
 import tserver.api.policy.AutomaticEndAction
 import tserver.api.policy.AutomaticEndDecision
+import tserver.api.policy.AutomaticEndIntentBlocker
 import tserver.api.policy.AutomaticEndOperation
 import tserver.api.policy.AutomaticEndOperationState
 import tserver.api.policy.AutomaticEndProtection
@@ -60,7 +61,11 @@ internal class RoomAutoReturn(
     private val policy: RoomAutoReturnPolicy,
     private val nanoTime: () -> Long,
     private val policyRuntime: RoomPolicyRuntime? = null,
+    private val workerReplacement: WorkerReplacementRequest? = null,
 ) {
+    private val supportedActions = AutomaticEndAction.entries.filterTo(linkedSetOf()) {
+        it != AutomaticEndAction.RECYCLE_WORKER || workerReplacement != null
+    }
     private var scope: MessageScope? = null
     private var matchId: String? = null
     private var emptySince: Long? = null
@@ -83,13 +88,14 @@ internal class RoomAutoReturn(
     /** Failed/unknown sampling breaks continuous-empty evidence; it never means zero players. */
     fun observationUnavailable() { clearEmptyEvidence() }
 
-    fun observe(session: GameSession, snapshot: MatchSnapshot) {
+    /** True after handing off retirement of this JVM. */
+    fun observe(session: GameSession, snapshot: MatchSnapshot): Boolean {
         val report = session.report()
         val ledger = session.automaticEndIntentLedger()
         ledger.reconcile(session::lifecycleStatus)
         if (snapshot.sessionId != report.sessionId || snapshot.generation != report.generation) {
             observationUnavailable()
-            return
+            return false
         }
         if (report.phase != EnginePhase.IN_MATCH) {
             scope = null
@@ -97,9 +103,9 @@ internal class RoomAutoReturn(
             ledger.observeScope(null)
             roomTransition = null
             clearEmptyEvidence()
-            return
+            return false
         }
-        val currentScope = matchScope(session, report) ?: run { observationUnavailable(); return }
+        val currentScope = matchScope(session, report) ?: run { observationUnavailable(); return false }
         val origin = report.matchTimeOrigin
         if (scope != currentScope || (origin != null && matchId != null && origin.matchId != matchId)) {
             scope = currentScope
@@ -164,29 +170,37 @@ internal class RoomAutoReturn(
             factsRevision = ++factsRevision,
             protectionFacts = protected,
             continuousEmptyDuration = Duration.ofNanos(emptySince?.let { (now - it).coerceAtLeast(0) } ?: 0),
+            supportedActions = supportedActions,
         )
         val decision = (evaluation?.decision ?: default()) as? AutomaticEndDecision.Propose
         val evidence = AutomaticEndEvidence(origin?.matchId, snapshot.connections(), recorded)
-        if (decision != null) {
+        val offered = decision?.let {
             val usedDefault = evaluation?.usedDefault ?: true
             val reason = if (usedDefault) defaultReason else SessionEndReason.POLICY
-            if (reason != null) {
-                val owner = if (usedDefault) "@host" else requireNotNull(evaluation?.provider).owner
-                ledger.offer(owner, currentScope, evaluation?.provider,
-                    if (usedDefault) AutomaticEndIntentSource.DEFAULT_POLICY else AutomaticEndIntentSource.SELECTED_POLICY,
-                    decision, reason, factsRevision, policyRuntime?.revision() ?: 0, evidence,
-                    authority = { evaluation == null || policyRuntime?.isCurrent(evaluation) == true })
-            }
+            if (reason == null) return@let null
+            val owner = if (usedDefault) "@host" else requireNotNull(evaluation?.provider).owner
+            ledger.offer(owner, currentScope, evaluation?.provider,
+                if (usedDefault) AutomaticEndIntentSource.DEFAULT_POLICY else AutomaticEndIntentSource.SELECTED_POLICY,
+                it, reason, factsRevision, policyRuntime?.revision() ?: 0, evidence,
+                authority = { evaluation == null || policyRuntime?.isCurrent(evaluation) == true })
         }
-        // Wait creates nothing, but an already accepted plan keeps its first deadline until explicitly cancelled.
-        // Re-evaluation cannot erase accepted/unknown identities or reset a protected countdown.
+        // Recycling requires a fresh endorsement at handoff. The original plan still owns its deadline.
         for (plan in ledger.planned(currentScope)) {
-            val submitted = AutomaticEndIntentExecutor.execute(session, policyRuntime, ledger, plan, currentScope)
-            if (submitted && plan.proposal.action != AutomaticEndAction.RETURN_TO_LOBBY) {
-                roomTransition = if (plan.proposal.action == AutomaticEndAction.CLOSE_ROOM)
-                    PendingRoomTransition.CLOSE else PendingRoomTransition.RESTART
+            if (plan.proposal.action == AutomaticEndAction.RECYCLE_WORKER &&
+                (offered !== plan || decision != plan.proposal)) {
+                ledger.block(plan, AutomaticEndIntentBlocker.FACTS_UNAVAILABLE)
+                continue
+            }
+            val submitted = AutomaticEndIntentExecutor.execute(session, policyRuntime, ledger, plan, currentScope, workerReplacement)
+            if (!submitted) continue
+            when (plan.proposal.action) {
+                AutomaticEndAction.CLOSE_ROOM -> roomTransition = PendingRoomTransition.CLOSE
+                AutomaticEndAction.RESTART_ROOM -> roomTransition = PendingRoomTransition.RESTART
+                AutomaticEndAction.RECYCLE_WORKER -> return true
+                AutomaticEndAction.RETURN_TO_LOBBY -> Unit
             }
         }
+        return false
     }
 
     fun consumeRoomTransition(): PendingRoomTransition? = roomTransition.also { roomTransition = null }

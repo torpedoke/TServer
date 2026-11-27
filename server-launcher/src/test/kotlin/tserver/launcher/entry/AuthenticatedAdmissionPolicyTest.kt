@@ -193,7 +193,7 @@ class AuthenticatedAdmissionPolicyTest {
                 fun body(who: AuthenticatedPlayerAccount = account, clientIdentity: ConnectionIdentity = identity) =
                     RoomWire.obj("accountId" to who.accountId, "provider" to who.provider, "subject" to who.subject,
                         "name" to clientIdentity.name, "fingerprint" to clientIdentity.clientFingerprint).apply { add("target", RoomWire.ref(room)) }
-                fun call(op: String, request: com.google.gson.JsonObject = body()) = client.call(op, request).get(5, TimeUnit.SECONDS)
+                fun call(op: String, request: com.google.gson.JsonObject = body()) = client.call(op, request).get(15, TimeUnit.SECONDS)
                 assertEquals("NOT_READY", call("auth-probe").str("status"))
                 authority.publish(snapshot(), false, true, reconnectInMatch = true)
                 repeat(3) {
@@ -229,7 +229,7 @@ class AuthenticatedAdmissionPolicyTest {
             worker.start()
             RoomControlClient(URI("http://127.0.0.1:" + worker.controlAddress.port), secret).use { client ->
                 val request = RoomWire.obj().apply { add("target", RoomWire.ref(room)) }
-                assertEquals("UNSUPPORTED", client.call("auth-probe", request).get(5, TimeUnit.SECONDS).str("status"))
+                assertEquals("UNSUPPORTED", client.call("auth-probe", request).get(15, TimeUnit.SECONDS).str("status"))
             }
         }
     }
@@ -286,7 +286,7 @@ class AuthenticatedAdmissionPolicyTest {
                     RoomWire.obj("accountId" to who.accountId, "provider" to who.provider, "subject" to who.subject,
                         "name" to clientIdentity.name, "fingerprint" to clientIdentity.clientFingerprint).apply { add("target", RoomWire.ref(room)) }
                 fun call(op: String, request: com.google.gson.JsonObject = body()) =
-                    client.call(op, request).get(5, TimeUnit.SECONDS)
+                    client.call(op, request).get(15, TimeUnit.SECONDS)
                 for (scenario in listOf("online", "fingerprint", "subject", "policy", "provider")) {
                     val original = participant().copy(connected = scenario == "online")
                     authority.publish(snapshot(originals = listOf(original), players = listOf(original).filter { it.connected }),

@@ -44,7 +44,7 @@ def main():
     for jar in (args.installation.resolve() / "plugins").glob("*.jar"):
         shutil.copy2(jar, home / "plugins" / jar.name)
     env = os.environ.copy()
-    for name in ("TSERVER_ENGINE_WORKER", "TSERVER_ENGINE_SUPERVISED", "TSERVER_ONCE", "TSERVER_LOG_FILE", "TSERVER_COMMAND_PREFIXES", "TSERVER_SAMPLE"):
+    for name in ("TSERVER_ENGINE_WORKER", "TSERVER_ENGINE_SUPERVISED", "TSERVER_ENGINE_CONTROL_DIR", "TSERVER_ONCE", "TSERVER_LOG_FILE", "TSERVER_COMMAND_PREFIXES", "TSERVER_SAMPLE"):
         env.pop(name, None)
     env.update(TSERVER_HOME=str(home), TSERVER_GAME_DIR=str(args.engine_dir.resolve()),
                TSERVER_PUBLIC_INFO_QUERY="false")
@@ -74,7 +74,7 @@ def main():
         reader = threading.Thread(target=read, daemon=True)
         reader.start()
 
-        def wait_for(fragment, timeout=60):
+        def wait_for(fragment, timeout=60, alternatives=()):
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 try:
@@ -89,7 +89,7 @@ def main():
                 if "官方监听端口：" in line:
                     assert f"TCP={args.port} UDP={args.port}" in line, "TCP/UDP 实际端口与配置不一致"
                     run_info["bindings"].append(line)
-                if fragment in line:
+                if fragment in line or any(other in line for other in alternatives):
                     return line
             raise AssertionError(f"等待超时：{fragment}；日志 {log_path}")
 
@@ -98,8 +98,21 @@ def main():
             proc.stdin.write(text + "\n")
             proc.stdin.flush()
 
-        def opened():
-            line = wait_for("[房间] 新房已开放；会话=")
+        def host_command(text, expected):
+            stale = ("房间或对局已改变，命令未执行", "房间或对局已改变，请重新输入命令")
+            for _ in range(4):
+                send(text)
+                line = wait_for(expected, alternatives=stale)
+                if expected in line:
+                    return line
+                # The previous command can acknowledge before the new scope is published.
+                time.sleep(0.1)
+            raise AssertionError(f"宿主作用域未稳定：{text}；日志 {log_path}")
+
+        opened_message = "[房间] 新房已开放；会话="
+
+        def opened(line=None):
+            line = line or wait_for(opened_message)
             identity = line.split("会话=", 1)[1]
             assert identity not in report["rooms"], "新房复用了旧会话身份"
             report["rooms"].append(identity)
@@ -138,24 +151,20 @@ def main():
                     wait_for("宿主状态：房间运行中")
                     run_info["diagnostics"].append(text)
             for _ in range(cycles):
-                send("room close")
-                wait_for("[命令] 关闭当前房间：已完成")
+                host_command("room close", "[命令] 关闭当前房间：已完成")
                 assert port_free(args.port), "关房后 TCP 或 UDP 端口未释放"
                 assert proc.poll() is None, "关房错误地退出了宿主"
-                send("status")
-                wait_for("[命令] 宿主状态：无房间")
-                send("room close")
-                wait_for("[命令] 当前没有房间，无需重复关闭")
-                send("room open")
-                opened()
+                host_command("host status", "[命令] 宿主状态：无房间")
+                host_command("room close", "[命令] 当前没有房间，无需重复关闭")
+                opened(host_command("room open", opened_message))
                 wait_for("[命令] 创建新房：已完成")
             if cycles:
-                send("room restart")
-                opened()
-                wait_for("[命令] 重建房间：已完成")
                 previous_worker = run_info["worker_pid"]
-                send("server restart")
-                wait_for("[命令] 已请求重启服务端")
+                opened(host_command("room restart", opened_message))
+                wait_for("[命令] 重建房间：已完成")
+                assert run_info["worker_pid"] == previous_worker, "重建房间意外更换了 worker JVM"
+                host_command("server restart", "[命令] 已提交服务端重启请求")
+                wait_for(f"oldPid={previous_worker} exit=")
                 opened()
                 wait_for("控制台：")
                 assert proc.poll() is None, "重启服错误地退出了 launcher"

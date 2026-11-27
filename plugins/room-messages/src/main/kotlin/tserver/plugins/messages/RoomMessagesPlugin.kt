@@ -25,7 +25,7 @@ import java.util.logging.Logger
  * - 公开消息只走 `messages.toRoom`，私人消息只走 `messages.toPlayer`；
  *   收件人始终取自事件里的真实连接，绝不用昵称或槽位猜地址。
  * - 每条消息都携带 `event.scope`，阶段循环回来也不会让旧消息复活。
- * - 一个逻辑消息块只用一个 [tserver.api.RoomMessage]，不另开线程或 sleep。
+ * - 一个同标签逻辑消息块只用一个 [tserver.api.RoomMessage]，不另开线程或 sleep。
  */
 class RoomMessagesPlugin : Plugin {
     private var subscription: Registration? = null
@@ -127,18 +127,8 @@ class RoomMessagesPlugin : Plugin {
     private fun joined(event: RoomEvent.PlayerJoined, dispatcher: Dispatcher) {
         val values = mapOf(MessageVariable.NAME to singleLine(event.player.name))
         if (event.scope.phase == RoomPhase.LOBBY) {
-            // 大厅：本人先收到完整欢迎块，再发送全房绿色入场通知。
-            dispatcher.player(
-                event.player.target,
-                listOf(
-                    TemplateText.WELCOME_PERSONAL,
-                    TemplateText.WELCOME_RULES,
-                    TemplateText.WELCOME_NOTICE,
-                    TemplateText.WELCOME_LEADERBOARD,
-                ),
-                values,
-                event.scope,
-            )
+            // 大厅：本人先收到欢迎消息（按发送者标签切成若干条），再发送全房绿色入场通知。
+            dispatcher.player(event.player.target, MessageCatalog.WELCOME_PARTS, values, event.scope)
             dispatcher.room(
                 listOf(TemplateText.JOIN_ANNOUNCEMENT),
                 values,
@@ -247,8 +237,13 @@ class RoomMessagesPlugin : Plugin {
             color: MessageColor = MessageColor.DEFAULT,
         ) {
             if (!isActive()) return
-            val text = block(parts, values) ?: return
-            submit("全房:${parts.first().key}", messages.toRoom(tserver.api.RoomMessage(text, scope, color)))
+            for (block in catalog.labelBlocks(parts)) {
+                val text = compose(block, values) ?: continue
+                submit(
+                    "全房:${block.parts.first().key}",
+                    messages.toRoom(tserver.api.RoomMessage(text, scope, color, block.label)),
+                )
+            }
         }
 
         fun player(
@@ -259,21 +254,24 @@ class RoomMessagesPlugin : Plugin {
             color: MessageColor = MessageColor.DEFAULT,
         ) {
             if (!isActive()) return
-            val text = block(parts, values) ?: return
-            submit("个人:${parts.first().key}", messages.toPlayer(target, tserver.api.RoomMessage(text, scope, color)))
+            for (block in catalog.labelBlocks(parts)) {
+                val text = compose(block, values) ?: continue
+                submit(
+                    "个人:${block.parts.first().key}",
+                    messages.toPlayer(target, tserver.api.RoomMessage(text, scope, color, block.label)),
+                )
+            }
         }
 
-        /** 多个已启用模板按顺序合成一个消息块；任何一段超限都只丢掉那一段并记录。 */
-        private fun block(parts: List<TemplateText>, values: Map<String, String>): String? {
-            val enabled = parts.filter(catalog::isEnabled)
-            if (enabled.isEmpty()) return null
-            val rendered = enabled.mapNotNull { catalog.render(it, values) }
+        /** 一个同标签块：多个已启用模板按顺序合成；任何一段超限都只丢掉那一段并记录。 */
+        private fun compose(block: MessageCatalog.LabelBlock, values: Map<String, String>): String? {
+            val rendered = block.parts.mapNotNull { catalog.render(it, values) }
             if (rendered.isEmpty()) return null
             val text = rendered.joinToString("\n")
             val problem = budgetProblem(text)
             if (problem != null) {
                 logger.warning(
-                    "消息块 ${enabled.joinToString(",") { it.key }} 合成后超出限制（$problem），本条消息不发送。",
+                    "消息块 ${block.parts.joinToString(",") { it.key }} 合成后超出限制（$problem），本条消息不发送。",
                 )
                 return null
             }

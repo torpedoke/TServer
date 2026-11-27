@@ -337,6 +337,31 @@ internal class Official115EngineRuntime(
     // 加 AI：官方 ap() 无参；槽位表（Player.c 数量、Player.k(int) 取玩家）用于结果确认。
     private val addAiMethod = networkType.getMethod("ap")
     private val playerAtMethod = playerType.getMethod("k", Int::class.javaPrimitiveType)
+    private val disconnectedLobbyGrace = System.getenv("TSERVER_LOBBY_OFFLINE_GRACE_SECONDS")?.toLong()?.also { require(it in 1..3600) }?.times(1_000_000_000L)
+    private val lobbyAbsentSince = java.util.IdentityHashMap<Any, Long>()
+    private val nativeHuman by lazy { loader.loadClass("com.corrodinggames.rts.game.e") }
+    // Called only on the game thread, under both native registration locks. Keep the
+    // object identity, not just the slot: a reconnect or replacement starts a new grace.
+    private fun pendingOfflineSlots(net: Any): Boolean {
+        val grace = disconnectedLobbyGrace ?: return false
+        if (!writableLobby || nativeMatchStarted.getBoolean(net)) { lobbyAbsentSince.clear(); return false }
+        val now = System.nanoTime()
+        val attached = (connectionsField.get(net) as Iterable<*>).filterNotNull().filter(::isOnline).map { playerField.get(it) }.toSet()
+        val absent = (0 until playerSlotCountField.getInt(null)).mapNotNull { playerAtMethod.invoke(null, it) }
+            .filter { nativeHuman.isInstance(it) && !aiPlayerClass.isInstance(it) && it !== networkType.getField("z").get(net) && it !in attached }
+        lobbyAbsentSince.keys.retainAll(absent.toSet())
+        var waiting = false
+        for (player in absent) {
+            if (now - lobbyAbsentSince.getOrPut(player) { now } < grace) { waiting = true; continue }
+            val slot = slotField.getInt(player)
+            // The native kick path may ban a closing socket. Unregister only this
+            // proven unattached Player object using the native identity-based removal.
+            playerType.getMethod("I").invoke(player)
+            if (playerAtMethod.invoke(null, slot) === player) waiting = true
+            else { lobbyAbsentSince.remove(player); broadcastTeamList.invoke(net) }
+        }
+        return waiting
+    }
     private val playerSlotCountField = playerType.getField("c")
     private val setPlayerCapacityMethod = playerType.getMethod("b", Int::class.javaPrimitiveType,
         Boolean::class.javaPrimitiveType)
@@ -691,6 +716,7 @@ internal class Official115EngineRuntime(
                 // the new map with everyone else. Keep the native in-match snapshot request.
                 if (connection != null && previousName != null && !nativeMatchStarted.getBoolean(net)) {
                     connectionNeedsSnapshot.setBoolean(connection, false)
+                    playerField.get(connection)?.let { lobbyAbsentSince.remove(it) }
                 }
                 // 官方注册回调在本引擎装载的类里执行；先记录连接线程，再交给上层 sink。
                 val controller = deferredRegistrations
@@ -771,6 +797,7 @@ internal class Official115EngineRuntime(
                     roomField.get(net)?.let(teamsLockedField::getBoolean)
                 }.getOrNull()
                 val report = sampleReport(net)
+                pendingOfflineSlots(net)
                 val records = readConnectionsOnGameThread(net)
                 if (report.inMatch) sampleMatchRoster(records, report.resyncCount)
                 else {
@@ -1107,7 +1134,12 @@ internal class Official115EngineRuntime(
                         "reason" to (startAttempts.current?.failureReason ?: "start invocation failed"))))
             }
         }
-        return if (expected == null) start() else guardedStartOnGameThread(net, expected, start)
+        if (disconnectedLobbyGrace == null) return if (expected == null) start() else guardedStartOnGameThread(net, expected, start)
+        return synchronized(net) { synchronized(memberLock.get(net)) {
+            if (pendingOfflineSlots(net)) rejection(RejectReason.INVALID_STATE, OperationFailureCode.FACTS_UNAVAILABLE,
+                "start-guard", mapOf("reason" to "disconnected_lobby_slot_in_grace"))
+            else if (expected == null) start() else guardedStartOnGameThread(net, expected, start)
+        } }
     }
 
     /** The detached gate facts are compared under the same final roster/rules lock as guarded lobby writes. */
@@ -1916,15 +1948,11 @@ internal class Official115EngineRuntime(
             if (gameThread?.isAlive == true) throw IOException("官方游戏线程仍在运行")
             solvers.stop(instance)
         }
-        // 官方资产索引、音频等辅助线程继承引擎 CCL，等待它们结束再释放 JAR。
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-        val current = Thread.currentThread()
-        for (thread in Thread.getAllStackTraces().keys) {
-            if (thread !== current && thread.contextClassLoader === loader && thread.isAlive) {
-                val remaining = deadline - System.nanoTime()
-                if (remaining > 0) thread.join(TimeUnit.NANOSECONDS.toMillis(remaining).coerceAtLeast(1))
-                if (thread.isAlive) throw IOException("官方辅助线程尚未退出：${thread.name}")
-            }
+        // 官方资产索引、音频等辅助线程继承引擎 CCL。先等待正常退出，再短暂请求中断；
+        // 仍存活时保留初始化线程和加载器，交给父进程强制替换整个 worker。
+        val remainingLoaderThreads = stopLoaderThreads(loader)
+        if (remainingLoaderThreads.isNotEmpty()) {
+            throw IOException("官方辅助线程尚未退出：" + remainingLoaderThreads.joinToString { it.name })
         }
         connectionRetirements?.drainForShutdown()
         network?.let(Official115ConnectionRetirementBridge::clear)
@@ -1955,6 +1983,31 @@ internal class Official115EngineRuntime(
  */
 internal fun runShutdownDisconnect(alive: Boolean, onThread: () -> Unit, direct: () -> Unit) {
     if (alive) onThread() else direct()
+}
+
+/** Bounded cooperative shutdown for threads that retain the official loader. */
+internal fun stopLoaderThreads(
+    loader: ClassLoader,
+    current: Thread = Thread.currentThread(),
+    gracefulMillis: Long = 5_000,
+    interruptGraceMillis: Long = 1_000,
+): List<Thread> {
+    require(gracefulMillis >= 0 && interruptGraceMillis >= 0)
+    fun ownedLiveThreads() = Thread.getAllStackTraces().keys
+        .filter { it !== current && it.isAlive && it.contextClassLoader === loader }
+    val gracefulDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(gracefulMillis)
+    for (thread in ownedLiveThreads()) {
+        val remaining = gracefulDeadline - System.nanoTime()
+        if (remaining > 0) thread.join(TimeUnit.NANOSECONDS.toMillis(remaining).coerceAtLeast(1))
+    }
+    val survivors = ownedLiveThreads()
+    survivors.forEach(Thread::interrupt)
+    val interruptDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(interruptGraceMillis)
+    for (thread in survivors) {
+        val remaining = interruptDeadline - System.nanoTime()
+        if (remaining > 0) thread.join(TimeUnit.NANOSECONDS.toMillis(remaining).coerceAtLeast(1))
+    }
+    return ownedLiveThreads()
 }
 
 /** c is G()'s ordinary registration bound; f additionally includes H()'s spectator-only range. */

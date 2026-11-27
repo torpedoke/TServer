@@ -13,6 +13,7 @@ import tserver.runtime.application.HostState
 import tserver.runtime.application.PendingRoomTransition
 import tserver.runtime.application.RoomHost
 import tserver.runtime.application.RoomHostApplicationBackend
+import tserver.runtime.application.WorkerReplacementSubmission
 
 import tserver.game.MatchGeneration
 import tserver.game.OperationResult
@@ -78,7 +79,10 @@ private fun runServer(): Int {
     try { configuration.validateConnectionAdmissionBackend("OFFICIAL", deferredBackendSupported = true) }
     catch (error: IllegalArgumentException) { System.err.println("准入配置无效：" + error.message); return 1 }
     val workerControl = WorkerControl.fromEnvironment()
-    val recycle = if (configuration.autoOpen && workerControl == null && EngineProcess.isSupervisedWorker() &&
+    val replacementChannel = EngineProcess.replacementChannel().takeIf { workerControl == null }
+    val runOnce = System.getenv("TSERVER_ONCE") == "1"
+    val stopRequested = java.util.concurrent.atomic.AtomicBoolean(false)
+    val recycle = if (configuration.autoOpen && replacementChannel != null &&
         System.getProperty("os.name") == "Linux") {
         try { IdleRecyclePolicy.load(System.getenv())?.let(::IdleWorkerRecycle) }
         catch (error: RuntimeException) { System.err.println(error.message); return 1 }
@@ -117,7 +121,8 @@ private fun runServer(): Int {
         tserver.launcher.modsync.ModSyncService(
             configuration.modSync,
             configuration.listenPort,
-            modSyncRoot.resolve("cache/mod-sync").resolve(java.util.UUID.randomUUID().toString()),
+            replacementChannel?.scratchDirectory?.resolve("mod-sync")
+                ?: modSyncRoot.resolve("cache/mod-sync").resolve(java.util.UUID.randomUUID().toString()),
             preparedContent = configuration.preparedContent,
         )
     } else null
@@ -164,6 +169,9 @@ private fun runServer(): Int {
         nativeServices.finishClose()
         System.err.println("存储启动准备未完成，未启用插件：${error.javaClass.simpleName}"); return 1
     }
+    // The SDK asks for a process recycle. The launcher owns admission pause and parent handoff,
+    // so room policy code never manipulates sockets, threads, ports or process state directly.
+    val retirement = replacementChannel?.let { WorkerRetirement(it::submit, nativeServices, stopRequested::get) }
     val hostId = java.util.UUID.randomUUID().toString()
     val localServer = workerControl?.ref?.server ?: tserver.room.ServerRef(tserver.room.ClusterId("local"), tserver.room.ServerId(hostId))
     val host = RoomHost {
@@ -279,6 +287,7 @@ private fun runServer(): Int {
                     autoReturnPolicy = configuration.autoReturnPolicy,
                     roomRef = composed.roomInstanceRef,
                     policyRuntime = composed.roomPolicyRuntime,
+                    workerReplacement = retirement?.takeIf { !runOnce }?.afterMatch(session, registration),
                 )
             },
             tserver.runtime.room.ComposedRoomPlugins(
@@ -321,16 +330,26 @@ private fun runServer(): Int {
         sharedDir?.resolve("plugins")?.takeIf { workerControl == null }, catalog?.takeIf { workerControl == null }, nativeServices = nativeServices)
     val currentScope = java.util.concurrent.atomic.AtomicReference<tserver.runtime.command.CommandScope?>()
     fun updateScope() {
+        if (retirement?.committed == true) {
+            currentScope.set(null)
+            return
+        }
         val report = host.room?.hosted?.session?.report()
         // 控制台使用宿主作用域；即便关房后暂时没有会话，也能淘汰旧输入。
         currentScope.set(tserver.runtime.command.CommandScope(
             tserver.game.SessionId("$hostId:${host.revision}:${report?.sessionId?.value.orEmpty()}"),
             report?.generation ?: MatchGeneration(0)))
     }
-    var restartRequested = false
-    val restartServer: (() -> OperationResult)? = if (EngineProcess.isSupervisedWorker()) {
-        { host.shutdown().also { if (it == Accepted || host.state == HostState.CLOSING) restartRequested = true } }
-    } else null
+    val restartServer: (() -> OperationResult)? = retirement?.let { worker ->
+        {
+            when (worker.manually("console-${java.util.UUID.randomUUID()}")) {
+                WorkerReplacementSubmission.ACCEPTED -> Accepted
+                WorkerReplacementSubmission.BUSY -> Rejected(tserver.game.RejectReason.INVALID_STATE)
+                WorkerReplacementSubmission.UNAVAILABLE, WorkerReplacementSubmission.UNKNOWN ->
+                    Rejected(tserver.game.RejectReason.INVALID_CONFIGURATION)
+            }
+        }
+    }
     controls = HostConsoleCommands(host, restartServer,
         pluginHealth = { catalog?.diagnostics?.snapshot().orEmpty() },
         roomRecommendations = { roomRecommendationReport(catalog ?: PluginCatalog.empty()) },
@@ -347,7 +366,6 @@ private fun runServer(): Int {
     }
     val console = ConsoleCommandInput(System.`in`.reader(Charsets.UTF_8), { currentScope.get() })
     // 退出/Hook：先关 HTTP 并撤销插件与队列，再回收房间；Hook 只记录，不改变退出码。
-    val stopRequested = java.util.concurrent.atomic.AtomicBoolean(false)
     val shutdownComplete = CountDownLatch(1)
     val shutdown = Thread({
         stopRequested.set(true)
@@ -407,7 +425,7 @@ private fun runServer(): Int {
         } else {
             println("未自动开房（room.auto_open=false）；可通过管理面或控制台显式开房。")
         }
-        if (System.getenv("TSERVER_ONCE") != "1") {
+        if (!runOnce) {
             console.start()
             println("控制台：help 查看当前命令；room help 查看房间命令（无需前缀，兼容 . 和 /）。")
             val cycle = ApplicationCycle(
@@ -434,13 +452,15 @@ private fun runServer(): Int {
                     }
                 },
                 drainControls = { controls.dispatcher.drain(1) },
-                advanceRuntimeLifecycle = { host.pollClose() },
-                drainIoCallbacks = { nativeServices.drain() },
-                stepRoom = {
+                advanceRuntimeLifecycle = { if (retirement?.committed != true) host.pollClose() },
+                drainIoCallbacks = { if (retirement?.committed != true) nativeServices.drain() },
+                stepRoom = roomStep@{
+                    if (retirement?.committed == true || stopRequested.get()) return@roomStep
                     if (host.state == HostState.OPEN) {
                         val room = requireNotNull(host.room)
                         try {
                             room.step()
+                            if (retirement?.committed == true) return@roomStep
                             when (room.consumeRoomTransition()) {
                                 PendingRoomTransition.CLOSE -> {
                                     val result = host.close()
@@ -473,12 +493,14 @@ private fun runServer(): Int {
                             if (error is InterruptedException) Thread.currentThread().interrupt()
                             java.util.logging.Logger.getLogger("tserver.launcher")
                                 .log(java.util.logging.Level.SEVERE, "房间循环失败，停止当前房间并保留控制台", error)
+                            if (retirement?.committed == true) return@roomStep
                             println("房间故障清理：${host.close().toChinese()}；控制台仍可使用 host status、room close、room open、shutdown。")
                             updateScope()
                         }
                     }
                 },
-                publish = {
+                publish = publish@{
+                    if (retirement?.committed == true) return@publish
                     try {
                         web.publish()
                         publishModSync()
@@ -497,6 +519,7 @@ private fun runServer(): Int {
             while (host.state != HostState.STOPPED) {
                 if (stopRequested.get()) break
                 synchronized(lock) { cycle.step() }
+                if (retirement?.committed == true || stopRequested.get()) break
                 try { workerControl?.step(host.room?.hosted?.session, host.room?.admissionOpen() == true) { stopRequested.set(true) } }
                 catch (error: Exception) { workerControl?.sampleFailure(error) }
                 if (workerControl == null) localAdmission?.step()
@@ -510,11 +533,11 @@ private fun runServer(): Int {
                     recycle.step(scope, ready = { epoch != null && registration?.quietEpoch() == epoch && nativeServices.runtime.stats().outstanding == 0 },
                         pause = { epoch != null && registration?.pauseIfQuiet(epoch) == true },
                         resume = { registration?.resumeAdmission() }, restart = {
-                            val accepted = restartServer?.invoke() == Accepted || host.state == HostState.CLOSING
-                            if (accepted) println("[宿主] 空大厅复核通过，正在清理并替换 worker。")
-                            accepted
+                            retirement?.afterIdleReview("idle-${java.util.UUID.randomUUID()}")
+                            retirement?.committed == true
                         })
                 }
+                if (retirement?.committed == true) break
                 idle.await(100, TimeUnit.MILLISECONDS)
             }
         }
@@ -547,7 +570,7 @@ private fun runServer(): Int {
         shutdownComplete.countDown()
         try { Runtime.getRuntime().removeShutdownHook(shutdown) } catch (_: IllegalStateException) { }
     }
-    return if (restartRequested && exitCode == 0) EngineProcess.RESTART_EXIT_CODE else exitCode
+    return if (retirement?.uncertain == true) 1 else exitCode
 }
 
 /**

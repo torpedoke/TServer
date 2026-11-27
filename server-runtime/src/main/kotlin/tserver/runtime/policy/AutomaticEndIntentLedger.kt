@@ -244,6 +244,32 @@ internal class AutomaticEndIntentLedger(
         }
     }
 
+    fun workerReplacementUnavailable(plan: Plan, supported: Boolean = false) {
+        recordWorkerReplacement(plan, AutomaticEndIntentState.REJECTED,
+            if (supported) AutomaticEndIntentFailure.EXECUTION_FAILED else AutomaticEndIntentFailure.UNSUPPORTED_ACTION,
+            operationId = null)
+    }
+
+    /** The old JVM cannot observe readiness of its replacement. Keep the accepted attempt pending. */
+    fun workerReplacementSubmitted(plan: Plan, operationId: String, uncertain: Boolean = false) {
+        recordWorkerReplacement(plan, if (uncertain) AutomaticEndIntentState.UNKNOWN else AutomaticEndIntentState.PENDING,
+            failure = null, operationId = operationId)
+    }
+
+    private fun recordWorkerReplacement(plan: Plan, state: AutomaticEndIntentState, failure: AutomaticEndIntentFailure?,
+                                        operationId: String?) {
+        checkThread()
+        check(plan.state == AutomaticEndIntentState.PLANNED)
+        val at = wallTime()
+        plan.attempts += AutomaticEndIntentAttempt(plan.attempts.size + 1, operationId, at, plan.factsRevision,
+            plan.configurationRevision, state, failure, null, false,
+            immutable(listOf(AutomaticEndAttemptTransition(state, failure, at))))
+        plan.state = state
+        plan.failure = failure
+        plan.blocker = AutomaticEndIntentBlocker.NONE
+        changed(plan)
+    }
+
     fun revokeOwner(owner: String) {
         checkThread()
         records.values.filter { it.identity.owner == owner && it.state == AutomaticEndIntentState.PLANNED }.forEach {
