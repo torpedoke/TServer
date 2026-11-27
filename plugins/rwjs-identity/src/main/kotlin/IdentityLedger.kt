@@ -38,10 +38,10 @@ internal class IdentityLedger {
             attempt.challenge = challenge; attempt.observer = observer; attempt.challengeExpiresAt = expiresAt; attempt.state = State.CHALLENGED
         }
     }
-    fun beginConsume(attempt: Attempt, now: Long): Boolean {
+    fun beginConsume(attempt: Attempt, now: Long, nowNanos: Long): Boolean {
         if (!current(attempt) || attempt.state != State.CHALLENGED || attempt.challengeExpiresAt <= now) return false
         attempt.state = State.CONSUMING
-        attempt.operationStartedAt = now
+        attempt.operationStartedAt = nowNanos
         return true
     }
     fun authenticated(attempt: Attempt, accountId: String, expiresAt: Long) {
@@ -61,16 +61,30 @@ internal class IdentityLedger {
         for ((target, attempt) in attempts.toMap()) if (attempt.state == State.IDLE &&
             nowNanos - attempt.lastHelloNanos >= 5_000_000_000L) remove(target)
     }
-    fun expire(now: Long) {
+    /**
+     * Expired consume calls may have reached the platform; their connections must be revoked.
+     * Authenticated bindings remain valid for the lifetime of the live host connection until
+     * disconnect, room change, explicit clear, or replacement hello.
+     */
+    fun expire(now: Long, nowNanos: Long): List<MessageTarget> {
+        val revoke = mutableListOf<MessageTarget>()
         for ((target, attempt) in attempts.toMap()) {
             if ((attempt.state == State.CHALLENGED && attempt.challengeExpiresAt <= now) ||
-                (attempt.state == State.AUTHENTICATED && attempt.accountExpiresAt <= now) ||
                 (attempt.state in setOf(State.CREATING, State.CONSUMING) &&
-                    now - attempt.operationStartedAt >= 10)) remove(target)
+                    nowNanos - attempt.operationStartedAt >= 10_000_000_000L)) {
+                if (attempt.state == State.CONSUMING) revoke += target
+                remove(target)
+            }
         }
+        return revoke
     }
-    fun authenticatedAccounts(): List<AuthenticatedIdentity> = attempts.values.mapNotNull {
-        it.accountId?.let { account -> AuthenticatedIdentity(it.target, it.target.playerId, it.slot, it.name, account, it.accountExpiresAt) }
+    fun revocableConnections(): List<MessageTarget> = attempts.values.filter {
+        it.state == State.CONSUMING || it.accountId != null
+    }.map { it.target }
+    fun authenticatedAccounts(): List<AuthenticatedIdentity> = attempts.values.mapNotNull { attempt ->
+        attempt.accountId?.takeIf { attempt.state == State.AUTHENTICATED }?.let { account ->
+            AuthenticatedIdentity(attempt.target, attempt.target.playerId, attempt.slot, attempt.name, account, attempt.accountExpiresAt)
+        }
     }
     private fun current(attempt: Attempt): Boolean = attempts[attempt.target] === attempt
 }

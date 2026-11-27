@@ -73,12 +73,12 @@ internal class IdentityRuntime(
 
     fun resolve(connectionId: String): IoValue {
         if (closed) return IdentityContract.unavailable()
+        expireAttempts()
         if (!ready()) return IdentityContract.unavailable()
-        ledger.expire(nowSeconds())
         val connection = live.values.singleOrNull { it.target.playerId == connectionId } ?: return IdentityContract.unverified()
         val attempt = ledger.attempt(connection.target) ?: return IdentityContract.unverified()
         val account = attempt.accountId ?: return IdentityContract.unverified()
-        if (attempt.state != IdentityLedger.State.AUTHENTICATED || attempt.accountExpiresAt <= nowSeconds()) return IdentityContract.unverified()
+        if (attempt.state != IdentityLedger.State.AUTHENTICATED) return IdentityContract.unverified()
         return IdentityContract.verified(connection.target.playerId, checkNotNull(loadedConfiguration).gameAppId, account, attempt.accountExpiresAt)
     }
 
@@ -121,7 +121,7 @@ internal class IdentityRuntime(
         if (!ticket.matches(Regex("[0-9a-f]{64}"))) return
         val attempt = ledger.attempt(target) ?: return
         val challenge = attempt.challenge ?: return
-        if (!ledger.beginConsume(attempt, nowSeconds())) return
+        if (!ledger.beginConsume(attempt, nowSeconds(), nanoTime())) return
         val platform = transport ?: return
         val tokenRoom = room
         // Mark consuming before submission: duplicate prove can never redeem a single-use ticket twice.
@@ -147,7 +147,7 @@ internal class IdentityRuntime(
     private fun onSnapshot(next: RoomViewSnapshot) {
         val changedRoom = snapshot?.let { it.scope.sessionId != next.scope.sessionId || it.scope.instanceId != next.scope.instanceId } == true
         if (changedRoom) {
-            ledger.authenticatedAccounts().forEach { queueRevocation(room, it.connectionId) }
+            ledger.revocableConnections().forEach { queueRevocation(room, it.playerId) }
             ledger.retain(emptySet(), nanoTime())
             readyNotified.clear()
             room = roomIdFactory(); leaseExpiresAt = 0; publishedRevision = 0
@@ -168,8 +168,8 @@ internal class IdentityRuntime(
         val unique = eligible.groupBy { it.target }.all { it.value.size == 1 } &&
             eligible.groupBy { it.playerId }.all { it.value.size == 1 } && eligible.groupBy { it.slot }.all { it.value.size == 1 }
         val nextLive = if (unique) eligible.associate { it.target!! to Live(it.target!!, it.slot, it.name.orEmpty()) } else emptyMap()
-        ledger.authenticatedAccounts().filter { it.target in oldTargets && it.target !in nextLive }
-            .forEach { queueRevocation(room, it.connectionId) }
+        ledger.revocableConnections().filter { it in oldTargets && it !in nextLive }
+            .forEach { queueRevocation(room, it.playerId) }
         live = nextLive
         readyNotified.retainAll(nextLive.keys)
         ledger.retain(live.keys, nanoTime())
@@ -184,10 +184,14 @@ internal class IdentityRuntime(
         rosterDirty = true
     }
 
+    private fun expireAttempts() {
+        ledger.expire(nowSeconds(), nanoTime()).forEach { queueRevocation(room, it.playerId) }
+    }
+
     private fun tick() {
         if (closed) return
         val now = nowSeconds()
-        ledger.expire(now)
+        expireAttempts()
         if (leaseExpiresAt <= now) leaseExpiresAt = 0
         maybeLoadConfig()
         val platform = transport ?: return
@@ -270,7 +274,7 @@ internal class IdentityRuntime(
         rosterDirty = false
         val tokenRoom = room
         val revision = ++publishedRevision
-        val members = ledger.authenticatedAccounts().filter { it.expiresAt > nowSeconds() && it.target in live }
+        val members = ledger.authenticatedAccounts().filter { it.target in live }
             .sortedBy { it.slot }.map { PlatformMember(it.connectionId, it.slot, it.name) }
         submit({ platform.publish(tokenRoom, revision, members); PlatformResponse(emptyMap()) }) {
             if (closed || tokenRoom != room) return@submit

@@ -95,4 +95,54 @@ class NodeHeartbeatTest {
             assertEquals(3,calls.size)
         }
     }
+
+    @Test fun authenticatedConnectionRemainsVerifiedAndPublishedPastConsumeExpiry() {
+        val target = MessageTarget("session", "instance", "conn-1")
+        val connection = ConnectionView(target.playerId, target, "p1", 0, 0, false, true, false, false, "participant")
+        host.views.publish(RoomViewSnapshot(MessageScope("session", "instance", 1, RoomPhase.LOBBY), 2, null, listOf(connection), null, null))
+        Files.writeString(directory.resolve("uas-identity.properties"), config)
+        val publishedMembers = mutableListOf<List<PlatformMember>>()
+        val platform = object : IdentityTransport by HttpIdentityTransport(IdentityConfiguration.parse(config)) {
+            override fun create(room: String, connection: String, nonce: String) = PlatformResponse(mapOf(
+                "challenge_id" to IoValue.Text("a".repeat(64)),
+                "observer_token" to IoValue.Text("b".repeat(64)),
+                "expires_at" to IoValue.Number((now + 60).toDouble()),
+            ))
+            override fun consume(challenge: String, ticket: String) = PlatformResponse(mapOf(
+                "account_id" to IoValue.Text("777"),
+                "expires_at" to IoValue.Number((now + 30).toDouble()),
+            ))
+            override fun heartbeat(available: Boolean, players: Int, expansionSha256: String?) = PlatformResponse(mapOf(
+                "ok" to IoValue.Bool(true), "server_id" to IoValue.Text("node"),
+                "game_app_id" to IoValue.Text(app), "expires_at" to IoValue.Number((now + 180).toDouble()),
+                "heartbeat_interval_seconds" to IoValue.Number(60.0),
+            ))
+            override fun publish(room: String, revision: Long, members: List<PlatformMember>) {
+                publishedMembers += members
+            }
+        }
+        val context = object : PluginContext by host { override val dataDirectory = directory }
+        IdentityRuntime(context, (host.io.targets.currentRoom() as CallbackTargetResult.Captured).target,
+            { (time - 500) * 1_000_000_000L }, { now }, transportFactory = { platform }).use { runtime ->
+            runtime.start()
+            tick(0)
+            host.commandFixture.handlers.getValue("txjsid").execute(object : CommandCall {
+                override fun argument(name: String) = if (name == "operation") "hello" else "c".repeat(32)
+                override val actor = CommandActor(target.playerId, "p1", 0, 0, false, target, "participant")
+                override val room = object : RoomActions { override fun requestReturnToLobby(delaySeconds: Int) = RoomReturnResult.UNAVAILABLE }
+            })
+            host.commandFixture.handlers.getValue("txjsid").execute(object : CommandCall {
+                override fun argument(name: String) = if (name == "operation") "prove" else "d".repeat(64)
+                override val actor = CommandActor(target.playerId, "p1", 0, 0, false, target, "participant")
+                override val room = object : RoomActions { override fun requestReturnToLobby(delaySeconds: Int) = RoomReturnResult.UNAVAILABLE }
+            })
+            tick(1)
+            assertEquals("VERIFIED", ((runtime.resolve(target.playerId) as IoValue.Record).values["status"] as IoValue.Text).value)
+            assertEquals(1, publishedMembers.last().size)
+            // Advance well past the 30s consume expires_at; heartbeat renews lease at 60s and connection stays VERIFIED.
+            tick(60); tick(120)
+            assertEquals("VERIFIED", ((runtime.resolve(target.playerId) as IoValue.Record).values["status"] as IoValue.Text).value)
+            assertEquals(1, publishedMembers.last().size)
+        }
+    }
 }
