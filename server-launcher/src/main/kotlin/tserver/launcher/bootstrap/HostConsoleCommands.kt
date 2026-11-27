@@ -60,7 +60,7 @@ internal class HostConsoleCommands<R : HostedRoom>(
             commandAliases = listOf("server shutdown")),
         hostCommand("server restart") {
             text = "重启服务端"
-            description = "清理当前房间后更换服务端进程，由 launcher 启动新进程"
+            description = "将重启请求交给 launcher，由它限时等待收尾并替换服务端进程"
             permission = "tserver.host.control"
             available = { restartServer != null }
             execute {
@@ -71,9 +71,9 @@ internal class HostConsoleCommands<R : HostedRoom>(
                 }
                 when (val result = supported()) {
                     OperationResult.Accepted -> CommandMessage(CommandStatus.ACCEPTED,
-                        "已请求重启服务端；当前房间清理完成，等待新进程启动。")
+                        "已提交服务端重启请求，等待旧进程收尾与新房开放。")
                     is OperationResult.Rejected -> CommandMessage(CommandStatus.FAILED,
-                        "重启服务端未完成（${result.reason}），未启动新进程；可重试清理或关服。")
+                        "未确认重启请求（${result.reason}）。请查看 launcher 日志。")
                 }
             }
         },
