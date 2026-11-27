@@ -41,7 +41,7 @@ class AutoStartPluginTest {
         run.observe(syncPending = 1)
         assertEquals(0, run.context.starts)
         assertTrue(run.context.messagesSent.isEmpty(), "同步占位不能启动或填充真人倒计时")
-        assertTrue(run.command("status").text.contains("等待模组同步"))
+        assertTrue(run.command("status").text.contains("等待模组同步占位释放或完成注册（1 条）"))
         run.observe(syncPending = 0)
         run.now = 39_999_999_999L
         run.observe()
@@ -60,7 +60,7 @@ class AutoStartPluginTest {
         run.now = 100_000_000_000L
         run.observe(syncPending = 1)
         assertEquals(0, run.context.starts)
-        assertEquals(1, run.context.messagesSent.count { it.text.contains("正在同步模组") })
+        assertEquals(1, run.context.messagesSent.count { it.text.contains("1 条模组同步占位") })
         run.observe()
         run.now = 109_999_999_999L
         run.observe()

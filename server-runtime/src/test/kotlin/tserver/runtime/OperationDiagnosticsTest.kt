@@ -5,6 +5,21 @@ import org.junit.jupiter.api.Test
 import tserver.game.*
 
 class OperationDiagnosticsTest {
+    @Test fun startBlockersDescribeWhatTheHostCanObserve() {
+        val messages = mapOf(
+            "sync_reserved" to "尚未由游戏连接认领", "sync_registering" to "注册完成",
+            "connection_closing" to "关闭确认", "sync_presence" to "报告就绪",
+            "sync_connection" to "等待同步确认", "maintenance" to "维护结束",
+        )
+        for ((blocker, expected) in messages) {
+            val code = if (blocker == "maintenance") OperationFailureCode.HANDSHAKES_PENDING else OperationFailureCode.MOD_SYNC_PENDING
+            val result = OperationResult.Rejected(RejectReason.INVALID_STATE,
+                OperationRejectionDetail(code, "test", mapOf("blocker" to blocker)))
+            assertTrue(operationRejectionText(result).contains(expected), blocker)
+            assertTrue(operationDiagnostic(result).contains("blocker=$blocker"))
+        }
+    }
+
     @org.junit.jupiter.api.Test fun coordinationBlocksExplainTheActionableReason() {
         val result = tserver.game.OperationResult.Rejected(tserver.game.RejectReason.INVALID_STATE,
             tserver.game.OperationRejectionDetail(tserver.game.OperationFailureCode.POLICY_DENIED, "session",
