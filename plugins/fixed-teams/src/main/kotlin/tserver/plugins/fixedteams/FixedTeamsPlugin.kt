@@ -289,7 +289,7 @@ class FixedTeamsPlugin : Plugin {
         }
         ready = decision.ready && snapshot.syncPending == 0
         detail = decision.problems.joinToString("；").ifEmpty { "编队规则已满足" }
-        if (snapshot.syncPending > 0) detail += "；仍有 " + snapshot.syncPending + " 人同步模组"
+        if (snapshot.syncPending > 0) detail += "；房间仍有 ${snapshot.syncPending} 条模组同步占位"
         if (changes.isEmpty()) {
             command?.let { enabled = it.persistent; mode = if (it.persistent) it.spec else null; failedRevision = null }
             remember(state, decision.assignments, state.members.associate { it.id to it.joinSequence })
