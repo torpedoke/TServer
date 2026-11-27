@@ -42,6 +42,8 @@ include(
     "plugin-auto-start",
     "plugin-fixed-teams",
     "plugin-entry-flow",
+    "plugin-rwjs-identity",
+    "plugin-rwjs-listing",
 )
 project(":plugin-room-commands").projectDir = file("plugins/room-commands")
 project(":plugin-room-messages").projectDir = file("plugins/room-messages")
@@ -50,3 +52,5 @@ project(":plugin-admin-panel").projectDir = file("plugins/admin-panel")
 project(":plugin-auto-start").projectDir = file("plugins/auto-start")
 project(":plugin-fixed-teams").projectDir = file("plugins/fixed-teams")
 project(":plugin-entry-flow").projectDir = file("plugins/entry-flow")
+project(":plugin-rwjs-identity").projectDir = file("plugins/rwjs-identity")
+project(":plugin-rwjs-listing").projectDir = file("plugins/rwjs-listing")
