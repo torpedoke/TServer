@@ -29,7 +29,8 @@ MAX_FILES = 65536
 ID = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
 VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+\-]{0,63}\Z")
 SHA = re.compile(r"[0-9a-f]{64}\Z")
-SLOTS = {"room.player.background", "room.player.frame", "room.player.badges", "room.player.info"}
+BACKGROUND_SLOTS = {"room.player.background", "room.player.card.background", "room.player.slot.background"}
+SLOTS = BACKGROUND_SLOTS | {"room.player.slot.frame", "room.player.frame", "room.player.badges", "room.player.info"}
 MEDIA_TYPE = "application/vnd.rwjs.game-expansion+zip"
 
 
@@ -176,13 +177,22 @@ def theme_catalog(root: Path):
         for variant_id, variant in choices.items():
             require(ID.fullmatch(variant_id), "Invalid variant ID")
             variants.append({"slot": slot, "variant_id": variant_id})
-            if slot == "room.player.background" and variant.get("image"):
+            if slot in BACKGROUND_SLOTS and variant.get("image"):
                 paths.add(safe_name(variant["image"]))
+            if slot == "room.player.frame" and variant.get("avatarFrameImage"):
+                paths.add(safe_name(variant["avatarFrameImage"]))
+            if slot == "room.player.slot.frame":
+                image = variant.get("slotBorder", {}).get("image")
+                if image:
+                    path = safe_name(image)
+                    if path.lower().endswith(".png"):
+                        paths.add(path)
             if slot in {"room.player.badges", "room.player.info"}:
                 for row in variant.get("content", {}).get("rows", []):
                     for cell in row.get("cells", []):
                         if cell.get("iconImage"):
                             paths.add(safe_name(cell["iconImage"]))
+    require(len(variants) <= 256, "Too many personalization variants")
     require(len(paths) <= 256, "Too many personalization resources")
     assets, total = {}, 0
     for path in sorted(paths, key=lambda p: p.encode("utf-8")):
@@ -344,11 +354,11 @@ def verify_platform(base, data, expected):
     require(game["app_id"] == data["game_app_id"] and projected == expected, "Approved platform expansion differs from this archive")
 
 
-def prepare(args):
-    archive = Path(args.archive).resolve()
+def prepare_archive(archive, home, platform_url):
+    archive = Path(archive).resolve()
     real(archive)
     require(archive.is_file() and 0 < archive.stat().st_size <= MAX_ARCHIVE, "Invalid/oversized expansion archive")
-    home = Path(args.home).resolve()
+    home = Path(home).resolve()
     cache = home / "cache" / "prepared-content"
     home.mkdir(parents=True, exist_ok=True)
     for directory in (cache.parent, cache):
@@ -364,7 +374,7 @@ def prepare(args):
         actual_mods.mkdir()
         data, version, _ = validate_package(package, actual_mods)
         expected = binding(data, version, archive)
-        if args.platform_url: verify_platform(args.platform_url, data, expected)
+        if platform_url: verify_platform(platform_url, data, expected)
         immutable_version(cache / "versions.json", data["game_app_id"], version, digest)
         require(sha(archive) == digest, "Archive changed during preparation")
         final = staging / "published"
@@ -390,12 +400,16 @@ def prepare(args):
             # Replace the directory entry; never write through a cached link or trust stale metadata.
             os.replace(final / "prepared.json", destination / "prepared.json")
         else: os.replace(final, destination)
-        output = destination / "prepared.json"
-        if args.spec_pointer:
-            pointer = Path(args.spec_pointer).resolve()
-            pointer.parent.mkdir(parents=True, exist_ok=True)
-            pointer.write_text(str(output) + "\n", "utf-8")
-        print(str(output))
+    return destination / "prepared.json", spec["artifact"]
+
+
+def prepare(args):
+    output, _ = prepare_archive(args.archive, args.home, args.platform_url)
+    if args.spec_pointer:
+        pointer = Path(args.spec_pointer).resolve()
+        pointer.parent.mkdir(parents=True, exist_ok=True)
+        pointer.write_text(str(output) + "\n", "utf-8")
+    print(str(output))
 
 
 def main():

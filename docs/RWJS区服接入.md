@@ -61,6 +61,10 @@ exec /opt/tserver/bin/tserver
 
 仅使用 Direct 整包的独立房间可省略准备命令的 `--platform-url` 做离线校验。
 
+## 扩展包预下载地址
+
+网游发布扩展包后，可以单独启动 `serve_expansion.py`，在开放平台的网游卡片填写该进程的公网 TCP 地址。玩法主页使用此端口预下载整包，实际进房沿用已有区服配置和节点凭据。启动命令见随包的 `tools/expansion-tools/README.md`。
+
 ## 验收
 
 先在游戏端口核对 ready 清单和实际发布 ZIP 的 SHA-256，再检查节点心跳及平台上的可加入状态。本版插件即使遇到 Direct 尚在准备、房间作用域已变化或读取出错，也可能继续上报 `available=true` 和房间人数，同时省略 `loaded_expansion_sha256`。扩展区服应以已发布摘要匹配作为内容就绪条件。

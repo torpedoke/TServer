@@ -36,3 +36,15 @@ sh start-with-expansion.sh /path/to/tserver /path/to/example-1.0.0.zip https://p
 `prepare` 安全解压、校验全部模组及美术摘要，在 `cache/prepared-content/<ZIP SHA>/` 原子发布内容及 `prepared.json`，标准输出仅为 spec 路径。启动脚本使用 `--platform-url` 核对网游当前公开的扩展包绑定。直接调用 `prepare` 时，离线制包和隔离测试可省略该选项。
 
 启动入口传 `TSERVER_PREPARED_CONTENT` 给宿主；也可手动设置 `server.properties` 的 `content.prepared_spec` 为 spec 路径。相对路径基于 TSERVER_HOME，spec 内路径基于 spec 父目录。修改ZIP不改变运行快照，新版本须停服重准备并启动。失败不会启动普通模组房间。
+
+## 扩展包预下载
+
+发布扩展包后，用 Python 3.11+ 启动独立下载服务。Windows 和 Linux 使用同一命令。
+
+```sh
+python serve_expansion.py --archive /path/to/game.zip --home /srv/rwjs-sync --platform-url https://platform.example.com --bind 0.0.0.0 --port 5125
+```
+
+在开放平台网游卡片的「扩展包」区域填写「扩展同步服务器」，格式为可从公网访问的 `IP:端口`，IPv6 使用 `[IPv6]:端口`。该端口用于 Direct v4 扩展包下载与断点续传。实际游戏区服继续使用各自的游戏端口。
+
+启动时根据官方平台公开生效的扩展包绑定核验 ZIP，并为本次进程冻结一份下载快照。发布新版后，用同次制包生成的新 ZIP 重启此下载服务，并按原流程更新区服。

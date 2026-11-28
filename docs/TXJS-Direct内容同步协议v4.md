@@ -37,6 +37,12 @@ ISSUE_RESUME(kind11)/RESUME_GRANT(kind12)布局不变，恢复记录从真实adm
 
 新query前缀已加入原生query日志脱敏。CONTENT_READY是协作客户端的流程回执，不证明恶意改版客户端真的显示了美术；内容一致性仍受原版校验保护。
 
+## 独立扩展包下载端口
+
+独立扩展包工具公布 v4 capability bit2（数值 4）、`lobby=false`、`phase=unavailable`、`hostUnitsChecksum=-1`。`scope` 由扩展包 SHA-256 标识，`serverInstance` 标识本次进程。清单和文件帧沿用 v4。端口仅接受 `GET_MANIFEST` 和当前工件的 `GET_FILE`，关闭无 v4 前缀的连接，拒绝预约、内容就绪和恢复请求。下载由独立流程处理，游戏端口的下载仍跟随大厅状态。
+
+客户端从开放平台的网游详情获取 `expansion_sync_endpoint` 与生效的 `expansion_binding`，对照版本、大小和摘要后下载。进房时以区服清单和实际加载的单位 checksum 为准。
+
 ## 验证与边界
 
 独立资源消费者、无准备器、损坏工件和源替换测试位于PreparedContentTest；required准入、取消/换代、nonce恢复位于RequiredContentAdmissionTest；实际Socket帧、offset、v3拒绝及CHECK格式位于DirectModSyncV4ProtocolTest。SDK未改变，原插件无需修改或更改API标签。
