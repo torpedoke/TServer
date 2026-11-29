@@ -55,6 +55,7 @@ val builtinPluginFileNames = mapOf(
 distributions {
     main {
         contents {
+            from(rootProject.file("LICENSE"))
             from(builtinPlugins) {
                 into("plugins")
                 rename { originalName ->

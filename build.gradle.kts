@@ -29,6 +29,7 @@ val pluginSdkJar = tasks.register<Jar>("pluginSdkJar") {
     archiveVersion = provider { project.version.toString() }
     destinationDirectory = pluginApiDir
     duplicatesStrategy = DuplicatesStrategy.FAIL
+    from(rootProject.file("LICENSE")) { into("META-INF") }
     contractProjects.forEach { path ->
         val archive = project(path).contractArchive("jar")
         dependsOn(archive)
@@ -45,6 +46,7 @@ val pluginSdkSourcesJar = tasks.register<Jar>("pluginSdkSourcesJar") {
     archiveVersion = provider { project.version.toString() }
     destinationDirectory = pluginApiDir
     duplicatesStrategy = DuplicatesStrategy.FAIL
+    from(rootProject.file("LICENSE")) { into("META-INF") }
     contractProjects.forEach { path ->
         val archive = project(path).contractArchive("sourcesJar")
         dependsOn(archive)

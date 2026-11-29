@@ -1,0 +1,67 @@
+name: Build TServer release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tserver-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/master'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: '1'
+      TSERVER_GAME_DIR: ${{ runner.temp }}/tserver-engine-not-bundled
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build and test server and SDK
+        run: .\gradlew.bat checkKotlinAbi test testReleaseScripts :server-launcher:distZip pluginSdk --console=plain
+      - name: Verify release files and generate checksums
+        run: python scripts/stage-public-release.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tserver-release
+          path: build/public-release/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tserver-release
+          path: release
+      - name: Publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          (cd release && sha256sum --check SHA256SUMS.txt)
+          tag="build-${GITHUB_SHA:0:12}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release already exists for $GITHUB_SHA"
+            exit 0
+          fi
+          gh release create "$tag" release/* --target "$GITHUB_SHA" --prerelease \
+            --title "TServer ${GITHUB_SHA:0:12}" \
+            --notes 'Includes the local server ZIP, plugin SDK and SDK sources. For game rooms, supply your own official Rusted Warfare PC 1.15 runtime as described in the README. Requires Java 21.'
