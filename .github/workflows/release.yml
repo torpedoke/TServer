@@ -17,7 +17,6 @@ jobs:
     timeout-minutes: 30
     env:
       PYTHONUTF8: '1'
-      TSERVER_GAME_DIR: ${{ runner.temp }}/tserver-engine-not-bundled
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,6 +30,8 @@ jobs:
           python-version: '3.12'
       - uses: gradle/actions/setup-gradle@v4
       - name: Build and test server and SDK
+        env:
+          TSERVER_GAME_DIR: ${{ runner.temp }}/tserver-engine-not-bundled
         run: .\gradlew.bat checkKotlinAbi test testReleaseScripts :server-launcher:distZip pluginSdk --console=plain
       - name: Verify release files and generate checksums
         run: python scripts/stage-public-release.py
