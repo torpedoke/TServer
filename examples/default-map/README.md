@@ -49,6 +49,10 @@ export TSERVER_EXAMPLE_DEFAULT_MAP='中文/深蓝之海(小).tmx'
 
 4. 在日志确认 `Default map initialization confirmed`。这只说明宿主事实已确认，不代表所有客户端已刷新或地图能成功开局。用真实客户端检查大厅、房主权限、下载及开局。
 
+## Linux / tmux 开发部署
+
+断开 SSH 后仍需保留控制台时，按 [Linux / tmux 部署示例](linux-tmux.md)在会话内部设置环境变量。该页区分启动确认、文本投递、实际回执和正常停服；会话存在不等于地图就绪，不提供自动守护承诺。
+
 ## 排障
 
 | 现象 | 处理 |
