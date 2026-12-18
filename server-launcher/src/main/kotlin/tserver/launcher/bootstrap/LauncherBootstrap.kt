@@ -272,7 +272,8 @@ private fun runServer(): Int {
                             workerControl?.guardStart(guarded) ?: localAdmission?.guardStart(guarded) ?: guarded()
                         }, syncPendingProvider = { ledger.syncPendingCount() })
                 if (workerControl == null) localAdmission = tserver.runtime.room.StandaloneAdmissionController(
-                    ledger, session, adapter::registrationCapacity, { composed.acceptsRegistration }, resumeAuthority = resumeAuthority)
+                    ledger, session, adapter::registrationCapacity, { composed.acceptsRegistration },
+                    resumeAuthority = resumeAuthority, configuredCapacity = configuration.capacity)
                 HostedGameRoom(
                     session = session,
                     connectionAdmission = admissionRuntime,

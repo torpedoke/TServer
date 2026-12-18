@@ -42,7 +42,7 @@ class SessionResumeOfficialEngineTest {
             assertTrue(process.waitFor(120, TimeUnit.SECONDS), "Probe timeout: ${Files.readString(log)}")
             val output = Files.readString(log)
             assertEquals(0, process.exitValue(), output)
-            listOf("V3_REAL_START", "V3_REAL_TAKEOVER_REJECTED", "V3_REAL_RESUME_OK", "V3_REAL_REPLAY_REJECTED", "V3_REAL_DESTROY_OK").forEach { assertTrue(output.contains(it), output) }
+            listOf("V3_REAL_CAPACITY_ENFORCED", "V3_REAL_START", "V3_REAL_TAKEOVER_REJECTED", "V3_REAL_RESUME_OK", "V3_REAL_REPLAY_REJECTED", "V3_REAL_DESTROY_OK").forEach { assertTrue(output.contains(it), output) }
         } finally { if (process.isAlive) { process.destroyForcibly(); process.waitFor(5, TimeUnit.SECONDS) } }
     }
 }
@@ -53,7 +53,8 @@ object SessionResumeOfficialEngineProbe {
         var okay = false
         try {
             val port = freePort()
-            val engine = Official115Adapter(Path.of(args[0]), listenPort = port, serverNamespace = "v3-probe-${UUID.randomUUID()}")
+            val engine = Official115Adapter(Path.of(args[0]), listenPort = port, requestedCapacity = 2,
+                serverNamespace = "v3-probe-${UUID.randomUUID()}")
             adapter = engine
             val ref = RoomRef(ServerRef(ClusterId("v3"), ServerId("local")), RoomInstanceId("test"))
             val ledger = RoomAdmissionLedger(ref, CompatibilityKey("176", "plain"), RedirectEndpoint("127.0.0.1", port), 0, mode = AdmissionMode.OPEN)
@@ -61,7 +62,8 @@ object SessionResumeOfficialEngineProbe {
             engine.setRegistrationAdmission(LedgerRegistrationAdmission(ledger, resumeAuthority = resume))
             check(engine.load() == OperationResult.Accepted); check(engine.openLobby() == OperationResult.Accepted)
             val session = GameSession(engine.ports())
-            val controller = StandaloneAdmissionController(ledger, session, engine::registrationCapacity, { true }, resumeAuthority = resume)
+            val controller = StandaloneAdmissionController(ledger, session, engine::registrationCapacity, { true },
+                resumeAuthority = resume, configuredCapacity = 2)
             Exercise(engine, ledger, resume, controller, port).run()
             controller.close()
             okay = true
@@ -93,6 +95,8 @@ object SessionResumeOfficialEngineProbe {
         private fun online(snapshot: MatchSnapshot) = snapshot.players.filter { it.remoteHuman && it.connected }
         fun run() {
             tick()
+            check(engine.registrationCapacity() == 10) // Official physical minimum, not the admission limit.
+            check(ledger.capacitySnapshot().limit == 2)
             val scope = requireNotNull(resume.status().scope)
             ledger.publishSyncScope(scope)
             val syncToken = "ab".repeat(32)
@@ -105,7 +109,15 @@ object SessionResumeOfficialEngineProbe {
                 check(grant.secret != syncToken)
                 Client(port).use { guard ->
                     register(guard, null, otherFingerprint)
-                    val lobby = await("guard admission") { owner.healthy(); guard.healthy(); online(it).size == 2 }
+                    val lobby = await("guard admission") {
+                        owner.healthy(); guard.healthy()
+                        online(it).size == 2 && ledger.capacitySnapshot().pending == 0
+                    }
+                    check(ledger.capacitySnapshot() == RoomCapacity(2, 2, 0))
+                    check(ledger.reserveSync(scope, "cd".repeat(32)) == RoomResult.Rejected(RoomFailure.FULL))
+                    rejected(null, UUID.randomUUID().toString(), owner, guard)
+                    check(ledger.capacitySnapshot() == RoomCapacity(2, 2, 0))
+                    println("V3_REAL_CAPACITY_ENFORCED")
                     val maps = requireNotNull(engine.lobbyCatalog()).maps.filter { it.selection.type == LobbyMapType.SKIRMISH }
                     val map = maps.firstOrNull { it.selection.id.value.substringAfterLast('/').startsWith("[p2]") } ?: maps.first()
                     check(engine.applyLobbyAction(LobbyRequest(RoomActor.Server, lobby.generation,
@@ -124,7 +136,11 @@ object SessionResumeOfficialEngineProbe {
                     println("V3_REAL_TAKEOVER_REJECTED")
                     Client(port).use { restored ->
                         register(restored, "txjsmd3r_${grant.secret}", fingerprint)
-                        val after = await("restored original") { restored.healthy(); guard.healthy(); online(it).size == 2 }
+                        val after = await("restored original") {
+                            restored.healthy(); guard.healthy()
+                            online(it).size == 2 && ledger.capacitySnapshot().pending == 0
+                        }
+                        check(ledger.capacitySnapshot() == RoomCapacity(2, 2, 0))
                         val player = online(after).single { it.clientFingerprint == fingerprint }
                         check(player.slot == original.slot && player.participantId == original.participantId)
                         check(player.registrationConnection != original.registrationConnection)
