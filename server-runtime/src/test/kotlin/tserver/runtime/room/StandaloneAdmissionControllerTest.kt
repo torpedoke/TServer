@@ -59,6 +59,130 @@ class StandaloneAdmissionControllerTest {
         assertEquals(RoomResult.Value(Unit), l.admit(conn("one")))
         controller.close(); assertEquals(RoomResult.Rejected(RoomFailure.STALE_ROOM), l.claimDirect(conn("late")))
     }
+    @Test fun configuredCapacityCapsStandaloneAdmissionBelowEnginePhysicalCapacity() {
+        val game = FakeGame().apply { phase = EnginePhase.LOBBY }
+        val l = ledger()
+        val controller = StandaloneAdmissionController(l, GameSession(game.ports()), { 10 }, { true },
+            configuredCapacity = 4)
+        controller.step()
+        assertEquals(RoomCapacity(4, 0, 0), l.capacitySnapshot())
+        for (id in listOf("one", "two", "three", "four"))
+            assertEquals(RoomResult.Value(Unit), l.claimDirect(conn(id)))
+        assertEquals(RoomResult.Rejected(RoomFailure.FULL), l.claimDirect(conn("five")))
+        // Re-publication must not overwrite the configured limit with the engine's ten slots.
+        controller.step()
+        assertEquals(RoomCapacity(4, 0, 4), l.capacitySnapshot())
+        l.left(conn("one"))
+        assertEquals(RoomResult.Value(Unit), l.claimDirect(conn("replacement")))
+        assertEquals(RoomResult.Rejected(RoomFailure.FULL), l.claimDirect(conn("still-full")))
+        controller.close()
+    }
+
+    @Test fun configuredCapacityNeverExceedsBackendAndFollowsBackendShrinkAndRecovery() {
+        val game = FakeGame().apply { phase = EnginePhase.LOBBY }
+        val l = ledger(); var backend = 10
+        val controller = StandaloneAdmissionController(l, GameSession(game.ports()), { backend }, { true },
+            configuredCapacity = 12)
+        controller.step(); assertEquals(10, l.capacitySnapshot().limit)
+        backend = 2
+        controller.step(); assertEquals(2, l.capacitySnapshot().limit)
+        backend = 16
+        controller.step(); assertEquals(12, l.capacitySnapshot().limit)
+        controller.close()
+    }
+
+    @Test fun absentConfiguredCapacityPreservesBackendDrivenAdmission() {
+        val game = FakeGame().apply { phase = EnginePhase.LOBBY }
+        val l = ledger(); var backend = 10
+        val controller = StandaloneAdmissionController(l, GameSession(game.ports()), { backend }, { true })
+        controller.step(); assertEquals(10, l.capacitySnapshot().limit)
+        backend = 13
+        controller.step(); assertEquals(13, l.capacitySnapshot().limit)
+        controller.close()
+    }
+
+    @Test fun configuredLimitIsSharedByAiHumansHandoffAndSyncReservations() {
+        val game = FakeGame().apply {
+            phase = EnginePhase.LOBBY
+            players = listOf(PlayerView(PlayerId("ai"), generation, 0, true, false, 1, ai = true))
+        }
+        val l = ledger()
+        val controller = StandaloneAdmissionController(l, GameSession(game.ports()), { 10 }, { true },
+            configuredCapacity = 4)
+        controller.step(); l.publishSyncScope("scope")
+        assertEquals(RoomResult.Value(Unit), l.claimDirect(conn("human")))
+        assertEquals(RoomResult.Value(Unit), l.admit(conn("human")))
+        val handoff = ReservationRequest(TransferId("handoff"), conn("source"), room,
+            CompatibilityKey("p", "c"), RequestBudget(Duration.ofSeconds(10)))
+        assertTrue(l.reserve(handoff).result() is RoomResult.Value)
+        val token = "a".repeat(64)
+        assertTrue(l.reserveSync("scope", token) is RoomResult.Value)
+        controller.step()
+        assertEquals(RoomCapacity(4, 2, 2), l.capacitySnapshot())
+        assertEquals(RoomResult.Rejected(RoomFailure.FULL), l.claimDirect(conn("fifth")))
+        assertEquals(RoomResult.Rejected(RoomFailure.FULL), l.reserveSync("scope", "b".repeat(64)))
+        assertEquals(RoomResult.Rejected(RoomFailure.FULL),
+            l.reserve(handoff.copy(transfer = TransferId("overflow"))).result())
+        assertFalse(l.addExistingSlot { fail("Full logical capacity must reject AI before invoking native add") })
+        l.releaseSync("scope", token)
+        assertEquals(RoomResult.Value(Unit), l.claimDirect(conn("replacement")))
+        assertEquals(RoomCapacity(4, 2, 2), l.capacitySnapshot())
+        controller.close()
+    }
+
+    @Test fun configuredCapacityCannotReplaceUnknownOrInvalidBackendFacts() {
+        val game = FakeGame().apply { phase = EnginePhase.LOBBY }
+        val l = ledger(); var backend: Int? = 10
+        val controller = StandaloneAdmissionController(l, GameSession(game.ports()), { backend }, { true },
+            configuredCapacity = 4)
+        controller.step()
+        for (invalid in listOf(null, -1)) {
+            backend = invalid; controller.step()
+            assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), l.claimDirect(conn("unavailable")))
+            backend = 10; controller.step()
+            assertEquals(4, l.capacitySnapshot().limit)
+        }
+        backend = 0; controller.step()
+        assertEquals(0, l.capacitySnapshot().limit)
+        assertEquals(RoomResult.Rejected(RoomFailure.FULL), l.claimDirect(conn("zero")))
+        backend = 10; controller.step()
+        assertEquals(RoomResult.Value(Unit), l.claimDirect(conn("recovered")))
+        controller.close()
+    }
+
+    @Test fun backendShrinkUnderConfiguredLimitDoesNotEvictAdmittedConnections() {
+        val game = FakeGame().apply { phase = EnginePhase.LOBBY }
+        val l = ledger(); var backend = 10
+        val controller = StandaloneAdmissionController(l, GameSession(game.ports()), { backend }, { true },
+            configuredCapacity = 4)
+        controller.step()
+        for (id in listOf("one", "two")) {
+            assertEquals(RoomResult.Value(Unit), l.claimDirect(conn(id)))
+            assertEquals(RoomResult.Value(Unit), l.admit(conn(id)))
+        }
+        assertEquals(RoomResult.Value(Unit), l.claimDirect(conn("pending")))
+        backend = 1; controller.step()
+        assertEquals(RoomCapacity(1, 2, 1), l.capacitySnapshot())
+        assertEquals(RoomResult.Value(Unit), l.admit(conn("one")))
+        assertEquals(RoomResult.Rejected(RoomFailure.FULL), l.admit(conn("pending")))
+        assertEquals(RoomCapacity(1, 2, 1), l.capacitySnapshot())
+        assertEquals(RoomResult.Rejected(RoomFailure.FULL), l.claimDirect(conn("late")))
+        l.left(conn("pending"))
+        backend = 10; controller.step()
+        assertEquals(RoomCapacity(4, 2, 0), l.capacitySnapshot())
+        assertEquals(RoomResult.Value(Unit), l.claimDirect(conn("after")))
+        controller.close()
+    }
+
+    @Test fun configuredCapacityMustBePositive() {
+        val game = FakeGame().apply { phase = EnginePhase.LOBBY }
+        for (invalid in listOf(0, -1)) {
+            assertThrows(IllegalArgumentException::class.java) {
+                StandaloneAdmissionController(ledger(), GameSession(game.ports()), { 10 }, { true },
+                    configuredCapacity = invalid)
+            }
+        }
+    }
     @Test fun samplingFailureImmediatelyClosesPreviousFreshGate() {
         val game = FakeGame().apply { phase = EnginePhase.LOBBY }; val l = ledger(); var fail = false
         val controller = StandaloneAdmissionController(l, GameSession(game.ports()), {

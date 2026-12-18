@@ -56,6 +56,8 @@ admitted 后释放租约不释放游戏连接的实际容量；只有真实断�
 
 `RoomAdmissionLedger` 是唯一容量权威。单服在真实房间创建时建立账本，通过 `StandaloneAdmissionController` 发布后端确认的普通槽位容量；集群 worker 使用原有同一账本，先按配置扩容，再回读实际容量，不允许配置高于引擎已确认容量时继续开放准入。两个模式都保留 API11 deferred registration 和动态容量发布，不在 ModSync 的每轮循环替换账本。同步 RESERVE、普通 claimDirect、handoff reserve/claim、AI 增加在同一锁下竞争最后一个槽位。
 
+独立模式可在 `config/server.properties` 设置 `server.capacity=4`（范围 1–100，修改后重启）。实际准入上限为 `min(server.capacity, 后端确认的普通槽位容量)`；未设置时继续跟随后端容量。后端容量未知、非法或采样失效时仍拒绝新准入，不以配置值冒充后端事实。官方引擎的最小物理数组为 10，因此小于 10 的配置不缩小引擎数组，`settings list` 的物理 `capacity` 和客户端槽位显示也可能仍为 10；直连、同步预约、handoff 和 AI 添加共用的账本按较小逻辑上限执行。后端缩容不踢已接纳连接，回退本修复会失去独立模式的小容量限制。此配置不是自动开局人数；自动开局人数和倒计时仍由插件配置。
+
 AI 增加在真实游戏线程执行，原子预占容量后调用官方添加方法，成功立即记入 existingOccupancy；采样发布使用 occupancy revision，不能用之前的 AI 数覆盖刚发生的添加。真人观战连接在账本中仍保守计为一个普通容量，因此回参战不会新增可抢占的空位；这可能使只含观战者的房间更早显示满员，但不会超卖预约。
 
 存在未注册同步预约时，统一 `StartAdmissionGuard.tryBeginStart` 拒绝开局并保留预约；不会像旧短 handoff 那样把同步预约取消后开局，也不在拒绝时遗留 starting 门控。ModSync 不重复 beginStart/endStart。自动开局快照单独携带 syncPending，等待同步期间取消倒计时，归零后重新完整倒计时；同步占位不伪造成已经连接的 AutomationPlayer。API12 中 controller 与 syncPending 都是标准快照字段，复制和相等比较包含全部事实；复制件仍不获得原观察回调权限。旧插件须使用当前 SDK 重编译，不保留旧 JVM 签名桥。

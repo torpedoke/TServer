@@ -7,7 +7,10 @@ import tserver.runtime.GameSession
 import tserver.room.RoomResult
 import java.time.Duration
 
-/** Single official room: backend-confirmed limit + the same atomic admission/start authority as Worker. */
+/**
+ * Single official room: backend-confirmed limit capped by the configured standalone capacity,
+ * plus the same atomic admission/start authority as Worker.
+ */
 class StandaloneAdmissionController(
     private val ledger: RoomAdmissionLedger,
     private val session: GameSession,
@@ -16,6 +19,7 @@ class StandaloneAdmissionController(
     private val freshness: Duration = Duration.ofSeconds(5),
     private val nanoTime: () -> Long = System::nanoTime,
     private val resumeAuthority: SessionResumeAuthority? = null,
+    private val configuredCapacity: Int? = null,
 ) : AutoCloseable {
     private val ownerThread = Thread.currentThread()
     private var closed = false
@@ -24,6 +28,7 @@ class StandaloneAdmissionController(
     init {
         require(!freshness.isNegative && !freshness.isZero && freshness <= Duration.ofMinutes(5))
         require(resumeAuthority == null || resumeAuthority.belongsTo(ledger))
+        require(configuredCapacity == null || configuredCapacity > 0) { "Configured capacity must be positive" }
     }
     private val startGuard = StartAdmissionGuard(ledger)
     fun guardStart(start: () -> OperationResult): OperationResult {
@@ -46,6 +51,7 @@ class StandaloneAdmissionController(
             val lobby = report.phase == EnginePhase.LOBBY
             val limit = requireNotNull(capacity()) { "Registration capacity unavailable" }
             require(limit >= 0) { "Registration capacity unavailable" }
+            val effectiveLimit = configuredCapacity?.let { minOf(limit, it) } ?: limit
             val snapshot = session.snapshot()
             val after = session.report()
             require(snapshot.sessionId == report.sessionId && snapshot.generation == report.generation &&
@@ -63,7 +69,7 @@ class StandaloneAdmissionController(
             require(remaining > 0) { "Admission sampling deadline exceeded" }
             // Only AI/local occupancy enters this term; remote admitted humans belong to ledger alone.
             val ai = snapshot.players.count { it.ai == true }
-            ledger.updateCapacity(limit)
+            ledger.updateCapacity(effectiveLimit)
             if (wasMatch && lobby) { ledger.endStart(); wasMatch = false }
             if (report.phase == EnginePhase.IN_MATCH) wasMatch = true
             ledger.publish(allowed, ai, Duration.ofNanos(remaining), occupancyRevision)
