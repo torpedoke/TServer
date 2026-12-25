@@ -40,6 +40,21 @@ internal class DurableControlStore(path: Path) : AutoCloseable {
     @Synchronized fun get(kind: String, id: String): JsonObject? = database.prepareStatement("SELECT value FROM control_state WHERE kind=? AND id=?").use { s ->
         s.setString(1,kind); s.setString(2,id); s.executeQuery().use { r -> if (r.next()) JsonParser.parseString(r.getString(1)).asJsonObject else null }
     }
+    @Synchronized
+    fun unresolvedTransfers(limit: Int): List<JsonObject> {
+        val sql = """
+            SELECT value FROM control_state
+            WHERE kind = 'transfer' AND COALESCE(json_extract(value, '$.state'), '')
+                NOT IN ('ADMITTED', 'REJECTED', 'REDIRECT_SUBMITTED', 'ABANDONED')
+            ORDER BY id LIMIT ?
+        """.trimIndent()
+        return database.prepareStatement(sql).use { statement ->
+            statement.setInt(1, limit)
+            statement.executeQuery().use { rows ->
+                buildList { while (rows.next()) add(JsonParser.parseString(rows.getString(1)).asJsonObject) }
+            }
+        }
+    }
     @Synchronized fun nextGeneration(id: String): Long {
         val previous = rows("generation")[id]?.get("value")?.asLong ?: 0
         check(previous != Long.MAX_VALUE)
@@ -60,13 +75,12 @@ internal class DurableControlStore(path: Path) : AutoCloseable {
     }
 }
 
-internal class SqliteTransferJournal(private val store: DurableControlStore) : TransferJournal {
+internal class SqliteTransferJournal(private val store: DurableControlStore, private val maxActive: Int) : TransferJournal {
     override fun load(): List<TransferCheckpoint> {
-        val all = store.rows("transfer").values.map(::decode)
-        val terminal = setOf(TransferState.ADMITTED,TransferState.REJECTED,TransferState.REDIRECT_SUBMITTED,TransferState.ABANDONED)
-        val active = all.filter { it.snapshot.state !in terminal }
-        check(active.size <= 4096) { "Too many unresolved transfers" }
-        return active + all.filter { it.snapshot.state in terminal }.sortedByDescending { it.createdAtMillis }.take(4096 - active.size)
+        // Terminal history remains queryable by ID and cannot occupy recovery slots.
+        val active = store.unresolvedTransfers(maxActive + 1)
+        check(active.size <= maxActive) { "Too many unresolved transfers" }
+        return active.map(::decode)
     }
     override fun save(checkpoint: TransferCheckpoint) = store.asyncPut("transfer", checkpoint.request.id.value, encode(checkpoint))
     companion object {

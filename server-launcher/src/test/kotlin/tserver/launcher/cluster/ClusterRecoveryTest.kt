@@ -210,16 +210,54 @@ class ClusterRecoveryTest {
         val request = TransferRequest(TransferId("persist"),ConnectionRef(entry,ConnectionId("p")),RouteRequest(JoinTarget.Room(room),key),RequestBudget(Duration.ofSeconds(30)))
         val checkpoint = TransferCheckpoint(request,TransferSnapshot(request.id,request.source,TransferState.UNKNOWN,room),true,true,1000)
         DurableControlStore(path).use { store ->
-            val save = SqliteTransferJournal(store).save(checkpoint)
+            val save = SqliteTransferJournal(store, 4096).save(checkpoint)
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
             while (save.poll() == null && System.nanoTime() < deadline) Thread.sleep(5)
             assertEquals(RoomResult.Value(Unit),save.poll())
             val snapshot = ReservationSnapshot(ReservationId("res"),request.id,room,ReservationState.ADMITTED,ConnectionRef(room,ConnectionId("target-player")))
             store.put("admission-fact",AdmissionArchive.key(room,request.id),AdmissionArchive.encode(snapshot))
         }
-        DurableControlStore(path).use { assertEquals(listOf(checkpoint),SqliteTransferJournal(it).load()) }
+        DurableControlStore(path).use { assertEquals(listOf(checkpoint), SqliteTransferJournal(it, 4096).load()) }
         assertEquals("ADMITTED",AdmissionArchive.read(path,room,request.id)?.str("state"))
         assertNull(AdmissionArchive.read(path,room.copy(instance=RoomInstanceId("other")),request.id))
+    }
+
+    @Test fun `restart leaves room for new transfers while preserving unresolved work and terminal history`(@TempDir dir: Path) {
+        val path = dir.resolve("state.sqlite")
+        val route = RouteRequest(JoinTarget.Room(room), key)
+        fun checkpoint(id: String, state: TransferState): TransferCheckpoint {
+            val source = ConnectionRef(entry, ConnectionId(id))
+            val request = TransferRequest(TransferId(id), source, route, RequestBudget(Duration.ofSeconds(30)))
+            return TransferCheckpoint(request, TransferSnapshot(request.id, source, state, room),
+                reserveAttempted = true, redirectAttempted = true, createdAtMillis = 1000)
+        }
+        val unresolved = checkpoint("unresolved", TransferState.UNKNOWN)
+        val terminal = listOf(TransferState.ADMITTED, TransferState.REJECTED, TransferState.REDIRECT_SUBMITTED,
+            TransferState.ABANDONED).map { checkpoint(it.name, it) }
+        DurableControlStore(path).use { store ->
+            for (saved in terminal + unresolved) {
+                store.put("transfer", saved.request.id.value, SqliteTransferJournal.encode(saved))
+            }
+        }
+        DurableControlStore(path).use { store ->
+            val journal = SqliteTransferJournal(store, maxActive = 2)
+            assertEquals(listOf(unresolved), journal.load())
+            assertEquals(terminal, terminal.map { saved ->
+                store.get("transfer", saved.request.id.value)?.let(SqliteTransferJournal::decode)
+            })
+            val live = ConnectionRef(entry, ConnectionId("new"))
+            val transport = object : ConnectionTransport {
+                override val capabilities = setOf(RoomCapability.REDIRECT)
+                override fun connection(ref: ConnectionRef) =
+                    ConnectionState(live, RoomRole.ENTRY, null).takeIf { ref == live }
+            }
+            val ledger = RoomAdmissionLedger(room, key, RedirectEndpoint("localhost", 5123), capacity = 4)
+            val coordinator = TransferCoordinator(TargetSelector { RoomCall { null } }, ledger,
+                { transport }, LobbyTransferPolicy { true }, maxRecords = 2, journal = journal)
+            assertEquals(TransferState.UNKNOWN, coordinator.find(unresolved.request.id)?.state)
+            val fresh = TransferRequest(TransferId("new"), live, route, RequestBudget(Duration.ofSeconds(30)))
+            assertTrue(coordinator.submit(fresh) is RoomResult.Value)
+        }
     }
 
     @Test fun `explicit gateways select the target cluster and reject loops and forged paths`(@TempDir dir: Path) {

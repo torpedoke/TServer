@@ -435,8 +435,10 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
             } catch (_: Exception) { RoomResult.Unknown }
         }
     }
+    private val transferLimit = 4096
     private val transfers = TransferCoordinator(clusterAgent ?: DirectoryTargetSelector(directory), clusterAgent ?: admission,
-        { ref -> workers.values.firstOrNull { it.ref == ref }?.transport() }, LobbyTransferPolicy { true },journal = SqliteTransferJournal(controlStore))
+        { ref -> workers.values.firstOrNull { it.ref == ref }?.transport() }, LobbyTransferPolicy { true },
+        maxRecords = transferLimit, journal = SqliteTransferJournal(controlStore, transferLimit))
     private val entries = mutableMapOf<ConnectionRef, TransferId>()
     private val retryAt = mutableMapOf<ConnectionRef, Long>()
     private val backoff = mutableMapOf<String, Long>()
