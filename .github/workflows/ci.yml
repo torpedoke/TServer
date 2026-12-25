@@ -45,6 +45,11 @@ jobs:
           PYTHONIOENCODING: utf-8
         run: .\gradlew.bat checkKotlinAbi test testReleaseScripts distZip pluginSdk --console=plain --stacktrace
 
+      - name: Build the independent API29 default-map example
+        run: |
+          $sdkJar = (Resolve-Path "dist/plugin-api/tserver-plugin-api-0.1.0.jar").Path
+          .\gradlew.bat -p examples/default-map "-PsdkJar=$sdkJar" build --console=plain --stacktrace
+
       - name: Upload test reports
         if: failure()
         uses: actions/upload-artifact@v4
