@@ -27,11 +27,61 @@ import tserver.game.EXECUTION_NOT_STARTED
 import tserver.game.OperationFailureCode
 import tserver.game.OperationResult
 import tserver.game.RejectReason
+import tserver.room.AdmissionMode
+import tserver.room.ClusterId
+import tserver.room.CompatibilityKey
+import tserver.room.ConnectionId
+import tserver.room.ConnectionRef
+import tserver.room.RedirectEndpoint
+import tserver.room.RoomInstanceId
+import tserver.room.RoomRef
+import tserver.room.RoomResult
+import tserver.room.ServerId
+import tserver.room.ServerRef
+import tserver.runtime.room.RoomAdmissionLedger
 
 class ModSyncServiceTest {
     @TempDir lateinit var root: Path
     private val client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build()
     private var now = 0L
+
+    private fun publicListingLedger(): RoomAdmissionLedger {
+        val room = RoomRef(ServerRef(ClusterId("cluster"), ServerId("test")), RoomInstanceId("room"))
+        return RoomAdmissionLedger(room, CompatibilityKey("176", "plain"),
+            RedirectEndpoint("localhost", 5123), capacity = 4, mode = AdmissionMode.OPEN, nanoTime = { now })
+    }
+
+    @Test fun `public listing reports confirmed capacity and occupied seats without counting reservations`() {
+        service().use { sync ->
+            sync.start()
+            fun listedRoom() = call(sync.endpoint(), "/servers").json().getAsJsonObject("data")
+                .getAsJsonArray("list").single().asJsonObject
+            fun assertUnavailable() {
+                val listed = listedRoom()
+                assertEquals("0", listed["available"].asString)
+                assertEquals(0, listed["max_players"].asInt)
+                assertEquals(0, listed["current_players"].asInt)
+            }
+            val scope = "session:1"
+            val ledger = publicListingLedger()
+            sync.attachAdmission(ledger)
+            sync.observe(scope, true, emptyList(), 123)
+            assertUnavailable()
+
+            ledger.publish(true, existingOccupancy = 1, validFor = Duration.ofSeconds(5))
+            val player = ConnectionRef(ledger.room, ConnectionId("player"))
+            assertEquals(RoomResult.Value(Unit), ledger.claimDirect(player))
+            assertEquals(RoomResult.Value(Unit), ledger.admit(player))
+            assertTrue(ledger.reserveSync(scope, "ab".repeat(32)) is RoomResult.Value)
+            val listed = listedRoom()
+            assertEquals("1", listed["available"].asString)
+            assertEquals(4, listed["max_players"].asInt)
+            assertEquals(2, listed["current_players"].asInt)
+
+            now += TimeUnit.SECONDS.toNanos(5)
+            assertUnavailable()
+        }
+    }
 
     @Test fun `direct manifest reflects start gate rollback and scope replacement`() {
         service().use { sync ->
@@ -206,7 +256,10 @@ class ModSyncServiceTest {
         service().use { service ->
             val address = service.start()!!
             val base = "http://127.0.0.1:${address.port}"
+            val ledger = publicListingLedger()
+            service.attachAdmission(ledger)
             service.observe("room:1", true, listOf(source()), 1234L)
+            ledger.publish(true, existingOccupancy = 0, validFor = Duration.ofSeconds(5))
             val manifest = ready(service, base)
 
             assertEquals(1234L, manifest["host_units_checksum"].asLong)

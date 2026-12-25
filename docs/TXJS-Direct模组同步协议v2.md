@@ -60,6 +60,8 @@ admitted 后释放租约不释放游戏连接的实际容量；只有真实断�
 
 AI 增加在真实游戏线程执行，原子预占容量后调用官方添加方法，成功立即记入 existingOccupancy；采样发布使用 occupancy revision，不能用之前的 AI 数覆盖刚发生的添加。真人观战连接在账本中仍保守计为一个普通容量，因此回参战不会新增可抢占的空位；这可能使只含观战者的房间更早显示满员，但不会超卖预约。
 
+兼容房间列表 `/servers` 的 `max_players` 显示账本逻辑上限，`current_players` 显示已占用席位，包含 AI 和已接纳的观战连接，未完成预约单独记账。容量尚未确认或已失鲜时，列表仍保留发现入口，并返回人数和上限为 0、`available` 为 `"0"`，客户端可以在下一轮刷新后重新读到容量。
+
 存在未注册同步预约时，统一 `StartAdmissionGuard.tryBeginStart` 拒绝开局并保留预约；不会像旧短 handoff 那样把同步预约取消后开局，也不在拒绝时遗留 starting 门控。ModSync 不重复 beginStart/endStart。自动开局快照单独携带 syncPending，等待同步期间取消倒计时，归零后重新完整倒计时；同步占位不伪造成已经连接的 AutomationPlayer。API12 中 controller 与 syncPending 都是标准快照字段，复制和相等比较包含全部事实；复制件仍不获得原观察回调权限。旧插件须使用当前 SDK 重编译，不保留旧 JVM 签名桥。
 
 取消或 TTL 到期会立即释放尚未认领的预约。若 token 已交给在途官方握手，取消/到期会使后续 registered 失败；该连接的临时容量一直保留到实际 closed，防止旧握手和新预约同时抢同一真实引擎槽位。客户端取消必须同步中止本次游戏连接。
