@@ -22,10 +22,17 @@ internal class DurableControlStore(path: Path) : AutoCloseable {
         processLock = try { requireNotNull(lockFile.tryLock()) { "Control home is already owned by another process" } }
             catch (e: Exception) { lockFile.close(); throw e }
         try {
-            database = DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}")
-            database.createStatement().use { s ->
-                s.execute("PRAGMA journal_mode=WAL"); s.execute("PRAGMA synchronous=FULL"); s.execute("PRAGMA busy_timeout=3000")
-                s.execute("CREATE TABLE IF NOT EXISTS control_state (kind TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(kind,id))")
+            val connection = DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}")
+            try {
+                connection.createStatement().use { s ->
+                    s.execute("PRAGMA journal_mode=WAL"); s.execute("PRAGMA synchronous=FULL"); s.execute("PRAGMA busy_timeout=3000")
+                    s.execute("CREATE TABLE IF NOT EXISTS control_state (kind TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(kind,id))")
+                    s.execute("CREATE INDEX IF NOT EXISTS control_unresolved_transfers ON control_state(kind, id) WHERE $UNRESOLVED_TRANSFERS")
+                }
+                database = connection
+            } catch (error: Exception) {
+                try { connection.close() } catch (closeError: Exception) { error.addSuppressed(closeError) }
+                throw error
             }
         } catch (e: Exception) { processLock.release(); lockFile.close(); throw e }
     }
@@ -44,8 +51,7 @@ internal class DurableControlStore(path: Path) : AutoCloseable {
     fun unresolvedTransfers(limit: Int): List<JsonObject> {
         val sql = """
             SELECT value FROM control_state
-            WHERE kind = 'transfer' AND COALESCE(json_extract(value, '$.state'), '')
-                NOT IN ('ADMITTED', 'REJECTED', 'REDIRECT_SUBMITTED', 'ABANDONED')
+            WHERE $UNRESOLVED_TRANSFERS
             ORDER BY id LIMIT ?
         """.trimIndent()
         return database.prepareStatement(sql).use { statement ->
@@ -72,6 +78,11 @@ internal class DurableControlStore(path: Path) : AutoCloseable {
         writer.shutdown()
         check(writer.awaitTermination(10, TimeUnit.SECONDS)) { "Journal writer did not stop" }
         synchronized(this) { try { database.close() } finally { processLock.release(); lockFile.close() } }
+    }
+
+    private companion object {
+        const val UNRESOLVED_TRANSFERS = "kind = 'transfer' AND COALESCE(json_extract(value, '$.state'), '') " +
+            "NOT IN ('ADMITTED', 'REJECTED', 'REDIRECT_SUBMITTED', 'ABANDONED')"
     }
 }
 

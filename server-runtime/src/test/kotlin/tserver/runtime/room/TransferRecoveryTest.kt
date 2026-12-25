@@ -180,6 +180,26 @@ class TransferRecoveryTest {
         f.assertNoReplay()
     }
 
+    @Test fun `abandon waits for a pending checkpoint and reports a failed write as unknown`() {
+        val journal = Journal().apply { delayUnknown = true }
+        val transport = TestTransport().apply { redirectResult = RedirectSubmission.Unknown }
+        val external = request.copy(route = RouteRequest(JoinTarget.External(testEndpoint), testCompatibility))
+        val externalSelector = TargetSelector { RoomCall.completed(RoomResult.Value(SelectedTarget.External(testEndpoint))) }
+        val ledger = RoomAdmissionLedger(roomRef("target"), testCompatibility, testEndpoint, 2, accepting = true)
+        val coordinator = TransferCoordinator(externalSelector, ledger, { transport }, LobbyTransferPolicy { true }, journal = journal)
+        coordinator.submit(external)
+        transport.state = null
+        assertEquals(RoomResult.Rejected(RoomFailure.NOT_READY), coordinator.abandon(external.id))
+        journal.completeUnknown(RoomResult.Value(Unit))
+        coordinator.step()
+        transport.rosterAvailable = false
+        assertEquals(RoomResult.Rejected(RoomFailure.INVALID_STATE), coordinator.abandon(external.id))
+        transport.rosterAvailable = true
+        journal.fail = true
+        assertEquals(RoomResult.Unknown, coordinator.abandon(external.id))
+        assertEquals(TransferState.UNKNOWN, journal.saved.getValue(external.id).snapshot.state)
+    }
+
     @Test fun timeoutResumesOriginalLookupAfterCheckpointCommits() {
         val f = TimeoutFixture()
         f.start(pendingLookup = true)

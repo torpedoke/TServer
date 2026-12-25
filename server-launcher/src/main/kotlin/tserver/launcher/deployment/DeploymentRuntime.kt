@@ -86,6 +86,7 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
         var entrySpec: ResolvedRoomSpec? = null
         var entryAppliedRevision: Long? = null
         var entryDiagnostics: RoomDiagnosticsSnapshot? = null
+        var entryPoolDemand: EntryPoolDemand? = null
         private fun publishEntryDiagnostics(source: tserver.runtime.plugin.RoomCompositionPluginHost? = entryHost,
             configurationState: String? = null) {
             if (source == null) return // Keep the last immutable terminal publication after resources are released.
@@ -108,6 +109,7 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
                     entryBuilder = null
                     entryHost = null
                     protocol = null
+                    entryPoolDemand = null
                 }
             } catch (error: Exception) {
                 cleanupPending = true
@@ -142,11 +144,12 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
                             it.template.role == RoomRole.GAME && pool in it.template.pools && it.template.compatibility == template.compatibility
                         }.map { it.authenticationTarget } },
                         accounts = sessions::account, identities = { protocol?.identity(it) }, transport = { protocol?.transport })
+                    val routing = EntryPoolDemand(transfer).also { entryPoolDemand = it }
                     builder.registerHostComponent(ENTRY_SERVICES_DEFINITION) {
                         object : RoomComponent {
                             override fun start(context: RoomComponentContext) {
                                 context.publish(StandardRoomCapabilityContracts.AUTHENTICATION, sessions)
-                                context.publish(StandardRoomCapabilityContracts.ENTRY_ROUTING, transfer)
+                                context.publish(StandardRoomCapabilityContracts.ENTRY_ROUTING, routing)
                             }
                             private var known = emptySet<ConnectionRef>()
                             override fun step() {
@@ -165,10 +168,11 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
                     val routing = DeploymentEntryRouting(transfers, ref, targetCluster, template.compatibility, availability = { pool ->
                         entryPoolAvailability(rooms(), targetCluster, pool, template.compatibility)
                     }, transport = { protocol?.transport })
+                    val trackedRouting = EntryPoolDemand(routing).also { entryPoolDemand = it }
                     builder.registerHostComponent(ORDINARY_ENTRY_SERVICES) {
                         object : RoomComponent {
                             override fun start(context: RoomComponentContext) {
-                                context.publish(StandardRoomCapabilityContracts.ENTRY_ROUTING, routing)
+                                context.publish(StandardRoomCapabilityContracts.ENTRY_ROUTING, trackedRouting)
                             }
                             override fun step() {
                                 protocol?.transport?.snapshot()?.mapTo(linkedSetOf()) { it.ref }?.let(routing::prune)
@@ -501,12 +505,15 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
                             val prior = controlStore.get("control-intent",id)
                             if (prior != null) return@RoomControlServer if (prior.str("hash") == fingerprint && prior.str("owner") == o.str("_principal"))
                                 RoomWire.reject(RoomFailure.OUTCOME_UNKNOWN) else RoomWire.reject(RoomFailure.KEY_CONFLICT)
-                            controlStore.put("control-intent",id,RoomWire.obj("hash" to fingerprint,"owner" to o.str("_principal")))
                         }
+                        // All producers hold this lock; the owner thread only removes entries.
+                        if (controls.remainingCapacity() == 0) return@RoomControlServer RoomWire.reject(RoomFailure.LIMIT_REACHED)
+                        if (o.str("op") != "lookup")
+                            controlStore.put("control-intent",id,RoomWire.obj("hash" to fingerprint,"owner" to o.str("_principal")))
                         operations[id] = fingerprint to it
                         operationOwners[id] = o.str("_principal")
                         operationTimes[id] = System.nanoTime()
-                        if (!controls.offer(o)) { operations.remove(id); return@RoomControlServer RoomWire.reject(RoomFailure.LIMIT_REACHED) }
+                        controls.add(o)
                     }
                 }
             }
@@ -557,7 +564,11 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
     fun step() {
         val now = System.nanoTime()
         operationTimes.entries.removeIf { (id, created) ->
-            if (now - created > Duration.ofMinutes(2).toNanos()) { operations.remove(id); operationOwners.remove(id); true } else false
+            if (now - created <= Duration.ofMinutes(2).toNanos()) return@removeIf false
+            operations.remove(id)
+            operationOwners.remove(id)
+            transferRequests.remove(id)?.let(transfers::releaseWhenSettled)
+            true
         }
         web.drainOperations(8); nativeServices.drain()
         commandForwarder.step()
@@ -639,11 +650,45 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
                 if (result.str("status") == "OUTCOME_UNKNOWN" && old.second.str("status") != "OUTCOME_UNKNOWN") old else old.first to result
             }
         }
+        val legacyEntries = workers.values.filter { it.template.role == RoomRole.ENTRY &&
+            it.template.backend != "PROTOCOL" && it.stopAt == 0L }.associateWith { it.transport().snapshot() }
+        val legacySelections = legacyEntries.mapValues { (worker, connections) ->
+            val selectedById = worker.observed?.getAsJsonArray("connections")?.associate {
+                val connection = it.asJsonObject
+                connection.str("connection") to connection.get("selection")?.takeUnless { it.isJsonNull }?.asString
+            }.orEmpty()
+            connections.orEmpty().mapNotNull { state ->
+                val selected = selectedById[state.ref.id.value] ?:
+                    worker.template.routePool?.takeIf { worker.template.mode == EntryMode.REDIRECT }
+                selected?.let { state.ref to PoolId(it) }
+            }
+        }
+        val waiting = buildSet {
+            for ((worker, selections) in legacySelections) {
+                val targetCluster = worker.template.routeCluster ?: config.server.cluster
+                for ((source, pool) in selections) {
+                    val current = entries[source]?.let(transfers::find)
+                    if (current == null || current.state == TransferState.REJECTED)
+                        add(worker.template.compatibility to PoolRef(targetCluster, pool))
+                }
+            }
+            for (worker in workers.values) {
+                val routing = worker.entryPoolDemand ?: continue
+                if (worker.stopAt != 0L) continue
+                val live = worker.protocol?.transport?.snapshot() ?: continue
+                val targetCluster = if (config.authenticationRequired) config.server.cluster
+                    else worker.template.routeCluster ?: config.server.cluster
+                routing.waitingPools(live.mapTo(hashSetOf()) { it.ref }).forEach { pool ->
+                    add(worker.template.compatibility to PoolRef(targetCluster, pool))
+                }
+            }
+        }
         config.rooms.forEach { template ->
             val existing = workers.values.filter { it.template == template && it.stopAt == 0L && (it.hasEntryResources || it.process?.isAlive == true) }
-            val demand = workers.values.any { it.template.role == RoomRole.ENTRY && it.transport().snapshot().orEmpty().isNotEmpty() }
+            val demand = template.pools.any { (template.compatibility to PoolRef(config.server.cluster, it)) in waiting }
             val full = existing.none { it.descriptor(now)?.acceptsNewPlayers == true }
-            val desired = if (template.role == RoomRole.GAME && demand && full) (existing.size + 1).coerceAtMost(template.max) else template.min
+            val desired = if (template.role == RoomRole.GAME && demand && full)
+                (existing.size + 1).coerceIn(template.min, template.max) else template.min
             if (existing.size < desired) {
                 val slot = (0 until template.max).firstOrNull { i -> "${template.id}-$i" !in disabled && workers["${template.id}-$i"]?.let { it.process?.isAlive == true || it.hasEntryResources } != true }
                 if (slot != null) {
@@ -661,21 +706,24 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
             }
             if (existing.size > template.min) existing.lastOrNull { now - it.idleSince > Duration.ofMinutes(5).toNanos() }?.requestStop()
         }
-        workers.values.filter { it.template.role == RoomRole.ENTRY && it.template.backend != "PROTOCOL" && it.stopAt == 0L }.forEach { w ->
-            val transport = w.transport()
-            transport.snapshot().orEmpty().forEach { state ->
-                val previous = entries[state.ref]?.let(transfers::find)
+        val liveByRoom = legacyEntries.mapKeys { it.key.ref }.mapValues { (_, states) ->
+            states?.mapTo(hashSetOf()) { it.ref }
+        }
+        entries.keys.filter { source ->
+            source.room !in liveByRoom || liveByRoom[source.room]?.let { source !in it } == true
+        }.forEach { source ->
+            entries.remove(source)?.let(transfers::releaseWhenSettled)
+            retryAt.remove(source)
+        }
+        legacySelections.forEach { (w, selections) ->
+            selections.forEach { (source, pool) ->
+                val previous = entries[source]?.let(transfers::find)
                 if (previous == null || previous.state == TransferState.REJECTED) {
-                    if (now < (retryAt[state.ref] ?: 0)) return@forEach
-                    previous?.let { transfers.forget(it.id) }
-                    val selected = w.observed?.getAsJsonArray("connections")?.firstOrNull {
-                        it.asJsonObject.str("connection") == state.ref.id.value
-                    }?.asJsonObject?.get("selection")?.asString
-                    val pool = selected ?:
-                        w.template.routePool?.takeIf { w.template.mode == EntryMode.REDIRECT } ?: return@forEach
+                    if (now < (retryAt[source] ?: 0)) return@forEach
+                    if (previous != null && transfers.forget(previous.id) !is RoomResult.Value) return@forEach
                     val id = TransferId(UUID.randomUUID().toString())
-                    entries[state.ref] = id; retryAt[state.ref] = now + Duration.ofSeconds(3).toNanos()
-                    transfers.submit(TransferRequest(id, state.ref, RouteRequest(JoinTarget.Pool(PoolRef(w.template.routeCluster ?: config.server.cluster, PoolId(pool))),
+                    entries[source] = id; retryAt[source] = now + Duration.ofSeconds(3).toNanos()
+                    transfers.submit(TransferRequest(id, source, RouteRequest(JoinTarget.Pool(PoolRef(w.template.routeCluster ?: config.server.cluster, pool)),
                         w.template.compatibility), RequestBudget(Duration.ofSeconds(30))))
                 }
             }
@@ -757,7 +805,11 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
             val target = if (o.has("endpoint")) JoinTarget.External(RoomWire.endpoint(o.getAsJsonObject("endpoint")))
                 else JoinTarget.Pool(PoolRef(ClusterId(o.get("cluster")?.asString ?: config.server.cluster.value), PoolId(o.str("pool"))))
             return when (val result = transfers.submit(TransferRequest(id, source, RouteRequest(target, key), RequestBudget(Duration.ofSeconds(30))))) {
-                is RoomResult.Value -> { transferRequests[o.str("requestId")] = id; RoomWire.ok(RoomWire.obj("transfer" to id.value, "state" to result.value.state.name)) }
+                is RoomResult.Value -> {
+                    if (operations.containsKey(o.str("requestId"))) transferRequests[o.str("requestId")] = id
+                    else transfers.releaseWhenSettled(id)
+                    RoomWire.ok(RoomWire.obj("transfer" to id.value, "state" to result.value.state.name))
+                }
                 is RoomResult.Rejected -> RoomWire.reject(result.reason)
                 else -> RoomWire.reject(RoomFailure.OUTCOME_UNKNOWN)
             }
@@ -791,6 +843,11 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
     private fun transferJson(s: TransferSnapshot) = RoomWire.obj("transfer" to s.id.value,"state" to s.state.name,"failure" to s.failure?.name).apply {
         add("source",RoomWire.connection(s.source)); s.target?.let { add("target",RoomWire.ref(it)) }
     }
+    internal fun startControl(): InetSocketAddress {
+        server.start()
+        return server.address
+    }
+
     fun run(): Int {
         val cleanup = DeploymentCleanup()
         var primary: Throwable? = null
@@ -798,7 +855,7 @@ internal class DeploymentRuntime(private val config: DeploymentConfiguration, pr
         try {
             nativeServices.prepare(catalog)
             web.start()
-            server.start()
+            startControl()
             val hook = Thread({ stopping.set(true); stopped.await(30, TimeUnit.SECONDS) }, "deployment-stop")
             Runtime.getRuntime().addShutdownHook(hook)
             registeredHook = hook

@@ -112,6 +112,6 @@ internal class DeploymentEntryRouting(
 
     private fun release(connection: ConnectionRef) {
         directed.remove(connection)
-        entries.remove(connection)?.let(transfers::forget)
+        entries.remove(connection)?.let(transfers::releaseWhenSettled)
     }
 }

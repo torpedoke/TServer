@@ -9,6 +9,7 @@ import tserver.room.*
 import tserver.runtime.room.*
 import java.net.*
 import java.nio.file.Path
+import java.sql.DriverManager
 import java.time.Duration
 import java.util.concurrent.TimeUnit
 
@@ -238,6 +239,10 @@ class ClusterRecoveryTest {
             for (saved in terminal + unresolved) {
                 store.put("transfer", saved.request.id.value, SqliteTransferJournal.encode(saved))
             }
+        }
+        // Exercise reopening a database from before the recovery index existed.
+        DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { connection ->
+            connection.createStatement().use { it.execute("DROP INDEX control_unresolved_transfers") }
         }
         DurableControlStore(path).use { store ->
             val journal = SqliteTransferJournal(store, maxActive = 2)
