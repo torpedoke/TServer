@@ -2,6 +2,7 @@ package tserver.launcher.bootstrap
 
 import tserver.launcher.cluster.ClusterCoordinator
 import tserver.launcher.cluster.RemoteConsoleRouter
+import tserver.launcher.deployment.DeploymentCleanup
 import tserver.launcher.deployment.DeploymentRuntime
 import tserver.launcher.deployment.WorkerControl
 import tserver.launcher.deployment.effectiveConfiguration
@@ -374,6 +375,7 @@ private fun runServer(): Int {
     }, "tserver-shutdown")
     Runtime.getRuntime().addShutdownHook(shutdown)
     var exitCode = 0
+    var runtimeFailure: Throwable? = null
     try {
         workerControl?.start()
         // Web 必须先于引擎初始化：房间失败或未自动开房时管理面仍然可用。
@@ -542,34 +544,46 @@ private fun runServer(): Int {
                 idle.await(100, TimeUnit.MILLISECONDS)
             }
         }
+    } catch (error: Throwable) {
+        runtimeFailure = error
+        throw error
     } finally {
-        localAdmission?.close()
-        workerControl?.close()
-        console.close()
-        controls.close()
-        backend.markStopping()
-        var webClosed = closeWeb(web)
-        try { modSync?.close() } catch (error: Exception) {
-            System.err.println("ModSync 清理失败：${error.message}")
-            exitCode = 1
+        try {
+            val cleanup = DeploymentCleanup()
+            cleanup.release { localAdmission?.close() }
+            cleanup.release { workerControl?.close() }
+            cleanup.release { console.close() }
+            cleanup.release { controls.close() }
+            cleanup.release { backend.markStopping() }
+            var webClosed = false
+            cleanup.release { webClosed = closeWeb(web) }
+            cleanup.release { modSync?.close() }
+            var roomResult: OperationResult? = null
+            cleanup.release { roomResult = synchronized(lock) { host.shutdown() } }
+            cleanup.release { nativeServices.close() }
+            // Physical waiting stays outside the application lock and gates the second close.
+            var nativeClosed = false
+            cleanup.release { nativeClosed = nativeServices.finishClose() }
+            if (nativeClosed) {
+                cleanup.release { webClosed = closeWeb(web) }
+                cleanup.release { roomResult = synchronized(lock) { host.shutdown() } }
+            }
+            roomResult?.let { println("服务器清理：${it.toChinese()}") }
+            println(if (nativeClosed) "原生后台与存储清理：已确认"
+                else "原生后台与存储清理：未确认，未提前释放仍在使用的资源")
+            if (!webClosed || roomResult != Accepted || !nativeClosed) exitCode = 1
+            try {
+                cleanup.finish(runtimeFailure)
+            } catch (error: Exception) {
+                if (runtimeFailure != null) throw error
+                java.util.logging.Logger.getLogger("tserver.launcher")
+                    .log(java.util.logging.Level.SEVERE, "服务器清理失败", error)
+                exitCode = 1
+            }
+        } finally {
+            shutdownComplete.countDown()
+            try { Runtime.getRuntime().removeShutdownHook(shutdown) } catch (_: IllegalStateException) { }
         }
-        var cleanup = synchronized(lock) { host.shutdown() }
-        nativeServices.close()
-        // 物理等待只发生在应用锁外；不能因 ticket 超时就提前关连接或卸载类。
-        val nativeClosed = nativeServices.finishClose()
-        if (nativeClosed) {
-            webClosed = closeWeb(web)
-            cleanup = synchronized(lock) { host.shutdown() }
-        }
-        println("服务器清理：${cleanup.toChinese()}")
-        println(if (nativeClosed) "原生后台与存储清理：已确认"
-            else "原生后台与存储清理：未确认，未提前释放仍在使用的资源")
-        // 组件清理失败必须反映到退出码，不能被后续成功覆盖。
-        if (!webClosed) exitCode = 1
-        if (cleanup is Rejected) exitCode = 1
-        if (!nativeClosed) exitCode = 1
-        shutdownComplete.countDown()
-        try { Runtime.getRuntime().removeShutdownHook(shutdown) } catch (_: IllegalStateException) { }
     }
     return if (retirement?.uncertain == true) 1 else exitCode
 }

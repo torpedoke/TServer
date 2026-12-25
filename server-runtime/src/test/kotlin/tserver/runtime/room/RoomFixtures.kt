@@ -28,6 +28,8 @@ internal class TestTransport(var state: ConnectionState? = ConnectionState(conne
     var redirectCount = 0
     var redirectResult: RedirectSubmission = RedirectSubmission.Submitted
     var redirectedEndpoint: RedirectEndpoint? = null
+    var rosterAvailable = true
+    override fun snapshot(): List<ConnectionState>? = if (rosterAvailable) listOfNotNull(state) else null
     override fun connection(ref: ConnectionRef): ConnectionState? = state?.takeIf { it.ref == ref }
     override fun redirect(ref: ConnectionRef, endpoint: RedirectEndpoint): RedirectSubmission {
         redirectCount++

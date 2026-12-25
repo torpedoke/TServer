@@ -2,7 +2,6 @@ package tserver.runtime.room
 
 import tserver.room.*
 import java.time.Duration
-import java.util.ArrayDeque
 
 /** 默认策略：授权判断与阶段判断分别执行；局内转移须显式提供另一种宿主策略。 */
 class LobbyTransferPolicy(private val authorized: (TransferRequest) -> Boolean) : TransferPolicy {
@@ -44,10 +43,11 @@ class TransferCoordinator(
         var saving: TransferCheckpoint? = null
         var persistenceFailed = false
         var lastLookup: Long? = null
+        var releaseRequested = false
     }
     private val thread = RoomThread()
     private val records = linkedMapOf<TransferId, Record>()
-    private val queue = ArrayDeque<TransferId>()
+    private val queue = linkedSetOf<TransferId>()
     init { require(maxRecords > 0 && !lookupInterval.isNegative && lookupInterval <= Duration.ofMinutes(5)) }
 
     init {
@@ -106,11 +106,12 @@ class TransferCoordinator(
         thread.check()
         require(limit in 1..1024)
         repeat(minOf(limit, queue.size)) {
-            val id = queue.removeFirst()
+            val id = queue.firstOrNull() ?: return
+            queue.remove(id)
             val record = records[id] ?: return@repeat
             try { advance(record) }
             catch (error: Exception) { interrupted(error); unknown(record) }
-            finally { if (needsPolling(record)) queue += id }
+            finally { scheduleOrRelease(id, record) }
         }
     }
 
@@ -121,13 +122,15 @@ class TransferCoordinator(
     fun abandon(id: TransferId): RoomResult<Unit> {
         thread.check()
         val record = records[id] ?: return RoomResult.Rejected(RoomFailure.NOT_FOUND)
+        if (record.persistenceFailed) return RoomResult.Unknown
+        if (record.journalCall != null) return RoomResult.Rejected(RoomFailure.NOT_READY)
         if (record.snapshot.state != TransferState.UNKNOWN || record.selection != null || record.reserve != null || record.lookup != null ||
-            record.cancel != null || source(record.request.source) != null) return RoomResult.Rejected(RoomFailure.INVALID_STATE)
+            record.cancel != null || !sourceConfirmedGone(record.request.source)) return RoomResult.Rejected(RoomFailure.INVALID_STATE)
         record.snapshot = record.snapshot.copy(state = TransferState.ABANDONED)
         persist(record) {}
         queue.remove(id)
-        if (needsPolling(record)) queue += id
-        return RoomResult.Value(Unit)
+        scheduleOrRelease(id, record)
+        return if (record.persistenceFailed) RoomResult.Unknown else RoomResult.Value(Unit)
     }
 
     /** 宿主只在幂等保留窗口结束后清理终态；不清除仍未知或仍有调用在途的记录。 */
@@ -138,6 +141,32 @@ class TransferCoordinator(
         records.remove(id)
         queue.remove(id)
         return RoomResult.Value(Unit)
+    }
+
+    /** The host has released its reference. Retain unresolved effects until reconciliation settles. */
+    fun releaseWhenSettled(id: TransferId) {
+        thread.check()
+        val record = records[id] ?: return
+        record.releaseRequested = true
+        scheduleOrRelease(id, record)
+    }
+
+    private fun scheduleOrRelease(id: TransferId, record: Record) {
+        if (needsPolling(record)) {
+            queue += id
+        } else if (record.releaseRequested && !record.persistenceFailed) {
+            if (record.snapshot.state == TransferState.REDIRECT_SUBMITTED) {
+                // A temporarily unavailable roster does not confirm the source has left.
+                if (!sourceConfirmedGone(record.request.source)) {
+                    queue += id
+                    return
+                }
+            } else if (locksSource(record)) {
+                return
+            }
+            records.remove(id)
+            queue.remove(id)
+        }
     }
 
     private fun advance(record: Record) {
@@ -290,6 +319,14 @@ class TransferCoordinator(
         val transport = sourceTransport(ref.room) ?: return null
         val state = transport.connection(ref) ?: return null
         return if (state.ref == ref) transport to state else null
+    }
+
+    private fun sourceConfirmedGone(ref: ConnectionRef): Boolean = try {
+        val transport = sourceTransport(ref.room)
+        transport == null || transport.snapshot()?.none { it.ref == ref } == true
+    } catch (error: Exception) {
+        interrupted(error)
+        false
     }
 
     private fun cancel(record: Record) {

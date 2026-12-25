@@ -842,7 +842,8 @@ internal class ModSyncService(
     ).filterValues { it != null }
 
     private fun serverList(): Map<String, Any> {
-        val current = synchronized(mutex) { room }
+        val (current, ledger) = synchronized(mutex) { room to admissionLedger }
+        val capacity = current?.takeIf { it.lobby }?.let { ledger?.publishedSyncCapacity(it.scope) }
         val entries = if (current == null || !current.lobby) emptyList() else listOf(
             linkedMapOf(
                 "name" to configuration.roomName,
@@ -850,13 +851,13 @@ internal class ModSyncService(
                 "needpass" to false,
                 "mapname" to "",
                 "roomtype" to if (current.mods.isEmpty() && current.pendingNames.isEmpty()) "默认" else "模组同步",
-                "max_players" to 32,
-                "current_players" to 0,
+                "max_players" to (capacity?.limit ?: 0),
+                "current_players" to (capacity?.occupied ?: 0),
                 "required_mod" to gson.toJson(
                     (if (current.mods.isNotEmpty()) current.mods.map { it.name } else current.pendingNames)
                         .map { mapOf("modName" to it) },
                 ),
-                "available" to if (current.status == "error") "0" else "1",
+                "available" to if (capacity == null || current.status == "error") "0" else "1",
                 "server_id" to serverId,
             )
         )

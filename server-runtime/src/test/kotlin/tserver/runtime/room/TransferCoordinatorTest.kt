@@ -81,6 +81,44 @@ class TransferCoordinatorTest {
         assertEquals(TransferState.ADMITTED, f.state())
     }
 
+    @Test fun `released source keeps an unresolved transfer until durable target admission`() {
+        val f = Fixture()
+        val request = f.request()
+        f.transport.redirectResult = RedirectSubmission.Unknown
+        f.coordinator.submit(request)
+        f.coordinator.step()
+        f.transport.state = null
+        f.coordinator.releaseWhenSettled(request.id)
+        f.coordinator.step()
+        assertEquals(TransferState.UNKNOWN, f.state())
+
+        val target = connection("target")
+        f.ledger.claim(f.grant().token, target)
+        f.ledger.admit(target)
+        f.coordinator.step()
+        assertNull(f.coordinator.find(request.id))
+        assertEquals(ReservationState.ADMITTED, f.ledger.lookup(roomRef("target"), request.id).result().value().state)
+        assertEquals(1, f.transport.redirectCount)
+        assertEquals(0, f.cancelCalls)
+    }
+
+    @Test fun `released external redirect keeps its source lock until connection leaves`() {
+        val f = Fixture()
+        val request = f.request(external = true)
+        f.coordinator.submit(request)
+        f.coordinator.releaseWhenSettled(request.id)
+        f.coordinator.step()
+        assertEquals(TransferState.REDIRECT_SUBMITTED, f.state())
+        assertEquals(RoomResult.Rejected(RoomFailure.INVALID_STATE), f.coordinator.submit(f.request("second", true)))
+        f.transport.state = null
+        f.transport.rosterAvailable = false
+        f.coordinator.step()
+        assertEquals(TransferState.REDIRECT_SUBMITTED, f.state())
+        f.transport.rosterAvailable = true
+        f.coordinator.step()
+        assertNull(f.coordinator.find(request.id))
+    }
+
     @Test fun `late reservation after source timeout is cancelled without ever redirecting`() {
         val f = Fixture()
         f.delayedReserve = true

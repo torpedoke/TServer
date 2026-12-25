@@ -326,7 +326,15 @@ internal class WorkerControl internal constructor(val ref: RoomRef, private val 
     }
     private var activeSession: GameSession? = null
     private var activeTransport: SessionConnectionTransport? = null
-    override fun close() { reserves.close(); archive.capture(ledger.snapshots()); ledger.close(); try { server.close() } finally { archiveStore.close() } }
+    override fun close() {
+        val cleanup = DeploymentCleanup()
+        cleanup.release { reserves.close() }
+        cleanup.release { archive.capture(ledger.snapshots()) }
+        cleanup.release { ledger.close() }
+        cleanup.release { server.close() }
+        cleanup.release { archiveStore.close() }
+        cleanup.finish()
+    }
     companion object {
         fun fromEnvironment(connectionAdmissionRequired: Boolean = false): WorkerControl? {
             val json = System.getenv("TSERVER_ROOM_WORKER") ?: return null

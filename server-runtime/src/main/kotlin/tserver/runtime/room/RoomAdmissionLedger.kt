@@ -528,6 +528,13 @@ class RoomAdmissionLedger(
         return sampleCapacity()
     }
 
+    /** Directory readers must use capacity published for the same Direct room scope. */
+    @Synchronized fun publishedSyncCapacity(scope: String): RoomCapacity? {
+        if (closed || syncScope != scope || publishedAt == null || !gateFresh()) return null
+        expire()
+        return sampleCapacity()
+    }
+
     @Synchronized fun snapshots(): List<ReservationSnapshot> { expire(); return records.values.map { it.snapshot() } }
 
     private fun sampleCapacity(pending: Int = samplePending().total): RoomCapacity {

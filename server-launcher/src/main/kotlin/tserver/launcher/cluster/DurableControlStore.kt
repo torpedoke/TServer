@@ -22,10 +22,17 @@ internal class DurableControlStore(path: Path) : AutoCloseable {
         processLock = try { requireNotNull(lockFile.tryLock()) { "Control home is already owned by another process" } }
             catch (e: Exception) { lockFile.close(); throw e }
         try {
-            database = DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}")
-            database.createStatement().use { s ->
-                s.execute("PRAGMA journal_mode=WAL"); s.execute("PRAGMA synchronous=FULL"); s.execute("PRAGMA busy_timeout=3000")
-                s.execute("CREATE TABLE IF NOT EXISTS control_state (kind TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(kind,id))")
+            val connection = DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}")
+            try {
+                connection.createStatement().use { s ->
+                    s.execute("PRAGMA journal_mode=WAL"); s.execute("PRAGMA synchronous=FULL"); s.execute("PRAGMA busy_timeout=3000")
+                    s.execute("CREATE TABLE IF NOT EXISTS control_state (kind TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(kind,id))")
+                    s.execute("CREATE INDEX IF NOT EXISTS control_unresolved_transfers ON control_state(kind, id) WHERE $UNRESOLVED_TRANSFERS")
+                }
+                database = connection
+            } catch (error: Exception) {
+                try { connection.close() } catch (closeError: Exception) { error.addSuppressed(closeError) }
+                throw error
             }
         } catch (e: Exception) { processLock.release(); lockFile.close(); throw e }
     }
@@ -39,6 +46,20 @@ internal class DurableControlStore(path: Path) : AutoCloseable {
     }
     @Synchronized fun get(kind: String, id: String): JsonObject? = database.prepareStatement("SELECT value FROM control_state WHERE kind=? AND id=?").use { s ->
         s.setString(1,kind); s.setString(2,id); s.executeQuery().use { r -> if (r.next()) JsonParser.parseString(r.getString(1)).asJsonObject else null }
+    }
+    @Synchronized
+    fun unresolvedTransfers(limit: Int): List<JsonObject> {
+        val sql = """
+            SELECT value FROM control_state
+            WHERE $UNRESOLVED_TRANSFERS
+            ORDER BY id LIMIT ?
+        """.trimIndent()
+        return database.prepareStatement(sql).use { statement ->
+            statement.setInt(1, limit)
+            statement.executeQuery().use { rows ->
+                buildList { while (rows.next()) add(JsonParser.parseString(rows.getString(1)).asJsonObject) }
+            }
+        }
     }
     @Synchronized fun nextGeneration(id: String): Long {
         val previous = rows("generation")[id]?.get("value")?.asLong ?: 0
@@ -58,15 +79,19 @@ internal class DurableControlStore(path: Path) : AutoCloseable {
         check(writer.awaitTermination(10, TimeUnit.SECONDS)) { "Journal writer did not stop" }
         synchronized(this) { try { database.close() } finally { processLock.release(); lockFile.close() } }
     }
+
+    private companion object {
+        const val UNRESOLVED_TRANSFERS = "kind = 'transfer' AND COALESCE(json_extract(value, '$.state'), '') " +
+            "NOT IN ('ADMITTED', 'REJECTED', 'REDIRECT_SUBMITTED', 'ABANDONED')"
+    }
 }
 
-internal class SqliteTransferJournal(private val store: DurableControlStore) : TransferJournal {
+internal class SqliteTransferJournal(private val store: DurableControlStore, private val maxActive: Int) : TransferJournal {
     override fun load(): List<TransferCheckpoint> {
-        val all = store.rows("transfer").values.map(::decode)
-        val terminal = setOf(TransferState.ADMITTED,TransferState.REJECTED,TransferState.REDIRECT_SUBMITTED,TransferState.ABANDONED)
-        val active = all.filter { it.snapshot.state !in terminal }
-        check(active.size <= 4096) { "Too many unresolved transfers" }
-        return active + all.filter { it.snapshot.state in terminal }.sortedByDescending { it.createdAtMillis }.take(4096 - active.size)
+        // Terminal history remains queryable by ID and cannot occupy recovery slots.
+        val active = store.unresolvedTransfers(maxActive + 1)
+        check(active.size <= maxActive) { "Too many unresolved transfers" }
+        return active.map(::decode)
     }
     override fun save(checkpoint: TransferCheckpoint) = store.asyncPut("transfer", checkpoint.request.id.value, encode(checkpoint))
     companion object {
